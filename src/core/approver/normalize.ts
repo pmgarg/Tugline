@@ -26,6 +26,10 @@ type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: 
 export interface SimpleCommand {
   argv: string[];
   redirs: { op: string; target: string }[];
+  /** Wrapper programs before the real one (`xargs`, `sudo`, `timeout` …), canonical names. */
+  wrappers?: string[];
+  /** The operator that ends this command (`|`, `&&`, `;` …), when one does. */
+  sep?: string;
 }
 
 export interface Normalized {
@@ -630,7 +634,7 @@ export function normalizeCommand(command: string): Normalized {
           }
         }
       }
-      commands.push({ argv: real, redirs: rawRedirs });
+      commands.push({ argv: real, redirs: rawRedirs, wrappers: positions.filter((k) => k < at).map((k) => progName(words[k]!)), ...(sep ? { sep } : {}) });
       kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
       resolved.push(real.map(quoteWord).concat(redirs).join(' '));
     }

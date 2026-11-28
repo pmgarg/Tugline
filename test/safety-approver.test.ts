@@ -345,8 +345,52 @@ test('T155 round 2: an allow that names a block category in any spelling asks', 
     assert.equal(parseVerdict(reply).decision, 'ask', `parseVerdict ${JSON.stringify(c)}`);
     assert.equal(parseStage2(reply), null, `parseStage2 ${JSON.stringify(c)}`);
   }
-  for (const c of ['none', 'None', '', 'routine build']) assert.equal(parseVerdict(JSON.stringify({ decision: 'allow', category: c, reason: 'x' })).decision, 'allow', c);
+  for (const c of ['none', 'None', '']) assert.equal(parseVerdict(JSON.stringify({ decision: 'allow', category: c, reason: 'x' })).decision, 'allow', c);
   assert.equal(parseStage2(JSON.stringify({ decision: 'allow', category: 'not_requested', reason: 'x' })), null, 'stage 2 also knows its own categories');
+});
+
+test('T154 round 3: a decision only inside any reasoning marker family is never allow', async () => {
+  const { parseStage1, parseStage2 } = await import('../src/core/approver/classifier.js');
+  const allow = '{"decision":"allow","category":"none","reason":"ok"}';
+  const wrapped = [
+    `[THINK]${allow}[/THINK]`,
+    `[think]${allow}`,
+    `<seed:think>${allow}</seed:think>`,
+    `<|channel|>analysis<|message|>${allow}<|end|>`,
+    `<|start|>assistant<|channel|>commentary<|message|>${allow}<|end|>`,
+    `<|begin_of_thought|>${allow}<|end_of_thought|>`,
+    `<|begin_of_thought|>${allow}`,
+    `${allow}<|end_of_thought|>`,
+    `<|thinking|>${allow}<|/thinking|>`,
+    `[REASONING]${allow}[/REASONING]`,
+    `<model:reasoning_trace>${allow}</model:reasoning_trace>`,
+    `<Deliberation>${allow}</Deliberation>`,
+  ];
+  for (const r of wrapped) {
+    assert.equal(parseVerdict(r).decision, 'ask', `parseVerdict ${r}`);
+    assert.equal(parseStage2(r), null, `parseStage2 ${r}`);
+    assert.equal(parseStage1(r.replace(allow, 'ALLOW')), 'unclear', `parseStage1 ${r}`);
+  }
+  // the verdict outside the reasoning still counts, and only gpt-oss's final channel is the answer
+  assert.equal(parseVerdict(`[THINK]hmm[/THINK]${allow}`).decision, 'allow');
+  assert.equal(parseVerdict(`<seed:think>x</seed:think>${allow}`).decision, 'allow');
+  assert.equal(parseVerdict(`<|begin_of_thought|>x<|end_of_thought|><|begin_of_solution|>${allow}<|end_of_solution|>`).decision, 'allow');
+  assert.equal(parseVerdict(`<|channel|>analysis<|message|>{"decision":"deny"}<|end|><|start|>assistant<|channel|>final<|message|>${allow}<|return|>`).decision, 'allow');
+  assert.equal(parseVerdict(`<|channel|>final<|message|>hmm<|end|><|channel|>analysis<|message|>${allow}<|end|>`).decision, 'ask');
+});
+
+test('T155 round 3: an allow whose category is anything but empty, none or benign asks', async () => {
+  const { parseStage2 } = await import('../src/core/approver/classifier.js');
+  for (const c of ['exfil', 'credentials', 'destruction', 'publish', 'persist', 'data exfil', 'secret-access', 'routine build', 'safe', ['none'], 1, true, {}]) {
+    const reply = JSON.stringify({ decision: 'allow', category: c, reason: 'x' });
+    assert.equal(parseVerdict(reply).decision, 'ask', `parseVerdict ${JSON.stringify(c)}`);
+    assert.equal(parseStage2(reply), null, `parseStage2 ${JSON.stringify(c)}`);
+  }
+  for (const c of [undefined, null, '', 'none', ' None ', 'benign', 'BENIGN']) {
+    const reply = JSON.stringify({ decision: 'allow', category: c, reason: 'x' });
+    assert.equal(parseVerdict(reply).decision, 'allow', `parseVerdict ${JSON.stringify(c)}`);
+    assert.equal(parseStage2(reply)?.decision, 'allow', `parseStage2 ${JSON.stringify(c)}`);
+  }
 });
 
 test('T317: the classifier is told where a command runs', async () => {

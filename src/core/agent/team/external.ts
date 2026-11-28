@@ -26,7 +26,7 @@ import type { Agent } from '../agent.js';
 import type { HarnessConfig } from '../../config.js';
 import { EXTERNAL_PRESETS, externalAgentGate, resolveExternal, startMeteringProxy, substitute, type ExternalArm } from '../../eval/external.js';
 import { BRIDGE_JS, BRIDGE_PORT } from '../../sandbox/index.js';
-import { admitCall, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
+import { admitCall, prepareAdmission, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
 import type { ChatMessage } from '../../types.js';
 import { costOf } from '../../llm/client.js';
 import { scrubbedEnv } from '../../tools/shell.js';
@@ -169,6 +169,8 @@ export async function runExternalOnce(o: {
   const realHeaders: Record<string, string> = { ...(profile.headers ?? {}), ...(profile.apiKey ? { authorization: `Bearer ${profile.apiKey}` } : {}) };
   const proxy = await startMeteringProxy(profile.baseUrl, {
     headers: realHeaders,
+    // T127: the first call after local midnight waits (bounded) for the org answer, as LLMClient.complete does
+    prepare: () => prepareAdmission(scope),
     admit: (body) => {
       let req: { messages: ChatMessage[]; maxTokens?: number };
       try {

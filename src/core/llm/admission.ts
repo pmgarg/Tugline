@@ -113,9 +113,12 @@ export function setAdmissionPolicy(p: AdmissionPolicy | undefined): void {
   policy = p;
 }
 
-/** Await the policy's `prepare` for the current scope (LLMClient.complete calls it before `admitCall`). */
-export async function prepareAdmission(): Promise<void> {
-  const scope = als.getStore();
+/**
+ * Await the policy's `prepare` for the current scope, or the one given (LLMClient.complete, the metering proxy of
+ * external team members and the raw FIM / next-edit hooks call it before `admitCall`, T127).
+ */
+export async function prepareAdmission(given?: AdmissionScope): Promise<void> {
+  const scope = given ?? als.getStore();
   if (!scope || !policy?.prepare) return;
   try {
     await policy.prepare(scope);
@@ -260,7 +263,10 @@ export type RawTicket =
     }
   | { ok: false; reason: string };
 /** Admit one raw /completions request (not made through LLMClient): prompt text, output limit, model. */
-export type AdmitHook = (promptText: string, maxTokens: number, model: string) => RawTicket;
+export type AdmitHook = ((promptText: string, maxTokens: number, model: string) => RawTicket) & {
+  /** T127: await before calling the hook (bounded): fetches what the synchronous check needs, such as the org answer for a new day */
+  prepare?: () => Promise<void>;
+};
 
 /**
  * v1.1 R4 (batch 3): admission for requests that bypass LLMClient (VS Code autocomplete / FIM and
@@ -271,11 +277,12 @@ export type AdmitHook = (promptText: string, maxTokens: number, model: string) =
  * whichever copy of the extension code calls it.
  */
 export function rawAdmission(config: HarnessConfig, o: { kind: string; role: string; sessionId?: string; pricing?: ModelProfile['pricing'] }): AdmitHook {
-  return (promptText, maxTokens, model) => {
+  const scopeOf = (): AdmissionScope => ({ config, sessionId: o.sessionId ?? `vscode-${o.kind}`, depth: 0, kind: o.kind, role: o.role });
+  const hook: AdmitHook = (promptText, maxTokens, model) => {
     const profile = { model, maxOutputTokens: maxTokens, pricing: o.pricing } as ModelProfile;
     let ticket: Ticket | undefined;
     try {
-      ticket = withAdmissionScope({ config, sessionId: o.sessionId ?? `vscode-${o.kind}`, depth: 0, kind: o.kind, role: o.role }, () =>
+      ticket = withAdmissionScope(scopeOf(), () =>
         admitCall(profile, { messages: [{ role: 'user', content: promptText }], maxTokens }, (m) => {
           throw new Error(m);
         }),
@@ -293,4 +300,6 @@ export function rawAdmission(config: HarnessConfig, o: { kind: string; role: str
       cancelled: () => settleCall(ticket, { promptTokens: estimateTokens(promptText), completionTokens: 0, estimated: true }, model, profile),
     };
   };
+  hook.prepare = () => prepareAdmission(scopeOf());
+  return hook;
 }

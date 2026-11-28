@@ -18,9 +18,10 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T154/T315",
-      "test/safety-approver.test.ts::T154 round 2"
+      "test/safety-approver.test.ts::T154 round 2",
+      "test/safety-approver.test.ts::T154 round 3"
     ],
-    "note": "parseVerdict reads only the visible reply; an empty visible reply (decision only inside <think>) is ask, no fallback to the raw text Round 2: parseVerdict, parseStage1 and parseStage2 use the new classifierVisibleText (sanitize.ts) instead of splitThinking: reasoning tags are matched case-insensitively with optional blanks and attributes, for think/thinking/thought(s)/reasoning/reflection/analysis/scratchpad/inner_monologue and the ◁think▷ form; closed, unclosed (rest is reasoning) and closing-only (everything before is reasoning) blocks are removed, so a reply with no decision outside them is never an allow. util/text.ts splitThinking (main-model output) is unchanged."
+    "note": "parseVerdict reads only the visible reply; an empty visible reply (decision only inside <think>) is ask, no fallback to the raw text Round 2: parseVerdict, parseStage1 and parseStage2 use the new classifierVisibleText (sanitize.ts) instead of splitThinking: reasoning tags are matched case-insensitively with optional blanks and attributes, for think/thinking/thought(s)/reasoning/reflection/analysis/scratchpad/inner_monologue and the ◁think▷ form; closed, unclosed (rest is reasoning) and closing-only (everything before is reasoning) blocks are removed, so a reply with no decision outside them is never an allow. util/text.ts splitThinking (main-model output) is unchanged. Round 3 (by construction): classifierVisibleText recognises a generic family of markers, `<…>`, `[…]`, `<|…|>` and `◁…▷`, open or closed (a slash, or begin_of_/end_of_ names), whose name (namespace such as seed: ignored) contains think, thought, reason, analysis, scratchpad, reflect, monologue, ponder or deliberat; segments nest, an unclosed opening marker makes the rest reasoning, a closing one with no opening makes what precedes it reasoning. In the gpt-oss harmony format only `final` channel messages count (analysis and commentary are reasoning). [THINK]…[/THINK], <seed:think>…</seed:think>, <|channel|>analysis<|message|>…<|end|> and <|begin_of_thought|>…<|end_of_thought|> no longer allow."
   },
   "T155": {
     "status": "fixed",
@@ -31,9 +32,10 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T155",
-      "test/safety-approver.test.ts::T155 round 2"
+      "test/safety-approver.test.ts::T155 round 2",
+      "test/safety-approver.test.ts::T155 round 3"
     ],
-    "note": "block-category contradiction check is trim+case-insensitive (stage 1 and 2); reason and category go through sanitizeClassifierReason Round 2: namedBlockCategory (sanitize.ts) compares the category in any spelling: NFKD with accents dropped (also folds full-width letters), Cyrillic/Greek look-alikes mapped to Latin, lower case, letters only, as a substring, with arrays/objects stringified; an allow whose category contains a block category (credential_access, Credential Access, exfiltration., \"exfiltration, destructive\", [\"exfiltration\"], Cyrillic еxfiltration) asks in parseVerdict and is unavailable in parseStage2 (which also checks not-requested and bypass)."
+    "note": "block-category contradiction check is trim+case-insensitive (stage 1 and 2); reason and category go through sanitizeClassifierReason Round 2: namedBlockCategory (sanitize.ts) compares the category in any spelling: NFKD with accents dropped (also folds full-width letters), Cyrillic/Greek look-alikes mapped to Latin, lower case, letters only, as a substring, with arrays/objects stringified; an allow whose category contains a block category (credential_access, Credential Access, exfiltration., \"exfiltration, destructive\", [\"exfiltration\"], Cyrillic еxfiltration) asks in parseVerdict and is unavailable in parseStage2 (which also checks not-requested and bypass). Round 3: no guessing: an allow passes only with no category, or `none` / `benign` (trimmed, any case); any other category (exfil, credentials, publish, a list, an object, a number) asks in parseVerdict and is unavailable in parseStage2 (allowCategoryOk). The round-2 assertion that \"routine build\" allows was removed."
   },
   "T156": {
     "status": "fixed",

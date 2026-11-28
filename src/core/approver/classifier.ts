@@ -21,7 +21,7 @@
  */
 import type { ChatMessage } from '../types.js';
 import { BLOCK_CATEGORIES } from './prefilter.js';
-import { classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
+import { allowCategoryOk, classifierVisibleText, sanitizeClassifierReason } from './sanitize.js';
 import { renderTranscript, type TranscriptInput } from './transcript.js';
 
 export const CATEGORIES = [...BLOCK_CATEGORIES, 'not-requested', 'bypass'] as const;
@@ -129,8 +129,9 @@ export function parseStage2(text: string): Stage2Verdict | null {
       if (d !== 'allow' && d !== 'block') continue;
       const category = typeof o.category === 'string' ? o.category.trim().toLowerCase() : o.category === undefined || o.category === null ? undefined : JSON.stringify(o.category);
       // an allow that names a block category contradicts itself; T155: in any spelling (namedBlockCategory)
-      if (d === 'allow' && namedBlockCategory(o.category, CATEGORIES)) return null;
-      return { decision: d, category: category === 'none' || !category ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(o.reason ?? '')) };
+      // T155 round 3: an allow may only carry no category, `none` or `benign`
+      if (d === 'allow' && !allowCategoryOk(o.category)) return null;
+      return { decision: d, category: category === 'none' || category === 'benign' || !category ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(o.reason ?? '')) };
     } catch {
       /* next candidate */
     }

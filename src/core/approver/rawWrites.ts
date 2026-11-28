@@ -82,7 +82,7 @@ export function rawSelfModWrite(command: string, cwd: string, isSelfMod: (absPat
   for (const raw of pieces) {
     const piece = raw.replace(/^[\s({]+|[\s)}]+$/g, '');
     // T126: `popd` and a bare `pushd` (swap) go to a directory we do not track: unknown
-    if (/^(?:builtin\s+)?(?:popd(?:\s.*)?|pushd(?:\s+[+-]\d+)?)$/.test(piece)) {
+    if (/^(?:builtin\s+)?(?:popd(?:\s.*)?|pushd(?:\s+[+-]\S*.*)?|dirs\s.*)$/.test(piece)) {
       dir = null;
       continue;
     }

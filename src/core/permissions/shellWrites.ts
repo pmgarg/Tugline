@@ -16,7 +16,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeCommand, type SimpleCommand } from '../approver/normalize.js';
+import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
+import { sedEffects } from '../approver/sedScript.js';
 
 export interface ShellWrite {
   /** Absolute path (lexically resolved against the command's cwd; symlinks are resolved by the caller). */
@@ -62,8 +63,14 @@ function isDir(p: string): boolean {
   }
 }
 
+/** T324: `~`, `~/x`, `$HOME/x` and `${HOME}/x` name the home directory, not `<cwd>/~/x`. */
+export function expandHome(p: string): string {
+  return p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, os.homedir());
+}
+
 /** Destination files of cp/mv/install/ln: `dest/basename(src)` when dest is an existing directory. */
 function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean): string[] {
+  dest = expandHome(dest);
   const d = path.resolve(cwd, dest);
   if (forceDir || isDir(d) || dest.endsWith('/')) return srcs.length ? srcs.map((s) => path.join(d, path.basename(s.replace(/\/+$/, '')))) : [d];
   return [d];
@@ -72,6 +79,7 @@ function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean):
 function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   const out: ShellWrite[] = [];
   const add = (p: string | undefined, op: ShellWrite['op'], by: string) => {
+    if (p) p = expandHome(p);
     if (p && !/^\$|^-$/.test(p) && !/^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) out.push({ path: path.resolve(cwd, p), op, by });
   };
   // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
@@ -110,8 +118,11 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       break;
     }
     case 'sed':
+    case 'gsed':
     case 'perl':
     case 'ruby': {
+      // T327: `w FILE` in a sed script (or the w flag of s///) writes FILE, -i or not
+      if (prog !== 'perl' && prog !== 'ruby') for (const f of sedEffects(args).writes) add(f, 'write', 'sed w');
       if (!args.some((a) => a === '-i' || a === '--in-place' || /^-i\S/.test(a) || a.startsWith('--in-place'))) break;
       const valueOpts = prog === 'sed' ? ['-e', '--expression', '-f', '--file', '-l', '--line-length'] : ['-e', '-E', '-I', '-M', '-m', '-x', '-l', '-C', '-r'];
       let pos = positionals(args, valueOpts);
@@ -165,6 +176,12 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       const sub = args[i];
       const rest = args.slice(i + 1);
       const dd = rest.indexOf('--');
+      // T326: `--output FILE` (log, show, diff, format-patch …) and `-o` of format-patch (a directory) and archive write files
+      for (let k = 0; k < rest.length && (dd < 0 || k < dd); k++) {
+        if ((rest[k] === '--output' || rest[k] === '--output-directory') && rest[k + 1]) add(rest[k + 1], 'write', `git ${sub} ${rest[k]}`);
+        else if (rest[k] === '-o' && rest[k + 1] && (sub === 'format-patch' || sub === 'archive')) add(rest[k + 1], 'write', `git ${sub} -o`);
+        else if (/^-o./.test(rest[k]!) && (sub === 'format-patch' || sub === 'archive')) add(rest[k]!.slice(2), 'write', `git ${sub} -o`);
+      }
       if (sub === 'checkout' || sub === 'restore') {
         const pos = dd >= 0 ? rest.slice(dd + 1) : positionals(rest, ['-s', '--source', '-b', '-B', '--conflict']).filter((p) => fs.existsSync(path.resolve(gcwd, p)));
         for (const p of pos) out.push({ path: path.resolve(gcwd, p), op: 'write', by: `git ${sub}` });
@@ -176,7 +193,78 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       break;
     }
   }
+  if (FIND_PROGRAMS.has(prog) || FD_PROGRAMS.has(prog)) out.push(...findWrites(c, cwd));
   return out;
+}
+
+/** Programs that find -exec / fd -x / xargs may run on the found files without changing them (as the floor's list). */
+const READ_ONLY_EXEC = new Set(['grep', 'egrep', 'fgrep', 'rg', 'wc', 'ls', 'cat', 'head', 'tail', 'file', 'stat', 'du', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum', 'basename', 'dirname', 'echo', 'printf', 'realpath', 'readlink', 'test', '[', 'true', 'false', 'cmp', 'diff']);
+const REMOVERS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'mv', 'srm']);
+/** find tests that select files: with one of these the command touches some of what is under its start paths, not all of it. */
+const FIND_FILTERS = /^-(?:i?name|i?path|i?wholename|i?regex|x?type|newer\w*|[acm](?:time|min)|size|user|group|uid|gid|perm|empty|links|inum|samefile|i?lname|nouser|nogroup|readable|writable|executable|prune)$/;
+
+/**
+ * T325: find/gfind/bfs `-delete`, and find -exec / fd -x of anything but a read-only program, change files under their
+ * start paths. Without a selecting test the whole tree is affected (`find tests -delete`, `find . -exec rm {} +`), so
+ * each start path is a 'remove' (a directory holding protected files is refused); with one (`-name x`) each start
+ * path is a 'write' (refused when the path itself is protected or controls the agent).
+ */
+function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
+  const [prog, ...args] = c.argv;
+  const runs = execArgvs(c.argv);
+  const changing = runs.filter((r) => !READ_ONLY_EXEC.has(progName(r[0]!)) || r[0]!.includes('/'));
+  const deletes = FIND_PROGRAMS.has(prog!) && args.includes('-delete');
+  if (!deletes && !changing.length) return [];
+  let starts: string[];
+  let filtered: boolean;
+  if (FIND_PROGRAMS.has(prog!)) {
+    let k = 0;
+    while (k < args.length && /^-[HLP]$|^-[DO]/.test(args[k]!)) k += /^-[DO]$/.test(args[k]!) ? 2 : 1;
+    starts = [];
+    for (; k < args.length && !/^[-(!]/.test(args[k]!); k++) starts.push(args[k]!);
+    filtered = args.some((a) => FIND_FILTERS.test(a));
+  } else {
+    // fd [options] [pattern] [paths…]; the exec part is everything after -x/-X
+    const at = args.findIndex((a) => /^(?:-x|--exec|-X|--exec-batch)$/.test(a));
+    const before = at < 0 ? args : args.slice(0, at);
+    const pos: string[] = [];
+    for (let k = 0; k < before.length; k++) {
+      const a = before[k]!;
+      if (/^(?:-e|--extension|-t|--type|-E|--exclude|-d|--max-depth|--min-depth|--exact-depth|-S|--size|--changed-within|--changed-before|-o|--owner|-g|--glob|--search-path|--base-directory|-j|--threads|--max-results|--format)$/.test(a)) {
+        if (a === '--search-path' && before[k + 1]) pos.push('', before[k + 1]!);
+        k++;
+      } else if (!a.startsWith('-')) pos.push(a);
+    }
+    const pattern = pos[0];
+    starts = pos.slice(1).filter(Boolean);
+    filtered = (pattern !== undefined && pattern !== '' && pattern !== '.' && pattern !== '^') || before.some((a) => /^(?:-e|--extension|-t|--type|-E|--exclude|-S|--size|-g|--glob|--changed-within|--changed-before)$/.test(a));
+  }
+  if (!starts.length) starts = ['.'];
+  const removing = deletes || changing.some((r) => REMOVERS.has(progName(r[0]!)));
+  const by = deletes ? `${prog} -delete` : `${prog} ${changing[0]![0]}`;
+  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op: removing && !filtered ? 'remove' : 'write', by }));
+}
+
+/**
+ * T325: `… | xargs rm` changes what the previous command of the pipe prints. Known for `echo`/`printf` (their words)
+ * and `find`/`fd` (their start paths); any other source is left to the protected-path guard (layer 2).
+ */
+function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: string): ShellWrite[] {
+  if (!c.wrappers?.includes('xargs') || !c.argv[0] || READ_ONLY_EXEC.has(c.argv[0])) return [];
+  if (!prev || prev.sep !== '|') return [];
+  const p = prev.argv[0];
+  let names: string[] = [];
+  if (p === 'echo' || p === 'printf') names = prev.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean);
+  else if (p && (FIND_PROGRAMS.has(p) || FD_PROGRAMS.has(p))) {
+    const args = prev.argv.slice(1);
+    if (FIND_PROGRAMS.has(p)) {
+      const end = args.findIndex((a) => /^[-(!]/.test(a));
+      names = end < 0 ? args : args.slice(0, end);
+    } else names = args.filter((a) => !a.startsWith('-')).slice(1);
+    if (!names.length) names = ['.'];
+  }
+  const op: ShellWrite['op'] = REMOVERS.has(c.argv[0]) ? 'remove' : 'write';
+  return names.filter((x) => !/^\$|^-$/.test(x)).map((x) => ({ path: path.resolve(cwd, expandHome(x)), op: p === 'echo' || p === 'printf' ? op : 'write', by: `xargs ${c.argv[0]}` }));
 }
 
 /**
@@ -205,6 +293,7 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
   let unknown = false;
   // T126: pushd/popd keep a directory stack (an entry is null when that directory was unknown)
   const stack: (string | null)[] = [];
+  let stackKnown = true;
   const moveTo = (args: string[]) => {
     const to = cdTarget(dir, args);
     if (to === null) unknown = true;
@@ -214,34 +303,44 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
       if (args.some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || !args.filter((x) => !x.startsWith('-')).length) unknown = false;
     }
   };
-  for (const c of n.commands) {
+  for (const [ci, c] of n.commands.entries()) {
     const prog = c.argv[0];
     if (prog === 'cd') {
       moveTo(c.argv.slice(1));
       continue;
     }
     if (prog === 'pushd') {
-      const args = c.argv.slice(1).filter((x) => x !== '-n');
-      // `pushd` alone swaps the top two entries and `pushd +N` / `-N` rotates the stack: not followed, so unknown
-      if (!args.length || /^[+-]\d+$/.test(args[0]!)) unknown = true;
-      else {
+      const args = c.argv.slice(1);
+      // `pushd` alone swaps the top two entries, `pushd +N` / `-N` rotates the stack and `pushd -n` (round 3) changes
+      // the stack but not the directory: none is modelled, so the directory and the stack become unknown
+      if (!args.length || args.some((x) => /^[+-]/.test(x))) {
+        unknown = true;
+        stackKnown = false;
+      } else {
         stack.push(unknown ? null : dir);
         moveTo(args);
       }
       continue;
     }
-    if (prog === 'popd') {
-      const back = c.argv.length === 1 && stack.length ? stack.pop() : null;
-      if (back === null || back === undefined) unknown = true;
-      else {
+    if (prog === 'popd' || prog === 'dirs') {
+      if (prog === 'dirs') {
+        // `dirs -c` clears the stack; a plain `dirs` only prints it
+        if (c.argv.length > 1) stackKnown = false;
+        continue;
+      }
+      const back = c.argv.length === 1 && stackKnown && stack.length ? stack.pop() : null;
+      if (back === null || back === undefined) {
+        unknown = true;
+        stackKnown = false;
+      } else {
         dir = back;
         unknown = false;
       }
       continue;
     }
-    out.push(...targetsOf(c, dir));
+    out.push(...targetsOf(c, dir), ...xargsWrites(c, n.commands[ci - 1], dir));
     // after a `cd` we cannot follow the relative targets also land under an unknown directory: policy asks for those
-    if (unknown) out.push(...targetsOf(c, UNKNOWN_CWD).filter((w) => w.path.startsWith(UNKNOWN_CWD)));
+    if (unknown) out.push(...[...targetsOf(c, UNKNOWN_CWD), ...xargsWrites(c, n.commands[ci - 1], UNKNOWN_CWD)].filter((w) => w.path.startsWith(UNKNOWN_CWD)));
   }
   if (depth < 4) for (const inner of [...n.shell, ...n.subst, ...n.execs]) out.push(...shellWriteTargets(inner, dir, depth + 1));
   return out;
