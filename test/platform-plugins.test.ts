@@ -8,9 +8,10 @@ import { execFileSync } from 'node:child_process';
 import { Agent } from '../src/core/agent/agent.js';
 import { loadConfig, type HarnessConfig } from '../src/core/config.js';
 import { getSlashCommand, getCliCommand } from '../src/core/commands.js';
-import { addMarketplace, installPlugin, readManifest, readState, removePlugin, setEnabled, trustPlugin, pluginDir, isTrusted } from '../src/core/plugins/index.js';
+import { addMarketplace, installPlugin, readManifest, readState, removeMarketplace, removePlugin, setEnabled, trustPlugin, pluginDir, isTrusted } from '../src/core/plugins/index.js';
 import { loadAgentDefinitions } from '../src/core/skills/manager.js';
 import '../src/core/tools/providers.js';
+import { sanitizeStatusLine } from '../src/core/plugins/statusLine.js';
 import { startMockServer, tmpWorkspace } from './helpers.js';
 
 const FIX = path.resolve('test/fixtures/plugins');
@@ -246,4 +247,47 @@ test('G4/H5 (security): plugin and remote clones ignore a hostile global/system 
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+});
+
+test('T179: a marketplace named ".." or "." is refused and nothing outside its own folder is deleted; removePlugin refuses odd names', async () => {
+  const home = freshHome();
+  fs.mkdirSync(path.join(home, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'plugins', 'sentinel.txt'), 'keep');
+  for (const bad of ['..', '.', '../x', 'a/b']) {
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-mkt-')), 'marketplace.json');
+    fs.writeFileSync(f, JSON.stringify({ name: bad, plugins: [] }));
+    await assert.rejects(addMarketplace(home, f), /invalid marketplace name/, bad);
+    assert.ok(fs.existsSync(path.join(home, 'plugins', 'sentinel.txt')), `the plugins root survived "${bad}"`);
+  }
+  for (const bad of ['..', '.', '', '../plugins', '.marketplaces']) assert.equal(removePlugin(home, bad), false, bad);
+  assert.ok(fs.existsSync(path.join(home, 'plugins', 'sentinel.txt')));
+  // a tampered state file cannot make "marketplace remove" delete outside the plugins root
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-outside-'));
+  fs.writeFileSync(path.join(outside, 'f'), 'x');
+  fs.writeFileSync(path.join(home, 'plugins', 'installed.json'), JSON.stringify({ plugins: {}, marketplaces: { m: { name: 'm', source: 's', dir: outside, addedAt: '' } } }));
+  assert.throws(() => removeMarketplace(home, 'm'), /refusing to delete/);
+  assert.ok(fs.existsSync(path.join(outside, 'f')));
+});
+
+test('T184: an MCP server added by a plugin that collides with another server once sanitised is refused at config load', async () => {
+  const home = freshHome();
+  const plug = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-collide-'));
+  fs.writeFileSync(path.join(plug, 'tugline-plugin.json'), JSON.stringify({ name: 'pp', version: '1.0.0' }));
+  fs.writeFileSync(path.join(plug, '.mcp.json'), JSON.stringify({ mcpServers: { 'a.b': { command: 'node', args: ['x.mjs'] } } }));
+  await installPlugin(home, plug, { trust: true });
+  const ws = tmpWorkspace({});
+  assert.doesNotThrow(() => cfgFor(home, ws, 'http://127.0.0.1:9'));
+  assert.throws(() => cfgFor(home, ws, 'http://127.0.0.1:9', { mcpServers: { 'pp-a_b': { command: 'node', args: ['y.mjs'] } } }), /both become mcp__pp-a_b__/);
+});
+
+test('T182: the status-line filter keeps colours and drops OSC (title, hyperlink, clipboard), DCS/APC strings, C1 controls and other escapes', () => {
+  assert.equal(sanitizeStatusLine('\x1b[32mok\x1b[0m'), '\x1b[32mok\x1b[0m');
+  assert.equal(sanitizeStatusLine('a\x1b]0;evil title\x07b'), 'ab');
+  assert.equal(sanitizeStatusLine('a\x1b]52;c;ZXZpbA==\x1b\\b'), 'ab');
+  assert.equal(sanitizeStatusLine('a\x1b]8;;http://evil.example\x07link\x1b]8;;\x07'), 'alink');
+  assert.equal(sanitizeStatusLine('a\x1b]0;never terminated'), 'a');
+  assert.equal(sanitizeStatusLine('a\x1bPdcs payload\x1b\\b\x1b_apc\x1b\\c'), 'abc');
+  assert.equal(sanitizeStatusLine('a\x9d0;title\x07b\x9b2Jc'), 'a0;titleb2Jc');
+  assert.equal(sanitizeStatusLine('a\x1b[2Jb\x1b[?25lc\x1bcd'), 'abcd');
+  assert.ok(!/\x1b\]/.test(sanitizeStatusLine('x\x1b]2;t\x07')));
 });

@@ -68,7 +68,7 @@ export function buildUserMessage(text: string, images: PastedImage[], o: { visio
   const blocks: string[] = [];
   for (const img of valid) {
     const t = o.imageTexts?.find((x) => x.name === img.name);
-    if (t && t.text.trim()) blocks.push(attachmentBlock('attached_context', { source: `image:${img.name}`, kind: t.via }, `<untrusted_image_text>\n${t.text.trim().slice(0, 8000)}\n</untrusted_image_text>`));
+    if (t && t.text.trim()) blocks.push(attachmentBlock('attached_context', { source: `image:${img.name}`, kind: t.via }, `<untrusted_image_text>\n${t.text.trim().slice(0, 8000).replace(/<(?=[/!?A-Za-z])/g, '&lt;')}\n</untrusted_image_text>`));
     else notices.push(`Image not sent (${img.name}): this model has no vision. Turn on OCR (tugline.ocr) or set tugline.visionProfile to describe images with a vision model.`);
   }
   return { content: blocks.length ? `${text}\n\n${blocks.join('\n\n')}` : text, notices };

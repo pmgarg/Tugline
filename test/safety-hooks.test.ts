@@ -123,3 +123,61 @@ test('C6 AC2: a project hook runs only when the workspace is trusted and its has
   const userHooks = loadConfig({ workspace: tmpWorkspace({}), noUserConfig: true, trusted: true, env: {}, overrides: { homeDir, hooks: { Stop: [{ command: 'true' }] } } });
   assert.equal(userHooks.hooks.Stop?.length, 1);
 });
+
+test('T122: hooks get Claude Code field names (tool_name, tool_input, hook_event_name) next to tool and args', async () => {
+  const ws = tmpWorkspace({});
+  const out = path.join(ws, 'payload.json');
+  await runHooks([{ command: `cat > ${out}` }], 'PreToolUse', { tool: 'bash', args: { command: 'ls' } }, ws);
+  const j = JSON.parse(fs.readFileSync(out, 'utf8'));
+  assert.equal(j.hook_event_name, 'PreToolUse');
+  assert.equal(j.tool_name, 'bash');
+  assert.deepEqual(j.tool_input, { command: 'ls' });
+  assert.equal(j.tool, 'bash');
+  assert.deepEqual(j.args, { command: 'ls' });
+  await runHooks([{ command: `cat > ${out}` }], 'PostToolUse', { tool: 'bash', args: {}, output: 'hi', isError: false }, ws);
+  assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).tool_response.output, 'hi');
+});
+
+test('T031: a PreToolUse guard hook that crashes, exits with an odd code or times out blocks the call; other events carry on; both are reported', async () => {
+  const ws = tmpWorkspace({});
+  const crash = await runHooks([{ command: 'echo boom >&2; exit 1' }], 'PreToolUse', { tool: 'bash', args: {} }, ws);
+  assert.equal(crash.block, true);
+  assert.match(crash.reason!, /exited with code 1: boom/);
+  assert.match(crash.reason!, /blocked/);
+  assert.equal(crash.errors?.[0]?.kind, 'exit');
+  const odd = await runHooks([{ command: 'exit 3' }], 'PreToolUse', { tool: 'bash', args: {} }, ws);
+  assert.equal(odd.block, true);
+  const slow = await runHooks([{ command: 'sleep 5', timeoutMs: 200 }], 'PreToolUse', { tool: 'bash', args: {} }, ws);
+  assert.equal(slow.block, true);
+  assert.equal(slow.errors?.[0]?.kind, 'timeout');
+  assert.match(slow.reason!, /timed out/);
+  const ok = await runHooks([{ command: 'exit 0' }], 'PreToolUse', { tool: 'bash', args: {} }, ws);
+  assert.equal(ok.block, false);
+  // a non-guard event stays fail-open but the failure is recorded
+  const post = await runHooks([{ command: 'exit 1' }], 'PostToolUse', { tool: 'bash', args: {} }, ws);
+  assert.equal(post.block, false);
+  assert.equal(post.errors?.length, 1);
+  // end to end: the call does not run and the journal has a hook_error record
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'touch should-not-exist' } }] } : { content: 'ok' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', hooks: { PreToolUse: [{ matcher: 'bash', command: 'exit 1' }] } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  await agent.run('go');
+  await agent.dispose();
+  await srv.close();
+  assert.ok(!fs.existsSync(path.join(ws, 'should-not-exist')), 'the guard failed, so the call was blocked');
+  const files = fs.readdirSync(cfg.homeDir, { recursive: true }).map(String).filter((f) => f.endsWith('.jsonl'));
+  assert.ok(files.some((f) => fs.readFileSync(path.join(cfg.homeDir, f), 'utf8').includes('"type":"hook_error"')), 'hook_error journaled');
+});
+
+test('T032: SessionStart hook output reaches the model as hook context', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer(() => ({ content: 'ok' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'ask', hooks: { SessionStart: [{ command: `echo '{"hookSpecificOutput":{"additionalContext":"BRANCH-IS-RELEASE-7"}}'` }] } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  await agent.run('go');
+  await agent.dispose();
+  await srv.close();
+  const sent = JSON.stringify(srv.requests[0]);
+  assert.match(sent, /BRANCH-IS-RELEASE-7/);
+  assert.match(sent, /hook_context/);
+});

@@ -8,7 +8,11 @@
  *   {"hookSpecificOutput":{"decision":{"behavior":"allow|deny"}}}  (PermissionRequest)
  *   {"additionalContext":"…"} / {"hookSpecificOutput":{"additionalContext":"…"}}
  * Exit code 2 = block, and stderr is fed back to the model as the reason. Any
- * other exit code is a non-blocking hook error (reported, ignored).
+ * other exit code, a crash or a timeout is a hook error: it is journaled (`hook_error`) and, for a PreToolUse guard
+ * hook, FAILS CLOSED (the call is blocked with a message naming the hook); other events carry on without it.
+ *
+ * The payload carries both Tugline's names (`tool`, `args`) and Claude Code's (`tool_name`, `tool_input`,
+ * `tool_response`, `hook_event_name`), so a hook copied from Claude Code works unchanged.
  *
  * Events (SPEC C6): PreToolUse, PostToolUse, UserPromptSubmit, Stop (run by the
  * agent loop) and SessionStart, SessionEnd, PreCompact, SubagentStart,
@@ -43,6 +47,21 @@ export interface HookOutcome {
   context?: string;
   /** hookSpecificOutput.permissionDecision (or PermissionRequest decision.behavior) */
   decision?: 'allow' | 'deny' | 'ask';
+  /** Hooks that crashed, exited with a code other than 0/2, or timed out (journal them with journalHookErrors). */
+  errors?: HookError[];
+}
+
+export interface HookError {
+  event: string;
+  command: string;
+  kind: 'exit' | 'timeout' | 'spawn';
+  code: number | null;
+  message: string;
+}
+
+/** Write one `hook_error` journal record per failed hook. */
+export function journalHookErrors(write: ((rec: Record<string, unknown>) => void) | undefined, r: HookOutcome): void {
+  for (const e of r.errors ?? []) write?.({ type: 'hook_error', event: e.event, command: e.command.slice(0, 300), kind: e.kind, code: e.code, message: e.message.slice(0, 500) });
 }
 
 function matches(matcher: string | undefined, tool: string | undefined): boolean {
@@ -50,38 +69,65 @@ function matches(matcher: string | undefined, tool: string | undefined): boolean
   return matcher.split('|').some((m) => new RegExp('^' + m.trim().replace(/[.+?^${}()[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(tool));
 }
 
-export async function runHooks(hooks: HookConfig[] | undefined, event: HookEvent | string, payload: Record<string, unknown>, cwd: string): Promise<HookOutcome> {
+/** The stdin payload: Tugline's field names plus Claude Code's, so copied Claude Code hooks work. */
+export function hookPayload(event: string, payload: Record<string, unknown>, cwd: string): Record<string, unknown> {
+  const out: Record<string, unknown> = { event, hook_event_name: event, cwd, ...payload };
+  if ('tool' in payload && !('tool_name' in payload)) out.tool_name = payload.tool;
+  if ('args' in payload && !('tool_input' in payload)) out.tool_input = payload.args;
+  if (event === 'PostToolUse' && 'output' in payload && !('tool_response' in payload)) out.tool_response = { output: payload.output, isError: payload.isError, is_error: payload.isError };
+  out.hook_event_name = event;
+  return out;
+}
+
+/**
+ * Run the hooks of one event. `opts.guard` (default: the PreToolUse event) makes a hook that crashes, exits with a
+ * code other than 0 or 2, or times out BLOCK the call (fail closed): a guard that cannot run must not be skipped.
+ */
+export async function runHooks(hooks: HookConfig[] | undefined, event: HookEvent | string, payload: Record<string, unknown>, cwd: string, opts: { guard?: boolean } = {}): Promise<HookOutcome> {
   const outcome: HookOutcome = { block: false };
+  const guard = opts.guard ?? event === 'PreToolUse';
   for (const h of hooks ?? []) {
     if (!matches(h.matcher, (payload.tool ?? payload.agentType) as string | undefined)) continue;
-    const res = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const res = await new Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; spawnError?: boolean }>((resolve) => {
       const file = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
       const sp = platformSpawnArgs(file, process.platform === 'win32' ? ['/d', '/s', '/c', h.command] : ['-c', h.command]); // R7: cmd.exe gets the command verbatim
       const p = spawn(file, sp.args, { cwd, env: { ...scrubbedEnv([]), TUGLINE_HOOK: event }, windowsVerbatimArguments: sp.windowsVerbatimArguments, windowsHide: true });
       let stdout = '';
       let stderr = '';
-      const t = setTimeout(() => p.kill('SIGKILL'), h.timeoutMs ?? 60_000);
+      let timedOut = false;
+      const t = setTimeout(() => {
+        timedOut = true;
+        p.kill('SIGKILL');
+      }, h.timeoutMs ?? 60_000);
       p.stdout.on('data', (d) => (stdout += d));
       p.stderr.on('data', (d) => (stderr += d));
       p.stdin.on('error', () => undefined);
       p.on('error', (e) => {
         clearTimeout(t);
-        resolve({ code: 1, stdout, stderr: e.message });
+        resolve({ code: 1, stdout, stderr: e.message, spawnError: true });
       });
       p.on('close', (code) => {
         clearTimeout(t);
-        resolve({ code, stdout, stderr });
+        resolve({ code, stdout, stderr, timedOut });
       });
-      p.stdin.end(JSON.stringify({ event, hook_event_name: event, cwd, ...payload }));
+      p.stdin.end(JSON.stringify(hookPayload(event, payload, cwd)));
     });
-    if (res.code === 2) return { block: true, decision: 'deny', reason: res.stderr.trim() || `blocked by ${event} hook` };
+    if (res.timedOut || (res.code !== 0 && res.code !== 2)) {
+      const kind: HookError['kind'] = res.timedOut ? 'timeout' : res.spawnError ? 'spawn' : 'exit';
+      const why = res.timedOut ? `timed out after ${h.timeoutMs ?? 60_000} ms` : res.spawnError ? `could not start (${res.stderr.trim()})` : `exited with code ${res.code}${res.stderr.trim() ? `: ${res.stderr.trim().slice(0, 300)}` : ''}`;
+      const err: HookError = { event, command: h.command, kind, code: res.code, message: why };
+      (outcome.errors ??= []).push(err);
+      if (guard) return { ...outcome, block: true, decision: 'deny', reason: `the ${event} hook "${h.command.slice(0, 120)}" ${why}; the call was blocked because a guard hook that cannot run must not be skipped (fix or remove the hook)` };
+      continue;
+    }
+    if (res.code === 2) return { ...outcome, block: true, decision: 'deny', reason: res.stderr.trim() || `blocked by ${event} hook` };
     if (res.code === 0 && res.stdout.trim()) {
       try {
         const j = JSON.parse(res.stdout);
         const hso = j.hookSpecificOutput ?? {};
         const pd = String(hso.permissionDecision ?? hso.decision?.behavior ?? '').toLowerCase();
         const pdReason = hso.permissionDecisionReason ?? hso.decision?.message ?? j.reason;
-        if (j.decision === 'block' || pd === 'deny') return { block: true, decision: 'deny', reason: pdReason ?? `blocked by ${event} hook` };
+        if (j.decision === 'block' || pd === 'deny') return { ...outcome, block: true, decision: 'deny', reason: pdReason ?? `blocked by ${event} hook` };
         if (pd === 'allow' || pd === 'ask') {
           outcome.decision = outcome.decision === 'ask' ? 'ask' : (pd as 'allow' | 'ask');
           if (pdReason) outcome.reason = pdReason;
@@ -211,6 +257,7 @@ async function fire(a: AgentApi, event: HookEvent, payload: Record<string, unkno
   if (!hooks) return undefined;
   const r = await runHooks(hooks, event, { session_id: a.sessionId, ...payload }, a.workspace);
   a.journal({ type: 'hook', event, block: r.block, decision: r.decision });
+  journalHookErrors((rec) => a.journal(rec), r);
   return r;
 }
 
@@ -221,7 +268,10 @@ registerAgentExtension({
     const pending = pendingProjectHooks(a.config);
     if (pending.length) a.notice('warn', `${pending.length} project hook(s) are not approved and will not run: ${pending.map((p) => `${p.event} "${p.hook.command}"`).join('; ')}. Review them with /hooks, approve with /hooks approve.`);
     const r = await fire(a, 'SessionStart', { source: 'startup' });
-    if (r?.context) a.journal({ type: 'hook_context', event: 'SessionStart', context: r.context });
+    if (r?.context) {
+      a.journal({ type: 'hook_context', event: 'SessionStart', context: r.context });
+      return r.context; // the agent hands it to the model as hook context (T032)
+    }
   },
   async onSessionEnd(a) {
     if (a.depth !== 0) return;

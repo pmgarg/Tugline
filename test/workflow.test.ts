@@ -821,3 +821,18 @@ test('N18 RR3: the authority backstop compares out-of-workspace roots by real-pa
   assert.match(broaderThan(auth([path.join(shared, 'link')]), parent).join(' '), /additional directories the parent does not have/, 'a link inside that leads out is broader');
   assert.match(broaderThan(auth([path.join(shared, 'sub', '..', '..', 'other')]), parent).join(' '), /additional directories/);
 });
+
+test('T038: a child that selects hooks still inherits the parent\'s PreToolUse guard hooks', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer((b) => (toolMsgs(b).length ? { content: 'ok' } : { toolCalls: [{ name: 'bash', arguments: { command: 'true' } }] }));
+  const hooks = { PreToolUse: [{ matcher: 'bash', command: 'echo guard >> hooks.log; exit 2' }], PostToolUse: [{ matcher: '*', command: 'echo post >> hooks.log' }] };
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...BASE, hooks }), mcp: false });
+  try {
+    await runWorkflow(a, parseWorkflowSpec({ name: 'hk3', items: [1], task: { prompt: 'ITEM {{item}}', hooks: ['PostToolUse'] } }));
+    const log = fs.existsSync(path.join(ws, 'hooks.log')) ? fs.readFileSync(path.join(ws, 'hooks.log'), 'utf8') : '';
+    assert.match(log, /guard/, 'the parent guard hook ran for the child');
+  } finally {
+    await a.dispose();
+    await srv.close();
+  }
+});

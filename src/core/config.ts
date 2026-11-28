@@ -526,9 +526,14 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
   if (opts.overrides) cfg = deepMerge(cfg, opts.overrides);
   // N43: a mode name that does not exist is an error the user can act on, never a silent fallback
   if (!['ask', 'acceptEdits', 'plan', 'auto', 'yolo'].includes(cfg.permissionMode as string)) throw new Error(`config: unknown permissionMode ${JSON.stringify(cfg.permissionMode)}: use ask | acceptEdits | plan | auto | yolo ("auto" now uses a safety classifier; the old no-classifier behaviour is "yolo")`);
+  // The harness's own config is always protected from the agent.
+  for (const p of ['.tugline/config*.json', '.mcp.json']) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
+  // WS7 (SPEC G4): installed plugins add skills/agents/commands, and trusted MCP servers and hooks — before governance, so managed policy applies to them too.
+  cfg = applyPlugins(cfg, { workspace: opts.workspace, noUserConfig: opts.noUserConfig });
   // N43 (capability from Qwen Code's MCP grant-ambiguity checks): two servers whose names collide once sanitised
   // (`a.b` / `a_b` → mcp__a_b__*) would share one tool namespace, so an allow rule or trust meant for one could reach
-  // the other. Fail closed with a message the user can act on.
+  // the other. Fail closed with a message the user can act on. Checked AFTER applyPlugins (T184), so the servers a plugin
+  // adds (`<plugin>-<server>`) are covered too.
   const seenMcp = new Map<string, string>();
   for (const name of Object.keys(cfg.mcpServers ?? {})) {
     const key = name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -536,10 +541,6 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     if (other !== undefined) throw new Error(`config: MCP servers "${other}" and "${name}" both become mcp__${key}__… tool names; rename one so permission rules cannot apply to the wrong server`);
     seenMcp.set(key, name);
   }
-  // The harness's own config is always protected from the agent.
-  for (const p of ['.tugline/config*.json', '.mcp.json']) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
-  // WS7 (SPEC G4): installed plugins add skills/agents/commands, and trusted MCP servers and hooks — before governance, so managed policy applies to them too.
-  cfg = applyPlugins(cfg, { workspace: opts.workspace, noUserConfig: opts.noUserConfig });
   // WS3 (SPEC C4/C6): managed policy beats every layer above; unapproved project hooks are dropped.
   return applyGovernance(cfg, { workspace: opts.workspace, env, trusted, noUserConfig: opts.noUserConfig });
 }

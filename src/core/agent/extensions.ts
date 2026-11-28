@@ -76,7 +76,8 @@ export interface AgentExtension {
   /** Only run for these depths (default: all). */
   depths?: number[];
   /** Once per agent session, before the first run starts (SessionStart). */
-  onSessionStart?(a: AgentApi): Promise<void> | void;
+  /** A returned string is hook context for the model (SessionStart hooks): the agent adds it to the conversation as untrusted attached context. */
+  onSessionStart?(a: AgentApi): Promise<void | string> | void | string;
   /** When the agent is disposed (SessionEnd). */
   onSessionEnd?(a: AgentApi): Promise<void> | void;
   onRunStart?(a: AgentApi, prompt: string): Promise<void> | void;

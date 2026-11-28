@@ -25,10 +25,25 @@ export function escapeAttachmentTags(body: string): string {
 export function attachmentBlock(tag: AttachmentTag, attrs: Record<string, string | undefined>, body: string): string {
   const a = Object.entries(attrs)
     .filter(([, v]) => v !== undefined)
-    .map(([k, v]) => ` ${k}="${String(v).replace(/"/g, "'")}"`)
+    .map(([k, v]) => ` ${k}="${attrValue(String(v))}"`)
     .join('');
   return `<${tag}${a} id="${randomBytes(8).toString('hex')}">\n${escapeAttachmentTags(body)}\n</${tag}>`;
 }
 
+/**
+ * An attribute value: no quote, angle bracket or control character, so it cannot end the tag or the attribute early
+ * (a file named `a>b.ts` used to end the opening tag at its `>` and made the block invisible to the classifier).
+ */
+function attrValue(v: string): string {
+  return (
+    v
+      .replace(/"/g, "'")
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ')
+  );
+}
+
 /** A harness-built block (with its id); the body cannot contain the closing tag, see the module comment. */
-export const ATTACHMENT_BLOCK = new RegExp(`<(${ATTACHMENT_TAGS.join('|')})\\b([^>]*\\sid="[0-9a-f]{16}")>[\\s\\S]*?</\\1>`, 'g');
+export const ATTACHMENT_BLOCK = new RegExp(`<(${ATTACHMENT_TAGS.join('|')})\\b((?:[^>"]|"[^"]*")*\\sid="[0-9a-f]{16}")>[\\s\\S]*?</\\1>`, 'g');
