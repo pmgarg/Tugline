@@ -22,6 +22,7 @@ import { builtinTools } from '../tools/index.js';
 import { parseJsonLenient } from '../util/json.js';
 import { wrapUntrusted } from '../util/untrusted.js';
 import type { AgentEvent, RunStats } from '../types.js';
+import { hardenedGitArgs, hardenedGitEnv } from '../context/worktreeGit.js';
 
 const pexec = promisify(execFile);
 
@@ -53,7 +54,7 @@ export const REVIEW_TOOLS = ['read_file', 'list_dir', 'glob', 'grep', 'load_skil
 const MAX_DIFF = 80_000;
 
 async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await pexec('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  const { stdout } = await pexec('git', [...hardenedGitArgs(cwd), ...args], { cwd, maxBuffer: 64 * 1024 * 1024, env: hardenedGitEnv() });
   return stdout.toString();
 }
 
@@ -65,7 +66,7 @@ export async function diffAgainst(workspace: string, base: string): Promise<{ di
   } catch {
     throw new Error(`base "${base}" is not a commit here (in CI, fetch it first: git fetch origin ${base.replace(/^origin\//, '')})`);
   }
-  const diff = await git(workspace, ['diff', '--no-color', '--no-ext-diff', `${base}...HEAD`]);
+  const diff = await git(workspace, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', `${base}...HEAD`]);
   const files = (await git(workspace, ['diff', '--name-only', '--no-renames', '--diff-filter=d', `${base}...HEAD`])).split('\n').map((s) => s.trim()).filter(Boolean);
   return { diff, files };
 }

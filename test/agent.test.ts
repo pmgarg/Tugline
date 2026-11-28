@@ -73,6 +73,16 @@ test('thrash ceiling: the same failing command 4 times stops the run (EAG S17)',
   assert.match(String(srv.requests[3].messages.at(-1).content), /failed 3 times in a row/);
 });
 
+test('T003: 12 different failing bash commands (non-throw path) stop the run at the 8-in-a-row ceiling', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const srv = await startMockServer((_b, i) => ({ toolCalls: [{ name: 'bash', arguments: { command: `ls missing-${i}` } }] }));
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo' }), mcp: false });
+  const res = await agent.run('do it');
+  await srv.close();
+  assert.equal(res.stopReason, 'thrashing');
+  assert.equal(res.stats.commandsRun.length, 8);
+});
+
 test('headless run with ask mode denies risky calls instead of hanging', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'echo hi' } }] } : { content: 'ok' }));

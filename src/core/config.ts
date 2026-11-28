@@ -525,11 +525,55 @@ export function projectMayLoosen(userLayer: any, workspace: string): boolean {
   return Array.isArray(list) && list.some((p: unknown) => typeof p === 'string' && path.resolve(p) === path.resolve(workspace));
 }
 
+/** Rule lists in `permissions` (a string or object there must never be spread into rules). */
+const PERMISSION_LISTS = ['allow', 'deny', 'ask', 'protectedPaths'] as const;
+
+/**
+ * T062/T332: a config layer must have the shape the merge expects. A section that is not an object (`"permissions": null`,
+ * a string, an array) and a permission list that is not an array are reported: a user or override layer fails with a clear
+ * error; a project layer's bad part is dropped with a note (never reaches the policy). Non-string list entries are dropped.
+ */
+export function checkLayerShape(layer: any, source: string, strict: boolean, notes: string[]): any {
+  const bad = (what: string, detail: string): void => {
+    if (strict) throw new Error(`config: ${what} in ${source} ${detail}`);
+    notes.push(`${source}: ${what} (${detail}; ignored)`);
+  };
+  if (layer === undefined) return undefined;
+  if (!isObj(layer)) {
+    bad('the file', `must hold a JSON object, not ${Array.isArray(layer) ? 'an array' : layer === null ? 'null' : typeof layer}`);
+    return undefined;
+  }
+  const out: any = { ...layer };
+  const defaults: any = defaultConfig();
+  for (const k of Object.keys(out)) {
+    if (out[k] === undefined || !isObj(defaults[k])) continue;
+    if (!isObj(out[k])) {
+      bad(`"${k}"`, `must be an object, not ${Array.isArray(out[k]) ? 'an array' : out[k] === null ? 'null' : typeof out[k]}`);
+      delete out[k];
+    }
+  }
+  if (isObj(out.permissions)) {
+    const perms: any = { ...out.permissions };
+    for (const k of PERMISSION_LISTS) {
+      if (perms[k] === undefined) continue;
+      if (!Array.isArray(perms[k])) {
+        bad(`permissions.${k}`, `must be an array of strings, not ${perms[k] === null ? 'null' : typeof perms[k]}`);
+        delete perms[k];
+      } else if (perms[k].some((x: unknown) => typeof x !== 'string')) {
+        notes.push(`${source}: permissions.${k} entries that are not strings were dropped`);
+        perms[k] = perms[k].filter((x: unknown) => typeof x === 'string');
+      }
+    }
+    out.permissions = perms;
+  }
+  return out;
+}
+
 export function loadConfig(opts: LoadOptions): HarnessConfig {
   const env = opts.env ?? process.env;
   let cfg = defaultConfig();
   const userFile = path.join(cfg.homeDir, 'config.json');
-  const userLayer = opts.noUserConfig ? undefined : readJson(userFile);
+  const userLayer = opts.noUserConfig ? undefined : checkLayerShape(readJson(userFile), userFile, true, []);
   if (!opts.noUserConfig) cfg = deepMerge(cfg, userLayer);
   const trusted = opts.trusted ?? (opts.noUserConfig ? false : isWorkspaceTrusted(cfg.homeDir, opts.workspace));
   const ignored: string[] = [];
@@ -551,7 +595,7 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     return merged;
   };
   for (const f of ['config.json', 'config.local.json']) {
-    const layer = readJson(path.join(opts.workspace, '.tugline', f));
+    const layer = checkLayerShape(readJson(path.join(opts.workspace, '.tugline', f)), `.tugline/${f}`, false, ignored);
     if (layer === undefined) continue;
     // v1.2 F16 (WS17): commands to run as external team members and container images for agents come only from the
     // user or managed config, never from a project file (trusted or not)
@@ -612,7 +656,7 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
   const chosenProfile = typeof opts.overrides?.profile === 'string' && opts.overrides.profile ? opts.overrides.profile : cfg.profile;
   if (Object.keys(envProfile).length) cfg.profiles[chosenProfile] = { ...(cfg.profiles[chosenProfile] ?? {}), ...envProfile };
   if (env.TUG_PERMISSION_MODE) cfg.permissionMode = env.TUG_PERMISSION_MODE as PermissionMode;
-  if (opts.overrides) cfg = deepMerge(cfg, opts.overrides);
+  if (opts.overrides) cfg = deepMerge(cfg, checkLayerShape(opts.overrides, 'the overrides', true, []));
   // N43: a mode name that does not exist is an error the user can act on, never a silent fallback
   if (!['ask', 'acceptEdits', 'plan', 'auto', 'yolo'].includes(cfg.permissionMode as string)) throw new Error(`config: unknown permissionMode ${JSON.stringify(cfg.permissionMode)}: use ask | acceptEdits | plan | auto | yolo ("auto" now uses a safety classifier; the old no-classifier behaviour is "yolo")`);
   // The harness's own config is always protected from the agent.

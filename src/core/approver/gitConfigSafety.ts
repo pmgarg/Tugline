@@ -15,6 +15,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { hardenedGitArgs, hardenedGitEnv } from '../context/worktreeGit.js';
 
 interface LocalGitConfigRisk {
   diffExternal: boolean;
@@ -112,9 +113,9 @@ export function getLocalGitConfigRisk(cwd: string): LocalGitConfigRisk {
  */
 function attributesSelectDriver(cwd: string): boolean {
   const DRIVER = /(?:^|\s)(?:filter|diff|merge)=/m;
-  const top = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel', '--git-path', 'info/attributes'], { encoding: 'utf8', timeout: 1000, windowsHide: true });
+  const top = spawnSync('git', [...hardenedGitArgs(cwd), '-C', cwd, 'rev-parse', '--show-toplevel', '--git-path', 'info/attributes'], { encoding: 'utf8', timeout: 1000, windowsHide: true, env: hardenedGitEnv() });
   if (top.status === 128 && /not a git repository/i.test(String(top.stderr))) return false; // no repository: no attributes
-  const files = spawnSync('git', ['-C', cwd, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--full-name', '--', ':(top,glob)**/.gitattributes', ':(top).gitattributes'], { encoding: 'utf8', maxBuffer: 1 << 20, timeout: 2000, windowsHide: true });
+  const files = spawnSync('git', [...hardenedGitArgs(cwd), '-C', cwd, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--full-name', '--', ':(top,glob)**/.gitattributes', ':(top).gitattributes'], { encoding: 'utf8', maxBuffer: 1 << 20, timeout: 2000, windowsHide: true, env: hardenedGitEnv() });
   if (files.status !== 0 || top.status !== 0) return true;
   const [root, info] = top.stdout.split('\n');
   if (!root) return true;

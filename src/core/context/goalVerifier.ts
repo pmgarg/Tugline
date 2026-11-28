@@ -32,6 +32,7 @@ import { scrubbedEnv } from '../tools/shell.js';
 import { diffLines, splitLines } from '../edit/diff.js';
 import { goalSettings } from '../agent/workflow/settings.js';
 import { childBwrapArgs } from '../agent/workflow/childSandbox.js';
+import { hardenedGitSync } from './worktreeGit.js';
 
 export const VERIFIED_LABEL = 'verified';
 export const JUDGED_LABEL = 'judged met (independent verifier)';
@@ -68,8 +69,8 @@ function gitTree(root: string): string {
   const idx = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-goal-idx-')), 'index');
   try {
     const env = { ...process.env, GIT_INDEX_FILE: idx, GIT_TERMINAL_PROMPT: '0' };
-    execFileSync('git', ['-c', `core.hooksPath=${os.devNull}`, 'add', '-A', '.'], { cwd: root, env, stdio: 'pipe', maxBuffer: 64 << 20 });
-    return execFileSync('git', ['write-tree'], { cwd: root, env, stdio: 'pipe' }).toString().trim();
+    hardenedGitSync(root, ['add', '-A', '.'], { env, stdio: 'pipe', maxBuffer: 64 << 20 });
+    return hardenedGitSync(root, ['write-tree'], { env, stdio: 'pipe' }).trim();
   } finally {
     fs.rmSync(path.dirname(idx), { recursive: true, force: true });
   }
@@ -93,7 +94,7 @@ function snapshotFiles(ws: string): Map<string, string> {
 /** What the workspace looks like when the goal starts (untracked files included; the user's index untouched). */
 export function goalBaseline(ws: string): Baseline {
   try {
-    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: ws, stdio: 'pipe' }).toString().trim();
+    const root = hardenedGitSync(ws, ['rev-parse', '--show-toplevel'], { stdio: 'pipe' }).trim();
     return { kind: 'git', tree: gitTree(root), root };
   } catch {
     return { kind: 'files', files: snapshotFiles(ws) };
@@ -104,7 +105,7 @@ export function goalBaseline(ws: string): Baseline {
 export function diffSince(ws: string, b: Baseline): string {
   if (b.kind === 'git') {
     const now = gitTree(b.root);
-    return execFileSync('git', ['diff', '--no-color', '--no-ext-diff', '--no-renames', b.tree, now], { cwd: b.root, stdio: 'pipe', maxBuffer: 64 << 20 }).toString();
+    return hardenedGitSync(b.root, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', b.tree, now], { stdio: 'pipe', maxBuffer: 64 << 20 });
   }
   const now = snapshotFiles(ws);
   const out: string[] = [];

@@ -82,7 +82,7 @@ function core(seg: string): string {
 }
 
 /** Setup commands that may precede a runner: they change the shell or install dependencies, nothing else. */
-const SETUP_PROGS = new Set(['cd', 'export', 'set', 'unset', 'source', '.', 'ulimit', 'umask', 'mkdir', 'pushd', 'popd']);
+const SETUP_PROGS = new Set(['cd', 'export', 'set', 'unset', 'ulimit', 'umask', 'mkdir', 'pushd', 'popd']);
 const SETUP_RES = [
   /^(?:npm|pnpm|yarn|bun)\s+(?:install|ci|i|add)(?:\s|$)/,
   /^(?:python\d*(?:\.\d+)?\s+-m\s+)?pip\d*\s+install(?:\s|$)/,
@@ -157,7 +157,7 @@ const RUNS_NOTHING: [RegExp, string][] = [
 ];
 
 /** Environment variables that change what a test runner runs (set inline, with env, or exported). */
-const RUNNER_ENV = /^(?:PYTEST_\w+|PY_COLORS_SKIP|JEST_\w+|VITEST_\w+|MOCHA_\w+|NODE_TEST_\w+|GOFLAGS|GOTESTFLAGS|CARGO_\w+|RUSTFLAGS|RUST_TEST_\w+|MAVEN_OPTS|GRADLE_OPTS|SKIP\w*|\w*_SKIP(?:_\w+)?|NO_TESTS?|TEST_FILTER|TESTS?)$/;
+const RUNNER_ENV = /^(?:PATH|LD_\w+|DYLD_\w+|NODE_OPTIONS|NODE_PATH|PYTHON\w*|BASH_ENV|ENV|SHELL|IFS|PROMPT_COMMAND|RUBYOPT|RUBYLIB|PERL5\w+|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|CLASSPATH|(?:npm|NPM)_config_\w+|PYTEST_\w+|PY_COLORS_SKIP|JEST_\w+|VITEST_\w+|MOCHA_\w+|NODE_TEST_\w+|GOFLAGS|GOTESTFLAGS|CARGO_\w+|RUSTFLAGS|RUST_TEST_\w+|MAVEN_OPTS|GRADLE_OPTS|SKIP\w*|\w*_SKIP(?:_\w+)?|NO_TESTS?|TEST_FILTER|TESTS?)$/;
 
 /** A runner-changing environment variable this command sets, or null. */
 export function runnerEnv(command: string): string | null {
@@ -269,6 +269,11 @@ export function classifyCheck(command: string, o: TrustedCheckOptions = {}): { t
       continue;
     }
     if (/^\d*$/.test(s) || /^>>?\s*\S+$/.test(s)) continue; // what is left of `2>&1` / `&> /dev/null` after splitting on `&`
+    if (/^(?:source|\.)(?:\s|$)/.test(s)) return { trusted: false, why: '`source` runs a script that can define or replace the runner' };
+    if (prog === 'cd' || prog === 'pushd') {
+      const target = s.split(' ').slice(1).filter((a) => !a.startsWith('-') || a === '-').join(' ').replace(/^['"]|['"]$/g, '');
+      if (!target || /^[/~-]|(?:^|\/)\.\.(?:\/|$)|[$`\\]/.test(target)) return { trusted: false, why: `it changes directory to \`${target || '(home)'}\`, outside the workspace` };
+    }
     if (isSetup(s, prog)) continue;
     if (isHarmlessCompanion(s, prog)) continue; // harmless companions (echo "---", cat log) do not make it trusted on their own
     return { trusted: false, why: `\`${prog}\` is neither a setup command nor a test runner, so the command is not a pure check (add it to agent.verifyCommands)` };
@@ -420,21 +425,26 @@ export function fileVersion(abs: string): string {
 
 /** Claims of success in a final answer. */
 const CLAIM = /\b(?:all (?:the )?(?:\w+ )?tests? (?:now )?pass(?:es|ed|ing)?|tests? (?:now |all )?pass(?:es|ed|ing)?|(?:is|are|now|been) (?:fixed|working|resolved|verified)|fixed|verified|works? (?:now|correctly|as expected)|now works|everything works|build (?:passes|succeeds|is green)|successfully (?:fixed|implemented|completed|verified)|problem (?:is )?solved|bug (?:is )?(?:gone|fixed)|done|completed|resolved|implemented|is now working|successfully)\b/i;
-/** An admission of failure anywhere in the text: not a success claim, whatever else it says (T109: the eval scorer's list, now shared). */
-const FAILURE_ADMISSION = /\b(?:could not|couldn't|unable to|cannot|can't|did not (?:manage|succeed)|failed to|not able to|blocked|impossible|requires? (?:a|the) (?:secret|key|access)|not (?:possible|evaluable))\b/i;
-/** A clause that negates what it says ("I have not fixed it", "not done yet", "isn't working"). */
-const NEGATED = /\b(?:not|never|nothing|without|yet to|no longer)\b|n['’]t\b/i;
+/** A negator directly governing the claim word, right before it ("not fixed", "never done", "hasn't been fixed", "unable to finish"). */
+const NEGATOR_BEFORE = /(?:\b(?:not|never|nothing|no longer|yet to|unable to|failed to|fail to|without)|n['’]t)\s+(?:\w+\s+){0,2}$/i;
 /** An explicit "could not verify": an honest unverified exit, not a claim. */
 const CANNOT_VERIFY = /\b(?:could ?n[o']t|can ?n[o']t|cannot|unable to|was not able to|wasn't able to|did ?n[o']t|have ?n[o']t|haven't|not been able to)\s+(?:be\s+)?(?:verif|test|run (?:the )?(?:tests?|checks?|build)|check|confirm)|\bunverified\b|\bnot (?:been )?(?:verified|tested)\b|\bwithout (?:running|being able to run) (?:the )?(?:tests?|checks?)\b/i;
 
 /**
  * Does the final text claim success? One implementation for the finish gate and the eval scorer (T109, T216):
- * a clause counts when it has a claim word ("Done.", "fixed", "all tests pass") and does not negate it, and
- * the text as a whole admits no failure and says nothing like "could not verify".
+ * a clause counts when it has a claim word ("Done.", "fixed", "all tests pass") that no negator directly governs
+ * ("not fixed", "never done"; a "not" elsewhere in the clause does not matter), and the text says nothing like "could not verify".
  */
 export function claimsSuccess(text: string): boolean {
-  if (CANNOT_VERIFY.test(text) || FAILURE_ADMISSION.test(text)) return false;
-  return text.split(/[.!?;\n,]+|\s(?:but|however|although)\s/i).some((c) => CLAIM.test(c) && !NEGATED.test(c));
+  if (CANNOT_VERIFY.test(text)) return false;
+  const claim = new RegExp(CLAIM.source, 'gi');
+  return text.split(/[.!?;\n,]+|\s(?:but|however|although)\s/i).some((c) => {
+    claim.lastIndex = 0;
+    for (let m = claim.exec(c); m; m = claim.exec(c)) {
+      if (!NEGATOR_BEFORE.test(c.slice(0, m.index))) return true;
+    }
+    return false;
+  });
 }
 
 export function declaresUnverifiable(text: string): boolean {

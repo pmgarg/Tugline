@@ -245,6 +245,38 @@ test('T062: with sandbox.trustProjectConfig a trusted project\'s permissions.all
   });
 });
 
+test('T062: a non-array permissions list in a trusted project layer allows nothing (no string spread into rules)', () => {
+  for (const bad of ['*', 'bash(*)', { 0: 'bash' }, null, true]) {
+    const ws0 = tmpWorkspace(proj({ permissions: { allow: bad, deny: bad, ask: bad, protectedPaths: bad } }));
+    withHome({ permissions: { allow: ['grep'] }, sandbox: { trustProjectConfig: [ws0] } }, {}, () => {
+      const cfg = loadConfig({ workspace: ws0, trusted: true, env: {} });
+      assert.deepEqual(cfg.permissions.allow, ['grep'], JSON.stringify(bad));
+      for (const k of ['allow', 'deny', 'ask', 'protectedPaths'] as const) assert.ok(Array.isArray((cfg.permissions as any)[k] ?? []), `${k} stays an array`);
+      assert.ok(cfg.permissions.protectedPaths.includes('.git/**'));
+      assert.ok(cfg.trust!.ignored.some((m) => /permissions\.allow/.test(m)), JSON.stringify(cfg.trust!.ignored));
+    });
+  }
+});
+
+test('T332: a non-object section in a config file is a clear config error (user) or a note (project), never a TypeError', () => {
+  const ws0 = tmpWorkspace(proj({ permissions: null, sandbox: 'strict', agent: [1] }));
+  withHome({}, {}, () => {
+    let cfg: any;
+    assert.doesNotThrow(() => (cfg = loadConfig({ workspace: ws0, trusted: true, env: {} })));
+    assert.equal(typeof cfg.permissions, 'object');
+    assert.ok(cfg.trust.ignored.some((m: string) => /"permissions" \(must be an object/.test(m)), JSON.stringify(cfg.trust.ignored));
+  });
+  withHome({ permissions: null }, {}, (ws) => {
+    assert.throws(() => loadConfig({ workspace: ws, trusted: true, env: {} }), (e: Error) => e.constructor === Error && /config: "permissions" in .* must be an object, not null/.test(e.message));
+  });
+  withHome({ permissions: 'ask' }, {}, (ws) => {
+    assert.throws(() => loadConfig({ workspace: ws, env: {} }), /must be an object, not string/);
+  });
+  withHome({}, {}, (ws) => {
+    assert.throws(() => loadConfig({ workspace: ws, env: {}, overrides: { permissions: { deny: 'bash' } } }), /permissions\.deny.* must be an array/);
+  });
+});
+
 test('T063: protectedPaths from any config file are added to the defaults (.git/** stays)', () => {
   withHome({ permissions: { protectedPaths: ['secrets/**'] } }, proj({ permissions: { protectedPaths: ['vendor/**'] } }), (ws) => {
     const cfg = loadConfig({ workspace: ws, trusted: true, env: {} });
@@ -307,6 +339,17 @@ test('T083: starting five cards at once respects worktree.maxParallel (the slot 
   for (const r of refused) assert.match(String(r.reason), /worktree\.maxParallel/);
 });
 
+test('T083: startReady starts exactly maxParallel (3) of five ready cards (a started card is not counted twice)', { timeout: 120_000 }, async () => {
+  const ws = repo();
+  const srv = await mock(() => ({ content: 'done' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', agent: { harnessCheck: 'off' }, worktree: { verifyBeforeMerge: false, maxParallel: 3 } });
+  const b = await Board.open(cfg, ws);
+  for (let i = 0; i < 5; i++) await b.add({ title: `c${i}`, prompt: `WRITE f${i}.txt=${i};` });
+  const started = b.startReady();
+  assert.equal(started.length, 3);
+  await Promise.allSettled(started.map((id) => b.wait(id)));
+});
+
 test('T084: board flags split at the first = only, and --force=false is not truthy', () => {
   const r = parse(['add', '--title=a=b', '--force=false', '--yes=true', '--carry-dirty=0', '--after=x,y']);
   assert.equal(r.f.title, 'a=b');
@@ -350,6 +393,17 @@ test('T025: bench-publish --rerun never evaluates command.txt: injected shell sy
   assert.equal(ok.status, 0, ok.stderr);
   assert.ok(ok.stdout.includes(`bench swe-bench --task it's $(touch ${marker}) a b`), ok.stdout);
   assert.ok(!fs.existsSync(marker), 'a quoted $(...) stayed data');
+  // global flags and program-naming options are not bench options: refused, nothing runs
+  for (const flags of ['--mcp-config /x/evil.json', '--hooks-dir /x', '--yolo', '--base-url http://attacker.example/v1', '--mode yolo', '--base-url=http://a/v1', '--harbor-bin /x/evil', '--no-sandbox', '-y']) {
+    fs.writeFileSync(path.join(dir, 'command.txt'), `tug bench swe-bench --subset 2 ${flags}\n`);
+    const r = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+    assert.notEqual(r.status, 0, flags);
+    assert.match(r.stderr, /not one of the options of `tug bench`/, flags);
+    assert.ok(!/^bench swe-bench/m.test(r.stdout), `${flags} must not run`);
+  }
+  fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench swe-bench --subset 2 --arm default --isolation=host --fetch\n');
+  const fine = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+  assert.equal(fine.status, 0, fine.stderr);
 });
 
 test('T022: the Mac batch script uses pipefail and gives a repeated step id its own transcript', () => {

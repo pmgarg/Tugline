@@ -17,7 +17,7 @@
     "tests": [
       "test/review-cli.test.ts::T025"
     ],
-    "note": "--rerun never evals command.txt: it is parsed (bare safe words and single-quoted strings only, must start with `tug bench`) and run as an argv; anything else is refused."
+    "note": "--rerun never evals command.txt: it is parsed (bare safe words and single-quoted strings only, must start with `tug bench`) and run as an argv; anything else is refused. | round 2: the rerun parser now allow-lists `tug bench`'s own options; global flags (--mcp-config, --hooks-dir, --yolo, --base-url, --mode, ...), short flags and options naming a program (--harbor-bin, --agent-args, --pro-harness, --scripts-dir) are refused."
   },
   "T058": {
     "status": "design",

@@ -1910,6 +1910,11 @@ export class Agent {
     return general;
   }
 
+  /** T003: 8 failing calls in a row (thrown or a failed result such as a non-zero bash exit) stop the run. */
+  private checkErrorCeiling(): void {
+    if (this.toolErrorStreak >= 8) this.thrashReason = `${this.toolErrorStreak} tool calls in a row failed; the agent is not making progress.`;
+  }
+
   private async executeOne(call: CompletionToolCall, ctx: ToolContext): Promise<{ out: ToolOutput; name: string }> {
     this.stats.toolCalls++;
     const tool = this.resolveTool(call.name);
@@ -1917,7 +1922,7 @@ export class Agent {
     const fail = (msg: string, name = call.name): { out: ToolOutput; name: string } => {
       this.stats.toolErrors++;
       this.toolErrorStreak++;
-      if (this.toolErrorStreak >= 8) this.thrashReason = `${this.toolErrorStreak} tool calls in a row failed; the agent is not making progress.`;
+      this.checkErrorCeiling();
       this.emit({ type: 'tool_end', id: call.id, name, ok: false, output: msg, durationMs: Date.now() - started });
       return { out: { output: msg, isError: true }, name };
     };
@@ -2062,6 +2067,7 @@ export class Agent {
       return fail(msg, tool.name);
     }
     this.toolErrorStreak = out.isError || out.failed ? this.toolErrorStreak + 1 : 0;
+    this.checkErrorCeiling();
     out.output = capOutput(out.output, this.outputCapFor(tool, args, input));
     if (flush.note) out.output += `\n\n${flush.note}`;
     const sigBase = out.output;

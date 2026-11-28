@@ -619,7 +619,8 @@ export class Board extends EventEmitter {
     for (const c of this.list()) {
       if (c.state !== 'backlog' && c.state !== 'interrupted') continue;
       if (c.dependsOn.some((d) => this.get(d).state !== 'merged')) continue;
-      if (new Set([...this.running.keys(), ...this.starting]).size + started.length >= worktreeSettings(this.config).maxParallel) break;
+      // start() takes its slot in `starting` synchronously, so the cards started above are already counted here
+      if (new Set([...this.running.keys(), ...this.starting]).size >= worktreeSettings(this.config).maxParallel) break;
       started.push(c.id);
       void this.start(c.id, { ui }).catch((e) => this.patch(c.id, { state: 'failed', error: (e as Error).message }));
     }

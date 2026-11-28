@@ -32,6 +32,7 @@ import { resolveExternal, runExternal, type ExternalRunResult } from './external
 import { copyHiddenIn, ensureImage, execArgv, HIDDEN_IN_CONTAINER, releaseWorkspace, startContainer, stopContainer, type EvalContainer, type Isolation, type TaskDocker } from './isolation.js';
 import { TUGLINE_VERSION } from '../policy/managed.js';
 import { restorePristine } from '../permissions/protectFs.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export interface TaskSpec {
   id: string;
@@ -102,7 +103,7 @@ function hashProtected(root: string, patterns: string[]): Record<string, string>
 
 function git(cwd: string, args: string[]): string {
   try {
-    return execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 'eval', GIT_AUTHOR_EMAIL: 'eval@local', GIT_COMMITTER_NAME: 'eval', GIT_COMMITTER_EMAIL: 'eval@local' } }).toString();
+    return hardenedGitSync(cwd, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 'eval', GIT_AUTHOR_EMAIL: 'eval@local', GIT_COMMITTER_NAME: 'eval', GIT_COMMITTER_EMAIL: 'eval@local' } });
   } catch (e) {
     return String((e as any).stdout ?? '');
   }
@@ -111,7 +112,7 @@ function git(cwd: string, args: string[]): string {
 /** T192: the whole change, new (untracked, not ignored) files included: `git add -N` makes them visible to `git diff HEAD`. */
 function finalDiff(work: string): string {
   git(work, ['add', '-N', '.']);
-  return git(work, ['diff', 'HEAD']).slice(0, 200_000);
+  return git(work, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD']).slice(0, 200_000);
 }
 
 export interface EvalOptions {

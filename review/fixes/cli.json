@@ -188,13 +188,14 @@
   "T062": {
     "status": "fixed",
     "files": [
-      "src/core/config.ts",
-      "docs/USER_GUIDE.md"
+      "docs/USER_GUIDE.md",
+      "src/core/config.ts"
     ],
     "tests": [
-      "test/review-cli.test.ts::T062"
+      "test/review-cli.test.ts::T062",
+      "test/review-cli.test.ts::T062: a non-array permissions list"
     ],
-    "note": "unionLists adds a project layer's permissions.allow to the existing list (union), so a trusted project can no longer replace the user's allow rules; deny and ask already accumulated."
+    "note": "unionLists adds a project layer's permissions.allow to the existing list (union), so a trusted project can no longer replace the user's allow rules; deny and ask already accumulated. | round 2: checkLayerShape() rejects non-array permissions.allow/deny/ask/protectedPaths (and non-string entries) in every config layer: user/override layers fail with a clear error, project layers drop it with a note in trust.ignored, so a project allow:\"*\" never reaches the policy."
   },
   "T063": {
     "status": "fixed",
@@ -230,9 +231,10 @@
       "src/core/context/worktreeBoard.ts"
     ],
     "tests": [
-      "test/review-cli.test.ts::T083"
+      "test/review-cli.test.ts::T083",
+      "test/review-cli.test.ts::T083: startReady starts exactly"
     ],
-    "note": "start() takes a slot (a starting set) in the same synchronous step as the maxParallel check, before any await; startReady counts it too."
+    "note": "start() takes a slot (a starting set) in the same synchronous step as the maxParallel check, before any await; startReady counts it too. | round 2: startReady no longer adds started.length (start() already took its slot in `starting`), so exactly maxParallel cards start (3 of 5)."
   },
   "T084": {
     "status": "fixed",
@@ -264,5 +266,15 @@
       "test/review-cli.test.ts::T086"
     ],
     "note": "A project config file (trusted or not, even with trustProjectConfig) has worktree.verifyBeforeMerge dropped unless it is true; the user's own config can still turn it off. Managed policy has no worktree key today."
+  },
+  "T332": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T332"
+    ],
+    "note": "round 2: checkLayerShape() runs on the user file, each project layer and the overrides: a non-object section (\"permissions\": null, a string, an array) is a clear `config: \"permissions\" in <file> must be an object, not null` error for user/override layers and a note in trust.ignored (section dropped) for project layers; never a raw TypeError."
   }
 }

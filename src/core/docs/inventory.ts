@@ -10,11 +10,11 @@
  * validated against it.
  */
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { extractDefsRegex, ignoreMatcher, type Def } from '../context/repomap.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export type Lang = 'ts' | 'py' | 'go' | 'rs' | 'java' | 'rb' | 'c' | 'php';
 
@@ -62,7 +62,7 @@ export interface InventoryOptions {
 
 function gitFiles(ws: string): string[] | undefined {
   try {
-    return execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd: ws, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString().split('\n').filter(Boolean);
+    return hardenedGitSync(ws, ['ls-files', '-co', '--exclude-standard'], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
   } catch {
     return undefined;
   }
@@ -92,7 +92,7 @@ function walk(ws: string): string[] {
 
 export function headSha(ws: string): string | undefined {
   try {
-    return execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ws, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString().trim() || undefined;
+    return hardenedGitSync(ws, ['rev-parse', '--short=12', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim() || undefined;
   } catch {
     return undefined;
   }
@@ -101,7 +101,7 @@ export function headSha(ws: string): string | undefined {
 /** In a git repo: is `rel` listed by `git ls-files -co --exclude-standard`? Outside a repo (or without git) there is no .gitignore to apply: true. */
 function gitWouldTrack(ws: string, rel: string): boolean {
   try {
-    const out = execFileSync('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { cwd: ws, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    const out = hardenedGitSync(ws, ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
     return out.split('\0').includes(rel);
   } catch {
     return true;

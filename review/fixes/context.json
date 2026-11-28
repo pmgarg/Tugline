@@ -78,7 +78,7 @@
     "tests": [
       "test/core-evidence.test.ts::T049"
     ],
-    "note": "classifyCheck now rejects any segment that is not a runner, setup command (cd, export, install ...) or read-only companion; command substitution and writes to test files, absolute or parent paths, and tee also disqualify. Heredoc bodies are skipped."
+    "note": "classifyCheck now rejects any segment that is not a runner, setup command (cd, export, install ...) or read-only companion; command substitution and writes to test files, absolute or parent paths, and tee also disqualify. Heredoc bodies are skipped. | round 2: trusted evidence now also rejects source / . of any script, PATH and other loader/interpreter env overrides (PATH, LD_*, NODE_OPTIONS, PYTHON*, BASH_ENV, ...) as runner-changing env, and cd to anything but a relative path without .. / ~ / $ / absolute."
   },
   "T050": {
     "status": "fixed",
@@ -95,14 +95,24 @@
   "T051": {
     "status": "fixed",
     "files": [
-      "src/core/context/worktreeGit.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/gitConfigSafety.ts",
+      "src/core/context/goalVerifier.ts",
+      "src/core/context/index/files.ts",
       "src/core/context/repomap.ts",
-      "src/core/context/index/files.ts"
+      "src/core/context/worktreeGit.ts",
+      "src/core/docs/changelog.ts",
+      "src/core/docs/check.ts",
+      "src/core/docs/inventory.ts",
+      "src/core/docs/sync.ts",
+      "src/core/eval/review.ts",
+      "src/core/eval/runner.ts"
     ],
     "tests": [
-      "test/code-search.test.ts::T051"
+      "test/code-search.test.ts::T051",
+      "test/git-hardening.test.ts::T051/T331"
     ],
-    "note": "One shared lsFilesHardened helper (core.fsmonitor=, no attributes file, repo driver overrides) used by both repomap.ts and index/files.ts."
+    "note": "One shared lsFilesHardened helper (core.fsmonitor=, no attributes file, repo driver overrides) used by both repomap.ts and index/files.ts. | round 2: every call that reads the working tree now goes through the shared hardened helpers in worktreeGit.ts (hardenedGitSync/hardenedGitArgs/hardenedGitEnv: no fsmonitor, hooks, pager, external attributes, repo filter/diff/merge drivers off; diffs with --no-ext-diff --no-textconv): goalVerifier, docs check/inventory/changelog/sync, eval runner/review, approver automode and the config-safety check. See T331."
   },
   "T052": {
     "status": "fixed",
@@ -152,7 +162,7 @@
     "tests": [
       "test/core-evidence.test.ts::T109/T216"
     ],
-    "note": "One claimsSuccess in verification.ts (claim words incl. done/completed/resolved/implemented, failure-admission and cannot-verify blockers, per-clause negation); scorer.ts re-exports it."
+    "note": "One claimsSuccess in verification.ts (claim words incl. done/completed/resolved/implemented, failure-admission and cannot-verify blockers, per-clause negation); scorer.ts re-exports it. | round 2: negation now applies only to the claim word (not/never/n't/no longer/unable to/without within two words before it), not any negation in the clause; the whole-text failure-admission list is gone. Table test of the five reported claims and the non-claims; same function for the finish gate and eval scorer."
   },
   "T118": {
     "status": "fixed",
@@ -178,5 +188,25 @@
     "status": "duplicate",
     "of": "T109",
     "note": "Same shared claimsSuccess fix as T109: negations ('not fixed', 'not done yet', \"isn't working\") are not claims; tested together."
+  },
+  "T331": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/automode.ts",
+      "src/core/approver/gitConfigSafety.ts",
+      "src/core/context/goalVerifier.ts",
+      "src/core/context/worktreeGit.ts",
+      "src/core/docs/changelog.ts",
+      "src/core/docs/check.ts",
+      "src/core/docs/inventory.ts",
+      "src/core/docs/sync.ts",
+      "src/core/eval/review.ts",
+      "src/core/eval/runner.ts"
+    ],
+    "tests": [
+      "test/git-hardening.test.ts::T051/T331: /goal baseline",
+      "test/git-hardening.test.ts::T051/T331: docs inventory"
+    ],
+    "note": "round 2: goalVerifier, docs/check, docs/inventory, changelog, sync, eval review/runner, approver config-safety and automode use hardenedGitSync/hardenedGitArgs (fsmonitor, hooks, pager, attributes file, repo filter/diff/merge drivers off; diffs with --no-ext-diff --no-textconv); hostile-repo test (fsmonitor + filter clean/smudge + diff textconv/command) shows nothing runs. Files outside context are call-site swaps only."
   }
 }

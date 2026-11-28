@@ -52,6 +52,7 @@ import { parseOptions, type OptSpec } from './readonlyOptions.js';
 import { archiveExtraction } from './extractors.js';
 import { classifyTwoStage, type ClassifierHints, type StageFn, type StageRecord } from './classifier.js';
 import { DEFAULT_TRANSCRIPT_LIMITS, type TranscriptLimits } from './transcript.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 import {
   DEFAULT_DENIAL_LIMITS,
   DENIAL_GUIDANCE,
@@ -206,7 +207,7 @@ function gitTreeChanges(words: string[], dir: string): { names: string[]; root: 
   const [, sub, ...rest] = words;
   const git = (...a: string[]) => {
     try {
-      return execFileSync('git', a, { cwd: dir, encoding: 'utf8', timeout: 5000, maxBuffer: 4 << 20, stdio: ['ignore', 'pipe', 'ignore'] });
+      return hardenedGitSync(dir, a, { timeout: 5000, maxBuffer: 4 << 20, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
       return null;
     }

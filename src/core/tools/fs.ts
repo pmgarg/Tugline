@@ -751,6 +751,20 @@ async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promi
   for (const c of changes) confineAtWrite(ctx, c.path, 'apply_patch'); // before anything is written
   const disk = syncDisk(ctx);
   const staged = new Map<PlannedChange, string>();
+  // an in-workspace symlink is written THROUGH (confineAtWrite has checked where it leads): stage next to, and rename onto, the real file
+  const targets = new Map<PlannedChange, string>();
+  const targetOf = (c: PlannedChange): string => {
+    let t = targets.get(c);
+    if (t === undefined) {
+      try {
+        t = fs.realpathSync(c.path);
+      } catch {
+        t = c.path;
+      }
+      targets.set(c, t);
+    }
+    return t;
+  };
   const dropStaged = () => {
     for (const t of staged.values()) fs.rmSync(t, { force: true });
     staged.clear();
@@ -761,11 +775,12 @@ async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promi
       changes.forEach((c, i) => {
         if (c.kind === 'delete') return;
         fs.mkdirSync(path.dirname(c.path), { recursive: true });
-        const tmp = path.join(path.dirname(c.path), `.${path.basename(c.path)}.tug-${process.pid}-${i}.tmp`);
+        const real = targetOf(c);
+        const tmp = path.join(path.dirname(real), `.${path.basename(real)}.tug-${process.pid}-${i}.tmp`);
         staged.set(c, tmp);
         fs.writeFileSync(tmp, c.after ?? '', 'utf8');
         try {
-          fs.chmodSync(tmp, fs.statSync(c.path).mode & 0o7777);
+          fs.chmodSync(tmp, fs.statSync(real).mode & 0o7777);
         } catch {
           /* new file: default mode */
         }
@@ -782,7 +797,7 @@ async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promi
         await host.delete(c.path);
         ctx.ledger.forget(c.path);
       } else if (disk) {
-        fs.renameSync(staged.get(c)!, c.path);
+        fs.renameSync(staged.get(c)!, targetOf(c));
         staged.delete(c);
         recordRead(ctx.ledger, c.path, String(fs.statSync(c.path).mtimeMs));
       } else {

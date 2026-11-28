@@ -11,13 +11,13 @@
  * silently. `--summarize` adds a one-line model summary per section (the
  * subjects are sent wrapped as untrusted data).
  */
-import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import type { HarnessConfig } from '../config.js';
 import { extractDefsRegex, visibleNames } from '../context/repomap.js';
 import { wrapUntrusted } from '../util/untrusted.js';
 import { langOf } from './inventory.js';
 import { docsModel, type DocsModel } from './llm.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export type Section = 'Breaking' | 'Added' | 'Changed' | 'Deprecated' | 'Removed' | 'Fixed' | 'Security';
 export const SECTIONS: Section[] = ['Breaking', 'Added', 'Changed', 'Deprecated', 'Removed', 'Fixed', 'Security'];
@@ -55,7 +55,7 @@ export interface Changelog {
 }
 
 function git(ws: string, args: string[]): string {
-  return execFileSync('git', args, { cwd: ws, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  return hardenedGitSync(ws, args, { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 const validRef = (r: string) => /^[A-Za-z0-9._\/@{}~^-]+$/.test(r) && !r.startsWith('-');
