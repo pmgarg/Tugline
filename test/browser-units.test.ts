@@ -428,8 +428,20 @@ test('T230 a project config cannot loosen the browser settings', async () => {
   const out = clampProjectLayer({ browser: { enabled: true, profile: 'attached', cdpUrl: 'http://127.0.0.1:9222', attachedAllowDomains: ['*'], executablePath: '/tmp/evil', allowPayments: true, requireExpectForDestructive: false, allowPoint: true, actionsPerMinute: 0, maxActionsPerTurn: 50, snapshotTokens: 3000, headless: true } }, defaultConfig(), 'p', clamped);
   assert.deepEqual(Object.keys(out.browser).sort(), ['headless', 'snapshotTokens']);
   assert.ok(clamped.length >= 9, clamped.join('\n'));
-  const tight = clampProjectLayer({ browser: { profile: 'persistent:work', allowPayments: false, requireExpectForDestructive: true, maxActionsPerTurn: 1, actionsPerMinute: 10, attachedStrictSubresources: true } }, defaultConfig(), 'p', []);
+  const tight = clampProjectLayer({ browser: { profile: 'isolated', allowPayments: false, requireExpectForDestructive: true, maxActionsPerTurn: 1, actionsPerMinute: 10, attachedStrictSubresources: true } }, defaultConfig(), 'p', []);
   assert.equal(Object.keys(tight.browser).length, 6, 'tightening keys pass');
+  // round 2: a persistent profile holds the user's sign-ins: a project cannot switch the isolated user to one
+  for (const prof of ['persistent:work', 'persistent:default', 'persistent:']) {
+    const c2: string[] = [];
+    const o2 = clampProjectLayer({ browser: { profile: prof } }, defaultConfig(), 'p', c2);
+    assert.equal(o2.browser.profile, undefined, prof);
+    assert.match(c2.join('\n'), /browser\.profile/);
+  }
+  // nor from one persistent profile to another; keeping the user's exact value, or isolated, is fine
+  const userPersistent: any = { ...defaultConfig(), browser: { profile: 'persistent:work' } };
+  assert.equal(clampProjectLayer({ browser: { profile: 'persistent:bank' } }, userPersistent, 'p', []).browser.profile, undefined);
+  assert.equal(clampProjectLayer({ browser: { profile: 'persistent:work' } }, userPersistent, 'p', []).browser.profile, 'persistent:work');
+  assert.equal(clampProjectLayer({ browser: { profile: 'isolated' } }, userPersistent, 'p', []).browser.profile, 'isolated');
   // the user's own setting is what a project may mirror
   const base: any = { ...defaultConfig(), browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } };
   const same = clampProjectLayer({ browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } }, base, 'p', []);

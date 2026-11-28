@@ -130,12 +130,73 @@ test('T122: hooks get Claude Code field names (tool_name, tool_input, hook_event
   await runHooks([{ command: `cat > ${out}` }], 'PreToolUse', { tool: 'bash', args: { command: 'ls' } }, ws);
   const j = JSON.parse(fs.readFileSync(out, 'utf8'));
   assert.equal(j.hook_event_name, 'PreToolUse');
-  assert.equal(j.tool_name, 'bash');
+  assert.equal(j.tool_name, 'Bash', "Claude Code's name (round 2); Tugline's stays in `tool`");
   assert.deepEqual(j.tool_input, { command: 'ls' });
   assert.equal(j.tool, 'bash');
   assert.deepEqual(j.args, { command: 'ls' });
   await runHooks([{ command: `cat > ${out}` }], 'PostToolUse', { tool: 'bash', args: {}, output: 'hi', isError: false }, ws);
   assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).tool_response.output, 'hi');
+});
+
+/** A Claude Code style guard: reads the payload, blocks (exit 2) when tool_input.file_path ends with .env; logs each run. */
+function ccGuard(ws: string): string {
+  const f = path.join(ws, 'guard.cjs');
+  fs.writeFileSync(f, `let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);require('fs').appendFileSync(${JSON.stringify(path.join(ws, 'guard.log'))},j.tool_name+' '+(j.tool_input.file_path||j.tool_input.command||'')+'\\n');if(String(j.tool_input.file_path||'').endsWith('.env')){process.stderr.write('protected: '+j.tool_input.file_path);process.exit(2)}})`);
+  return `node ${JSON.stringify(f)}`;
+}
+
+test('T122 round 2: copied Claude Code guard hooks fire: matchers see Claude Code names, case-insensitively, and tool_input has file_path', async () => {
+  const ws = tmpWorkspace({});
+  const guard = ccGuard(ws);
+  const hooks = [{ matcher: 'Edit|MultiEdit|Write', command: guard }];
+  const blocked = async (tool: string, args: Record<string, unknown>) => (await runHooks(hooks, 'PreToolUse', { tool, args }, ws)).block;
+  assert.equal(await blocked('edit_file', { path: 'config/.env', old_string: 'a', new_string: 'b' }), true);
+  assert.equal(await blocked('write_file', { path: '.env', content: 'x' }), true);
+  assert.equal(await blocked('multi_edit', { path: '.env', edits: [] }), true);
+  assert.equal(await blocked('edit_file', { path: 'src/a.ts', old_string: 'a', new_string: 'b' }), false);
+  // apply_patch: the hook runs once per file, so the second file is seen too
+  const patch = '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Add File: .env\n+SECRET=1\n*** End Patch';
+  const r = await runHooks(hooks, 'PreToolUse', { tool: 'apply_patch', args: { input: patch } }, ws);
+  assert.equal(r.block, true);
+  assert.match(r.reason!, new RegExp(`protected: ${path.join(ws, '.env').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'file_path is absolute, like Claude Code');
+  const log = fs.readFileSync(path.join(ws, 'guard.log'), 'utf8');
+  assert.match(log, /^Edit .*config\/\.env$/m);
+  assert.match(log, /^Write .*\/\.env$/m);
+  assert.match(log, new RegExp(`^Edit ${path.join(ws, 'src/a.ts').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  // Bash, lowercase, and Claude Code regex matchers
+  fs.writeFileSync(path.join(ws, 'guard.log'), '');
+  assert.equal((await runHooks([{ matcher: 'Bash', command: 'exit 2' }], 'PreToolUse', { tool: 'bash', args: { command: 'ls' } }, ws)).block, true);
+  assert.equal((await runHooks([{ matcher: 'BASH', command: 'exit 2' }], 'PreToolUse', { tool: 'bash', args: { command: 'ls' } }, ws)).block, true);
+  assert.equal((await runHooks([{ matcher: 'mcp__.*', command: 'exit 2' }], 'PreToolUse', { tool: 'mcp__notes__read', args: {} }, ws)).block, true);
+  assert.equal((await runHooks([{ matcher: 'Notebook.*', command: 'exit 2' }], 'PreToolUse', { tool: 'notebook_edit', args: { path: 'a.ipynb' } }, ws)).block, true);
+  assert.equal((await runHooks([{ matcher: 'Read|Grep|Glob|WebFetch', command: 'exit 2' }], 'PreToolUse', { tool: 'web_fetch', args: { url: 'https://x' } }, ws)).block, true);
+  assert.equal((await runHooks([{ matcher: 'Bash', command: 'exit 2' }], 'PreToolUse', { tool: 'read_file', args: { path: 'a' } }, ws)).block, false, 'other tools are not matched');
+  // a guard that fails still blocks and is reported for the journal
+  const crash = await runHooks([{ matcher: 'Write', command: 'exit 7' }], 'PreToolUse', { tool: 'write_file', args: { path: 'a', content: '' } }, ws);
+  assert.equal(crash.block, true);
+  assert.equal(crash.errors?.[0]?.code, 7);
+  // other Claude Code field names
+  const out = path.join(ws, 'p.json');
+  await runHooks([{ matcher: 'NotebookEdit', command: `cat > ${out}` }], 'PreToolUse', { tool: 'notebook_edit', args: { path: 'n.ipynb', source: 'x=1', op: 'replace' } }, ws);
+  const nb = JSON.parse(fs.readFileSync(out, 'utf8')).tool_input;
+  assert.deepEqual([nb.notebook_path, nb.new_source, nb.path], [path.join(ws, 'n.ipynb'), 'x=1', 'n.ipynb']);
+  await runHooks([{ matcher: 'Bash', command: `cat > ${out}` }], 'PreToolUse', { tool: 'bash', args: { command: 'ls', timeout_ms: 5000 } }, ws);
+  assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).tool_input.timeout, 5000);
+});
+
+test('T122 round 2: in a session, a copied "Bash" PreToolUse hook blocks the call', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'touch should-not-exist' } }] } : { content: 'ok' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', hooks: { PreToolUse: [{ matcher: 'Bash', command: 'echo "no shell here" >&2; exit 2' }] } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  try {
+    await agent.run('go');
+    assert.match(lastToolResult(srv.requests[1]), /no shell here/);
+    assert.equal(fs.existsSync(path.join(ws, 'should-not-exist')), false);
+  } finally {
+    await agent.dispose();
+    await srv.close();
+  }
 });
 
 test('T031: a PreToolUse guard hook that crashes, exits with an odd code or times out blocks the call; other events carry on; both are reported', async () => {

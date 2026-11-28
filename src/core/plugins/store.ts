@@ -78,16 +78,33 @@ export function pluginDir(homeDir: string, name: string): string {
   return path.join(pluginsRoot(homeDir), name);
 }
 
-/** A plugin or marketplace name that is one safe path component: not '.', '..', no separators, starts with a letter or digit. */
-export function isSafeName(name: unknown): name is string {
-  return typeof name === 'string' && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && name !== '.' && name !== '..';
+/**
+ * T179: names the store itself uses at the plugins root (the state file and its temporary copies; `.marketplaces`
+ * and `.tmp-*` start with a dot, which no plugin name may). Compared case-insensitively (macOS, Windows).
+ */
+const RESERVED_ROOT_NAMES = ['installed.json'];
+function isReservedRootName(name: string): boolean {
+  const n = name.toLowerCase();
+  return RESERVED_ROOT_NAMES.some((r) => n === r || n.startsWith(`${r}.`));
 }
 
-/** rmSync that refuses to touch anything that is not strictly inside the plugins root (T179: never the root itself, never outside). */
+/**
+ * A plugin or marketplace name that is one safe path component: not '.', '..', no separators, starts with a letter or
+ * digit, and not a name the store uses at its root (installed.json and its temporary files).
+ */
+export function isSafeName(name: unknown): name is string {
+  return typeof name === 'string' && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && name !== '.' && name !== '..' && !isReservedRootName(name);
+}
+
+/**
+ * rmSync that refuses to touch anything that is not strictly inside the plugins root (T179: never the root itself,
+ * never outside, never the state file or another reserved root name).
+ */
 function rmUnderRoot(homeDir: string, target: string): void {
   const root = path.resolve(pluginsRoot(homeDir));
   const t = path.resolve(target);
   if (t === root || !t.startsWith(root + path.sep)) throw new Error(`refusing to delete ${target}: it is not inside ${root}`);
+  if (path.dirname(t) === root && isReservedRootName(path.basename(t))) throw new Error(`refusing to delete ${target}: it is the plugin store's own state`);
   fs.rmSync(t, { recursive: true, force: true });
 }
 
@@ -212,7 +229,7 @@ export async function addMarketplace(homeDir: string, source: string): Promise<M
       else fs.cpSync(abs, tmp, { recursive: true, filter: (s) => path.basename(s) !== '.git' });
     }
     const idx = readMarketplaceIndex(tmp);
-    if (!isSafeName(idx.name)) throw new Error(`invalid marketplace name "${idx.name}" (letters, digits, . _ -; not "." or ".."; max 64)`);
+    if (!isSafeName(idx.name)) throw new Error(`invalid marketplace name "${idx.name}" (letters, digits, . _ -; not "." or "..", not installed.json; max 64)`);
     const dir = path.join(pluginsRoot(homeDir), '.marketplaces', idx.name);
     rmUnderRoot(homeDir, dir);
     fs.mkdirSync(path.dirname(dir), { recursive: true });

@@ -248,6 +248,61 @@ test('T068 fetchText with a pin connects to the checked address and keeps the Ho
   }
 });
 
+test('T068 round 2: in a proxy-only network a name that does not resolve here goes to a guarding proxy, never direct', async () => {
+  const { webFetchTool, guardingProxyFor } = await import('../src/core/tools/web.js');
+  const seen: string[] = [];
+  const http = await import('node:http');
+  const proxy = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url} host=${req.headers.host}`);
+    res.writeHead(200, { 'content-type': 'text/plain' }).end('via the proxy');
+  });
+  proxy.on('connect', (req, sock) => {
+    seen.push(`CONNECT ${req.url}`);
+    sock.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  });
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+  const purl = `http://127.0.0.1:${(proxy.address() as import('node:net').AddressInfo).port}`;
+  const saved = { HTTP_PROXY: process.env.HTTP_PROXY, HTTPS_PROXY: process.env.HTTPS_PROXY, NO_PROXY: process.env.NO_PROXY };
+  process.env.HTTP_PROXY = purl;
+  process.env.HTTPS_PROXY = purl;
+  delete process.env.NO_PROXY;
+  const ctx = (extra: any) => ({ config: { web: { fetchMaxChars: 40_000, ...(extra.web ?? {}) }, sandbox: extra.sandbox }, signal: new AbortController().signal }) as any;
+  try {
+    // the container session (its sidecar blocks private addresses): handed to the proxy, which resolves it
+    const out = await webFetchTool.run({ url: 'http://only-the-proxy-knows.invalid/page' }, ctx({ sandbox: { containerSession: true } }));
+    assert.match(out.output, /via the proxy/);
+    assert.ok(seen.includes(`GET http://only-the-proxy-knows.invalid/page host=only-the-proxy-knows.invalid`), seen.join(' | '));
+    // https goes through CONNECT to the same proxy (here it refuses)
+    await assert.rejects(() => webFetchTool.run({ url: 'https://only-the-proxy-knows.invalid/' }, ctx({ sandbox: { containerSession: true } })), /proxy refused only-the-proxy-knows\.invalid: HTTP\/1\.1 403/);
+    assert.ok(seen.includes('CONNECT only-the-proxy-knows.invalid:443'));
+    // a proxy the user vouches for (user scope)
+    assert.match((await webFetchTool.run({ url: 'http://only-the-proxy-knows.invalid/' }, ctx({ web: { proxyBlocksPrivate: true } }))).output, /via the proxy/);
+    // a proxy nobody vouched for, or connecting directly (NO_PROXY, no proxy): still refused, nothing sent
+    seen.length = 0;
+    await assert.rejects(() => webFetchTool.run({ url: 'http://only-the-proxy-knows.invalid/' }, ctx({})), /could not be resolved/);
+    process.env.NO_PROXY = '.invalid';
+    await assert.rejects(() => webFetchTool.run({ url: 'http://only-the-proxy-knows.invalid/' }, ctx({ sandbox: { containerSession: true } })), /could not be resolved/);
+    delete process.env.HTTP_PROXY;
+    delete process.env.HTTPS_PROXY;
+    delete process.env.NO_PROXY;
+    await assert.rejects(() => webFetchTool.run({ url: 'http://only-the-proxy-knows.invalid/' }, ctx({ sandbox: { containerSession: true } })), /could not be resolved/);
+    assert.deepEqual(seen, []);
+    // names that resolve to private addresses are still refused locally, proxy or not
+    process.env.HTTP_PROXY = purl;
+    await assert.rejects(() => webFetchTool.run({ url: 'http://localhost/' }, ctx({ sandbox: { containerSession: true } })), /internal host/);
+    assert.equal(guardingProxyFor(new URL('http://x.test/'), { web: {} }), undefined);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    proxy.close();
+  }
+});
+
+test('T068 round 2: a project config cannot vouch for the proxy (web.proxyBlocksPrivate is user scope)', () => {
+  const ws = tmpWorkspace({ '.tugline/config.json': JSON.stringify({ web: { proxyBlocksPrivate: true } }) });
+  const cfg = loadConfig({ workspace: ws, trusted: true, noUserConfig: true } as any);
+  assert.notEqual(cfg.web.proxyBlocksPrivate, true);
+});
+
 test('T069 the SearXNG base path is kept; max_chars 0 does not return the whole page', async () => {
   const { webSearch, webFetchTool } = await import('../src/core/tools/web.js');
   let seen = '';

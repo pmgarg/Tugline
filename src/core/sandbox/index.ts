@@ -44,7 +44,7 @@ import { registerCommandWrapper, setContainerReadOnlyHook, setExpectedRunnerHook
 import { registerAgentExtension } from '../agent/extensions.js';
 import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
-import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, setGitConfigSandboxedHook } from '../permissions/protect.js';
+import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, sandboxPlaceholderPaths, setGitConfigSandboxedHook, setPlaceholderBusyHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
@@ -63,6 +63,12 @@ export interface SandboxConfig {
   readOnlyPaths: string[];
   /** Upstream proxy for allowed traffic: 'env' (the harness's own HTTPS_PROXY), 'none', or a URL. */
   upstreamProxy: string;
+  /**
+   * T263: what the sandbox proxy, the container sidecar and the browser egress guard send to that upstream proxy:
+   * "address" (default) the address checked here (`CONNECT 93.184.216.34:443`), so it cannot resolve the name to
+   * another one; "name" the host name, for corporate proxies that filter by name (they then resolve it again).
+   */
+  upstreamConnect?: 'address' | 'name';
   /** Set by managed policy (forceSandbox): never run unsandboxed. */
   required: boolean;
   /** N30 AC3: let `auto` use Seatbelt on macOS before the device check has recorded a pass. */
@@ -449,8 +455,133 @@ function placeholderIsFile(p: string): boolean {
   return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config';
 }
 
+function lexists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * T171 (round 2): the read-only paths missing at spawn that bwrap will create as empty placeholders (mount points) in
+ * the host workspace, with their kind. `.git` itself is one when the workspace has no `.git` and a `.git/...` path is
+ * read-only: without it a sandboxed `git init && git config core.fsmonitor <cmd>` writes a .git/config that the
+ * host's git later runs. So `git init` inside the sandbox fails ("Read-only file system"); run it on the host.
+ */
+export function placeholderTargets(workspace: string, readOnly: string[]): Map<string, 'file' | 'dir'> {
+  const out = new Map<string, 'file' | 'dir'>();
+  for (const r of readOnly) {
+    let abs = path.resolve(workspace, r);
+    const parent = path.dirname(abs);
+    if (parent !== workspace && fs.existsSync(parent) && !fs.statSync(parent).isDirectory()) continue; // N48: worktree .git file
+    if (!within(abs, workspace) || abs === workspace || lexists(abs)) continue;
+    if (!fs.existsSync(parent)) {
+      const top = path.join(workspace, path.relative(workspace, abs).split(path.sep)[0]!);
+      if (path.basename(top) !== '.git' || lexists(top)) continue; // only .git is protected when missing
+      abs = top;
+    }
+    if (!fs.existsSync(path.dirname(abs))) continue; // bwrap could not create the mount point
+    if (!out.has(abs)) out.set(abs, path.basename(abs) === '.git' ? 'dir' : placeholderIsFile(abs) ? 'file' : 'dir');
+  }
+  return out;
+}
+
+// T171 (round 2): the placeholders are registered with the protected-path guard (noteSandboxPlaceholder), which removes
+// the empty ones (reapSandboxPlaceholders). Here: how many commands of this process still use each one, so neither
+// a command's end nor the guard removes a placeholder another command still has mounted.
+const placeholderUsers = new Map<string, number>();
+let placeholderExitHook = false;
+
+/** Mount points (as seen by any process on this machine) among `paths`; on doubt every path counts as mounted. */
+function mountedAnywhere(paths: string[]): Set<string> {
+  if (process.platform !== 'linux') return new Set();
+  const found = new Set<string>();
+  let pids: string[];
+  try {
+    pids = fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p));
+  } catch {
+    return new Set(paths);
+  }
+  const seen = new Set<string>();
+  for (const pid of pids) {
+    try {
+      const ns = fs.readlinkSync(`/proc/${pid}/ns/mnt`);
+      if (seen.has(ns)) continue;
+      seen.add(ns);
+    } catch {
+      /* not ours to read, or gone: read its mountinfo anyway if we can */
+    }
+    let text: string;
+    try {
+      text = fs.readFileSync(`/proc/${pid}/mountinfo`, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      const mp = line.split(' ')[4];
+      if (!mp) continue;
+      const dec = mp.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8)));
+      // a sandbox still being set up shows its mounts under bwrap's staging root (…/newroot/<path>)
+      for (const p of paths) if (dec === p || dec.endsWith(p)) found.add(p);
+    }
+  }
+  return found;
+}
+
+setPlaceholderBusyHook((paths) => {
+  const busy = new Set(paths.filter((p) => (placeholderUsers.get(p) ?? 0) > 0));
+  const idle = paths.filter((p) => !busy.has(p));
+  for (const p of idle.length ? mountedAnywhere(idle) : []) busy.add(p);
+  return busy;
+});
+
+/** Count one spawn as a user of the placeholders it binds; the returned function releases them and reaps the idle ones. */
+function holdPlaceholders(ws: string, held: string[]): () => void {
+  for (const p of held) placeholderUsers.set(p, (placeholderUsers.get(p) ?? 0) + 1);
+  if (!placeholderExitHook && held.length) {
+    placeholderExitHook = true;
+    process.on('exit', () => {
+      placeholderUsers.clear(); // our commands die with us; a mount elsewhere still keeps its placeholder
+      try {
+        for (const w of new Set(sandboxPlaceholderPaths().map((p) => path.dirname(p)))) reapSandboxPlaceholders(w);
+      } catch {
+        /* best effort at exit */
+      }
+    });
+  }
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    for (const p of held) {
+      const n = (placeholderUsers.get(p) ?? 1) - 1;
+      if (n > 0) placeholderUsers.set(p, n);
+      else placeholderUsers.delete(p);
+    }
+    try {
+      reapSandboxPlaceholders(ws);
+    } catch {
+      /* best effort: an empty placeholder left behind is harmless (an empty .mcp.json counts as absent) */
+    }
+  };
+}
+
+const GIT_INIT_HINT = /\.git\b[^\n]*(Read-only file system|Permission denied)|cannot mkdir[^\n]*\.git/;
+
 export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy }): string[] {
   const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host' });
+  // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
+  // .envrc, .vscode/, .git/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null for a
+  // file, an empty read-only tmpfs for a directory (and a missing .git, see placeholderTargets). bwrap leaves the
+  // empty mount point behind in the workspace; the sandbox wrapper removes it when the command ends.
+  const placeholders = placeholderTargets(opts.workspace, opts.readOnly);
+  for (const [abs, kind] of placeholders) {
+    noteSandboxPlaceholder(abs); // the guard and the wrapper remove the empty mount point bwrap leaves
+    if (kind === 'file') a.push('--ro-bind', '/dev/null', abs);
+    else a.push('--tmpfs', abs, '--remount-ro', abs);
+  }
   // Persistence vectors, protected paths and agent-control files stay read-only even inside the writable workspace.
   for (const r of opts.readOnly) {
     let abs = path.resolve(opts.workspace, r);
@@ -459,22 +590,10 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     // workspace). Bind the `.git` file itself read-only instead, so the agent cannot repoint the worktree's gitdir.
     const parent = path.dirname(abs);
     if (parent !== opts.workspace && fs.existsSync(parent) && !fs.statSync(parent).isDirectory()) abs = parent;
-    if (a.includes(abs)) continue;
-    // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
-    // .envrc, .vscode/, .git/hooks/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null
-    // for a file, an empty read-only tmpfs for a directory. bwrap leaves the empty mount point behind in the
-    // workspace. A path whose parent is missing too (.git/hooks before `git init`) is left alone so `git init` works.
-    let exists = true;
-    try {
-      fs.lstatSync(abs);
-    } catch {
-      exists = false;
-    }
-    if (!exists && within(abs, opts.workspace) && abs !== opts.workspace && fs.existsSync(path.dirname(abs))) {
-      noteSandboxPlaceholder(abs); // the guard removes the empty mount point bwrap leaves, so it is not read as a change
-      if (placeholderIsFile(abs)) a.push('--ro-bind', '/dev/null', abs);
-      else a.push('--tmpfs', abs, '--remount-ro', abs);
-    } else a.push('--ro-bind-try', abs, abs);
+    if (a.includes(abs) || [...placeholders.keys()].some((ph) => within(abs, ph))) continue;
+    // T171 (round 2): a path that exists now is bound with --ro-bind, not -try: if it disappears before bwrap mounts
+    // it (another session removing its placeholder), the command fails instead of running with the path writable.
+    a.push(fs.existsSync(abs) ? '--ro-bind' : '--ro-bind-try', abs, abs);
   }
   if (opts.network === 'proxy' && opts.proxySocket) a.push('--bind', path.dirname(opts.proxySocket), path.dirname(opts.proxySocket));
   if (opts.network !== 'host') a.push('--unshare-net');
@@ -582,7 +701,7 @@ export function proxyFor(cfg: HarnessConfig): ProxyHandle {
   let h = proxies.get(key);
   if (!h) {
     const { upstream, noProxy } = upstreamFor(sb);
-    const proxy = new DomainProxy({ allowDomains: sb.allowDomains, upstream, noProxy });
+    const proxy = new DomainProxy({ allowDomains: sb.allowDomains, upstream, noProxy, upstreamByName: sb.upstreamConnect === 'name' });
     // A short path in the real temp dir: unix socket paths are limited to ~104 bytes.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sbx-'));
     const socket = path.join(dir, 'proxy.sock');
@@ -679,7 +798,21 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     if (sel.kind === 'bwrap') {
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
-      return { ...spec, file: 'bwrap', args: bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets }), env, runner: 'bwrap', onExit: () => reapSandboxPlaceholders(ws) };
+      // T171 (round 2): the placeholders bwrap creates for missing read-only paths are removed when the command ends
+      const targets = placeholderTargets(ws, readOnly);
+      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets });
+      // the placeholders this spawn creates, and those an earlier one left that it now binds as existing paths
+      const held = [...new Set([...targets.keys(), ...sandboxPlaceholderPaths().filter((p) => within(p, ws))])];
+      const release = holdPlaceholders(ws, held);
+      const gitGuarded = held.some((p) => path.basename(p) === '.git');
+      const prev = spec.onExit;
+      const onExit = (output = ''): string | undefined => {
+        const before = prev?.(output) || undefined;
+        release();
+        const note = gitGuarded && GIT_INIT_HINT.test(output) ? `[sandbox: the workspace has no .git, and the sandbox keeps .git read-only so a command cannot plant git config or hooks that the host later runs. Run \`git init\` (and other first-time repository setup) outside the sandbox, then retry.]` : undefined;
+        return [before, note].filter(Boolean).join('\n') || undefined;
+      };
+      return { ...spec, file: 'bwrap', args, env, runner: 'bwrap', onExit };
     }
     if (sel.kind === 'landlock') {
       const abi = Math.min(landlockProbe().abi, sb.landlock?.maxAbi ?? 99);

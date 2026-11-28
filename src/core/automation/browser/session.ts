@@ -95,7 +95,7 @@ export class BrowserSession {
           return v;
         },
         mask: this.mask,
-        egress: { allowHosts },
+        egress: { allowHosts, upstreamByName: (env.config.sandbox as { upstreamConnect?: string } | undefined)?.upstreamConnect === 'name' },
         secretValues: () => this.vault.usedValues(),
         downloadPath: (name) => {
           const abs = path.resolve(env.workspace, this.cfg.downloadsDir, name);

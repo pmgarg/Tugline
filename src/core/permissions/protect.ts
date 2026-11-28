@@ -243,9 +243,25 @@ const sandboxPlaceholders = new Set<string>();
 export function noteSandboxPlaceholder(abs: string): void {
   sandboxPlaceholders.add(abs);
 }
+/** The placeholders noted and not removed yet (the sandbox counts them as in use by the commands that bind them). */
+export function sandboxPlaceholderPaths(): string[] {
+  return [...sandboxPlaceholders];
+}
+/**
+ * T171 (round 2): set by sandbox/index.ts. The placeholders among `paths` that must not be removed yet: a command of
+ * this process still uses them, or any process on the machine has a mount on them. Unlinking a mount point that is
+ * mounted in another sandbox's namespace DETACHES that mount there, so the other command could then create the file.
+ */
+let placeholderBusy: ((paths: string[]) => Set<string>) | undefined;
+export function setPlaceholderBusyHook(f: typeof placeholderBusy): void {
+  placeholderBusy = f;
+}
 export function reapSandboxPlaceholders(ws: string): void {
-  for (const abs of [...sandboxPlaceholders]) {
-    if (!abs.startsWith(ws + path.sep)) continue;
+  const mine = [...sandboxPlaceholders].filter((abs) => abs.startsWith(ws + path.sep));
+  if (!mine.length) return;
+  const busy = placeholderBusy?.(mine) ?? new Set<string>();
+  for (const abs of mine) {
+    if (busy.has(abs)) continue;
     try {
       const st = fs.lstatSync(abs);
       if (st.isFile() && st.size === 0) fs.unlinkSync(abs);

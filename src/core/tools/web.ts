@@ -13,6 +13,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
+import tls from 'node:tls';
 import { ToolError, type ToolContext, type ToolDef } from './types.js';
 import { capOutput } from '../util/text.js';
 
@@ -150,6 +151,9 @@ export function isInternalName(host: string): boolean {
  * the connection (DNS rebinding) then cannot move the request to an internal host. Returns undefined when there is
  * nothing to pin (an allowed host, or an IP literal, which is checked and used as written).
  */
+/** T068: the name did not resolve here (so it could not be checked); web_fetch may hand it to a guarding proxy. */
+export class UnresolvedHostError extends ToolError {}
+
 export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promise<string | undefined> {
   const host = u.hostname.replace(/^\[|\]$/g, '');
   if (hostMatches(host, allowHosts)) return undefined;
@@ -162,9 +166,9 @@ export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promis
   try {
     addrs = (await dns.lookup(host, { all: true })).map((a) => a.address);
   } catch (e) {
-    throw new ToolError(`refusing to fetch ${host}: its address could not be resolved, so it cannot be checked (SSRF guard): ${(e as Error).message}`);
+    throw new UnresolvedHostError(`refusing to fetch ${host}: its address could not be resolved, so it cannot be checked (SSRF guard): ${(e as Error).message}`);
   }
-  if (!addrs.length) throw new ToolError(`refusing to fetch ${host}: it resolved to no address, so it cannot be checked (SSRF guard).`);
+  if (!addrs.length) throw new UnresolvedHostError(`refusing to fetch ${host}: it resolved to no address, so it cannot be checked (SSRF guard).`);
   if (addrs.some(isPrivateAddress)) throw new ToolError(`refusing to fetch ${host}: it resolves to a private/loopback/metadata address (SSRF guard). Add it to web.allowHosts if this is an intranet site you trust.`);
   return addrs[0];
 }
@@ -219,11 +223,98 @@ function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, addr
 }
 
 /**
+ * T068: the proxy web_fetch may hand a name to when it does not resolve here: the environment's proxy for this URL
+ * (HTTPS_PROXY / HTTP_PROXY, not bypassed by NO_PROXY), and only when that proxy itself blocks private addresses:
+ * Tugline's container-session sidecar (sandbox.containerSession, set in the in-container config) or a proxy the
+ * user vouches for (web.proxyBlocksPrivate, user scope). Connecting directly, an unresolvable name stays refused.
+ */
+export function guardingProxyFor(u: URL, cfg: { web?: { proxyBlocksPrivate?: boolean }; sandbox?: unknown }, env: NodeJS.ProcessEnv = process.env): URL | undefined {
+  const trusted = (cfg.sandbox as { containerSession?: boolean } | undefined)?.containerSession === true || cfg.web?.proxyBlocksPrivate === true;
+  if (!trusted) return undefined;
+  const raw = u.protocol === 'https:' ? (env.HTTPS_PROXY ?? env.https_proxy) : (env.HTTP_PROXY ?? env.http_proxy);
+  if (!raw) return undefined;
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const noProxy = (env.NO_PROXY ?? env.no_proxy ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (noProxy.some((n) => n === '*' || host === n.replace(/^\./, '') || host.endsWith(n.startsWith('.') ? n : `.${n}`))) return undefined;
+  try {
+    const p = new URL(raw);
+    return p.protocol === 'http:' ? p : undefined; // only plain-HTTP proxies are spoken to here
+  } catch {
+    return undefined;
+  }
+}
+
+/** One request to `url` explicitly through `proxy` (CONNECT for https, absolute-form for http); the proxy resolves the name. */
+function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, proxy: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const headers: Record<string, string> = {};
+    new Headers(init.headers as HeadersInit | undefined).forEach((v, k) => (headers[k] = v));
+    const body = typeof init.body === 'string' ? init.body : undefined;
+    if (body !== undefined) headers['content-length'] = String(Buffer.byteLength(body));
+    headers.host = u.host;
+    const auth = proxy.username ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}` : undefined;
+    const onResponse = (res: http.IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const done = () => {
+        const loc = res.headers.location;
+        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+      };
+      res.on('data', (c: Buffer) => {
+        total += c.length;
+        chunks.push(c);
+        if (total > MAX_BODY) {
+          res.destroy();
+          done();
+        }
+      });
+      res.on('end', done);
+      res.on('error', reject);
+    };
+    const send = (req: http.ClientRequest) => {
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
+    };
+    const pPort = Number(proxy.port || 80);
+    if (u.protocol === 'http:') {
+      if (auth) headers['proxy-authorization'] = auth;
+      send(new http.ClientRequest({ host: proxy.hostname, port: pPort, method: init.method ?? 'GET', path: u.href, headers, signal, agent: false }, onResponse));
+      return;
+    }
+    const target = `${u.hostname}:${u.port || 443}`;
+    const s = net.connect(pPort, proxy.hostname, () => s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth ? `Proxy-Authorization: ${auth}\r\n` : ''}\r\n`));
+    const abort = () => s.destroy(new Error('aborted'));
+    signal.addEventListener('abort', abort, { once: true });
+    s.once('error', reject);
+    let buf = Buffer.alloc(0);
+    const onData = (d: Buffer) => {
+      buf = Buffer.concat([buf, d]);
+      const i = buf.indexOf('\r\n\r\n');
+      if (i < 0) return;
+      s.off('data', onData);
+      const status = buf.subarray(0, buf.indexOf('\r\n')).toString();
+      if (!/^HTTP\/1\.[01] 200/.test(status)) {
+        s.destroy();
+        reject(new ToolError(`the proxy refused ${u.hostname}: ${status}`));
+        return;
+      }
+      if (buf.length > i + 4) s.unshift(buf.subarray(i + 4));
+      const t = tls.connect({ socket: s, servername: net.isIP(u.hostname) ? undefined : u.hostname });
+      send(new http.ClientRequest({ createConnection: () => t, method: init.method ?? 'GET', path: `${u.pathname}${u.search}`, headers, signal }, onResponse));
+    };
+    s.on('data', onData);
+  });
+}
+
+/**
  * Fetch a URL as text. `pin` (from assertPublicUrl) makes the connection go to that exact address, keeping the
  * Host header and TLS server name, so the name cannot resolve to something else between the check and the request.
  */
-export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string, viaProxy?: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
   const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  if (viaProxy) return proxiedRequest(url, init, sig, viaProxy);
   if (pin) return pinnedRequest(url, init, sig, pin);
   const res = await fetch(url, { redirect: 'follow', ...init, signal: sig });
   const type = res.headers.get('content-type') ?? '';
@@ -398,8 +489,15 @@ export const webFetchTool: ToolDef<{ url: string; prompt?: string; max_chars?: n
     let current = url;
     let r: Awaited<ReturnType<typeof fetchText>> | undefined;
     for (let hop = 0; ; hop++) {
-      const pin = await assertPublicUrl(current, allow);
-      r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, ctx.signal, 30_000, pin);
+      let pin: string | undefined;
+      let viaProxy: URL | undefined;
+      try {
+        pin = await assertPublicUrl(current, allow);
+      } catch (e) {
+        // T068: only a proxy that blocks private addresses itself may resolve a name we could not (proxy-only networks)
+        if (!(e instanceof UnresolvedHostError) || !(viaProxy = guardingProxyFor(current, ctx.config))) throw e;
+      }
+      r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, ctx.signal, 30_000, pin, viaProxy);
       if (r.status >= 300 && r.status < 400 && r.location) {
         if (hop >= 5) throw new ToolError(`too many redirects fetching ${url}`);
         let next: URL;
