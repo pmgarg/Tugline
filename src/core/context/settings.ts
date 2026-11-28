@@ -127,7 +127,9 @@ export function coreSettings(cfg: HarnessConfig): CoreSettings {
   for (const k of Object.keys(out) as (keyof CoreSettings)[]) if (a[k] !== undefined && a[k] !== null) (out as any)[k] = a[k];
   out.maxParallelSubagents = Math.max(1, Math.floor(Number(out.maxParallelSubagents) || 1));
   out.repoMapTokens = Math.max(0, Math.floor(Number(out.repoMapTokens) || 0));
-  out.repoMapWaitMs = Math.max(0, Math.floor(Number(out.repoMapWaitMs ?? 3000)));
+  // T060: a value that is not a number ("soon", NaN) falls back to the default (the old `?? 3000` kept it as NaN)
+  const wait = Number(out.repoMapWaitMs);
+  out.repoMapWaitMs = Number.isFinite(wait) ? Math.max(0, Math.floor(wait)) : DEFAULT_CORE_SETTINGS.repoMapWaitMs;
   out.checkTimeoutMs = Math.max(1000, Math.min(Math.floor(Number(out.checkTimeoutMs) || 600_000), 3_600_000));
   if (out.harnessCheck !== 'off') out.harnessCheck = 'auto';
   return out;

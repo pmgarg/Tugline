@@ -79,7 +79,9 @@ registerCliCommand({
     const scope = (flag('scope') ?? 'user') as MemoryScope;
     if (scope !== 'user' && scope !== 'project') throw new Error('--scope must be user or project');
     const file = memoryFile(scope, ctx.workspace, ctx.config.homeDir);
-    const [sub, from] = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && argv[i - 1]!.startsWith('--')));
+    // T020: only flags that take a value swallow the next word (`--json codex` keeps `codex`)
+    const valued = new Set(['--scope', '--source', '--select']);
+    const [sub, from] = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && valued.has(argv[i - 1]!)));
     if (!sub || sub === 'list') {
       const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').map(parseMemoryLine).filter((p) => p && !p.superseded) : [];
       ctx.write(lines.length ? `${file}\n${lines.map((p) => `  [${p!.kind}] ${p!.key}: ${p!.text}`).join('\n')}` : `no ${scope} memory records (${file})`);

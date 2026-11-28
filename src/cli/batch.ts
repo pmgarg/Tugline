@@ -40,6 +40,8 @@ export interface BatchTask {
   digest: string;
   plan: BatchPlan;
   state: 'running' | 'finished' | 'cancelled';
+  /** the process running the task (so `retry` can tell a crashed run from a live one) */
+  pid?: number;
   items: Record<string, { state: ItemState; attempts: number; sessionId?: string; error?: string; stopReason?: string }>;
 }
 
@@ -92,11 +94,54 @@ export function loadTask(homeDir: string, id: string): BatchTask {
   if (!fs.existsSync(f)) throw new Error(`no batch task ${id} (tug batch status lists none; tasks live in ${taskDir(homeDir)})`);
   return JSON.parse(fs.readFileSync(f, 'utf8'));
 }
-function saveTask(homeDir: string, t: BatchTask): void {
+/**
+ * Save the ledger. A `cancel` written by another terminal while an item runs must survive the next save (T023):
+ * unless `force` (the start of a run or retry, which deliberately reopens the task), a cancelled task on disk stays
+ * cancelled and the items it cancelled stay cancelled.
+ */
+export function saveTask(homeDir: string, t: BatchTask, force = false): void {
+  if (!force) {
+    try {
+      const disk = loadTask(homeDir, t.id);
+      if (disk.state === 'cancelled') {
+        t.state = 'cancelled';
+        for (const [id, s] of Object.entries(disk.items)) if (s.state === 'cancelled' && t.items[id]?.state === 'pending') t.items[id]!.state = 'cancelled';
+      }
+    } catch {
+      /* no ledger on disk yet */
+    }
+  }
   fs.mkdirSync(taskDir(homeDir), { recursive: true, mode: 0o700 });
   const f = taskFile(homeDir, t.id);
   fs.writeFileSync(`${f}.tmp`, JSON.stringify(t, null, 2), { mode: 0o600 });
   fs.renameSync(`${f}.tmp`, f);
+}
+
+const alive = (pid: number | undefined): boolean => {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+/**
+ * T024: items left `running` by a crashed process are marked failed (so `retry` picks them up). Returns how many, or
+ * -1 when the task's process is still alive (nothing is touched).
+ */
+export function recoverInterrupted(t: BatchTask): number {
+  if (t.state === 'running' && alive(t.pid) && t.pid !== process.pid) return -1;
+  let n = 0;
+  for (const s of Object.values(t.items)) {
+    if (s.state === 'running') {
+      s.state = 'failed';
+      s.error = 'interrupted: the process ended before this item finished';
+      n++;
+    }
+  }
+  return n;
 }
 
 /** Run the pending (or failed, on retry) items of a task; the ledger is updated after every item. */
@@ -104,7 +149,8 @@ export async function runTask(cfg: HarnessConfig, t: BatchTask, o: { which: 'pen
   const { Agent } = await import('../core/agent/agent.js');
   const todo = t.plan.items.filter((it) => (o.which === 'failed' ? t.items[it.id]!.state === 'failed' : t.items[it.id]!.state === 'pending'));
   t.state = 'running';
-  saveTask(cfg.homeDir, t);
+  t.pid = process.pid;
+  saveTask(cfg.homeDir, t, true);
   const one = async (it: BatchItem) => {
     // a `cancel` from another terminal is seen before each item starts
     if (loadTask(cfg.homeDir, t.id).state === 'cancelled') {
@@ -136,7 +182,8 @@ export async function runTask(cfg: HarnessConfig, t: BatchTask, o: { which: 'pen
   }));
   const latest = loadTask(cfg.homeDir, t.id);
   t.state = latest.state === 'cancelled' ? 'cancelled' : 'finished';
-  saveTask(cfg.homeDir, t);
+  t.pid = undefined;
+  saveTask(cfg.homeDir, t, true);
   return t;
 }
 
@@ -189,11 +236,17 @@ registerCliCommand({
         return 0;
       case 'retry': {
         const t = loadTask(ctx.config.homeDir, String(arg));
+        const interrupted = recoverInterrupted(t);
+        if (interrupted < 0) {
+          ctx.write(`batch ${t.id} is still running (process ${t.pid}); cancel it first, or wait`);
+          return 1;
+        }
         const failed = Object.values(t.items).filter((s) => s.state === 'failed').length;
         if (!failed) {
           ctx.write(`batch ${t.id} has no failed items`);
           return 0;
         }
+        if (interrupted) ctx.write(`${interrupted} item(s) were left running by a process that ended; they are retried`);
         ctx.write(`retrying ${failed} failed item(s) of ${t.id}`);
         const done = await runTask(ctx.config, t, { which: 'failed', write: ctx.write });
         ctx.write(statusText(done));
@@ -203,7 +256,7 @@ registerCliCommand({
         const t = loadTask(ctx.config.homeDir, String(arg));
         t.state = 'cancelled';
         for (const s of Object.values(t.items)) if (s.state === 'pending') s.state = 'cancelled';
-        saveTask(ctx.config.homeDir, t);
+        saveTask(ctx.config.homeDir, t, true);
         ctx.write(`batch ${t.id} cancelled: items not yet started will not run (a running item finishes)`);
         return 0;
       }

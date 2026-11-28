@@ -2,7 +2,7 @@
  * v1.2 N49 (review F13, Cline runtime log + `doctor fix` / `doctor log`).
  *
  * Runtime log: what the CLI itself reports (start, notices, warnings, errors), one JSON line each, secrets redacted,
- * in `<home>/logs/oh.log` (rotated at 5 MB). Settings (Cline's CLINE_LOG_*): TUG_LOG_ENABLED=0 turns it off,
+ * in `<home>/logs/tug.log` (rotated at 5 MB). Settings (Cline's CLINE_LOG_*): TUG_LOG_ENABLED=0 turns it off,
  * TUG_LOG_LEVEL=error|warn|info|debug|silent (default info), TUG_LOG_PATH=<file>. The session journal stays the record
  * of what the agent did; this log is for diagnosing the tool.
  *
@@ -28,7 +28,7 @@ export interface RuntimeLogSettings {
 export function runtimeLogSettings(homeDir: string, env: NodeJS.ProcessEnv = process.env): RuntimeLogSettings {
   const lv = String(env.TUG_LOG_LEVEL ?? 'info').toLowerCase();
   const level = (lv === 'silent' || (LOG_LEVELS as readonly string[]).includes(lv) ? lv : 'info') as RuntimeLogSettings['level'];
-  return { enabled: !/^(?:0|false|off|no)$/i.test(env.TUG_LOG_ENABLED ?? '') && level !== 'silent', level, file: env.TUG_LOG_PATH ? path.resolve(env.TUG_LOG_PATH) : path.join(homeDir, 'logs', 'oh.log') };
+  return { enabled: !/^(?:0|false|off|no)$/i.test(env.TUG_LOG_ENABLED ?? '') && level !== 'silent', level, file: env.TUG_LOG_PATH ? path.resolve(env.TUG_LOG_PATH) : path.join(homeDir, 'logs', 'tug.log') };
 }
 
 export class RuntimeLog {

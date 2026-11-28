@@ -156,6 +156,8 @@ export function boardFile(cfg: HarnessConfig, repo: string): string {
 
 export class Board extends EventEmitter {
   private running = new Map<string, { abort: () => void; done: Promise<void> }>();
+  /** T083: cards between the start of `start()` and the point they are in `running` (a slot is taken at once) */
+  private starting = new Set<string>();
   private readonly git: ReturnType<typeof gitFor>;
   readonly root: string;
   readonly file: string;
@@ -445,13 +447,26 @@ export class Board extends EventEmitter {
    * `followUp`). Same core as every surface: Agent, permission engine, sandbox, journal.
    */
   async start(id: string, o: { ui?: BoardUI; followUp?: string; maxTurns?: number } = {}): Promise<Card> {
+    // T083: the parallel limit is checked and the slot taken in the same synchronous step, before any await: otherwise
+    // `tug board start a b c d e` sees no card running for all five and starts them all
+    const c0 = this.get(id);
+    if (this.running.has(c0.id) || this.starting.has(c0.id)) throw new Error(`card ${c0.id} is already running`);
+    const active = new Set([...this.running.keys(), ...this.starting]).size;
+    if (active >= worktreeSettings(this.config).maxParallel) throw new Error(`${active} cards are already running (worktree.maxParallel)`);
+    this.starting.add(c0.id);
+    try {
+      return await this.startCard(c0.id, o);
+    } finally {
+      this.starting.delete(c0.id);
+    }
+  }
+
+  private async startCard(id: string, o: { ui?: BoardUI; followUp?: string; maxTurns?: number }): Promise<Card> {
     let c = this.get(id);
     if (this.running.has(c.id)) throw new Error(`card ${c.id} is already running`);
     if (['merged', 'trashed'].includes(c.state)) throw new Error(`card ${c.id} is ${c.state}`);
     const blockers = c.dependsOn.filter((d) => this.get(d).state !== 'merged');
     if (blockers.length && !o.followUp) throw new Error(`card ${c.id} waits for ${blockers.join(', ')} to be merged`);
-    const active = [...this.running.keys()].length;
-    if (active >= worktreeSettings(this.config).maxParallel) throw new Error(`${active} cards are already running (worktree.maxParallel)`);
     c = await this.ensureWorktree(c.id);
     const snap = await this.treeOf(c.worktree!);
     const ws = this.workspaceRel ? path.join(c.worktree!, this.workspaceRel) : c.worktree!;
@@ -603,7 +618,7 @@ export class Board extends EventEmitter {
     for (const c of this.list()) {
       if (c.state !== 'backlog' && c.state !== 'interrupted') continue;
       if (c.dependsOn.some((d) => this.get(d).state !== 'merged')) continue;
-      if (this.running.size + started.length >= worktreeSettings(this.config).maxParallel) break;
+      if (new Set([...this.running.keys(), ...this.starting]).size + started.length >= worktreeSettings(this.config).maxParallel) break;
       started.push(c.id);
       void this.start(c.id, { ui }).catch((e) => this.patch(c.id, { state: 'failed', error: (e as Error).message }));
     }

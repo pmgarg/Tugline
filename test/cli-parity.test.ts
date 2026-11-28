@@ -679,7 +679,7 @@ test('N49 RF13: runtime log (TUG_LOG_ENABLED / TUG_LOG_LEVEL / TUG_LOG_PATH, sec
   const srv = await mock(() => ({ content: 'ok' }));
   const key = 'sk-rf13-log-0123456789abcdef';
   await runCli([...base(srv, ws), '-p', 'x'], { HOME: h, TUG_API_KEY: key });
-  const log = path.join(h, '.tugline', 'logs', 'oh.log');
+  const log = path.join(h, '.tugline', 'logs', 'tug.log');
   const text = fs.readFileSync(log, 'utf8');
   assert.match(text, /"level":"info".*"msg":"start"/);
   assert.ok(!text.includes(key), 'secrets redacted');
@@ -688,9 +688,9 @@ test('N49 RF13: runtime log (TUG_LOG_ENABLED / TUG_LOG_LEVEL / TUG_LOG_PATH, sec
   assert.ok(!fs.existsSync(alt) || !/"msg":"start"/.test(fs.readFileSync(alt, 'utf8')), 'info lines below the warn level are not written');
   const h2 = home();
   await runCli([...base(srv, ws), '-p', 'x'], { HOME: h2, TUG_LOG_ENABLED: '0' });
-  assert.ok(!fs.existsSync(path.join(h2, '.tugline', 'logs', 'oh.log')), 'logging off');
+  assert.ok(!fs.existsSync(path.join(h2, '.tugline', 'logs', 'tug.log')), 'logging off');
   const dl = await runCli(['--cwd', ws, 'doctor', 'log'], { HOME: h });
-  assert.match(dl.out, /oh\.log \(\d+ line\(s\), level info\)/);
+  assert.match(dl.out, /tug\.log \(\d+ line\(s\), level info\)/);
   // doctor fix: a dead process's lease and server.json go; a live one stays
   const oh = path.join(h, '.tugline');
   fs.mkdirSync(path.join(oh, 'workspaces'), { recursive: true });

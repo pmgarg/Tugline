@@ -1,0 +1,268 @@
+{
+  "T014": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T014/T015/T057"
+    ],
+    "note": "/fork now creates the forked agent with mcp: !--no-mcp, roleOverride from --system-prompt and toolFilter from --allowed-tools/--exclude-tools, like the first agent."
+  },
+  "T015": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T014/T015/T057"
+    ],
+    "note": "The REPL passes ask (the next typed line, with the choices shown) in the slash context, so /directory add can confirm with the person."
+  },
+  "T016": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T016"
+    ],
+    "note": "parseArgs splits --flag=value at the first '=' only; a boolean flag given as =false/0/no/off is false."
+  },
+  "T017": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "note": "Help: --yolo is described once, as --mode yolo (no prompts, no classifier, warned, journaled); the second wrong line is removed."
+  },
+  "T018": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T018"
+    ],
+    "note": "tug setup writes to defaultConfig().homeDir, which honours --home and TUG_HOME, instead of a hard-coded ~/.tugline."
+  },
+  "T019": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts"
+    ],
+    "note": "Removed the unused summarizeArgs; the '|| (no skills)' and '|| (no MCP servers)' fallbacks now apply to the joined text, so they can fire."
+  },
+  "T020": {
+    "status": "fixed",
+    "files": [
+      "src/cli/memoryCli.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T020"
+    ],
+    "note": "Only flags that take a value (--scope, --source, --select) swallow the next word, so `--json codex` keeps codex."
+  },
+  "T021": {
+    "status": "fixed",
+    "files": [
+      "src/cli/main.ts",
+      "src/cli/runtimeLog.ts",
+      "docs/USER_GUIDE.md",
+      "test/cli-parity.test.ts"
+    ],
+    "note": "Header says tug, and the runtime log file is logs/tug.log (was oh.log); docs and the existing log test updated."
+  },
+  "T023": {
+    "status": "fixed",
+    "files": [
+      "src/cli/batch.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T023"
+    ],
+    "note": "saveTask re-reads the ledger and keeps a cancel written by another terminal (state and cancelled items) unless the call is the deliberate start/retry/cancel (force)."
+  },
+  "T024": {
+    "status": "fixed",
+    "files": [
+      "src/cli/batch.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T024"
+    ],
+    "note": "The ledger records the running pid; retry marks items left running by a dead process as failed (interrupted) and retries them, and refuses while the process is alive."
+  },
+  "T026": {
+    "status": "fixed",
+    "files": [
+      "src/cli/completion.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T026"
+    ],
+    "note": "--mode values come from PERMISSION_MODES (yolo included); added --auto, --yes, --container, --no-system-ca, --server, --token, --mcp-config, --hooks-dir, --disable-mcp-server, --disabled-slash-commands."
+  },
+  "T027": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/workflow/runner.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T027"
+    ],
+    "note": "The item's branch is taken only from a 'committed on branch' note (committedBranch); the 'no file changes (branch removed)' note no longer yields a branch."
+  },
+  "T029": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/workflow/clamp.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T029"
+    ],
+    "note": "clampChild treats `default` (Claude Code's name for ask) as ask; only truly unknown names get the 'unknown permission mode' reason."
+  },
+  "T030": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/team/runtime.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T030"
+    ],
+    "note": "Team.create with a resumeDir that does not exist or has no readable team.json refuses with a typed invalid_spec message instead of a raw ENOENT/JSON error."
+  },
+  "T033": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/team/board.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T033/T034"
+    ],
+    "note": "withLock removes a stale lock only if it is still the same file (inode and mtime) that was judged stale, like journal.ts."
+  },
+  "T034": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/team/board.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T033/T034"
+    ],
+    "note": "The board lock is <team dir>/board.lock (shared with a board host on another machine), holds pid@host, and a pid is only trusted on the same host (elsewhere only the 30 s age counts)."
+  },
+  "T057": {
+    "status": "fixed",
+    "files": [
+      "src/cli/slash.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T057",
+      "test/review-cli.test.ts::T014/T015/T057"
+    ],
+    "note": "Removed the second, simpler /permissions and /tasks registrations from cli/slash.ts; the full commands (core/approver/permissionsCommand.ts, core/agent/workflow/register.ts) are the only ones, so import order no longer matters."
+  },
+  "T060": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/settings.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T060"
+    ],
+    "note": "A non-numeric agent.repoMapWaitMs falls back to 3000 instead of NaN."
+  },
+  "T061": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T061"
+    ],
+    "note": "Kept user-wins on a same-name server (fail closed: a repo file must not replace a server the user's allow rules and trust were written for); the header and USER_GUIDE now say so, and the guide lists permissions.ask among what untrusted projects keep."
+  },
+  "T062": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T062"
+    ],
+    "note": "unionLists adds a project layer's permissions.allow to the existing list (union), so a trusted project can no longer replace the user's allow rules; deny and ask already accumulated."
+  },
+  "T063": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T063"
+    ],
+    "note": "After every layer and override the default protectedPaths (.git/**, .tugline/config*.json, .mcp.json) are re-added; lists from any file are added to them."
+  },
+  "T064": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T064"
+    ],
+    "note": "The TUG_MODEL/TUG_BASE_URL/... env profile is applied to the profile the override (--profile) selects, not to the one chosen before it."
+  },
+  "T065": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts"
+    ],
+    "note": "Header lists every layer: .mcp.json, plugins and managed policy, with the merge rules for restrictive lists."
+  },
+  "T083": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/worktreeBoard.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T083"
+    ],
+    "note": "start() takes a slot (a starting set) in the same synchronous step as the maxParallel check, before any await; startReady counts it too."
+  },
+  "T084": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/worktreeCommands.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T084"
+    ],
+    "note": "parse splits --k=v at the first '=' and a boolean flag with =false/0/no/off is false; parse is exported for the test."
+  },
+  "T085": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/worktree.ts"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T085"
+    ],
+    "note": "worktree.ts git() now goes through safeGit (hooks off, fsmonitor/external diff off, repo filter/merge/diff drivers overridden, attribute files outside the repo ignored, env scrubbed), plus --no-ext-diff --no-textconv on its diff."
+  },
+  "T086": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T086"
+    ],
+    "note": "A project config file (trusted or not, even with trustProjectConfig) has worktree.verifyBeforeMerge dropped unless it is true; the user's own config can still turn it off. Managed policy has no worktree key today."
+  }
+}

@@ -81,11 +81,7 @@ reg('diff', 'what changed in the workspace (git diff --stat, then the patch of f
   }
 });
 
-reg('permissions', 'the permission rules in force (mode, allow, deny, protected paths, extra directories)', (_a, ctx) => {
-  const o = ctx.agent.policy.opts;
-  const list = (xs: string[]) => (xs.length ? xs.map((x) => `    ${x}`).join('\n') : '    (none)');
-  ctx.write(`mode: ${o.mode}\nallow:\n${list(o.allow)}\ndeny:\n${list(o.deny)}\nprotected paths:\n${list(o.protectedPaths)}\nextra directories:\n${list(o.additionalDirectories)}${o.writeOnly ? `\nwrites limited to:\n${list(o.writeOnly)}` : ''}\n(edit rules in ~/.tugline/config.json "permissions"; a project config can only add deny rules and protected paths)`);
-});
+// /permissions lives in core/approver/permissionsCommand.ts (list, add, remove); /tasks in core/agent/workflow/register.ts (T057: no second registration here)
 
 reg('rename', 'give this session a title (shown in history)', (args, ctx) => {
   if (!args.trim()) return void ctx.write('usage: /rename <title>');
@@ -189,11 +185,6 @@ reg('history', 'saved sessions of this workspace', (_a, ctx) => {
 reg('stats', 'tokens, cost and tool calls of this session', (_a, ctx) => {
   const t = ctx.agent.totals ?? {};
   ctx.write(`llm calls ${t.llmCalls ?? 0} · prompt ${t.promptTokens ?? 0} + completion ${t.completionTokens ?? 0} tokens · $${(t.costUsd ?? 0).toFixed(4)}`);
-});
-
-reg('tasks', 'the task list and background jobs', async (_a, ctx) => {
-  const todos = (ctx.agent.todos ?? []).map((t: any) => `  [${t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '>' : ' '}] ${t.content}`);
-  ctx.write(todos.length ? `tasks:\n${todos.join('\n')}` : 'no tasks');
 });
 
 reg('directory', 'add a directory the agent may use this session (asks you first)', async (args, ctx) => {

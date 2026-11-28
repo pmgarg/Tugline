@@ -176,9 +176,20 @@ export class Team {
     let requeued: string[] = [];
     if (spec.resumeDir) {
       // only a board under this workspace's teams directory, whose lead process is gone
-      const real = fs.realpathSync(spec.resumeDir);
+      let real: string;
+      try {
+        real = fs.realpathSync(spec.resumeDir);
+      } catch {
+        throw new ChildRefusal('invalid_spec', `${spec.resumeDir} does not exist: there is no team board to resume`);
+      }
       if (path.dirname(real) !== fs.realpathSync(base)) throw new ChildRefusal('invalid_spec', `${spec.resumeDir} is not a team board of this workspace`);
-      const prev = JSON.parse(fs.readFileSync(path.join(real, 'team.json'), 'utf8')) as { leadPid?: number };
+      // T030: a directory without a readable team.json is not a team board: say so, not a raw ENOENT / JSON error
+      let prev: { leadPid?: number };
+      try {
+        prev = JSON.parse(fs.readFileSync(path.join(real, 'team.json'), 'utf8')) as { leadPid?: number };
+      } catch (e) {
+        throw new ChildRefusal('invalid_spec', `${spec.resumeDir} has no readable team.json (${(e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : (e as Error).message}): it is not a team board that can be resumed`);
+      }
       if (prev.leadPid && prev.leadPid !== process.pid && pidAlive(prev.leadPid)) throw new ChildRefusal('team_exists', `the team in ${spec.resumeDir} is still led by process ${prev.leadPid}`);
       dir = real;
       const owners = [...new Set(new Board(dir).tasks().filter((t) => t.status === 'in_progress' && t.owner).map((t) => t.owner!))];

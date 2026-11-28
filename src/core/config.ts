@@ -4,8 +4,13 @@
  *
  * Precedence (later wins): built-in defaults → ~/.tugline/config.json →
  * <workspace>/.tugline/config.json → <workspace>/.tugline/config.local.json
- * (git-ignored, for secrets) → environment variables → explicit overrides (CLI
- * flags / VS Code settings).
+ * (git-ignored, for secrets) → <workspace>/.mcp.json (MCP servers only; a server
+ * you already define keeps your definition) → environment variables → explicit
+ * overrides (CLI flags / VS Code settings) → installed plugins (skills, agents,
+ * commands, trusted MCP servers and hooks) → managed policy (always wins).
+ * Env model variables apply to the profile that ends up selected (--profile
+ * included). Lists that restrict (permissions.deny / ask / protectedPaths) add
+ * up across layers, and the default protected paths can not be removed.
  *
  * Env vars: TUG_BASE_URL, TUG_API_KEY, TUG_MODEL, TUG_CONTEXT_WINDOW, TUG_TOOL_MODE,
  * TUG_PROFILE. OPENAI_BASE_URL / OPENAI_API_KEY are honoured as fallbacks.
@@ -500,6 +505,9 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     if (layer?.permissions?.deny) merged.permissions.deny = [...new Set([...base.permissions.deny, ...layer.permissions.deny])];
     if (layer?.permissions?.ask) merged.permissions.ask = [...new Set([...(base.permissions.ask ?? []), ...layer.permissions.ask])];
     if (layer?.permissions?.protectedPaths) merged.permissions.protectedPaths = [...new Set([...base.permissions.protectedPaths, ...layer.permissions.protectedPaths])];
+    // T062: a trusted project's allow rules are ADDED to the user's, never replace them (only reached when the user
+    // let this project loosen settings; otherwise clampProjectLayer already dropped them)
+    if (Array.isArray(layer?.permissions?.allow)) merged.permissions.allow = [...new Set([...(base.permissions.allow ?? []), ...layer.permissions.allow])];
     return merged;
   };
   for (const f of ['config.json', 'config.local.json']) {
@@ -519,6 +527,13 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
       }
     }
     const src = `.tugline/${f}`;
+    // T086: a project file (trusted or not, even with sandbox.trustProjectConfig) can not turn the verify-before-merge
+    // check off; only the user's own config (or managed scope) can
+    if (isObj(layer) && isObj(layer.worktree) && layer.worktree.verifyBeforeMerge !== undefined && layer.worktree.verifyBeforeMerge !== true) {
+      layer.worktree = { ...layer.worktree };
+      delete layer.worktree.verifyBeforeMerge;
+      if (trusted) ignored.push(`${src}: worktree.verifyBeforeMerge (user or managed config only)`);
+    }
     // N43 / S7: never a looser approval mode, autoMode or approver from a project; allow rules (only kept where the
     // user lets this project loosen settings) go through the governance gate
     if (trusted) {
@@ -552,7 +567,10 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
   if (env.TUG_MAX_OUTPUT_TOKENS) envProfile.maxOutputTokens = Number(env.TUG_MAX_OUTPUT_TOKENS);
   if (env.TUG_TOOL_MODE) envProfile.toolMode = env.TUG_TOOL_MODE as ToolMode;
   if (env.TUG_VISION) envProfile.vision = env.TUG_VISION === '1' || env.TUG_VISION === 'true';
-  if (Object.keys(envProfile).length) cfg.profiles[cfg.profile] = { ...(cfg.profiles[cfg.profile] ?? {}), ...envProfile };
+  // T064: the env model variables belong to the profile that ends up selected: an explicit --profile (override) wins
+  // over TUG_PROFILE and the config's own `profile`, so they are applied to it, not to the one chosen before
+  const chosenProfile = typeof opts.overrides?.profile === 'string' && opts.overrides.profile ? opts.overrides.profile : cfg.profile;
+  if (Object.keys(envProfile).length) cfg.profiles[chosenProfile] = { ...(cfg.profiles[chosenProfile] ?? {}), ...envProfile };
   if (env.TUG_PERMISSION_MODE) cfg.permissionMode = env.TUG_PERMISSION_MODE as PermissionMode;
   if (opts.overrides) cfg = deepMerge(cfg, opts.overrides);
   // N43: a mode name that does not exist is an error the user can act on, never a silent fallback
@@ -572,6 +590,9 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     if (other !== undefined) throw new Error(`config: MCP servers "${other}" and "${name}" both become mcp__${key}__… tool names; rename one so permission rules cannot apply to the wrong server`);
     seenMcp.set(key, name);
   }
+  // T063: the default protected paths (.git/**, the config files) are always kept: a list in any config file or override
+  // is added to them, never replaces them
+  for (const p of defaultConfig().permissions.protectedPaths) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
   // WS3 (SPEC C4/C6): managed policy beats every layer above; unapproved project hooks are dropped.
   return applyGovernance(cfg, { workspace: opts.workspace, env, trusted, noUserConfig: opts.noUserConfig });
 }

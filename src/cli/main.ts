@@ -2,7 +2,7 @@
 /**
  * Tugline CLI.
  *
- *   oh                          interactive session in the current directory
+ *   tug                         interactive session in the current directory
  *   tug -p "fix the failing test" headless: run once, print the answer, exit
  *   tug setup                    configure base URL / API key / model (+ probe)
  *   tug doctor                   check endpoint, tool calling, ripgrep, browser, MCP
@@ -92,8 +92,11 @@ function parseArgs(argv: string[]): Args {
     else if (a === '-h') out.help = true;
     else if (a === '-v') out.version = true;
     else if (a.startsWith('--')) {
-      const [k, v] = a.slice(2).split('=', 2);
-      if (v !== undefined) out[k] = v;
+      // T016: split at the FIRST '=' only: `--title=a=b` keeps "a=b"
+      const eq = a.indexOf('=');
+      const k = eq < 0 ? a.slice(2) : a.slice(2, eq);
+      const v = eq < 0 ? undefined : a.slice(eq + 1);
+      if (v !== undefined) out[k] = bool.has(k) ? !/^(?:false|0|no|off)$/i.test(v) : v;
       else if (bool.has(k)) out[k] = true;
       else out[k] = argv[++i] ?? '';
     } else out._.push(a);
@@ -125,7 +128,7 @@ ${c.bold('Options')}
   --profile <name>      model profile from config
   --mode <m>            ask | acceptEdits | plan | auto | yolo   (default ask)
   --auto                same as --mode auto: a safety classifier approves routine commands, risky ones ask
-  --yolo                same as --mode yolo: no approval prompts, no classifier (loud warning)
+  --yolo                same as --mode yolo: no approval prompts, no classifier (loud warning, journaled; managed policy can forbid it)
   -y, --yes             same as --mode yolo (kept for scripts; was "auto" before v1.2)
   --container [engine]  run the whole session in a container (docker | podman; N36): workspace mounted,
                         host home not mounted, network only through the allowlist proxy
@@ -155,7 +158,6 @@ ${c.bold('Options')}
   --output-style <name>  default | concise | explanatory | custom:<name>
   --effort <e>          reasoning effort: off | low | medium | high
   --plan                same as --mode plan
-  --yolo                same as --mode auto, with a warning (journaled; managed policy can forbid it)
   --no-sandbox          run commands without the OS sandbox (warning, journaled; managed policy can forbid it)
   --theme <t>           dark | light | high-contrast | none   (NO_COLOR is honoured)   --screen-reader  plain output
   --vim                 vim keys at the prompt (Esc for normal mode)
@@ -299,11 +301,6 @@ function buildConfig(a: Args, workspace: string): HarnessConfig {
     cfg.profiles[cfg.profile] = withEffort(cfg.profiles[cfg.profile] ?? {}, a.effort as ReasoningEffort);
   }
   return cfg;
-}
-
-function summarizeArgs(args: unknown): string {
-  const s = typeof args === 'string' ? args : JSON.stringify(args);
-  return s.length > 140 ? s.slice(0, 139) + '…' : s;
 }
 
 function diffPreview(before: string, after: string, max = 40): string {
@@ -553,7 +550,8 @@ async function cmdSetup(a: Args): Promise<void> {
   // Buffered like the REPL: piped answers (`printf 'default\n…' | tug setup`) are queued, not lost; a missing answer takes the default.
   const lines = new LineInput(rl);
   const ask = (q: string) => lines.question(q).catch(() => '');
-  const home = path.join(os.homedir(), '.tugline');
+  // T018: --home / TUG_HOME (set in main) decide where the profile is written, like every other command
+  const home = defaultConfig().homeDir;
   stdout.write(`${c.bold('Tugline setup')}\nPoint the harness at any OpenAI-compatible endpoint. Examples:\n  Ollama     http://localhost:11434/v1\n  LM Studio  http://localhost:1234/v1\n  llama.cpp  http://localhost:8080/v1\n  vLLM       http://<host>:8000/v1\n  OpenRouter https://openrouter.ai/api/v1\n  DeepSeek   https://api.deepseek.com/v1\n\n`);
   const name = ((await ask('Profile name [default]: ')) || 'default').trim();
   const baseUrl = ((a['base-url'] as string) || (await ask('Base URL [http://localhost:11434/v1]: ')) || 'http://localhost:11434/v1').trim();
@@ -729,7 +727,8 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           continue;
         case 'fork': {
           // continue in a new session with a copy of this conversation (the original stays as it was)
-          const forked = await Agent.create({ workspace, config: cfg, ui: ui.ui(), surface: 'terminal', mcp: true, ...dirs() });
+          // T014: the fork keeps what this session was started with (--no-mcp, --system-prompt, --allowed-tools / --exclude-tools)
+          const forked = await Agent.create({ workspace, config: cfg, ui: ui.ui(), surface: 'terminal', mcp: !a['no-mcp'], roleOverride: roleFromArgs(a, 'terminal'), toolFilter: toolFilterFromArgs(a), ...dirs() });
           forked.loadHistory(agent.messages.slice());
           await agent.dispose();
           agent = forked;
@@ -769,10 +768,10 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           stdout.write(agent.toolList.map((t) => `  - ${t.name} (${t.kind})`).join('\n') + '\n');
           continue;
         case 'skills':
-          stdout.write(agent.skills.list().map((s) => `  - ${s.name} [${s.source}]: ${s.description}`).join('\n') + '\n' || '  (no skills)\n');
+          stdout.write((agent.skills.list().map((s) => `  - ${s.name} [${s.source}]: ${s.description}`).join('\n') || '  (no skills)') + '\n');
           continue;
         case 'mcp':
-          stdout.write((agent.mcp?.status() ?? []).map((s) => `  - ${s.name}: ${s.status} (${s.tools} tools)${s.error ? ' ' + s.error : ''}`).join('\n') + '\n' || '  (no MCP servers configured)\n');
+          stdout.write(((agent.mcp?.status() ?? []).map((s) => `  - ${s.name}: ${s.status} (${s.tools} tools)${s.error ? ' ' + s.error : ''}`).join('\n') || '  (no MCP servers configured)') + '\n');
           continue;
         case 'compact':
           await agent.compactNow(true, arg || undefined);
@@ -807,7 +806,7 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           const reg = getSlashCommand(cmd.replace(/^__registered__/, ''));
           if (reg) {
             try {
-              const r = await reg.run(arg, { agent, config: cfg, workspace, write: (t) => stdout.write(t.endsWith('\n') ? t : t + '\n'), surface: 'cli' });
+              const r = await reg.run(arg, { agent, config: cfg, workspace, write: (t) => stdout.write(t.endsWith('\n') ? t : t + '\n'), ask: async (q, options) => (await input.question(`  ${q}${options?.length ? ` [${options.join('/')}]` : ''} `)).trim(), surface: 'cli' });
               if (r && r.prompt) {
                 line = r.prompt;
                 break;
