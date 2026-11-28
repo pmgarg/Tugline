@@ -66,11 +66,12 @@ export class ActionLimiter {
   constructor(private perMinute: number, private maxIdentical: number, private now: () => number = Date.now) {}
 
   /** Check and record one action. `sig` identifies identical actions (tool + target + value). */
-  take(sig: string): PolicyVerdict {
+  take(sig: string, o: { identicalOk?: boolean } = {}): PolicyVerdict {
     const t = this.now();
     this.times = this.times.filter((x) => t - x < 60_000);
     if (this.perMinute > 0 && this.times.length >= this.perMinute) return { ok: false, code: 'rate_limited', message: `more than ${this.perMinute} actions in a minute; slow down or ask the user` };
-    const same = sig === this.lastSig ? this.same + 1 : 1;
+    // identicalOk (typing): never counts toward the identical-action loop breaker, and breaks a run of identical clicks
+    const same = !o.identicalOk && sig === this.lastSig ? this.same + 1 : 1;
     if (this.maxIdentical > 0 && same > this.maxIdentical) return { ok: false, code: 'rate_limited', message: `the same action was repeated ${same - 1} times in a row; it is not working. Take a snapshot and change approach.` };
     this.times.push(t);
     this.lastSig = sig;
@@ -170,10 +171,16 @@ export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPa
   if (!opts.allowPayments) {
     if (t.fieldKind === 'card') return { ok: false, code: 'needs_human', message: 'this is a payment-card field. The agent never enters card details: ask the human to complete the payment.' };
     if (facts.cardFields && (t.submit || PAY_WORDS.test(t.name ?? ''))) return { ok: false, code: 'needs_human', message: 'this submits a payment (the page has card fields). Stop and ask the human to review and complete the payment themselves.' };
+    // a pay / checkout control is a payment even where the card is saved or entered elsewhere (no card fields on the page)
+    if (t.kind !== 'type' && PAY_WORDS.test(t.name ?? '')) return { ok: false, code: 'needs_human', message: `"${t.name}" looks like a payment or checkout step. Stop and ask the human to review and complete it themselves.` };
   }
   if (t.fieldKind === 'otp') return { ok: false, code: 'needs_human', message: 'this is a 2FA / one-time-code field. Ask the human to enter the code.' };
+  // a page asking for a one-time code: submitting it (or anything that reads like submitting) is the human's step
+  if (facts.otpField && (t.submit || OTP_SUBMIT_WORDS.test(t.name ?? ''))) return { ok: false, code: 'needs_human', message: 'this page asks for a 2FA / one-time code. Ask the human to enter and submit it.' };
   return OK;
 }
+
+const OTP_SUBMIT_WORDS = /\b(verify|confirm|submit|continue|next|sign ?in|log ?in|authenticate|send code|resend|enter code)\b/i;
 
 const DESTRUCTIVE = /\b(delete|remove|destroy|erase|drop|discard|wipe|purge|deactivate|close account|cancel (my )?subscription|unsubscribe)\b/i;
 

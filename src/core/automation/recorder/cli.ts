@@ -34,7 +34,7 @@ export async function replayRun(runDir: string, config: HarnessConfig, workspace
   const cfg = deepMerge(config, { browser: { record: false } }) as HarnessConfig;
   const s = new BrowserSession({ sessionId: `replay-${Date.now()}`, workspace, config: cfg });
   try {
-    return await replayTrajectory(s.driver, steps, { mode, guard: s.replayGuard, log });
+    return await replayTrajectory(s.driver, steps, { mode, guard: s.replayGuard, onStep: (e) => s.setReplayExpect(e), log });
   } finally {
     await s.dispose();
   }
@@ -75,9 +75,15 @@ registerCliCommand({
       return 0;
     }
     const heal = !!flag(argv, '--heal');
+    // --check is the CI form: strict replay only, nothing written, the exit code is the verdict
+    const check = !!flag(argv, '--check');
+    if (check && heal) {
+      ctx.write('--check and --heal cannot be combined: a check never changes the recording\n');
+      return 2;
+    }
     const r = await replayRun(runDir, ctx.config, ctx.workspace, heal ? 'heal' : 'strict', (l) => ctx.write(`${l}\n`));
     if (heal && r.healed.length) fs.writeFileSync(path.join(runDir, 'trajectory.healed.jsonl'), r.patched.map((s) => JSON.stringify(s)).join('\n') + '\n');
-    ctx.write(`${r.ok ? 'PASS' : 'FAIL'}: ${r.steps} steps replayed${r.failure ? ` · ${r.failure}` : ''}${r.healed.length ? ` · healed ${r.healed.map((h) => `#${h.seq} via ${h.how}`).join(', ')}` : ''}\n`);
+    ctx.write(`${check ? 'CHECK ' : ''}${r.ok ? 'PASS' : 'FAIL'}: ${r.steps} steps replayed${r.failure ? ` · ${r.failure}` : ''}${r.healed.length ? ` · healed ${r.healed.map((h) => `#${h.seq} via ${h.how}`).join(', ')}` : ''}\n`);
     return r.ok ? 0 : 1;
   },
 });

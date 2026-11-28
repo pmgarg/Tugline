@@ -34,15 +34,15 @@ export class OhClient {
       await this.peer.request('session/permissionReply', { sessionId: p.sessionId, requestId: p.requestId, ...a }).catch(() => undefined);
     });
     peer.onNotification('session/ask', async (p) => {
-      const answer = this.handlers.onAsk ? await Promise.resolve(this.handlers.onAsk(p.sessionId, p.question, p.options)).catch(() => '') : '';
+      const answer = this.handlers.onAsk ? await Promise.resolve().then(() => this.handlers.onAsk!(p.sessionId, p.question, p.options)).catch(() => '') : '';
       await this.peer.request('session/askReply', { sessionId: p.sessionId, requestId: p.requestId, answer }).catch(() => undefined);
     });
     peer.onNotification('session/plan', async (p) => {
-      const approved = this.handlers.onPlan ? await Promise.resolve(this.handlers.onPlan(p.sessionId, p.plan)).catch(() => false) : false;
+      const approved = this.handlers.onPlan ? await Promise.resolve().then(() => this.handlers.onPlan!(p.sessionId, p.plan)).catch(() => false) : false;
       await this.peer.request('session/planReply', { sessionId: p.sessionId, requestId: p.requestId, approved }).catch(() => undefined);
     });
     peer.onNotification('session/elicit', async (p) => {
-      const a: ElicitAnswer = this.handlers.onElicit ? await Promise.resolve(this.handlers.onElicit(p.sessionId, p.request)).catch(() => ({ action: 'cancel' as const })) : { action: 'decline' };
+      const a: ElicitAnswer = this.handlers.onElicit ? await Promise.resolve().then(() => this.handlers.onElicit!(p.sessionId, p.request)).catch(() => ({ action: 'cancel' as const })) : { action: 'decline' };
       await this.peer.request('session/elicitReply', { sessionId: p.sessionId, requestId: p.requestId, ...a }).catch(() => undefined);
     });
   }

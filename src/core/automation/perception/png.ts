@@ -25,11 +25,14 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-function crc32(buf: Uint8Array): number {
+export function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
+
+/** Hard ceiling on decoded size: 64 Mpixel (8192 x 8192), whatever the header says. */
+export const MAX_PNG_PIXELS = 64 * 1024 * 1024;
 
 export function decodePng(buf: Buffer): Image {
   if (!buf.subarray(0, 8).equals(SIG)) throw new Error('not a PNG');
@@ -42,9 +45,12 @@ export function decodePng(buf: Buffer): Image {
   const idat: Buffer[] = [];
   let palette: Buffer | undefined;
   while (off < buf.length) {
+    if (off + 12 > buf.length) throw new Error('truncated PNG chunk');
     const len = buf.readUInt32BE(off);
+    if (off + 12 + len > buf.length) throw new Error('truncated PNG chunk');
     const type = buf.toString('ascii', off + 4, off + 8);
     const data = buf.subarray(off + 8, off + 8 + len);
+    if (crc32(buf.subarray(off + 4, off + 8 + len)) !== buf.readUInt32BE(off + 8 + len)) throw new Error(`bad PNG checksum in ${type} chunk`);
     if (type === 'IHDR') {
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
@@ -59,8 +65,17 @@ export function decodePng(buf: Buffer): Image {
   if (depth !== 8 || interlace !== 0) throw new Error(`unsupported PNG (bit depth ${depth}, interlace ${interlace})`);
   const channels = ({ 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 } as Record<number, number>)[ctype];
   if (!channels) throw new Error(`unsupported PNG colour type ${ctype}`);
-  const raw = zlib.inflateSync(Buffer.concat(idat));
+  if (!width || !height || width * height > MAX_PNG_PIXELS) throw new Error(`PNG dimensions ${width}x${height} are out of range`);
   const stride = width * channels;
+  const expected = height * (stride + 1);
+  // the header decides how much data to expect: a decompression bomb cannot inflate past it
+  let raw: Buffer;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+  } catch (e) {
+    throw new Error(`bad PNG image data: ${(e as Error).message}`);
+  }
+  if (raw.length < expected) throw new Error('PNG image data is shorter than its header says');
   const out = new Uint8Array(width * height * 4);
   let prev = new Uint8Array(stride);
   for (let y = 0; y < height; y++) {

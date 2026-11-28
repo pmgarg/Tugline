@@ -171,7 +171,14 @@ export class CuaDriverBackend implements DesktopBackend {
       throw new BackendError(`could not start cua-driver: ${(e as Error).message}. Install it (pip install cua-driver) or set desktop.cuaDriverCommand.`, 'unavailable');
     }
     this.client = client;
-    const listed = await client.listTools();
+    let listed: Awaited<ReturnType<Client['listTools']>>;
+    try {
+      listed = await client.listTools();
+    } catch (e) {
+      // the child is already running: do not leave it behind when the tool listing fails
+      await this.shutdown();
+      throw new BackendError(`cua-driver started but listing its tools failed: ${(e as Error).message}`, 'unavailable');
+    }
     for (const t of listed.tools) {
       const props = (t.inputSchema as any)?.properties;
       this.tools.set(t.name, { props: new Set(Object.keys(props ?? {})), typed: !!props && Object.keys(props).length > 0 });
@@ -309,6 +316,16 @@ export class CuaDriverBackend implements DesktopBackend {
     const base = { ...this.winArgs(w), element_token: el.token };
     if (action === 'right_click') return this.actResult(await this.call(this.has('right_click') ? 'right_click' : 'click', { ...base, button: 'right' }));
     if (action === 'dblclick') return this.actResult(await this.call(this.has('double_click') ? 'double_click' : 'click', { ...base, count: 2 }));
+    if (action === 'focus') {
+      // focus is not a click: a click on a "Delete" button would press it. Only a real focus tool will do.
+      const tool = ['focus_element', 'set_focus', 'focus'].find((t) => this.has(t));
+      if (!tool) return { ok: false, effect: 'failed', code: 'unsupported', message: `this cua-driver (${this.version ?? '?'}) has no focus tool; focus is never sent as a click` };
+      return this.actResult(await this.call(tool, base));
+    }
+    if (action === 'expand' || action === 'select' || action === 'toggle') {
+      // the accessibility action that means it (AXPick selects, AXPress toggles/expands); the plain click is the fallback
+      if (this.has('perform_action')) return this.actResult(await this.call('perform_action', { ...base, action: action === 'select' ? 'AXPick' : 'AXPress' }));
+    }
     return this.actResult(await this.call('click', base));
   }
 

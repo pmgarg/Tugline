@@ -34,7 +34,7 @@ after(async () => {
   await site.close();
 });
 
-const cfgFor = (over: any = {}) => testConfig('http://127.0.0.1:9/v1', { permissionMode: 'yolo', web: { searchProvider: 'none', allowHosts: ['127.0.0.1'] }, browser: { enabled: true }, ...over });
+const cfgFor = (over: any = {}) => testConfig('http://127.0.0.1:9/v1', { permissionMode: 'yolo', web: { searchProvider: 'none', allowHosts: ['127.0.0.1'] }, browser: { enabled: true, allowPayments: true }, ...over });
 
 /** The human: real clicks and keystrokes in the recorder's page, plus a synthetic click a page script makes. */
 async function signInByHand(page: any, rec: any): Promise<void> {
@@ -209,6 +209,10 @@ test('N32 (unit): generalising a recorded agent or desktop trajectory parameteri
   assert.equal(safePhrase('Order confirmed: ORD-GRACE-BLUE-1', ['Grace Hopper']), 'Order confirmed');
   assert.equal(safePhrase('Welcome, quentin', ['quentin']), 'Welcome');
   assert.equal(safePhrase('Thanks Grace, see you', ['Grace']), 'Thanks');
+  // a word that merely CONTAINS a typed token is not derived from it ('Welcome' contains 'com' from alice@example.com)
+  assert.equal(safePhrase('Welcome to the shop', ['alice@example.com']), 'Welcome to the shop');
+  assert.equal(safePhrase('Welcome alice', ['alice@example.com']), 'Welcome');
+  assert.equal(safePhrase("Alice's order", ['alice@example.com']), '');
 });
 
 test('N32: `tug record-skill --from` generalises a recorded browser run and saves after --yes', async () => {

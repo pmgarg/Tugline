@@ -22,6 +22,7 @@ import { SecretVault } from '../../secrets/vault.js';
 import { makeMasker } from '../snapshot/mask.js';
 import { ActionLimiter, FenceTracker, assertNotKilled, destructiveCheck, domainAllowed, handoffCheck, onKill, type FenceTarget, type PolicyVerdict } from '../policy/index.js';
 import { detectCaptcha, detectPrecondition, type Precondition } from '../cascade/preconditions.js';
+import { stopFileExists, stopFilePath } from '../desktop/killswitch.js';
 import { TrajectoryRecorder, formatPathStats, pathStats } from '../recorder/trajectory.js';
 import { browserConfig, type BrowserConfig } from './config.js';
 import { PlaywrightBrowserDriver, type ActionKind, type DriverActResult, type TargetInfo } from './driver.js';
@@ -168,17 +169,31 @@ export class BrowserSession {
     return { ok: true };
   };
 
+  /** Set by a replay before each step: the step's recorded `expect` (destructive check context). */
+  setReplayExpect(expect: Expect | undefined): void {
+    this.currentExpect = expect;
+  }
+
   /**
-   * Guard for deterministic replay (L2a recipes, `tug replay`): the kill switch
-   * and human handoff still apply; the fence rule does not, because no model is
-   * choosing actions blind.
+   * Guard for deterministic replay (L2a recipes, `tug replay`): the same checks as a live action (kill switch and
+   * STOP file, human handoff, the destructive rule, the rate limit) except the fence rule, which exists because a
+   * model acts blind between turns and no model is choosing here.
    */
   replayGuard = async (t: TargetInfo | undefined, kind: ActionKind, action: string): Promise<PolicyVerdict> => {
     const killed = assertNotKilled();
     if (!killed.ok) return killed;
+    const stop = stopFilePath(this.env.config.homeDir, (this.env.config as any).desktop?.stopFile);
+    if (stopFileExists(stop)) return { ok: false, code: 'killed', message: `the STOP file ${stop} exists: all automation is stopped until a human removes it` };
     const facts = await this.driver.pageFacts();
-    const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : false;
-    return handoffCheck({ kind, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
+    const k = kind;
+    const submit = k === 'act' ? !!t?.info?.submit && action === 'click' : k === 'type' ? action === 'submit' : false;
+    const h = handoffCheck({ kind: k, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
+    if (!h.ok) return h;
+    if (k === 'act') {
+      const d = destructiveCheck({ name: t?.node.name, action, hasExpect: !!this.currentExpect }, this.cfg.requireExpectForDestructive);
+      if (!d.ok) return d;
+    }
+    return this.limiter.take(`${kind}:${action}:${t?.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t?.ref ?? ''}`);
   };
 
   /** Run an act-like call with the destructive-check context set. */

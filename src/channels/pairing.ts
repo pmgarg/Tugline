@@ -11,8 +11,9 @@
  * Stored in `<homeDir>/channels/pairing.json` (mode 0600).
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { readJson, writeJsonAtomic } from '../core/schedule/store.js';
+import { writeJsonAtomic } from '../core/schedule/store.js';
 import type { ChannelName, TrustLevel } from './types.js';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no I, O, 0, 1
@@ -37,7 +38,12 @@ interface PairingFile {
   codes: PendingCode[];
   /** failed attempts per channel:user */
   failures: Record<string, number>;
+  /** channel:user -> ISO time until which further attempts are ignored (B24-ch01: the lockout used to be forever) */
+  lockedUntil?: Record<string, string>;
 }
+
+/** How long a sender stays locked out after using up its attempts. */
+export const PAIRING_LOCKOUT_MS = 15 * 60_000;
 
 const hash = (code: string) => crypto.createHash('sha256').update(code.replace(/[\s-]/g, '').toUpperCase()).digest('hex');
 
@@ -47,8 +53,28 @@ export class PairingStore {
     this.file = path.join(homeDir, 'channels', 'pairing.json');
   }
 
+  /** A missing file is an empty store; a file that cannot be parsed is not (the next write would erase every pairing): a copy is kept and this throws. */
   private read(): PairingFile {
-    return { pairings: [], codes: [], failures: {}, ...readJson<Partial<PairingFile>>(this.file, {}) };
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { pairings: [], codes: [], failures: {} };
+      throw new Error(`pairing file ${this.file} cannot be read: ${(e as Error).message}`);
+    }
+    try {
+      const j = JSON.parse(raw);
+      if (j && typeof j === 'object' && !Array.isArray(j)) return { pairings: [], codes: [], failures: {}, ...j };
+    } catch {
+      /* corrupt: below */
+    }
+    const keep = `${this.file}.corrupt`;
+    try {
+      if (!fs.existsSync(keep)) fs.writeFileSync(keep, raw, { mode: 0o600 });
+    } catch {
+      /* best effort */
+    }
+    throw new Error(`pairing file ${this.file} is corrupt (a copy is kept as ${keep}): fix or remove it; nobody can be paired until then`);
   }
 
   private write(f: PairingFile): void {
@@ -67,8 +93,12 @@ export class PairingStore {
   }
 
   trustOf(channel: ChannelName, userId: string): TrustLevel {
-    const p = this.read().pairings.find((x) => x.channel === channel && x.userId === userId);
-    return p ? p.role : 'untrusted';
+    try {
+      const p = this.read().pairings.find((x) => x.channel === channel && x.userId === userId);
+      return p ? p.role : 'untrusted';
+    } catch {
+      return 'untrusted'; // an unreadable store trusts nobody
+    }
   }
 
   list(): Pairing[] {
@@ -91,18 +121,32 @@ export class PairingStore {
   redeem(channel: ChannelName, userId: string, userName: string | undefined, code: string, maxAttempts: number, now = new Date()): 'owner' | 'paired' | 'invalid' | 'locked' {
     const f = this.read();
     const key = `${channel}:${userId}`;
-    if ((f.failures[key] ?? 0) >= maxAttempts) return 'locked';
+    if ((f.failures[key] ?? 0) >= maxAttempts) {
+      // a lockout from before lockedUntil existed gets a fresh window from now (fail closed), then expires
+      const until = f.lockedUntil?.[key] ? new Date(f.lockedUntil[key]) : undefined;
+      if (!until) {
+        f.lockedUntil = { ...f.lockedUntil, [key]: new Date(now.getTime() + PAIRING_LOCKOUT_MS).toISOString() };
+        this.write(f);
+        return 'locked';
+      }
+      if (until > now) return 'locked';
+      delete f.failures[key];
+      if (f.lockedUntil) delete f.lockedUntil[key];
+    }
     const h = hash(code);
     const i = f.codes.findIndex((c) => c.channel === channel && new Date(c.expiresAt) > now && crypto.timingSafeEqual(Buffer.from(c.hash, 'hex'), Buffer.from(h, 'hex')));
     if (i < 0) {
       f.failures[key] = (f.failures[key] ?? 0) + 1;
+      const locked = f.failures[key] >= maxAttempts;
+      if (locked) f.lockedUntil = { ...f.lockedUntil, [key]: new Date(now.getTime() + PAIRING_LOCKOUT_MS).toISOString() };
       this.write(f);
-      return (f.failures[key] ?? 0) >= maxAttempts ? 'locked' : 'invalid';
+      return locked ? 'locked' : 'invalid';
     }
     const [c] = f.codes.splice(i, 1); // one-time
     f.pairings = f.pairings.filter((p) => !(p.channel === channel && p.userId === userId));
     f.pairings.push({ channel, userId, userName, role: c.role, pairedAt: now.toISOString() });
     delete f.failures[key];
+    if (f.lockedUntil) delete f.lockedUntil[key];
     this.write(f);
     return c.role;
   }

@@ -12,7 +12,10 @@
 import type { Expect } from '../types.js';
 import { resolveKey } from '../snapshot/keys.js';
 import type { TrajectoryStep } from '../recorder/trajectory.js';
-import type { DesktopGuard, ScanActVerifyDriver } from './driver.js';
+import type { DesktopActionKind, DesktopGuard, ScanActVerifyDriver } from './driver.js';
+import { desktopDestructiveCheck } from './session.js';
+import { selfProtectCheck } from './selfprotect.js';
+import type { PolicyVerdict } from '../policy/index.js';
 import type { RawWindow } from './backend.js';
 
 export interface DesktopReplayResult {
@@ -46,6 +49,10 @@ export async function replayDesktop(d: ScanActVerifyDriver, steps: TrajectorySte
     count++;
     if (step.tool === 'desktop_apps') {
       if (a.op === 'list') continue;
+      const app = String(a.app ?? '');
+      const kind: DesktopActionKind = a.op === 'launch' ? 'launch' : a.op === 'activate' ? 'activate' : 'quit';
+      const v = await o.guard?.({ window: { windowId: `app:${app}`, app, title: app }, hasExpect: !!step.expect }, kind, `${a.op} ${app}`);
+      if (v && !v.ok) return fail(step, `${v.code ?? 'policy_denied'}: ${v.message ?? 'refused by policy'}`);
       const r = await d.apps(a.op, a.app);
       if (!r.ok) return fail(step, r.message ?? `${a.op} failed`);
       continue;
@@ -86,4 +93,55 @@ export async function replayDesktop(d: ScanActVerifyDriver, steps: TrajectorySte
     if (r.outcome === 'failed' || r.outcome === 'refused') return fail(step, `${r.errorCode ?? r.outcome}: ${r.message ?? ''}`);
   }
   return { ok: true, steps: count };
+}
+
+const KNOWN = new Set(['desktop_apps', 'desktop_act', 'desktop_set_value', 'desktop_type', 'desktop_key', 'desktop_menu', 'desktop_scroll', 'desktop_point', 'desktop_verify']);
+
+/**
+ * `tug desktop-replay --check`: a dry run. Validates the recording and runs the policy that a replay would meet
+ * (self-protection, deny list, destructive rule) against each recorded step, WITHOUT starting a backend or acting.
+ * Returns the problems found (empty: the recording would be accepted).
+ */
+export function checkDesktopTrajectory(steps: TrajectoryStep[], o: { denyApps?: string[]; requireExpectForDestructive?: boolean; killed?: () => PolicyVerdict } = {}): string[] {
+  const problems: string[] = [];
+  const bad = (s: TrajectoryStep, why: string) => problems.push(`step ${s.seq} (${s.tool}): ${why}`);
+  const k = o.killed?.();
+  if (k && !k.ok) problems.push(k.message ?? 'automation is stopped');
+  for (const step of steps) {
+    if (!step.tool.startsWith('desktop_') || SKIP.has(step.tool)) continue;
+    if (step.outcome === 'refused' || step.outcome === 'failed') continue;
+    if (!KNOWN.has(step.tool)) {
+      bad(step, 'unknown desktop tool');
+      continue;
+    }
+    const a = step.args as Record<string, any>;
+    const where = parseDesktopUrl(step.url);
+    let app = where?.app ?? '';
+    let kind: DesktopActionKind = 'act';
+    let action = String(a.action ?? 'press');
+    if (step.tool === 'desktop_apps') {
+      if (a.op === 'list') continue;
+      if (!['launch', 'activate', 'quit'].includes(String(a.op)) || !a.app) bad(step, `needs op launch|activate|quit and app`);
+      app = String(a.app ?? '');
+      kind = a.op === 'launch' ? 'launch' : a.op === 'activate' ? 'activate' : 'quit';
+      action = `${a.op} ${app}`;
+    } else {
+      if (!where) bad(step, 'no recorded window');
+      if ((step.tool === 'desktop_act' || step.tool === 'desktop_set_value') && !step.target?.key) bad(step, 'no recorded semantic key for its target');
+      if (step.tool === 'desktop_set_value' && a.value === undefined && !a.secret) bad(step, 'no value recorded');
+      if (step.tool === 'desktop_key') (kind = 'key'), (action = String(a.keys ?? '')), a.keys || bad(step, 'no keys recorded');
+      if (step.tool === 'desktop_menu') (kind = 'menu'), (action = (a.path ?? []).join('>')), Array.isArray(a.path) && a.path.length && a.app ? undefined : bad(step, 'needs app and path');
+      if (step.tool === 'desktop_type') (kind = 'type'), (action = 'type');
+      if (step.tool === 'desktop_set_value') kind = 'set_value';
+      if (step.tool === 'desktop_scroll') kind = 'scroll';
+      if (step.tool === 'desktop_point') (kind = 'point'), Number.isFinite(Number(a.x)) && Number.isFinite(Number(a.y)) ? undefined : bad(step, 'needs numeric x and y');
+      if (step.tool === 'desktop_verify') continue;
+      if (step.tool === 'desktop_menu' && a.app) app = String(a.app);
+    }
+    const sp = selfProtectCheck({ app, title: where?.title ?? app }, o.denyApps ?? []);
+    if (!sp.ok) bad(step, sp.message ?? 'refused by self-protection');
+    const dv = desktopDestructiveCheck({ kind, action, name: step.target?.name, hasExpect: !!step.expect }, o.requireExpectForDestructive ?? true);
+    if (!dv.ok) bad(step, dv.message ?? 'destructive without an expect');
+  }
+  return problems;
 }

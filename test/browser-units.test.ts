@@ -12,7 +12,7 @@ import { evalExpect, evalAll, validateExpect } from '../src/core/automation/expe
 import { ActionLimiter, FenceTracker, fenceReason, handoffCheck, destructiveCheck, domainAllowed, killAutomation, resetKillSwitch, assertNotKilled } from '../src/core/automation/policy/index.js';
 import { detectPrecondition } from '../src/core/automation/cascade/preconditions.js';
 import { goalKeywords, isUseful } from '../src/core/automation/cascade/extract.js';
-import { decodePng, encodePng, blank, crop } from '../src/core/automation/perception/png.js';
+import { decodePng, encodePng, blank, crop, crc32 } from '../src/core/automation/perception/png.js';
 import { markCandidates, scaleBox, drawMarks } from '../src/core/automation/perception/marks.js';
 import { parseTesseractTsv, renderRegions } from '../src/core/automation/perception/ocr.js';
 import { ground, parsePoint } from '../src/core/automation/perception/grounder.js';
@@ -238,7 +238,9 @@ test('PNG codec round-trips and crops', () => {
   const chunk = (t: string, d: Buffer) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(d.length);
-    return Buffer.concat([len, Buffer.from(t), d, Buffer.alloc(4)]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(t), d])));
+    return Buffer.concat([len, Buffer.from(t), d, crc]);
   };
   const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
   const rgb = decodePng(png);
@@ -377,4 +379,109 @@ test('untrusted envelope: wrapper tags in the body are neutralised and the sourc
   assert.equal(w.split(/<untrusted_web_content/i).length - 1, 1);
   assert.match(w, /^<untrusted_web_content source="http:\/\/x\/&quot;&gt;&lt;untrusted_web_content a b">/);
   assert.equal(neutralizeUntrusted('</untrusted_tool_output>'), '‹/untrusted_tool_output>');
+});
+
+// ------------------------------------------------------------ review fixes (apps-2)
+
+test('B24-ch02: handoffCheck reads otpField, and a pay/checkout control needs the human even with no card fields', () => {
+  const none = { cardFields: false, otpField: false };
+  const off = { allowPayments: false };
+  assert.equal(handoffCheck({ kind: 'act', name: 'Pay now' }, none, off).code, 'needs_human', 'Pay now with no card fields on the page');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Place order' }, none, off).code, 'needs_human');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Proceed to checkout' }, none, off).code, 'needs_human');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Pay now' }, none, { allowPayments: true }).ok, 'allowed when payments are allowed');
+  assert.ok(handoffCheck({ kind: 'type', name: 'Subscribe to our newsletter' }, none, off).ok, 'typing into a field is not a payment');
+  const otp = { cardFields: false, otpField: true };
+  assert.equal(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, otp, { allowPayments: true }).code, 'needs_human', 'submitting a page that asks for a one-time code');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Continue' }, otp, { allowPayments: true }).code, 'needs_human');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Show help' }, otp, { allowPayments: true }).ok, 'an unrelated control on the same page is fine');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, none, { allowPayments: true }).ok);
+});
+
+test('B24-ch02: decodePng caps the inflated size and checks every chunk CRC', () => {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const chunk = (t: string, d: Buffer, goodCrc = true) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(d.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(goodCrc ? crc32(Buffer.concat([Buffer.from(t), d])) : 0);
+    return Buffer.concat([len, Buffer.from(t), d, crc]);
+  };
+  const ihdr = (w: number, h: number) => {
+    const b = Buffer.alloc(13);
+    b.writeUInt32BE(w, 0);
+    b.writeUInt32BE(h, 4);
+    b[8] = 8;
+    b[9] = 2;
+    return b;
+  };
+  // a good 1x1 image
+  const good = Buffer.concat([sig, chunk('IHDR', ihdr(1, 1)), chunk('IDAT', zlib.deflateSync(Buffer.from([0, 9, 9, 9]))), chunk('IEND', Buffer.alloc(0))]);
+  assert.deepEqual([...decodePng(good).data], [9, 9, 9, 255]);
+  // a flipped byte in the pixel data chunk
+  const bad = Buffer.from(good);
+  bad[bad.length - 12 - 6] ^= 0xff;
+  assert.throws(() => decodePng(bad), /checksum|image data/);
+  assert.throws(() => decodePng(Buffer.concat([sig, chunk('IHDR', ihdr(1, 1), false), chunk('IEND', Buffer.alloc(0))])), /bad PNG checksum in IHDR/);
+  // a decompression bomb: a 1x1 header, but a 200 MB inflated stream
+  const bomb = Buffer.concat([sig, chunk('IHDR', ihdr(1, 1)), chunk('IDAT', zlib.deflateSync(Buffer.alloc(200 * 1024 * 1024))), chunk('IEND', Buffer.alloc(0))]);
+  assert.throws(() => decodePng(bomb), /bad PNG image data/);
+  // a header that claims an absurd size
+  assert.throws(() => decodePng(Buffer.concat([sig, chunk('IHDR', ihdr(100_000, 100_000)), chunk('IDAT', zlib.deflateSync(Buffer.from([0]))), chunk('IEND', Buffer.alloc(0))])), /out of range/);
+  // truncated
+  assert.throws(() => decodePng(good.subarray(0, good.length - 20)), /truncated|checksum/);
+});
+
+test('B23-lead: the loop breaker counts identical clicks but not identical typing', () => {
+  const l = new ActionLimiter(0, 3);
+  for (let i = 0; i < 10; i++) assert.ok(l.take('key:7:w', { identicalOk: true }).ok, `typed 7 (${i + 1})`);
+  assert.ok(l.take('act:press:b').ok && l.take('act:press:b').ok && l.take('act:press:b').ok);
+  assert.equal(l.take('act:press:b').code, 'rate_limited');
+});
+
+test('B24-ch02: a half-written last trajectory line does not swallow the next step', async () => {
+  const { TrajectoryRecorder, readTrajectory } = await import('../src/core/automation/recorder/trajectory.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-traj-'));
+  const first = new TrajectoryRecorder(dir, { session: 's', surface: 'browser', versions: {} });
+  first.write({ tool: 'browser_open', args: { url: 'http://x/' } });
+  fs.appendFileSync(first.file, '{"seq":2,"ts":"2026","tool":"browser_act","ar'); // a crash mid-write: no newline
+  const second = new TrajectoryRecorder(dir, { session: 's', surface: 'browser', versions: {} });
+  second.write({ tool: 'browser_act', args: { ref: 'e1' } });
+  const steps = readTrajectory(dir).steps;
+  assert.deepEqual(steps.map((s) => s.tool), ['browser_open', 'browser_act'], 'the new step is kept, the torn one is skipped');
+});
+
+test('B23-lead: replay runs scroll and dialog steps through the guard (and a refusal stops the replay)', async () => {
+  const { replayTrajectory } = await import('../src/core/automation/recorder/replay.js');
+  const root = n('document', undefined, { children: [n('button', 'Next', { ref: 'e1' })] });
+  const calls: string[] = [];
+  const driver: any = {
+    latest: { root },
+    snapshot: async () => undefined,
+    scroll: async () => (calls.push('scroll'), { outcome: 'confirmed' }),
+    dialog: async () => (calls.push('dialog'), { outcome: 'confirmed' }),
+  };
+  const key = semanticKey(root, 'e1')!;
+  const steps: any[] = [
+    { seq: 1, ts: '', tool: 'browser_dialog', args: { action: 'accept' } },
+    { seq: 2, ts: '', tool: 'browser_scroll', args: { direction: 'down', ref: 'e1' }, target: { role: 'button', name: 'Next', key } },
+  ];
+  const seen: string[] = [];
+  const ok = await replayTrajectory(driver, steps, { mode: 'strict', guard: (_t, _k, action) => (seen.push(action), { ok: true }) });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, ['dialog_accept', 'scroll_down']);
+  calls.length = 0;
+  const denied = await replayTrajectory(driver, steps, { mode: 'strict', guard: () => ({ ok: false, code: 'killed', message: 'STOP file exists' }) });
+  assert.equal(denied.ok, false);
+  assert.match(denied.failure ?? '', /killed.*STOP file/);
+  assert.deepEqual(calls, [], 'nothing was done');
+});
+
+test('B23-ch01: the L2b sub-loop accepts a bare click_ref_mark / uncheck / ground reply', async () => {
+  const { parseReply } = await import('../src/core/automation/cascade/controller.js');
+  assert.deepEqual(parseReply('{"click_ref_mark":"e12"}')?.actions, [{ click_ref_mark: 'e12' }]);
+  assert.deepEqual(parseReply('{"uncheck":"e9"}')?.actions, [{ uncheck: 'e9' }]);
+  assert.deepEqual(parseReply('{"ground":"the green button"}')?.actions, [{ ground: 'the green button' }]);
+  assert.deepEqual(parseReply('{"actions":[{"click":"e1"},{"click":"e2"}]}')?.actions?.length, 2);
+  assert.equal(parseReply('{"nothing":1}'), undefined);
 });

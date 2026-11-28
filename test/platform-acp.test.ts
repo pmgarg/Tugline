@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
-import { acpToolKind, mcpFromAcp, promptText } from '../src/acp/agent.js';
+import { acpToolKind, mapStop, mcpFromAcp, promptText } from '../src/acp/agent.js';
 import { startMockServer, tmpWorkspace, type MockServer, lastToolResult } from './helpers.js';
 
 interface Scripted {
@@ -222,4 +222,15 @@ test('G1: mapping helpers (tool kinds, MCP servers from the editor, prompt block
   assert.equal(acpToolKind('edit_file', 'edit'), 'edit');
   assert.deepEqual(mcpFromAcp([{ name: 'fs', command: 'npx', args: ['-y', 'x'], env: [{ name: 'A', value: '1' }] } as any, { type: 'http', name: 'h', url: 'https://m/mcp', headers: [{ name: 'X', value: 'y' }] } as any]), { fs: { command: 'npx', args: ['-y', 'x'], env: { A: '1' } }, h: { url: 'https://m/mcp', headers: { X: 'y' } } });
   assert.match(promptText([{ type: 'text', text: 'look at' }, { type: 'resource_link', uri: 'file:///w/a%20b.ts', name: 'a b.ts' } as any, { type: 'resource', resource: { uri: 'file:///w/c.ts', text: 'const c = 1;' } } as any]), /^look at\n\n@\/w\/a b\.ts\n\n<file path="\/w\/c\.ts" id="[0-9a-f]{16}">\nconst c = 1;\n<\/file>$/); // N43 re-check D: harness-built blocks carry an id
+});
+
+test('B24-lead: ACP mapStop never reports a failed or blocked run as a normal end_turn', () => {
+  assert.equal(mapStop('end_turn'), 'end_turn');
+  assert.equal(mapStop('aborted'), 'cancelled');
+  assert.equal(mapStop('max_turns'), 'max_turn_requests');
+  assert.equal(mapStop('budget'), 'max_tokens');
+  assert.equal(mapStop('thrashing'), 'refusal');
+  assert.equal(mapStop('blocked'), 'refusal');
+  assert.throws(() => mapStop('error'), /the run failed \(error\)/);
+  assert.throws(() => mapStop('llm_unavailable'), /the run failed \(llm_unavailable\)/);
 });

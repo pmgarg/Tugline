@@ -70,12 +70,23 @@ test('G6: createAgent / run / defineTool / defineSkill behave as documented (den
   const cfg = sdkConfig({ workspace: ws, baseUrl: 'http://h/v1', model: 'm', permissionMode: 'plan', loadUserConfig: false });
   assert.equal(cfg.profiles.default.baseUrl, 'http://h/v1');
   assert.equal(cfg.permissionMode, 'plan');
+  let skillRoot = '';
   const agent = await createAgent({ workspace: ws, baseUrl: 'http://127.0.0.1:9/v1', loadUserConfig: false, mcp: false, skills: [defineSkill({ name: 'sdk-skill', description: 'd', instructions: 'body', files: { 'ref/x.md': 'more' } })], config: { homeDir: fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sdkh-')) } });
   try {
     assert.match(agent.skills.load('sdk-skill') ?? '', /body[\s\S]*ref\/x\.md/);
+    skillRoot = agent.config.skills.dirs.at(-1)!;
+    assert.ok(fs.existsSync(path.join(skillRoot, 'sdk-skill', 'SKILL.md')), 'the temp skill folder exists while the agent lives');
   } finally {
     await agent.dispose();
   }
+  assert.ok(!fs.existsSync(skillRoot), 'B25: the temp skill folder is deleted when the agent is disposed');
+});
+
+test('B25: the SDK example imports the package the way the exports map allows', () => {
+  const ex = fs.readFileSync(path.resolve('examples/sdk/basic.mts'), 'utf8');
+  assert.ok(!/tugline\/dist\//.test(ex), 'no deep import into dist/');
+  assert.match(ex, /'tugline\/sdk'/);
+  assert.ok(JSON.parse(fs.readFileSync('package.json', 'utf8')).exports['./sdk']);
 });
 
 const hasPython = spawnSync('python3', ['--version']).status === 0;

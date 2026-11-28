@@ -187,7 +187,28 @@ export async function createAgent(o: CreateAgentOptions = {}): Promise<Agent> {
     askUser: o.onAsk ? async (q, opts) => o.onAsk!(q, opts) : undefined,
     approvePlan: o.onPlan ? async (p) => o.onPlan!(p) : undefined,
   };
-  return Agent.create({ surface: 'application (Tugline SDK)', ...o.agentOptions, workspace, config, ui, mcp: o.mcp, extraTools: [...(o.agentOptions?.extraTools ?? []), ...(o.tools ?? [])] });
+  const rmSkills = () => {
+    if (skillRoot) fs.rmSync(skillRoot, { recursive: true, force: true });
+  };
+  let agent: Agent;
+  try {
+    agent = await Agent.create({ surface: 'application (Tugline SDK)', ...o.agentOptions, workspace, config, ui, mcp: o.mcp, extraTools: [...(o.agentOptions?.extraTools ?? []), ...(o.tools ?? [])] });
+  } catch (e) {
+    rmSkills();
+    throw e;
+  }
+  // the temp skill folder lives as long as the agent
+  if (skillRoot) {
+    const dispose = agent.dispose.bind(agent);
+    agent.dispose = async () => {
+      try {
+        await dispose();
+      } finally {
+        rmSkills();
+      }
+    };
+  }
+  return agent;
 }
 
 export interface RunOnceResult extends RunResult {
