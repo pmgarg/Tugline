@@ -51,6 +51,21 @@ if [ "${1:-}" = "--rerun" ]; then
     for (const a of out.slice(2)) {
       if (a.length > 1 && a[0] === "-" && !(a.startsWith("--") && BENCH.has(a.slice(2).split("=")[0]))) fail("option " + JSON.stringify(a.split("=")[0]) + " is not one of the options of `tug bench` that a re-run accepts");
     }
+    // Values that decide what code runs: host isolation, task data and agent builds from outside the bench data of this repository,
+    // and container images that are not known ones, are refused (re-run those by hand).
+    const rules = {
+      isolation: [/^docker$/, "only `--isolation docker` is accepted on a re-run"],
+      data: [/^evals\/bench(?:\/[\w.@%+=,-]+)*$/, "--data must be a path under evals/bench (no absolute or .. paths)"],
+      "agent-version": [/^(?:tugline@)?\d+\.\d+\.\d+(?:[-+][\w.]+)?$/, "--agent-version must be a published version number, not a path or URL"],
+      image: [/^(?:python:[\w.-]+|tugline\/bench-python:[\w.-]+|jefzda\/sweap-images:[\w.-]+)$/, "--image is not one of the known bench images"],
+    };
+    const rest = out.slice(2);
+    rest.forEach((a, i) => {
+      const m = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(a);
+      if (!m || !rules[m[1]]) return;
+      const v = m[2] !== undefined ? m[2] : rest[i + 1];
+      if (v === undefined || !rules[m[1]][0].test(v) || /\.\./.test(m[1] === "data" ? v : "")) fail(rules[m[1]][1]);
+    });
     process.stdout.write(out.slice(1).join("\n") + "\n");
   ') || exit 1
   mapfile -t args <<< "$parsed"

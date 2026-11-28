@@ -207,6 +207,20 @@ export function hardenedGitSync(cwd: string, args: string[], o: ExecFileSyncOpti
   return execFileSync('git', [...hardenedGitArgs(cwd), ...args], { ...o, cwd, env: hardenedGitEnv({ ...(o.env ?? process.env) }) }).toString();
 }
 
+/**
+ * `-c` prefix for `git push` (T331): hooks (pre-push) point at an empty directory, and core.sshCommand is whatever the
+ * user's own global or system config says (or plain `ssh`), never the repository's, so a hostile repo runs nothing.
+ */
+export function hardenedPushArgs(): string[] {
+  const fromUser = (scope: string): string | undefined => {
+    const r = spawnSync('git', ['config', scope, '--get', 'core.sshCommand'], { encoding: 'utf8', timeout: 10_000, cwd: os.tmpdir() });
+    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined;
+  };
+  const ssh = fromUser('--global') ?? fromUser('--system') ?? 'ssh';
+  const emptyHooks = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-nohooks-'));
+  return ['-c', `core.hooksPath=${emptyHooks}`, ...NO_EXEC_CONFIG, '-c', `core.sshCommand=${ssh}`];
+}
+
 export async function safeGit(cwd: string, args: string[], o: GitOptions = {}): Promise<string> {
   let spec = { file: 'git', args: [...gitPrefix(o.hooks), ...NO_ATTR_FILES, ...(fs.existsSync(cwd) ? repoDriverOverrides(cwd) : []), ...args], cwd, env: { ...scrubbedEnv(o.scrub ?? []), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ATTR_NOSYSTEM: '1', ...(o.env ?? {}) } as NodeJS.ProcessEnv };
   if (o.wrap) spec = o.wrap(spec);

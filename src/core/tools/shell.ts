@@ -678,11 +678,33 @@ export const bashTool: ToolDef<BashArgs> = {
     return {
       output: `$ ${command}${where}\n${body}\n[${status}, ${(res.durationMs / 1000).toFixed(1)}s]`,
       isError: false, // a failing command is evidence, not a tool error (S17)...
-      failed: res.timedOut || res.exitCode !== 0, // ...but it still counts toward the error streak (T003)
+      failed: res.timedOut || (res.exitCode !== 0 && !isQueryNoMatch(command, res.exitCode)), // ...but it still counts toward the error streak (T003)
       meta: { command, exitCode: res.timedOut ? null : res.exitCode, timedOut: res.timedOut, durationMs: res.durationMs, sandbox: ranUnder, sandboxExpected: expectedRunnerFor(ctx.config) },
     };
   },
 };
+
+const QUERY_PROGS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'diff', 'cmp', 'test', '[', '[[']);
+
+/**
+ * T003: exit status 1 from a query program means "no match" / "different" / "false", an answer rather than a failure,
+ * so it does not count toward the error streak. Only a single command (or a pipeline whose last stage is the query)
+ * qualifies: anything chained with ; && || or a newline is judged as a failure. Other statuses (2 = real error) still count.
+ */
+export function isQueryNoMatch(command: string, exitCode: number | null): boolean {
+  if (exitCode !== 1) return false;
+  const bare = command.trim().replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+  if (/;|&&|\|\||\n|[`]|\$\(/.test(bare)) return false;
+  const last = bare.split('|').pop()!.trim().split(/\s+/);
+  while (last.length && /^[A-Za-z_]\w*=/.test(last[0]!)) last.shift();
+  const prog = path.basename(last[0] ?? '');
+  if (QUERY_PROGS.has(prog)) return true;
+  if (prog === 'git') {
+    const sub = last.slice(1).find((w) => !w.startsWith('-'));
+    return sub === 'grep' || (sub === 'diff' && last.some((w) => w === '--quiet' || w === '--exit-code'));
+  }
+  return false;
+}
 
 /** bash with run_in_background (used when agent.backgroundJobs is on; the agent swaps it in). */
 export const bashBackgroundTool: ToolDef<BashArgs> = {

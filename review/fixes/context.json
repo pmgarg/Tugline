@@ -192,6 +192,7 @@
   "T331": {
     "status": "fixed",
     "files": [
+      "src/cli/slash.ts",
       "src/core/approver/automode.ts",
       "src/core/approver/gitConfigSafety.ts",
       "src/core/context/goalVerifier.ts",
@@ -201,12 +202,15 @@
       "src/core/docs/inventory.ts",
       "src/core/docs/sync.ts",
       "src/core/eval/review.ts",
-      "src/core/eval/runner.ts"
+      "src/core/eval/runner.ts",
+      "vscode/src/parity.ts"
     ],
     "tests": [
       "test/git-hardening.test.ts::T051/T331: /goal baseline",
-      "test/git-hardening.test.ts::T051/T331: docs inventory"
+      "test/git-hardening.test.ts::T051/T331: docs inventory",
+      "test/git-hardening.test.ts::T331: /diff runs no filter",
+      "test/git-hardening.test.ts::T331: git push runs no repo-local"
     ],
-    "note": "round 2: goalVerifier, docs/check, docs/inventory, changelog, sync, eval review/runner, approver config-safety and automode use hardenedGitSync/hardenedGitArgs (fsmonitor, hooks, pager, attributes file, repo filter/diff/merge drivers off; diffs with --no-ext-diff --no-textconv); hostile-repo test (fsmonitor + filter clean/smudge + diff textconv/command) shows nothing runs. Files outside context are call-site swaps only."
+    "note": "round 2: goalVerifier, docs/check, docs/inventory, changelog, sync, eval review/runner, approver config-safety and automode use hardenedGitSync/hardenedGitArgs (fsmonitor, hooks, pager, attributes file, repo filter/diff/merge drivers off; diffs with --no-ext-diff --no-textconv); hostile-repo test (fsmonitor + filter clean/smudge + diff textconv/command) shows nothing runs. Files outside context are call-site swaps only. | round 3: /diff (src/cli/slash.ts) and the VS Code generateCommitMessage fallback (vscode/src/parity.ts) now use hardenedGitSync/hardenedGitArgs+hardenedGitEnv; docs/sync.ts `push` runs with hardenedPushArgs() (hooksPath to an empty dir, core.sshCommand = the user's global/system value or plain ssh, never the repository's, protocol.ext off). Tests: hostile-repo /diff and a push with a repo pre-push hook and sshCommand."
   }
 }
