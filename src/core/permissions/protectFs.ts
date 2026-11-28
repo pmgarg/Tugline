@@ -19,8 +19,8 @@
  * by every `git commit` and is not guarded here; `.git/hooks/**` and
  * `.git/config` (code that runs later) are. File tools still refuse all of `.git/**`.
  * T329: the same holds for nested repositories (`vendor/lib/.git`): their config, hooks and info/attributes are
- * guarded, and a `.git` (directory or gitfile) that appears below the root is a created protected path, so it is
- * removed again (a nested `git init` / `git clone` by the agent does not survive).
+ * guarded, and a `.git` (directory or gitfile) that appears below the root is a created protected path: protect.ts
+ * keeps it but neutralises it first (nestedGit.ts: no fsmonitor, hooks, filters, includes …).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
