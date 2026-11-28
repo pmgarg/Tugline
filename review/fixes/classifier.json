@@ -1,11 +1,108 @@
 {
-  "T099": { "status": "fixed", "files": ["src/core/util/attachments.ts"], "tests": ["test/vscode-units.test.ts::T099/T292/T297"], "note": "attachmentBlock escapes < > quote and control chars in attribute values; ATTACHMENT_BLOCK now skips quoted attribute values, so a '>' in a file name cannot hide the block" },
-  "T154": { "status": "fixed", "files": ["src/core/approver/index.ts"], "tests": ["test/safety-approver.test.ts::T154/T315"], "note": "parseVerdict reads only the visible reply; an empty visible reply (decision only inside <think>) is ask, no fallback to the raw text" },
-  "T155": { "status": "fixed", "files": ["src/core/approver/index.ts", "src/core/approver/classifier.ts"], "tests": ["test/safety-approver.test.ts::T155"], "note": "block-category contradiction check is trim+case-insensitive (stage 1 and 2); reason and category go through sanitizeClassifierReason" },
-  "T156": { "status": "fixed", "files": ["src/core/approver/index.ts"], "tests": ["test/safety-approver.test.ts::T156"], "note": "cache key now includes workspace, the user's request and the policy reason; only allow verdicts are cached, deny/ask are always re-evaluated" },
-  "T157": { "status": "fixed", "files": ["src/core/approver/classifier.ts", "docs/USER_GUIDE.md"], "tests": ["test/automode.test.ts::a stage-1 block is reviewed by stage 2 and allowed"], "note": "the documented and tested design is that stage 2 has the final word (it can clear a stage-1 flag; unparseable or self-contradictory replies are unavailable and ask); the comment said otherwise, so comment and guide now state the real behaviour" },
-  "T159": { "status": "fixed", "files": ["docs/USER_GUIDE.md"], "tests": [], "note": "config section no longer says editor/approver routing profiles are unused" },
-  "T292": { "status": "fixed", "files": ["vscode/src/images.ts"], "tests": ["test/vscode-units.test.ts::T099/T292/T297"], "note": "OCR text has tag-like '<' escaped before it is wrapped, so it cannot close <untrusted_image_text> early" },
-  "T297": { "status": "fixed", "files": ["vscode/src/ideContext.ts", "vscode/src/parity.ts"], "tests": ["test/vscode-units.test.ts::T099/T292/T297"], "note": "ideContextBlock (moved to a vscode-free module, re-exported from parity.ts) is built by attachmentBlock: random id, escaped body, so the classifier strips it" },
-  "T315": { "status": "fixed", "files": ["test/safety-approver.test.ts"], "tests": ["test/safety-approver.test.ts::T154/T315"], "note": "regression test for think-only replies added (covers closed, unclosed and closing-only think tags and empty replies)" }
+  "T099": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/attachments.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "attachmentBlock escapes < > quote and control chars in attribute values; ATTACHMENT_BLOCK now skips quoted attribute values, so a '>' in a file name cannot hide the block"
+  },
+  "T154": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts",
+      "src/core/approver/sanitize.ts",
+      "src/core/approver/classifier.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T154/T315",
+      "test/safety-approver.test.ts::T154 round 2"
+    ],
+    "note": "parseVerdict reads only the visible reply; an empty visible reply (decision only inside <think>) is ask, no fallback to the raw text Round 2: parseVerdict, parseStage1 and parseStage2 use the new classifierVisibleText (sanitize.ts) instead of splitThinking: reasoning tags are matched case-insensitively with optional blanks and attributes, for think/thinking/thought(s)/reasoning/reflection/analysis/scratchpad/inner_monologue and the ◁think▷ form; closed, unclosed (rest is reasoning) and closing-only (everything before is reasoning) blocks are removed, so a reply with no decision outside them is never an allow. util/text.ts splitThinking (main-model output) is unchanged."
+  },
+  "T155": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts",
+      "src/core/approver/classifier.ts",
+      "src/core/approver/sanitize.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T155",
+      "test/safety-approver.test.ts::T155 round 2"
+    ],
+    "note": "block-category contradiction check is trim+case-insensitive (stage 1 and 2); reason and category go through sanitizeClassifierReason Round 2: namedBlockCategory (sanitize.ts) compares the category in any spelling: NFKD with accents dropped (also folds full-width letters), Cyrillic/Greek look-alikes mapped to Latin, lower case, letters only, as a substring, with arrays/objects stringified; an allow whose category contains a block category (credential_access, Credential Access, exfiltration., \"exfiltration, destructive\", [\"exfiltration\"], Cyrillic еxfiltration) asks in parseVerdict and is unavailable in parseStage2 (which also checks not-requested and bypass)."
+  },
+  "T156": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T156"
+    ],
+    "note": "cache key now includes workspace, the user's request and the policy reason; only allow verdicts are cached, deny/ask are always re-evaluated"
+  },
+  "T157": {
+    "status": "design",
+    "files": [
+      "src/core/approver/classifier.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/automode.test.ts::a stage-1 block is reviewed by stage 2 and allowed"
+    ],
+    "note": "the documented and tested design is that stage 2 has the final word (it can clear a stage-1 flag; unparseable or self-contradictory replies are unavailable and ask); the comment said otherwise, so comment and guide now state the real behaviour Round 2: recorded as design, as the reviewer suggested. Stage 2 is the careful reviewer and has the final word by design: it can confirm a stage-1 block or clear a false alarm, and a stage-2 reply that is unparseable or self-contradictory (an allow naming a block category, any spelling since T155) is \"unavailable\" and asks the human, so it fails closed. The deterministic floor runs before the classifier and no verdict lifts it. Round 1 fixed the comment in classifier.ts and the USER_GUIDE, which had said stage 2 could only block."
+  },
+  "T159": {
+    "status": "fixed",
+    "files": [
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [],
+    "note": "config section no longer says editor/approver routing profiles are unused"
+  },
+  "T292": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/images.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "OCR text has tag-like '<' escaped before it is wrapped, so it cannot close <untrusted_image_text> early"
+  },
+  "T297": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/ideContext.ts",
+      "vscode/src/parity.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "ideContextBlock (moved to a vscode-free module, re-exported from parity.ts) is built by attachmentBlock: random id, escaped body, so the classifier strips it"
+  },
+  "T315": {
+    "status": "fixed",
+    "files": [
+      "test/safety-approver.test.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T154/T315"
+    ],
+    "note": "regression test for think-only replies added (covers closed, unclosed and closing-only think tags and empty replies)"
+  },
+  "T317": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T317"
+    ],
+    "note": "describeCall (the C3 approver's view of the call) now includes the command's working directory when it is not the workspace (relative inside it, absolute outside), and cacheKey includes the cwd, so an allow cached for one directory is not reused in another. The auto-mode classifier already received it through transcript.ts pendingEntry."
+  }
 }

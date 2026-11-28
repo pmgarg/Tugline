@@ -397,10 +397,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private request<T>(chat: ChatState, type: string, payload: Record<string, unknown>, title: string): Promise<T> {
+  private request<T>(chat: ChatState, type: string, payload: Record<string, unknown>, title: string, o: { noAlways?: boolean } = {}): Promise<T> {
     const id = Math.random().toString(36).slice(2);
     this.notifier.onRequest(chat.title, title);
-    this.sessionHook?.(chat.id, { type: 'blocked', requestId: id, title, kind: type });
+    this.sessionHook?.(chat.id, { type: 'blocked', requestId: id, title, kind: type, ...(o.noAlways ? { noAlways: true } : {}) });
     return new Promise<T>((resolve) => {
       const done = (v: any) => {
         this.sessionHook?.(chat.id, { type: 'answered', requestId: id });
@@ -436,13 +436,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     let reply: { decision: 'allow' | 'always' | 'deny'; feedback?: string };
     try {
-      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title);
+      // T137: no "Always" when no rule can lift the ask (or there is no rule to add)
+      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, noAlways: r.noAlways || !r.suggestedRule || undefined, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title, { noAlways: r.noAlways || !r.suggestedRule });
     } finally {
       // UI tour: the proposal tab stayed open after it was answered
       if (right) closeDiffTabs(right);
     }
     if (reply.decision === 'deny') return { decision: 'deny', feedback: reply.feedback };
-    return { decision: 'allow', always: reply.decision === 'always' };
+    return { decision: 'allow', always: reply.decision === 'always' && !r.noAlways };
   }
 
   get currentAgent(): Agent | undefined {

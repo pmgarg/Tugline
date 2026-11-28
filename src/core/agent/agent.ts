@@ -1958,6 +1958,7 @@ export class Agent {
         // no "always allow" for taint asks: each outbound action after untrusted input is judged on its own
         // (nor for an ask that no allow rule can lift: ask rules, dangerous commands, floors; T137)
         suggestedRule: taintAsk || decision.noAlways ? undefined : PermissionPolicy.suggestRule(input, this.workspace),
+        ...(taintAsk || decision.noAlways ? { noAlways: true } : {}),
       };
       if (tool.preview) {
         try {
@@ -2159,7 +2160,8 @@ export class Agent {
       }
     }
     if (!this.opts.ui?.requestPermission) return `running it needs approval and no user is available (${d.reason})`;
-    const request: PermissionRequest = { id: shortId('chk_'), tool: 'bash', kind: 'execute', title: `Verify the work: ${command}`, detail: command, reason: `the harness runs the project's check itself to verify the agent's work; ${d.reason}`, suggestedRule: PermissionPolicy.suggestRule(input, this.workspace) };
+    // T137: an ask no allow rule can lift offers no "Always" here either
+    const request: PermissionRequest = { id: shortId('chk_'), tool: 'bash', kind: 'execute', title: `Verify the work: ${command}`, detail: command, reason: `the harness runs the project's check itself to verify the agent's work; ${d.reason}`, suggestedRule: d.noAlways ? undefined : PermissionPolicy.suggestRule(input, this.workspace), ...(d.noAlways ? { noAlways: true } : {}) };
     const answer = await this.opts.ui.requestPermission(request);
     this.emit({ type: 'permission', request, answer, auto: false });
     if (answer.decision === 'deny') return `the user declined to run it${answer.feedback ? ` (${answer.feedback})` : ''}`;
@@ -2225,7 +2227,7 @@ export class Agent {
         let argv: string[] | undefined;
         if (cfg.shell.mode === 'allowlist') {
           try {
-            argv = checkAllowlisted(c.command, cfg.shell.allowlist);
+            argv = checkAllowlisted(c.command, cfg.shell.allowlist, { cwd: this.workspace, workspace: this.workspace });
           } catch (e) {
             record(c.command, c.source, null, false, `not run: ${(e as Error).message}`, flush.unsaved, flush.decision);
             break;

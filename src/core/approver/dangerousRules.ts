@@ -35,9 +35,13 @@ export const DANGEROUS_INTERPRETERS: readonly string[] = Object.freeze([
 /**
  * Programs that are not interpreters but whose BARE wildcard rule (`bash(git:*)`, `bash(find*)`, `bash(curl *)`,
  * `bash(docker:*)`) still lets arbitrary code run or data leave: `find -exec`, `git -c core.sshCommand=…` or an alias,
- * `curl -d @file`, `docker run -v /:/h`. Narrow rules (`bash(git status*)`, `bash(find . -name*)`) are not flagged.
+ * `curl -d @file`, `docker run -v /:/h`. Narrow rules (`bash(git status*)`, `bash(docker ps*)`) are not flagged; for the find
+ * family (find, gfind, bfs, fd) no wildcard rule is narrow (FIND_FAMILY).
  */
-export const BROAD_WILDCARD_PROGRAMS: readonly string[] = Object.freeze(['find', 'git', 'curl', 'wget', 'docker', 'podman', 'kubectl', 'helm', 'gh', 'scp', 'sftp', 'ftp', 'rsync', 'tar', 'nc', 'ncat', 'socat', 'telnet']);
+export const BROAD_WILDCARD_PROGRAMS: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind', 'git', 'curl', 'wget', 'docker', 'podman', 'kubectl', 'helm', 'gh', 'scp', 'sftp', 'ftp', 'rsync', 'tar', 'nc', 'ncat', 'socat', 'telnet']);
+
+/** Programs whose every argument list can end in `-exec CMD` / `-x CMD`: no wildcard rule for them is narrow (T187). */
+export const FIND_FAMILY: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind']);
 
 /** A program a suggested "always" rule must not cover with a bare wildcard (interpreters and the broad programs above). */
 export function isBroadProgram(prog: string): boolean {
@@ -82,7 +86,12 @@ export function isDangerousAllowRule(rule: string): boolean {
   if (first.startsWith('*')) return true;
   // `git:*`, `find*`, `curl *`: the broad programs with nothing but a wildcard after them
   const bare = content.match(/^([^\s:*]+)(.*)$/s);
-  if (bare && BROAD_WILDCARD_PROGRAMS.includes((bare[1] ?? '').split(/[\\/]/).pop() ?? '') && /^:?\s*\*+$/.test(bare[2]!.trim())) return true;
+  const prog = (bare?.[1] ?? '').split(/[\\/]/).pop() ?? '';
+  if (bare && BROAD_WILDCARD_PROGRAMS.includes(prog) && /^:?\s*\*+$/.test(bare[2]!.trim())) return true;
+  // T187 round 2: `find .*`, `find . *`, `git -C .*`: a broad program, a location (`.`, `./`, `..`, `/`, `~`, `src`) and a wildcard
+  if (bare && BROAD_WILDCARD_PROGRAMS.includes(prog) && /^\s*(?:\.{1,2}\/?|\/|~\/?|-c\s+\S+)\s*\*+$/.test(bare[2]!)) return true;
+  // T187 round 2: any wildcard rule for the find family lets `-exec <anything>` be appended (`find . -name*`)
+  if (bare && FIND_FAMILY.includes(prog) && content.includes('*')) return true;
   if (!isInterpreterToken(first)) return false;
   // a bare interpreter, any wildcard with it, or the empty colon form runs everything
   if (first === content && !content.includes(':')) return true;

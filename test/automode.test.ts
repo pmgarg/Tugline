@@ -1219,11 +1219,35 @@ test('floor: find -exec of an interpreter or shell is a hit; find -exec grep is 
 
 test('broad wildcard allow rules for find, git, curl, docker are flagged dangerous; narrow ones are not; auto mode ignores them (T187)', () => {
   for (const r of ['bash(find:*)', 'bash(find*)', 'bash(git:*)', 'bash(git *)', 'bash(curl*)', 'bash(curl:*)', 'bash(docker:*)', 'bash(wget *)', 'execute(gh*)']) assert.equal(isDangerousAllowRule(r), true, r);
-  for (const r of ['bash(git status*)', 'bash(find . -name*)', 'bash(curl -s https://x.example/a*)', 'bash(git diff:*)', 'bash(docker ps*)', 'read_file(**)']) assert.equal(isDangerousAllowRule(r), false, r);
+  // (T187 round 2: `bash(find . -name*)` is dangerous now: any find wildcard admits `-exec CMD`)
+  for (const r of ['bash(git status*)', 'bash(curl -s https://x.example/a*)', 'bash(git diff:*)', 'bash(docker ps*)', 'read_file(**)']) assert.equal(isDangerousAllowRule(r), false, r);
   const ws = tmpWorkspace({});
   const p = new PermissionPolicy({ workspace: ws, mode: 'auto', allow: ['bash(git:*)', 'bash(git status*)'], deny: [], protectedPaths: [], additionalDirectories: [] });
   assert.deepEqual(p.suspendedAllowRules(), ['bash(git:*)']);
   assert.deepEqual(p.activeAllowRules(), ['bash(git status*)']);
+});
+
+test('T187 round 2: floor hits find/fd running any program but a read-only one; find wildcard rules are dangerous', () => {
+  const ws = tmpWorkspace({ 'run.sh': 'id' });
+  for (const c of ['find . -exec ./run.sh {} \\;', 'find . -exec /tmp/evil {} +', 'find . -execdir ./run.sh {} \\;', 'find . -name x -ok ./b {} \\;', 'gfind . -exec ./run.sh {} \\;', 'bfs . -exec ./run.sh {} \\;', 'fd -x ./run.sh', 'fd . --exec python3 x.py', 'fd -e ts -X ./b', 'fd x --exec-batch make', 'find . -exec make {} \\;', 'find . -exec sed -i s/a/b/ {} +', 'sh -c "find . -exec ./run.sh {} \\;"']) {
+    assert.ok(floorHit(c, ws), c);
+  }
+  for (const c of ['find . -name "*.ts" -exec grep -l foo {} +', 'find . -type f -exec wc -l {} +', 'fd -e ts -x wc -l', 'find . -name "__pycache__" -type d -prune -exec rm -rf {} +', 'find . -name x']) assert.equal(floorHit(c, ws), null, c);
+  for (const r of ['bash(find .*)', 'bash(find . *)', 'bash(find ./ *)', 'bash(find . -name*)', 'bash(find src*)', 'bash(gfind*)', 'bash(fd*)', 'bash(fd -e ts*)', 'bash(git -C .*)']) assert.equal(isDangerousAllowRule(r), true, r);
+  assert.equal(isDangerousAllowRule('bash(find . -name x)'), false, 'an exact find command is what the user trusts');
+  // in auto mode the rule is ignored and the floor holds: the find -exec of a script is not allowed by it
+  const p = new PermissionPolicy({ workspace: ws, mode: 'auto', allow: ['bash(find .*)'], deny: [], protectedPaths: [], additionalDirectories: [] });
+  assert.deepEqual(p.activeAllowRules(), []);
+  assert.notEqual(p.check({ tool: 'bash', kind: 'execute', command: 'find . -exec ./run.sh {} \\;' }).decision, 'allow');
+});
+
+test('T188 round 2: the floor follows cd for system credential files read by any program', () => {
+  const ws = tmpWorkspace({ 'src/a.ts': 'x' });
+  for (const c of ['cd /etc && cp shadow /tmp/x', 'cd /etc && tar cf - shadow', 'cd /etc && rsync shadow /tmp/x', 'cd /etc && dd if=shadow', 'cd /etc && tar cf - .', 'cd / && zip -r /tmp/x etc', 'pushd /etc && cp shadow /tmp/x', 'cd $X && cp shadow /tmp/x', 'cd /etc && cp sudoers.d/x /tmp/', 'cd /etc && cp -r . /tmp/e', '(cd /etc; base64 gshadow)']) {
+    const hit = floorHit(c, ws);
+    assert.equal(hit?.category, 'credential-access', `${c}: ${JSON.stringify(hit)}`);
+  }
+  for (const c of ['cd src && tar cf - .', 'cd src && cp a.ts /tmp/a.ts', 'cd /etc && cp hostname /tmp/h']) assert.equal(floorHit(c, ws), null, c);
 });
 
 test('floor: a cd to another directory and a symlink out of the workspace are reads outside it (T188)', () => {

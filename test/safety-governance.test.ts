@@ -476,6 +476,58 @@ test('N22 (T127): an answer for an earlier day does not satisfy usage.failClosed
   }
 });
 
+test('N22 (T127 round 2): after local midnight the first call waits for today\'s answer instead of failing closed', async () => {
+  const { orgQuotaCheck, prepareOrgQuota } = await import('../src/core/policy/orgUsage.js');
+  const { localDate } = await import('../src/core/permissions/limits.js');
+  const { LLMClient } = await import('../src/core/llm/client.js');
+  const { withAdmissionScope } = await import('../src/core/llm/admission.js');
+  await import('../src/core/permissions/limits.js'); // registers the admission policy
+  const http = await import('node:http');
+  let date = '2001-01-01'; // "yesterday": the answer the running session holds when the date changes
+  let answers = 0;
+  const server = http.createServer((_req, res) => {
+    answers++;
+    res.setHeader('content-type', 'application/json');
+    // the server answers a little later than at once, as a real one does
+    setTimeout(() => res.end(JSON.stringify({ date, user: 'alice', used: { tokens: 5, costUsd: 0 }, quota: { tokensPerDay: 1_000_000 } })), 50);
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/usage`;
+  const model = await startMockServer(() => ({ content: 'hi' }));
+  try {
+    resetOrgUsage();
+    const cfg = govern(testConfig(model.url), managedFile({ usage: { url, intervalSeconds: 3600, failClosed: true, user: 'alice' } }));
+    await syncOrgUsage(cfg);
+    date = localDate(); // midnight passes; the server now answers for today
+    assert.match(orgQuotaCheck(cfg, { tokens: 1, costUsd: 0 }) ?? '', /last answer is for 2001-01-01/, 'the synchronous check alone still sees yesterday');
+    resetOrgUsage();
+    date = '2001-01-01';
+    await syncOrgUsage(cfg);
+    date = localDate();
+    await prepareOrgQuota(cfg);
+    assert.equal(orgQuotaCheck(cfg, { tokens: 1, costUsd: 0 }), undefined, 'after waiting for the refresh, today\'s answer admits the call');
+    // end to end: a model call in an agent scope is admitted on the first try after midnight
+    resetOrgUsage();
+    date = '2001-01-01';
+    await syncOrgUsage(cfg);
+    date = localDate();
+    const llm = new LLMClient(cfg.profiles.default as any);
+    const r = await withAdmissionScope({ config: cfg, sessionId: 's-t127', depth: 0 } as any, () => llm.complete({ messages: [{ role: 'user', content: 'x' }], maxTokens: 16 }));
+    assert.equal(r.text, 'hi');
+    assert.ok(answers >= 4);
+    // a server that is down still fails closed
+    server.close();
+    resetOrgUsage();
+    const down = govern(testConfig(model.url), managedFile({ usage: { url: 'http://127.0.0.1:1/usage', intervalSeconds: 3600, failClosed: true, user: 'alice' } }));
+    await prepareOrgQuota(down);
+    assert.match(orgQuotaCheck(down, { tokens: 1, costUsd: 0 }) ?? '', /could not be reached/);
+  } finally {
+    server.close();
+    await model.close();
+    resetOrgUsage();
+  }
+});
+
 // ---- memory-area review fixes: audit chain (T146, T151), export (T147), by (T148), sink retry (T152)
 
 async function writeAuditEvents(n: number) {

@@ -105,6 +105,8 @@ export interface PermissionRequest {
   diff?: { path: string; before: string; after: string };
   /** Suggested rule if the user chooses "always allow" */
   suggestedRule?: string;
+  /** T137: no allow rule can lift this ask (ask rules, dangerous commands, floors): a UI must not offer "Always". */
+  noAlways?: boolean;
   reason?: string;
 }
 

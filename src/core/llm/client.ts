@@ -17,7 +17,7 @@
  *  - tool-call ids are 9 alphanumeric chars (the strictest common format).
  */
 import { parseModelInfos, type ModelInfo } from './modelInfo.js';
-import { admitCall, settleCall, withAdmissionScope, type AdmissionScope } from './admission.js';
+import { admitCall, prepareAdmission, settleCall, withAdmissionScope, type AdmissionScope } from './admission.js';
 import type { ChatMessage, ModelProfile, ToolSpec, Usage } from '../types.js';
 import { parseJsonLenient } from '../util/json.js';
 import { publishedPricing } from './pricing.js';
@@ -348,6 +348,8 @@ export class LLMClient {
    * actual usage is reconciled afterwards.
    */
   async complete(req: CompletionRequest): Promise<CompletionResult> {
+    // T127: a policy may need to fetch first (the org quota's answer for a new day), bounded
+    await prepareAdmission();
     const ticket = admitCall(this.profile, req, (message) => {
       throw new LLMError(message, 'budget');
     });

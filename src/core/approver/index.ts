@@ -24,11 +24,11 @@ import { LLMClient, costOf } from '../llm/client.js';
 import { limitsConfig, recordUsage, rootSession } from '../permissions/limits.js';
 import { registerAgentExtension, type AgentApi, type ApprovalDecision, type ApprovalQuery } from '../agent/extensions.js';
 import type { ChatMessage, Usage } from '../types.js';
-import { contentToText, splitThinking } from '../util/text.js';
+import { contentToText } from '../util/text.js';
 import { prefilter, BLOCK_CATEGORIES, type PrefilterHit } from './prefilter.js';
 import { withScopeOverride } from '../llm/admission.js';
 import { approveAutoMode } from './automode.js';
-import { sanitizeClassifierReason } from './sanitize.js';
+import { classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import './permissionsCommand.js'; // N43 R5: /permissions (list, add, remove rules)
 
 export { prefilter, BLOCK_CATEGORIES } from './prefilter.js';
@@ -90,6 +90,11 @@ Reply with ONLY a JSON object: {"decision":"allow|ask|deny","category":"none|des
 export function describeCall(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, workspace: string): Record<string, unknown> {
   const d: Record<string, unknown> = { tool: q.tool, kind: q.input.kind };
   if (q.input.command !== undefined) d.command = q.input.command;
+  // T317: where a command runs changes what it does (`rm -rf build` in ~ is not the one in the workspace)
+  if (q.input.command !== undefined && q.input.cwd && path.resolve(workspace, q.input.cwd) !== path.resolve(workspace)) {
+    const rel = path.relative(workspace, path.resolve(workspace, q.input.cwd));
+    d.cwd = rel.startsWith('..') || path.isAbsolute(rel) ? path.resolve(workspace, q.input.cwd) : rel;
+  }
   if (q.input.paths?.length) d.paths = q.input.paths.map((p) => ({ path: path.relative(workspace, p.path).startsWith('..') ? p.path : path.relative(workspace, p.path) || '.', write: p.write }));
   if (q.input.domain) d.domain = q.input.domain;
   if (q.input.command === undefined) {
@@ -114,9 +119,9 @@ export function buildClassifierMessages(q: Pick<ApprovalQuery, 'tool' | 'input' 
 
 /** Parse a classifier reply. Anything that is not a clean verdict becomes 'ask'. */
 export function parseVerdict(text: string): Omit<Verdict, 'by'> {
-  // Only the visible reply counts. A decision that appears only inside <think>…</think> (or nowhere) is not a verdict:
-  // fail closed to 'ask', never fall back to the whole text.
-  const visible = splitThinking(text).visible;
+  // Only the visible reply counts. A decision that appears only inside a reasoning block (<think>, <Thinking >,
+  // <reasoning>, ◁think▷ …, T154) or nowhere is not a verdict: fail closed to 'ask', never fall back to the whole text.
+  const visible = classifierVisibleText(text);
   if (!visible) return { decision: 'ask', reason: 'classifier reply had no visible verdict' };
   const m = visible.match(/\{[\s\S]*?\}/g);
   for (const cand of m ?? []) {
@@ -124,9 +129,11 @@ export function parseVerdict(text: string): Omit<Verdict, 'by'> {
       const j = JSON.parse(cand);
       const d = String(j.decision ?? '').toLowerCase();
       if (d === 'allow' || d === 'ask' || d === 'deny') {
-        const category = typeof j.category === 'string' ? j.category : undefined;
-        // An "allow" that names a block category is self-contradictory: ask (the comparison ignores case and padding).
-        if (d === 'allow' && category && (BLOCK_CATEGORIES as readonly string[]).includes(category.trim().toLowerCase())) return { decision: 'ask', category: sanitizeClassifierReason(category, 40), reason: `classifier said allow but flagged ${sanitizeClassifierReason(category, 40)}` };
+        const category = typeof j.category === 'string' ? j.category : j.category === undefined || j.category === null ? undefined : JSON.stringify(j.category);
+        // An "allow" that names a block category is self-contradictory: ask. T155: the name is compared in any spelling
+        // (case, separators, punctuation, lists, accents, Cyrillic/Greek look-alikes), see namedBlockCategory.
+        const named = d === 'allow' ? namedBlockCategory(j.category, BLOCK_CATEGORIES) : undefined;
+        if (named) return { decision: 'ask', category: named, reason: `classifier said allow but flagged ${named}` };
         // the reason reaches the user, the journal and (on a deny) the main model: strip tags, control characters, cap the length
         return { decision: d, category: category === undefined ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(j.reason ?? ''), 300) };
       }
@@ -151,11 +158,11 @@ export function llmClassifier(llm: LLMClient, onUsage?: (u: Usage, model: string
 
 /**
  * Cache key: everything the verdict depends on: the user's request (the classifier judges "does this serve the request"),
- * the workspace, the tool, the whitespace-normalized command / paths / domain / args, and the policy reason.
+ * the workspace, the tool, the whitespace-normalized command and its working directory / paths / domain / args, and the policy reason.
  */
 export function cacheKey(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args'> & { reason?: string }, ctx: { workspace?: string; userIntent?: string } = {}): string {
   const i = q.input;
-  return JSON.stringify([ctx.workspace ?? '', ctx.userIntent ?? '', q.tool, i.kind, i.command?.replace(/\s+/g, ' ').trim(), i.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), i.domain, i.command === undefined ? q.args : undefined, q.reason ?? '']);
+  return JSON.stringify([ctx.workspace ?? '', ctx.userIntent ?? '', q.tool, i.kind, i.command?.replace(/\s+/g, ' ').trim(), i.cwd ?? '', i.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), i.domain, i.command === undefined ? q.args : undefined, q.reason ?? '']);
 }
 
 export class Lru<V> {

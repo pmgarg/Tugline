@@ -31,7 +31,7 @@ import { registerAgentExtension, type AgentApi, type TurnGate } from '../agent/e
 import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import { estimateMessagesTokens, estimateTokens } from '../util/text.js';
 import { limitState, setAdmissionPolicy, type AdmissionScope, type CallEstimate, type Reserved } from '../llm/admission.js';
-import { orgAdmission, orgQuotaCheck, orgUsagePolicy, syncOrgUsage } from '../policy/orgUsage.js';
+import { orgAdmission, orgQuotaCheck, orgUsagePolicy, prepareOrgQuota, syncOrgUsage } from '../policy/orgUsage.js';
 
 export interface LimitsConfig {
   /** undefined = unlimited; 0 = exhausted (v1.1 R4) */
@@ -217,6 +217,8 @@ setAdmissionPolicy({
     return limitsCheck(scope.config, scope.sessionId, est, reserved, when) ?? orgQuotaCheck(scope.config, est, reserved.day, when);
   },
   settle: (scope, usage, model, profile) => recordCall(scope, usage, model, costOf(usage, profile)),
+  // T127: under usage.failClosed, a session that runs past local midnight waits (bounded) for today's org answer
+  prepare: (scope) => prepareOrgQuota(scope.config),
 });
 
 registerAgentExtension({

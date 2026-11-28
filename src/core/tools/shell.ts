@@ -84,9 +84,16 @@ const GIT_SAFE_SHORT: Record<string, string[]> = {
   'ls-files': ['-o'],
 };
 
-/** `git -C <dir>` is fine when <dir> stays below the working directory (relative, no `..`, no `~`, no variables). */
-function gitDirInside(dir: string | undefined): boolean {
-  return !!dir && !path.isAbsolute(dir) && !/^[~-]/.test(dir) && !dir.split(/[\\/]/).includes('..') && !/[$`]/.test(dir);
+/**
+ * `git -C <dir>` is fine when <dir> stays below the working directory (relative, no `..`, no `~`, no variables) and,
+ * T319, when its REAL path (symlinks followed) is still inside the working directory and the workspace: a link
+ * `link -> /home/me/other-repo` in the workspace spells "inside" but is not.
+ */
+function gitDirInside(dir: string | undefined, where?: { cwd: string; workspace?: string }): boolean {
+  if (!dir || path.isAbsolute(dir) || /^[~-]/.test(dir) || dir.split(/[\\/]/).includes('..') || /[$`]/.test(dir)) return false;
+  if (!where) return true;
+  const real = realResolve(path.resolve(where.cwd, dir));
+  return isInside(real, realResolve(where.cwd)) && (where.workspace === undefined || isInside(real, realResolve(where.workspace)));
 }
 
 /**
@@ -95,7 +102,7 @@ function gitDirInside(dir: string | undefined): boolean {
  * adversarial model (an allowlisted interpreter can run a script the agent
  * wrote). Use shell.sandbox = "docker" for that.
  */
-export function checkAllowlisted(command: string, allowlist: string[]): string[] {
+export function checkAllowlisted(command: string, allowlist: string[], where?: { cwd: string; workspace?: string }): string[] {
   for (const meta of SHELL_METACHARACTERS) {
     if (command.includes(meta)) throw new ToolError(`'${meta === '\n' ? '\\n' : meta}' has no meaning here: commands run without a shell (allowlist mode). Run one program per call.`);
   }
@@ -125,7 +132,7 @@ export function checkAllowlisted(command: string, allowlist: string[]): string[]
     let k = 0;
     while (k < args.length && args[k]!.startsWith('-')) {
       if (args[k] === '-C') {
-        if (!gitDirInside(args[k + 1])) throw new ToolError(`git option '-C ${args[k + 1] ?? ''}' can reach outside the workspace; only a relative directory inside it is allowed. Refused`);
+        if (!gitDirInside(args[k + 1], where)) throw new ToolError(`git option '-C ${args[k + 1] ?? ''}' can reach outside the workspace; only a relative directory inside it is allowed. Refused`);
         k += 2;
         continue;
       }
@@ -612,7 +619,7 @@ export const bashTool: ToolDef<BashArgs> = {
     const env = scrubbedEnv(sh.scrubEnv);
     const sandbox = containerSandboxFor(ctx.config, ctx.workspace);
     const wrap = commandWrapperFor(ctx.config);
-    const argv = sh.mode === 'allowlist' ? checkAllowlisted(command, sh.allowlist) : undefined;
+    const argv = sh.mode === 'allowlist' ? checkAllowlisted(command, sh.allowlist, { cwd, workspace: ctx.workspace }) : undefined;
     if (a.run_in_background) {
       if (!coreSettings(ctx.config).backgroundJobs) throw new ToolError('background jobs are disabled (agent.backgroundJobs is false). Run the command in the foreground with a timeout instead.');
       const spec = buildSpawnSpec({ argv, shellCommand: argv ? undefined : command, cwd, env, sandbox, wrap });

@@ -709,7 +709,7 @@
       diff = `<div class="diff">${lines.join('')}</div><div class="hint">The full diff is open in the editor.</div>`;
     }
     const d = add(msg.chatId, 'perm', `<div class="ptitle">${ic('shield')}<span>${esc(r.title)}</span></div><div class="psub">Needs your approval${r.reason ? `: ${esc(r.reason)}` : ''}</div>${r.detail && !r.diff ? `<pre class="code"><code>${esc(r.detail)}</code></pre>` : ''}${diff}
-      <div class="row acts"><button data-d="allow">Allow</button><button class="secondary" data-d="always" title="${esc(r.suggestedRule ? `Adds the rule ${r.suggestedRule}` : 'Allow this from now on')}">Always allow</button><button class="ghost" data-d="deny">Deny</button></div>
+      <div class="row acts"><button data-d="allow">Allow</button>${r.noAlways || !r.suggestedRule ? '' : `<button class="secondary" data-d="always" title="${esc(`Adds the rule ${r.suggestedRule}`)}">Always allow</button>`}<button class="ghost" data-d="deny">Deny</button></div>
       <input class="fb" placeholder="Or tell the agent what to do instead" aria-label="Instructions instead">`);
     d.dataset.pid = msg.id;
     d.querySelectorAll('button').forEach((b) => (b.onclick = () => {
