@@ -29,7 +29,12 @@ export class AuditSink {
   readonly kind: 'http' | 'file';
   readonly target: string;
   private inflight = new Set<Promise<unknown>>();
+  /** records that could not be delivered after every retry (T152) */
   failures = 0;
+  /** delivery attempts that failed and were retried */
+  retries = 0;
+  /** waits before each retry of a failed HTTP post (ms); tests shorten it */
+  retryDelaysMs: number[] = [250, 1000, 4000];
 
   constructor(target: string, workspace?: string) {
     if (/^https?:\/\//.test(target)) {
@@ -54,17 +59,33 @@ export class AuditSink {
         fs.appendFileSync(this.target, JSON.stringify(rec) + '\n', { mode: 0o600 });
         return;
       }
-      const p = fetch(this.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(rec), signal: AbortSignal.timeout(10_000) })
-        .then((r) => {
-          if (!r.ok) this.failures++;
-        })
-        .catch(() => {
-          this.failures++;
-        });
+      const p = this.post(rec);
       this.inflight.add(p);
       void p.finally(() => this.inflight.delete(p));
     } catch {
       this.failures++;
+    }
+  }
+
+  /** POST one record; a failure (network error, non-2xx) is retried after the configured delays before it counts as failed. */
+  private async post(rec: AnchorRecord): Promise<void> {
+    const body = JSON.stringify(rec);
+    for (let attempt = 0; ; attempt++) {
+      let ok = false;
+      try {
+        const r = await fetch(this.target, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(10_000) });
+        ok = r.ok;
+      } catch {
+        ok = false;
+      }
+      if (ok) return;
+      const wait = this.retryDelaysMs[attempt];
+      if (wait === undefined) {
+        this.failures++;
+        return;
+      }
+      this.retries++;
+      await new Promise((res) => setTimeout(res, wait));
     }
   }
 

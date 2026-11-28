@@ -133,7 +133,7 @@ registerSlashCommand({
     const m = args.trim().match(/^add\s+(--user\s+)?([\s\S]+)$/);
     if (m) {
       const scope = m[1] ? 'user' : 'project';
-      const r = addMemory(memoryFile(scope, ctx.workspace, ctx.config.homeDir), { kind: 'fact', key: '', text: m[2] });
+      const r = addMemory(memoryFile(scope, ctx.workspace, ctx.config.homeDir), { kind: 'fact', key: '', text: m[2], source: 'user' });
       return void ctx.write(`  saved (${scope}): ${r.line}${r.superseded.length ? `\n  superseded: ${r.superseded.length}` : ''}`);
     }
     const out: string[] = [];

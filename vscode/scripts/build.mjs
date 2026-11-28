@@ -14,7 +14,7 @@ await build({
   external: ['vscode', 'playwright', 'playwright-core'],
   sourcemap: true,
   logLevel: 'info',
-  define: { 'import.meta.url': 'importMetaUrl' },
+  define: { 'import.meta.url': 'importMetaUrl', __TUGLINE_VERSION__: JSON.stringify(JSON.parse(fs.readFileSync('package.json', 'utf8')).version) },
   banner: { js: "const importMetaUrl = require('url').pathToFileURL(__filename).href;" },
 });
 // Third-party notices travel with the extension (Apache-2.0 derived code, Codicons)

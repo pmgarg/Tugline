@@ -100,7 +100,7 @@ registerCliCommand({
       const refused: string[] = [];
       for (const it of chosen) {
         try {
-          const r = addMemory(file, { kind: 'fact', key: deriveKey(it.text, it.section ? `${it.section} ${it.n}` : undefined), text: it.text.slice(0, 500) });
+          const r = addMemory(file, { kind: 'fact', key: deriveKey(it.text, it.section ? `${it.section} ${it.n}` : undefined), text: it.text.slice(0, 500), source: 'import' });
           done.push(r.line);
         } catch (e) {
           refused.push(`${it.n}: ${(e as Error).message}`);

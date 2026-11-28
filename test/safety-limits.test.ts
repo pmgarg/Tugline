@@ -135,3 +135,22 @@ test('C7 AC3: `tug usage` through the real CLI entry point', () => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /Per day[\s\S]*2026-10-25[\s\S]*Per model[\s\S]*total +4/);
 });
+
+test('T145: with limits.ledger false a daily cost limit still trips on this process\'s spend, and a start warning says what it can see', async () => {
+  const { limitsCheck, recordCall, resetProcessSpend } = await import('../src/core/permissions/limits.js');
+  const { globalExtensions } = await import('../src/core/agent/extensions.js');
+  resetProcessSpend();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-lim-'));
+  const cfg = testConfig('http://unused', { homeDir: home, limits: { ledger: false, maxCostUsdPerDay: 0.01 } });
+  const scope: any = { config: cfg, sessionId: 'sess-a', depth: 0 };
+  assert.equal(limitsCheck(cfg, 'sess-a', { tokens: 10, costUsd: 0.001 }), undefined);
+  recordCall(scope, { promptTokens: 10, completionTokens: 10 }, 'm', 0.02);
+  assert.match(limitsCheck(cfg, 'sess-a', { tokens: 10, costUsd: 0.001 }) ?? '', /daily limit/);
+  assert.equal(fs.existsSync(path.join(home, 'usage')), false, 'nothing is written with the ledger off');
+  const notes: string[] = [];
+  const x = globalExtensions().find((e) => e.id === 'ws3-limits');
+  x!.onSessionStart!({ config: cfg, depth: 0, notice: (_l: string, m: string) => notes.push(m) } as any);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /limits\.ledger is false/);
+  resetProcessSpend();
+});

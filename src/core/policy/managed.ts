@@ -87,23 +87,36 @@ export interface OrgUsagePolicy {
   user?: string;
 }
 
-/** This harness's version (package.json when it is found, else the release constant). */
-export const TUGLINE_VERSION: string = (() => {
+declare const __TUGLINE_VERSION__: string | undefined;
+
+function findVersion(): string | undefined {
+  // T153: a bundle (the VS Code extension) can have the version injected at build time
+  try {
+    if (typeof __TUGLINE_VERSION__ === 'string' && /^\d+\.\d+\.\d+/.test(__TUGLINE_VERSION__)) return __TUGLINE_VERSION__;
+  } catch {
+    /* not defined */
+  }
   try {
     let dir = path.dirname(fileURLToPath(import.meta.url));
     for (let i = 0; i < 6; i++) {
       const f = path.join(dir, 'package.json');
       if (fs.existsSync(f)) {
         const pkg = JSON.parse(fs.readFileSync(f, 'utf8'));
-        if (pkg.name === 'tugline' && typeof pkg.version === 'string') return pkg.version as string;
+        // the CLI package, or the VS Code extension that bundles it
+        if ((pkg.name === 'tugline' || pkg.name === 'tugline-agent') && typeof pkg.version === 'string') return pkg.version as string;
       }
       dir = path.dirname(dir);
     }
   } catch {
     /* bundled */
   }
-  return '1.0.0';
-})();
+  return undefined;
+}
+const FOUND_VERSION = findVersion();
+/** False when no version could be found (a bundle without the build-time constant): a version pin cannot be checked. */
+export const TUGLINE_VERSION_KNOWN = FOUND_VERSION !== undefined;
+/** This harness's version (build constant or package.json when found; "0.0.0" when unknown, see TUGLINE_VERSION_KNOWN). */
+export const TUGLINE_VERSION: string = FOUND_VERSION ?? '0.0.0';
 
 export interface ManagedState {
   /** Files the policy came from (empty = no managed policy). */
@@ -404,6 +417,9 @@ export function applyGovernance(cfg: HarnessConfig, opts: { workspace: string; e
     } else sources = [...sources, `${rc.url} (unavailable)`];
   }
   if (!sources.length) return cfg;
+  // T153: with no known version a pin cannot be compared; say so (never judge a made-up number)
+  const pinned = !!(policy.minVersion || policy.maxVersion || policy.allowedVersions?.length);
+  if (pinned && opts.version === undefined && !TUGLINE_VERSION_KNOWN) throw new Error('the managed policy pins the Tugline version, but this build does not know its own version; install a build that carries its version number');
   const refusal = versionRefusal(opts.version ?? TUGLINE_VERSION, policy);
   if (refusal) throw new Error(refusal);
   const violations = [...problems, ...applyManagedPolicy(cfg, policy, { workspace: opts.workspace })];

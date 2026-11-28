@@ -155,6 +155,34 @@ export class CopyBackend implements CheckpointBackend {
     return this.readJournal().reverse().slice(0, limit);
   }
 
+  /** T164: drop the oldest checkpoints beyond the retention policy, then delete manifests and file contents nothing references. */
+  async prune(policy: { retainCount: number; retainDays: number }, now = Date.now()): Promise<{ removed: number; kept: number }> {
+    const all = this.readJournal(); // oldest first
+    let keep = all.length;
+    if (policy.retainCount > 0) keep = Math.min(keep, policy.retainCount);
+    if (policy.retainDays > 0) {
+      const cutoff = now - policy.retainDays * 86_400_000;
+      const firstFresh = all.findIndex((c) => c.ts >= cutoff);
+      keep = Math.min(keep, firstFresh < 0 ? 1 : all.length - firstFresh);
+    }
+    keep = Math.max(1, keep);
+    if (keep >= all.length) return { removed: 0, kept: all.length };
+    const kept = all.slice(all.length - keep);
+    const live = new Set<string>();
+    for (const c of kept) {
+      try {
+        for (const [h] of Object.values(this.manifest(c.id))) live.add(h);
+      } catch {
+        /* a manifest that cannot be read keeps nothing alive */
+      }
+    }
+    fs.writeFileSync(path.join(this.dir, 'checkpoints.jsonl'), kept.map((c) => JSON.stringify(c)).join('\n') + '\n', { mode: 0o600 });
+    const keepIds = new Set(kept.map((c) => `${c.id}.json`));
+    for (const f of fs.readdirSync(path.join(this.dir, 'manifests'))) if (!keepIds.has(f)) fs.rmSync(path.join(this.dir, 'manifests', f), { force: true });
+    for (const f of fs.readdirSync(path.join(this.dir, 'objects'))) if (!live.has(f)) fs.rmSync(path.join(this.dir, 'objects', f), { force: true });
+    return { removed: all.length - keep, kept: keep };
+  }
+
   async diff(id: string): Promise<{ files: FileChange[] }> {
     this.ensure();
     return { files: CopyBackend.changes(this.manifest(id), this.scan()) };

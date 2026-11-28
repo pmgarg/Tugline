@@ -98,7 +98,10 @@ export function leaseFile(homeDir: string, workspace: string): string {
 
 function read(file: string): WorkspaceLease | undefined {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as WorkspaceLease;
+    const l = JSON.parse(fs.readFileSync(file, 'utf8')) as WorkspaceLease;
+    // T096: an object without a numeric pid / parsable heartbeat is corrupt, not a live lease
+    if (!l || typeof l !== 'object' || typeof l.pid !== 'number' || typeof l.heartbeatAt !== 'string') return undefined;
+    return l;
   } catch {
     return undefined;
   }
@@ -115,7 +118,8 @@ function pidAlive(pid: number): boolean {
 
 /** Is this lease dead: an old heartbeat, or (same host) a holder process that no longer exists? */
 export function isStale(l: WorkspaceLease, staleMs: number, now = Date.now()): boolean {
-  if (now - Date.parse(l.heartbeatAt) > staleMs) return true;
+  const beat = Date.parse(l.heartbeatAt);
+  if (Number.isNaN(beat) || now - beat > staleMs) return true;
   return l.host === os.hostname() && !pidAlive(l.pid);
 }
 
@@ -141,18 +145,37 @@ export function tryAcquireWorkspaceLease(homeDir: string, workspace: string, hol
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
     const cur = read(file);
-    if (!cur) continue; // being written or just removed: try again
+    if (!cur) {
+      // T096: unreadable. A file the creator is still writing is seconds old: wait. An empty/corrupt one that has sat
+      // there is stale: move it aside (never recurse on it).
+      let ageMs = 0;
+      try {
+        ageMs = Date.now() - fs.statSync(file).mtimeMs;
+      } catch {
+        continue; // just removed: try again
+      }
+      if (ageMs > 2000) removeStale(file);
+      continue;
+    }
     if (cur.token === holder.token) return { ok: true, lease: cur, reentered: true };
     if (!isStale(cur, opts.staleMs ?? DEFAULT_WORKSPACE_LEASE.staleMs)) return { ok: false, heldBy: cur };
     // Take over a dead lease: only one renamer succeeds; the loser retries and sees the winner's lease.
-    try {
-      fs.renameSync(file, `${file}.stale-${crypto.randomBytes(4).toString('hex')}`);
-    } catch {
-      /* someone else took it over first */
-    }
+    removeStale(file);
   }
   const cur = read(file);
-  return cur ? { ok: false, heldBy: cur } : tryAcquireWorkspaceLease(homeDir, workspace, holder, opts);
+  // no recursion: a file that is still unreadable is reported as held by an unknown holder
+  return { ok: false, heldBy: cur ?? { pid: 0, host: 'unknown', kind: 'cli', id: 'unknown', token: '', label: 'a workspace lease file that could not be read', workspace: realWorkspace(workspace), since: now, heartbeatAt: now } as WorkspaceLease };
+}
+
+/** T097: move a dead lease aside (only one renamer wins) and delete it, so stale files do not pile up. */
+function removeStale(file: string): void {
+  const gone = `${file}.stale-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.renameSync(file, gone);
+    fs.rmSync(gone, { force: true });
+  } catch {
+    /* someone else took it over first */
+  }
 }
 
 /** Acquire, waiting up to `waitMs` for the current holder to finish. */
@@ -236,10 +259,14 @@ export function describeHolder(l: WorkspaceLease): string {
 }
 
 /** Keep a lease alive while `fn` runs, then release it. The timer never keeps the process alive. */
-export function keepAlive(homeDir: string, workspace: string, token: string, heartbeatMs = DEFAULT_WORKSPACE_LEASE.heartbeatMs): () => void {
+export function keepAlive(homeDir: string, workspace: string, token: string, heartbeatMs = DEFAULT_WORKSPACE_LEASE.heartbeatMs, onLost?: () => void): () => void {
   const t = setInterval(() => {
     try {
-      heartbeatLease(homeDir, workspace, token);
+      // T097: the lease was taken over after going stale: stop beating and say so
+      if (!heartbeatLease(homeDir, workspace, token)) {
+        clearInterval(t);
+        onLost?.();
+      }
     } catch {
       /* best effort */
     }

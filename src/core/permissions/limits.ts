@@ -119,6 +119,16 @@ export function spentOn(homeDir: string, date = localDate()): { costUsd: number;
 // ------------------------------------------------------------ admission
 
 const sessionTotals = new Map<string, { costUsd: number; tokens: number }>();
+/** T145: with `limits.ledger: false` nothing is written to disk, so a daily limit counts what THIS process spent today. */
+const processDay = new Map<string, { costUsd: number; tokens: number; calls: number }>();
+/** Test hook: forget the in-memory daily totals. */
+export function resetProcessSpend(): void {
+  processDay.clear();
+}
+function spentToday(cfg: HarnessConfig): { costUsd: number; tokens: number; calls: number } {
+  if (limitsConfig(cfg).ledger) return spentOn(cfg.homeDir);
+  return processDay.get(localDate()) ?? { costUsd: 0, tokens: 0, calls: 0 };
+}
 export function sessionSpend(sessionId: string): { costUsd: number; tokens: number } {
   return sessionTotals.get(rootSession(sessionId)) ?? { costUsd: 0, tokens: 0 };
 }
@@ -155,7 +165,7 @@ export function limitsCheck(cfg: HarnessConfig, sessionId: string, next: { token
   for (const [k, st] of [['maxCostUsdPerDay', day], ['maxTokensPerDay', tok], ['maxCostUsdPerSession', ses]] as const)
     if (st === 'exhausted') return `Stopped before ${when}: limits.${k} is ${lim[k]} (exhausted; remove the key for no limit). See /usage.`;
   if (day === 'limited' || tok === 'limited') {
-    const today = spentOn(cfg.homeDir);
+    const today = spentToday(cfg);
     const held = reserved.day;
     const pending = held.tokens || held.costUsd ? ` (plus ${held.tokens} tokens / ${usd(held.costUsd)} reserved by calls in flight)` : '';
     if (day === 'limited' && today.costUsd + held.costUsd + next.costUsd > lim.maxCostUsdPerDay!)
@@ -186,7 +196,15 @@ export function recordCall(scope: AdmissionScope, usage: Usage, model: string, c
   t.costUsd += costUsd;
   t.tokens += usage.promptTokens + usage.completionTokens;
   sessionTotals.set(root, t);
-  if (!limitsConfig(scope.config).ledger) return;
+  if (!limitsConfig(scope.config).ledger) {
+    const d = localDate();
+    const p = processDay.get(d) ?? { costUsd: 0, tokens: 0, calls: 0 };
+    p.costUsd += costUsd;
+    p.tokens += usage.promptTokens + usage.completionTokens;
+    p.calls++;
+    processDay.set(d, p);
+    return;
+  }
   recordUsage(scope.config.homeDir, { ts: new Date().toISOString(), session: root, run: scope.runId, depth: scope.depth, model, promptTokens: usage.promptTokens, completionTokens: usage.completionTokens, costUsd, estimated: usage.estimated || undefined, ...(scope.kind && scope.kind !== 'agent' ? { kind: scope.kind } : {}) });
 }
 
@@ -207,6 +225,12 @@ registerAgentExtension({
   // admission settle (v1.1 R4), so helper calls (summaries, approver, apply model …) are counted exactly once.
   // The org quota (N22) is checked per request in the admission policy above; the turn gate also awaits a
   // fresh org answer when the last one is stale, so a turn never starts on an outdated quota.
+  onSessionStart(a) {
+    // T145: a daily limit with the ledger off cannot see other sessions' spend; say so instead of ignoring it silently
+    const lim = limitsConfig(a.config);
+    if (a.depth === 0 && !lim.ledger && (limitState(lim.maxCostUsdPerDay) !== 'unlimited' || limitState(lim.maxTokensPerDay) !== 'unlimited'))
+      a.notice('warn', 'limits.ledger is false, so the daily limit (limits.maxCostUsdPerDay / maxTokensPerDay) only counts what this process spends; spend by other sessions and earlier runs today is not seen. Set limits.ledger to true for a day-wide limit.');
+  },
   async beforeTurn(a) {
     const local = admission(a);
     if (local) return local;
