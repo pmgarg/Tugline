@@ -324,3 +324,6 @@ T317 | S | classifier | V1-review | the auto-mode classifier is never shown the 
 T318 | S | policy | V1-review | policyForConfig omits credentialPaths and autoClassifyAllShell, which the agent passes
 T319 | S | policy | V1-review | the git -C <dir> allowlist check is textual: a symlink pointing outside the workspace is accepted
 T320 | S | hooks | V2-review | container sessions set hooks: {} in the inner config, so the user's PreToolUse guard hooks never run inside a container session (undocumented)
+T321 | S | core | V3-review | transcript redaction never redacts secrets that appear in object keys (any depth)
+T322 | B | core | V3-review | a stream that ends with [DONE] but no finish_reason now fails every call after 3 retries; treat [DONE] as a clean end
+T323 | B | core | V3-review | approving a plan-mode subagent's plan switches the PARENT session from plan mode to acceptEdits (shared policy)
