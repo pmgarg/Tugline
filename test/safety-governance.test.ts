@@ -475,3 +475,119 @@ test('N22 (T127): an answer for an earlier day does not satisfy usage.failClosed
     resetOrgUsage();
   }
 });
+
+// ---- memory-area review fixes: audit chain (T146, T151), export (T147), by (T148), sink retry (T152)
+
+async function writeAuditEvents(n: number) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-audit-k-'));
+  const cfg = testConfig('http://unused', { homeDir: home });
+  const { recordSecurityEvent } = await import('../src/core/permissions/audit.js');
+  const api: any = { config: cfg, sessionId: 's1', runId: 'r1', depth: 0, workspace: tmpWorkspace({}), agent: {} };
+  for (let i = 0; i < n; i++) recordSecurityEvent(api, { type: 'approval', category: 'execute', decision: 'allow', by: 'classifier', reason: `event ${i}`, tool: 'bash' });
+  const dir = auditDir(home);
+  const file = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'))!);
+  return { home, cfg, file };
+}
+
+test('T146/T151: the audit chain is keyed with full hashes; a cut-off file and a file rewritten from line 1 fail verify', async () => {
+  const { home, file } = await writeAuditEvents(3);
+  assert.ok(fs.existsSync(path.join(home, 'audit.key')));
+  assert.equal(fs.statSync(path.join(home, 'audit.key')).mode & 0o077, 0, 'the key is private');
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.match(lines[0]!, /"_h":"[0-9a-f]{64}"\}$/);
+  assert.equal(verifyHashChain(file).broken, 0);
+  // delete the last line
+  fs.writeFileSync(file, lines.slice(0, -1).join('\n') + '\n');
+  assert.notEqual(verifyHashChain(file).broken, 0, 'a cut-off file must not verify');
+  // rewrite from line 1 with the old unkeyed algorithm (what anyone without the key can do)
+  let prev = 'genesis';
+  const forged = lines.slice(0, 2).map((l) => {
+    const body = l.replace(/,"_h":"[0-9a-f]+"\}$/, '') + '}';
+    const h = crypto.createHash('sha256').update(prev + body).digest('hex').slice(0, 32);
+    prev = h;
+    return `${body.slice(0, -1)},"_h":"${h}"}`;
+  });
+  fs.writeFileSync(file, forged.join('\n') + '\n');
+  assert.notEqual(verifyHashChain(file).broken, 0, 'a rewritten file must not verify');
+  // a keyed file whose tail anchor is deleted does not verify either
+  const { file: f2, home: h2 } = await writeAuditEvents(2);
+  fs.rmSync(path.join(h2, 'audit-anchors'), { recursive: true });
+  assert.notEqual(verifyHashChain(f2).broken, 0);
+});
+
+test('T146: old unkeyed audit logs are still readable and reported as legacy, not as a crash', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-audit-l-'));
+  fs.mkdirSync(auditDir(home), { recursive: true });
+  const f = path.join(auditDir(home), 'security-20260101T000000Z-1-abc.jsonl');
+  const body = '{"v":1,"ts":"2026-01-01T00:00:00.000Z"}';
+  const h = crypto.createHash('sha256').update('genesis' + body).digest('hex').slice(0, 32);
+  fs.writeFileSync(f, `${body.slice(0, -1)},"_h":"${h}"}\n`);
+  const r = verifyHashChain(f);
+  assert.equal(r.broken, 0);
+  assert.equal(r.legacy, true);
+  let out = '';
+  assert.equal(auditCommand(['verify'], { config: testConfig('http://unused', { homeDir: home }), write: (t: string) => (out += t) }), 0);
+  assert.match(out, /^legacy /m);
+});
+
+test('T147: audit export with a bad --since reports it (exit 2) instead of throwing', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-audit-s-'));
+  let out = '';
+  assert.equal(auditCommand(['export', '--since', 'yesterday'], { config: testConfig('http://unused', { homeDir: home }), write: (t: string) => (out += t) }), 2);
+  assert.match(out, /--since expects/);
+});
+
+test('T148: a "no user is available" refusal is recorded as by harness, not human', async () => {
+  const { globalExtensions } = await import('../src/core/agent/extensions.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-audit-n-'));
+  const cfg = testConfig('http://unused', { homeDir: home });
+  const seen: SecurityEvent[] = [];
+  const off = onSecurityEvent((e) => seen.push(e));
+  try {
+    const x = globalExtensions().find((e) => e.id === 'ws3-security-events');
+    assert.ok(x?.onEvent, 'extension registered');
+    const api: any = { config: cfg, sessionId: 's', depth: 0, workspace: tmpWorkspace({}), agent: {} };
+    x!.onEvent!(api, { type: 'refusal', tool: 'bash', args: {}, reason: 'no user is available to approve this (the command writes outside the workspace)' } as any);
+  } finally {
+    off();
+  }
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.category, 'no_user');
+  assert.equal(seen[0]!.by, 'harness');
+});
+
+test('T152: a failed HTTP anchor post is retried and delivered when the sink recovers', async () => {
+  const { AuditSink } = await import('../src/core/permissions/auditSink.js');
+  const http = await import('node:http');
+  let hits = 0;
+  const got: string[] = [];
+  const srv = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (c) => (b += c));
+    req.on('end', () => {
+      hits++;
+      if (hits < 3) return void res.writeHead(503).end();
+      got.push(b);
+      res.writeHead(200).end();
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const sink = new AuditSink(`http://127.0.0.1:${(srv.address() as any).port}/`);
+    sink.retryDelaysMs = [5, 5, 5];
+    sink.send({ session: 's', file: 'f', line: 1, hash: 'h', ts: 't' });
+    await sink.flush();
+    assert.equal(got.length, 1, 'delivered after two failures');
+    assert.equal(sink.failures, 0);
+    assert.equal(sink.retries, 2);
+  } finally {
+    srv.close();
+  }
+});
+
+test('T153: the harness version is read from the package (never the made-up 1.0.0), and a build that cannot know it says so', async () => {
+  const m = await import('../src/core/policy/managed.js');
+  const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'package.json'), 'utf8'));
+  assert.equal(m.TUGLINE_VERSION_KNOWN, true);
+  assert.equal(m.TUGLINE_VERSION, pkg.version);
+});

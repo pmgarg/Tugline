@@ -371,6 +371,8 @@ export class Agent {
   /** Subagents started with run_in_background (D1). */
   readonly backgroundTasks = new Map<string, BackgroundTask>();
   // G2: where untrusted content entered the conversation (message index), if it has
+  /** T166: bumped whenever the conversation is replaced (/clear, resume), so the checkpoint chat-rewind guard can tell */
+  historyEpoch = 0;
   private taint?: { source: string; index: number };
   private containment?: TaintContainment;
   /** Every file change made by the agent this session (for /undo). `before` is null for files it created. */
@@ -762,6 +764,7 @@ export class Agent {
 
   clear(): void {
     this.cancelPendingCompaction();
+    this.historyEpoch++;
     this.messages = [];
     this.todos = [];
     this.taint = undefined;
@@ -779,6 +782,7 @@ export class Agent {
    */
   loadHistory(msgs: ChatMessage[], brief?: TaskBrief): void {
     this.cancelPendingCompaction();
+    this.historyEpoch++;
     this.messages = [{ role: 'system', content: this.sentSystemPrompt() }, ...msgs.filter((m) => m.role !== 'system')];
     const attached = (msgs as { taskBrief?: TaskBrief }).taskBrief;
     // R14: the durable state stored with the journal these messages came from
@@ -2889,7 +2893,7 @@ export class Agent {
     for (const p of proposals) {
       const answer = await ask(`Remember this for future sessions in this project?\n[${p.kind}] ${p.key}: ${p.text}`, ['yes', 'no']);
       if (!/^y/i.test(String(answer).trim())) continue;
-      const r = addMemory(memoryFile('project', this.workspace, this.config.homeDir), p);
+      const r = addMemory(memoryFile('project', this.workspace, this.config.homeDir), { ...p, source: 'agent', tainted: !!this.taint });
       this.emit({ type: 'notice', level: 'info', message: `remembered: ${r.line}` });
     }
   }

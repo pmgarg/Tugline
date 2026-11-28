@@ -78,7 +78,7 @@ export class SecretVault {
       const v = this.readFile()[name];
       if (typeof v === 'string') value = v;
     }
-    if (value === undefined) throw new SecretError(`secret "${name}" is not set. Ask the user to add it (tug secrets set ${name}, or ${envNameFor(name)}=…); never ask them to paste it into the chat.`);
+    if (value === undefined) throw new SecretError(`secret "${name}" is not set. Ask the user to add it (set ${envNameFor(name)} in the environment, or add "${name}" to ${this.file} with mode 600); never ask them to paste it into the chat.`);
     this.used.add(value);
     return value;
   }
@@ -86,7 +86,7 @@ export class SecretVault {
   /** Names only; values never leave the vault through this API. */
   list(): string[] {
     const names = new Set(Object.keys(this.readFile()));
-    for (const k of Object.keys(this.env)) if (k.startsWith('TUG_SECRET_')) names.add(k.slice(10).toLowerCase());
+    for (const k of Object.keys(this.env)) if (k.startsWith('TUG_SECRET_')) names.add(k.slice('TUG_SECRET_'.length).toLowerCase());
     return [...names].sort();
   }
 

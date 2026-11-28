@@ -322,7 +322,7 @@ A repository's `.tugline/config*.json` and `.mcp.json` come from whoever wrote t
 
 ### Checkpoints
 
-On by default (`checkpoints.enabled`). Before every turn and every shell command, the workspace is snapshotted into a shadow git repo at `~/.tugline/checkpoints/<project>/` (or content-addressed copies when git is missing). Your own `.git` is never touched. `.gitignore`d files, `.tuglineignore`d files, `node_modules/`, `.venv/`, `__pycache__/` and files over `checkpoints.maxFileMB` (5) are excluded.
+On by default (`checkpoints.enabled`). Before every turn and every shell command, the workspace is snapshotted into a shadow git repo at `~/.tugline/checkpoints/<project>/` (or content-addressed copies when git is missing). Your own `.git` is never touched. `.gitignore`d files, `.tuglineignore`d files, `node_modules/`, `.venv/`, `__pycache__/` and files over `checkpoints.maxFileMB` (5) are excluded. Old checkpoints are pruned (`checkpoints.retainCount` 500 and `checkpoints.retainDays` 30; 0 turns a limit off) and the shadow store is garbage-collected (`checkpoints.gc`). Three failed snapshots switch checkpoints off for that session only.
 
 - `/checkpoints` lists them.
 - `/rewind 2` goes back two turns (files and chat); `/rewind <id> files` restores files only. A rewind takes a `pre-restore` checkpoint first, so it can be undone.
@@ -488,7 +488,7 @@ The policy is applied after every other layer (files, env, flags, VS Code settin
 ### Security events and audit export
 
 - Every refusal, approval (by the user or by an approver, with who decided), taint (untrusted content entering the context), protected-path restore, sandbox state, secret redaction and managed-policy violation is recorded as a structured security event.
-- Events go to `~/.tugline/audit/security-*.jsonl`. These files are hash-chained like the run journal: each line's `_h` is sha256(previous hash + line).
+- Events go to `~/.tugline/audit/security-*.jsonl`. These files are hash-chained with a key: each line's `_h` is HMAC-SHA256(previous hash + line) under a per-install secret (`~/.tugline/audit.key`, mode 0600), and a signed tail record in `~/.tugline/audit-anchors/` stores the line count and last hash, so a file with lines cut off or one rewritten from line 1 fails `tug audit verify`. Logs written before the key existed are reported as `legacy` (unkeyed: edits are caught, a cut-off is not).
 - When telemetry is on, each event is also an OpenTelemetry `oh.safety_event` span event. With `audit.sink` set, each line's hash also goes to the company store.
 - Content (arguments, matched text) is left out unless `securityEvents.includeContent` is true.
 
@@ -544,7 +544,7 @@ Set it per model with `editFormat` on the profile. Behaviour you can rely on:
 
 **Background jobs.** Set `agent.backgroundJobs: true`. Then `bash` accepts `run_in_background`, and `monitor`, `job_output` and `job_kill` appear. Logs go to `~/.tugline/jobs/<id>.log`. Jobs are killed when the session ends unless started with `persist: true`. `/jobs` lists them.
 
-**Memory.** The `remember` tool writes typed, keyed lines to `<ws>/.tugline/MEMORY.md` (project) or `~/.tugline/MEMORY.md` (user); a new memory with the same key supersedes the old one. Writing memory always asks. `/memory` shows it; `/memory add [--user] <text>` writes directly. `agent.autoMemory: true` proposes memories at session end and asks before writing.
+**Memory.** The `remember` tool writes typed, keyed lines to `<ws>/.tugline/MEMORY.md` (project) or `~/.tugline/MEMORY.md` (user); a new memory with the same key supersedes the old one, unless the old record is more trusted (user over import over agent): then both are kept. Each record carries `{source=user|import|agent|tool}` and `,tainted` when the run had read untrusted content; records written by the agent or while tainted are shown to the model inside an `<untrusted_memory>` block as data, never instructions. Text that looks like an instruction to the model (prompt injection) is refused. Writing memory always asks, and the prompt shows the whole text. `/memory` shows it; `/memory add [--user] <text>` writes directly. `agent.autoMemory: true` proposes memories at session end and asks before writing.
 
 **Project instructions.** `~/.tugline/AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, `.tugline/MEMORY.md`, `.github/copilot-instructions.md`, plus `.cursor/rules/**/*.mdc`, `.cursorrules`, `.clinerules` and `GEMINI.md`. Glob-scoped rules are appended to the tool result the first time a matching file is read.
 

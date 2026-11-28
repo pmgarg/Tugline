@@ -30,7 +30,11 @@ export const rememberTool: ToolDef<Args> = {
     },
     required: ['text'],
   },
-  title: (a) => `Remember (${a.scope ?? 'project'}): ${String(a.text ?? '').slice(0, 80)}`,
+  // T312: the approval prompt shows the whole record (max 500 chars), or a marked excerpt plus the length
+  title: (a) => {
+    const t = String(a.text ?? '');
+    return `Remember (${a.scope ?? 'project'}${a.key ? `, key ${String(a.key).slice(0, 48)}` : ''}): ${t.length > 600 ? `${t.slice(0, 600)} […excerpt: ${t.length} chars in all, over the 500 limit so it will be refused]` : t}`;
+  },
   permissionInput: (a, ctx) =>
     (a.scope ?? 'project') === 'user'
       ? { alwaysAsk: 'writes your user memory (~/.tugline/MEMORY.md), which is loaded into every future session in every project' }
@@ -42,14 +46,14 @@ export const rememberTool: ToolDef<Args> = {
   async run(a, ctx) {
     const scope = a.scope ?? 'project';
     const file = memoryFile(scope, ctx.workspace, ctx.config.homeDir);
-    let r: { line: string; superseded: string[] };
+    let r: { line: string; superseded: string[]; kept: string[] };
     try {
-      r = addMemory(file, { kind: a.kind ?? 'fact', key: a.key ?? '', text: a.text });
+      r = addMemory(file, { kind: a.kind ?? 'fact', key: a.key ?? '', text: a.text, source: 'agent', tainted: !!ctx.taint });
     } catch (e) {
       throw new ToolError((e as Error).message);
     }
     const where = scope === 'user' ? '~/.tugline/MEMORY.md' : path.relative(ctx.workspace, file);
-    return { output: `Saved to ${where}:\n${r.line}${r.superseded.length ? `\nSuperseded:\n${r.superseded.join('\n')}` : ''}\nIt will be in the instructions of the next session.`, meta: { memoryFile: file } };
+    return { output: `Saved to ${where}:\n${r.line}${r.superseded.length ? `\nSuperseded:\n${r.superseded.join('\n')}` : ''}${r.kept.length ? `\nNot superseded (a more trusted record has this key; both are kept):\n${r.kept.join('\n')}` : ''}\nIt will be in the instructions of the next session.`, meta: { memoryFile: file } };
   },
 };
 
