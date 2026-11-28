@@ -23,6 +23,7 @@ import { applyGovernance } from './policy/managed.js';
 import { modeWithin } from './permissions/authority.js';
 import { applyPlugins } from './plugins/index.js';
 import { requestedRunner, type RunnerName } from './sandbox/settings.js';
+import { parseJsonc } from './util/jsonc.js';
 
 export interface McpServerConfig {
   /** stdio */
@@ -205,7 +206,7 @@ function readJson(file: string): any {
     const raw = fs.readFileSync(file, 'utf8');
     // T171: an empty file counts as absent (the sandbox's read-only placeholder for a missing .mcp.json is one)
     if (!raw.trim()) return undefined;
-    return JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+    return parseJsonc(raw);
   } catch (e) {
     throw new Error(`invalid JSON in ${file}: ${(e as Error).message}`);
   }
@@ -271,7 +272,7 @@ export function trustWorkspace(homeDir: string, workspace: string): void {
 
 function readJsonSafe(f: string): any {
   try {
-    return JSON.parse(fs.readFileSync(f, 'utf8'));
+    return parseJsonc(fs.readFileSync(f, 'utf8'));
   } catch {
     return undefined;
   }

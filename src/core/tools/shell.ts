@@ -250,7 +250,7 @@ export interface SpawnSpec {
    * T171: called once when the spawned process has ended, with its output; the wrapper that set it cleans up (the
    * sandbox removes the placeholders it created) and may return a note to append to the output.
    */
-  onExit?: (output: string) => string | undefined;
+  onExit?: (output?: string) => string | undefined | void;
 }
 export type CommandWrap = (spec: SpawnSpec) => SpawnSpec;
 /** Factories return a wrapper for this config, or undefined to leave commands unchanged (SPEC S0.7). */
@@ -527,7 +527,7 @@ export function execCommand(opts: {
     const ended = (output: string): string => {
       let note: string | undefined;
       try {
-        note = built.onExit?.(output);
+        note = built.onExit?.(output) || undefined;
       } catch {
         /* cleanup never breaks the result */
       }

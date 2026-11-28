@@ -44,6 +44,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { projectKey } from '../agent/journal.js';
 import { denyReadPaths, expandTilde, within } from './settings.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface ContainerSettings {
   /** auto = docker if it runs, else podman */
@@ -109,48 +110,7 @@ function settingsOf(cfg: HarnessConfig): ContainerSettings {
   return { ...((cfg.sandbox as { container?: ContainerSettings } | undefined)?.container ?? {}), ...(cfg.container ?? {}) };
 }
 
-/** Parse JSON with line and block comments and trailing commas (devcontainer.json, the user config), without touching strings. */
-export function parseJsonc(text: string): any {
-  let out = '';
-  let inStr = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (inStr) {
-      out += ch;
-      if (ch === '\\') out += text[++i] ?? '';
-      else if (ch === '"') inStr = false;
-    } else if (ch === '"') {
-      inStr = true;
-      out += ch;
-    } else if (ch === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++;
-      out += '\n';
-    } else if (ch === '/' && text[i + 1] === '*') {
-      i = text.indexOf('*/', i + 2);
-      if (i < 0) break;
-      i++;
-    } else out += ch;
-  }
-  // T172: drop trailing commas in a second string-aware pass (comments are gone, so a comma followed only by
-  // whitespace and a closing bracket outside a string is a trailing comma); string contents are never touched.
-  let res = '';
-  inStr = false;
-  const trailing = /,\s*[}\]]/y;
-  for (let i = 0; i < out.length; i++) {
-    const ch = out[i]!;
-    if (inStr) {
-      res += ch;
-      if (ch === '\\') res += out[++i] ?? '';
-      else if (ch === '"') inStr = false;
-    } else if (ch === '"') {
-      inStr = true;
-      res += ch;
-    } else if (ch === ',' && ((trailing.lastIndex = i), trailing.test(out))) {
-      continue;
-    } else res += ch;
-  }
-  return JSON.parse(res);
-}
+export { parseJsonc }; // moved to util/jsonc.ts so every config reader shares it
 
 /** Which engine and image a container session would use, or why it cannot start. */
 export function containerSessionPlan(cfg: HarnessConfig, workspace: string, engineArg?: string, probe: (bin: string) => boolean = runs): SessionPlan {

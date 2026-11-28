@@ -233,9 +233,51 @@ export function setGitConfigSandboxedHook(f: ((cfg: AgentApi['config']) => boole
   return prev;
 }
 
+/**
+ * T171 x guard: a read-only path that did not exist when a sandboxed command was spawned is bound to a placeholder, and bwrap
+ * leaves the empty mount point (an empty file or directory) behind in the workspace. That leftover is the sandbox's, not a change
+ * the command made, so the guard removes it before it compares (otherwise every sandboxed command read as "created .envrc,
+ * .mcp.json" and the guard reported a protected_restore). Only an EMPTY regular file or an empty directory is removed.
+ */
+const sandboxPlaceholders = new Set<string>();
+export function noteSandboxPlaceholder(abs: string): void {
+  sandboxPlaceholders.add(abs);
+}
+/** The placeholders noted and not removed yet (the sandbox counts them as in use by the commands that bind them). */
+export function sandboxPlaceholderPaths(): string[] {
+  return [...sandboxPlaceholders];
+}
+/**
+ * T171 (round 2): set by sandbox/index.ts. The placeholders among `paths` that must not be removed yet: a command of
+ * this process still uses them, or any process on the machine has a mount on them. Unlinking a mount point that is
+ * mounted in another sandbox's namespace DETACHES that mount there, so the other command could then create the file.
+ */
+let placeholderBusy: ((paths: string[]) => Set<string>) | undefined;
+export function setPlaceholderBusyHook(f: typeof placeholderBusy): void {
+  placeholderBusy = f;
+}
+export function reapSandboxPlaceholders(ws: string): void {
+  const mine = [...sandboxPlaceholders].filter((abs) => abs.startsWith(ws + path.sep));
+  if (!mine.length) return;
+  const busy = placeholderBusy?.(mine) ?? new Set<string>();
+  for (const abs of mine) {
+    if (busy.has(abs)) continue;
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isFile() && st.size === 0) fs.unlinkSync(abs);
+      else if (st.isDirectory() && fs.readdirSync(abs).length === 0) fs.rmdirSync(abs);
+      else continue;
+    } catch {
+      /* gone already, or still mounted in a running command: the next check tries again */
+    }
+    sandboxPlaceholders.delete(abs);
+  }
+}
+
 /** Compare the protected set with `against`, restore it, and re-anchor the trusted state. Null when nothing changed. */
 export function checkAndRestore(s: WsState, what: string, against: ProtectedFingerprint | undefined = s.trusted, adoptAbs: string[] = [], o: { userEdit?: boolean } = {}): GuardViolation | null {
   if (!against) return null;
+  reapSandboxPlaceholders(s.ws);
   const now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
   let changes = diffProtected(against, now);
   if (!changes.length) {

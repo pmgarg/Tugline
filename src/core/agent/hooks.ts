@@ -36,6 +36,7 @@ import { platformSpawnArgs } from '../util/procs.js';
 import { registerAgentExtension, type AgentApi } from './extensions.js';
 import { registerSlashCommand } from '../commands.js';
 import { prefilter } from '../approver/prefilter.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SessionEnd', 'PreCompact', 'SubagentStart', 'SubagentStop', 'PermissionRequest', 'Notification', 'PermissionDenied'] as const; // N43: PermissionDenied fires when auto mode blocks a call
 export type HookEvent = (typeof HOOK_EVENTS)[number];
@@ -264,7 +265,7 @@ export interface ProjectHook {
 function readHooksFrom(file: string): Record<string, HookConfig[]> {
   try {
     const raw = fs.readFileSync(file, 'utf8');
-    const j = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+    const j = parseJsonc(raw);
     return j && typeof j.hooks === 'object' && j.hooks ? j.hooks : {};
   } catch {
     return {};

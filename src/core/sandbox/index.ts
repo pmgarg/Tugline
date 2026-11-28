@@ -44,7 +44,7 @@ import { registerCommandWrapper, setContainerReadOnlyHook, setExpectedRunnerHook
 import { registerAgentExtension } from '../agent/extensions.js';
 import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
-import { guardedGlobs, setGitConfigSandboxedHook } from '../permissions/protect.js';
+import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, sandboxPlaceholderPaths, setGitConfigSandboxedHook, setPlaceholderBusyHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
@@ -488,8 +488,9 @@ export function placeholderTargets(workspace: string, readOnly: string[]): Map<s
   return out;
 }
 
-// T171 (round 2): placeholders this process made bwrap create, and how many of its commands still use each one.
-const ourPlaceholders = new Map<string, 'file' | 'dir'>();
+// T171 (round 2): the placeholders are registered with the protected-path guard (noteSandboxPlaceholder), which removes
+// the empty ones (reapSandboxPlaceholders). Here: how many commands of this process still use each one, so neither
+// a command's end nor the guard removes a placeholder another command still has mounted.
 const placeholderUsers = new Map<string, number>();
 let placeholderExitHook = false;
 
@@ -529,46 +530,22 @@ function mountedAnywhere(paths: string[]): Set<string> {
   return found;
 }
 
-/**
- * Remove the placeholders this process created that no command of ours still uses, no process has mounted, and that
- * are still empty and of the kind we made (a file or directory the user has since put content in is kept).
- */
-export function sweepPlaceholders(): string[] {
-  const idle = [...ourPlaceholders.keys()].filter((p) => !(placeholderUsers.get(p) ?? 0));
-  if (!idle.length) return [];
-  const busy = mountedAnywhere(idle);
-  const removed: string[] = [];
-  for (const p of idle) {
-    if (busy.has(p)) continue;
-    const kind = ourPlaceholders.get(p)!;
-    try {
-      const st = fs.lstatSync(p);
-      if (kind === 'file' && st.isFile() && st.size === 0) fs.unlinkSync(p);
-      else if (kind === 'dir' && st.isDirectory() && fs.readdirSync(p).length === 0) fs.rmdirSync(p);
-      else {
-        ourPlaceholders.delete(p); // no longer an empty placeholder: it is the user's now
-        continue;
-      }
-      removed.push(p);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') continue; // busy or not ours to remove: try again later
-    }
-    ourPlaceholders.delete(p);
-  }
-  return removed;
-}
+setPlaceholderBusyHook((paths) => {
+  const busy = new Set(paths.filter((p) => (placeholderUsers.get(p) ?? 0) > 0));
+  const idle = paths.filter((p) => !busy.has(p));
+  for (const p of idle.length ? mountedAnywhere(idle) : []) busy.add(p);
+  return busy;
+});
 
-/** Register the placeholders one spawn creates (or reuses); the returned function releases them when it ends. */
-function holdPlaceholders(targets: Map<string, 'file' | 'dir'>, reused: string[]): () => void {
-  for (const [p, kind] of targets) if (!ourPlaceholders.has(p)) ourPlaceholders.set(p, kind);
-  const held = [...new Set([...targets.keys(), ...reused])];
+/** Count one spawn as a user of the placeholders it binds; the returned function releases them and reaps the idle ones. */
+function holdPlaceholders(ws: string, held: string[]): () => void {
   for (const p of held) placeholderUsers.set(p, (placeholderUsers.get(p) ?? 0) + 1);
   if (!placeholderExitHook && held.length) {
     placeholderExitHook = true;
     process.on('exit', () => {
-      placeholderUsers.clear();
+      placeholderUsers.clear(); // our commands die with us; a mount elsewhere still keeps its placeholder
       try {
-        sweepPlaceholders();
+        for (const w of new Set(sandboxPlaceholderPaths().map((p) => path.dirname(p)))) reapSandboxPlaceholders(w);
       } catch {
         /* best effort at exit */
       }
@@ -584,7 +561,7 @@ function holdPlaceholders(targets: Map<string, 'file' | 'dir'>, reused: string[]
       else placeholderUsers.delete(p);
     }
     try {
-      sweepPlaceholders();
+      reapSandboxPlaceholders(ws);
     } catch {
       /* best effort: an empty placeholder left behind is harmless (an empty .mcp.json counts as absent) */
     }
@@ -601,6 +578,7 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
   // empty mount point behind in the workspace; the sandbox wrapper removes it when the command ends.
   const placeholders = placeholderTargets(opts.workspace, opts.readOnly);
   for (const [abs, kind] of placeholders) {
+    noteSandboxPlaceholder(abs); // the guard and the wrapper remove the empty mount point bwrap leaves
     if (kind === 'file') a.push('--ro-bind', '/dev/null', abs);
     else a.push('--tmpfs', abs, '--remount-ro', abs);
   }
@@ -822,14 +800,14 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
       // T171 (round 2): the placeholders bwrap creates for missing read-only paths are removed when the command ends
       const targets = placeholderTargets(ws, readOnly);
-      const reused = [...ourPlaceholders.keys()].filter((p) => within(p, ws));
       const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets });
-      if (!targets.size && !reused.length) return { ...spec, file: 'bwrap', args, env, runner: 'bwrap' };
-      const release = holdPlaceholders(targets, reused);
-      const gitGuarded = [...targets.keys(), ...reused].some((p) => path.basename(p) === '.git');
+      // the placeholders this spawn creates, and those an earlier one left that it now binds as existing paths
+      const held = [...new Set([...targets.keys(), ...sandboxPlaceholderPaths().filter((p) => within(p, ws))])];
+      const release = holdPlaceholders(ws, held);
+      const gitGuarded = held.some((p) => path.basename(p) === '.git');
       const prev = spec.onExit;
-      const onExit = (output: string): string | undefined => {
-        const before = prev?.(output);
+      const onExit = (output = ''): string | undefined => {
+        const before = prev?.(output) || undefined;
         release();
         const note = gitGuarded && GIT_INIT_HINT.test(output) ? `[sandbox: the workspace has no .git, and the sandbox keeps .git read-only so a command cannot plant git config or hooks that the host later runs. Run \`git init\` (and other first-time repository setup) outside the sandbox, then retry.]` : undefined;
         return [before, note].filter(Boolean).join('\n') || undefined;

@@ -21,6 +21,7 @@ import { projectAllowProblem } from './ruleScope.js';
 import { projectMayLoosen } from '../config.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import type { AgentApi } from '../agent/extensions.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 type Kind = 'allow' | 'ask' | 'deny';
 const KINDS: Kind[] = ['allow', 'ask', 'deny'];
@@ -28,7 +29,7 @@ const KINDS: Kind[] = ['allow', 'ask', 'deny'];
 function readJsonFile(file: string): Record<string, any> {
   try {
     if (!fs.existsSync(file)) return {};
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\s*\/\/.*$/gm, '')) ?? {};
+    return parseJsonc(fs.readFileSync(file, 'utf8')) ?? {};
   } catch (e) {
     throw new Error(`cannot read ${file}: ${(e as Error).message}`);
   }

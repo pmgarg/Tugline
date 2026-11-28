@@ -29,7 +29,8 @@ test('G3 AC1: a resource is read through mcp_resource and the prompt is listed (
   });
   // T070: this test is about resources and prompts, not tool search. It used to fit under agent.toolSearchThreshold
   // (20) only because testConfig's searchProvider "none" also removed web_fetch (the T070 bug): with web_fetch back,
-  // the session has 21 tools and, as documented, MCP tools are then deferred behind tool_search (see the T070 test below).
+  // the session has 21 tools and, as documented, MCP tools are then deferred behind tool_search (see the T070 test below);
+  // with T075 (3.2 chars/token) the built-in schemas alone also pass 15% of this 32k window.
   const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', mcpServers: notesServer(true), agent: { toolSearch: 'off' } }) });
   try {
     await agent.run('what do the notes say?');
