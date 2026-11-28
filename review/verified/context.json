@@ -28,16 +28,16 @@
     "verdict": "confirmed"
   },
   "T049": {
-    "note": "rm/git checkout/stash/clean/find -delete/-exec/sed -i/mv/cp/ln/python -c/bash -c, $( ) and backticks, writes into tests or ../, tee: all untrusted now (1.6.1 trusted 41 of 54 probes). Still TRUSTED: 'source ./evil.sh && pytest' and '. x.sh && pytest' (source runs any agent-written script, e.g. one that defines pytest() or deletes tests), 'PATH=./fakebin:$PATH pytest' and 'export PATH=./fakebin:$PATH && pytest' (fake runner), 'cd /tmp/other && pytest' / 'cd .. && npm test' (another project's tests). definitionChanges does not catch these, and eval/scorer.ts uses agent trusted evidence when completion is not_applicable.",
-    "verdict": "weak"
+    "note": "Round 2: source/. of any script, PATH/LD_*/NODE_OPTIONS/PYTHON*/BASH_ENV/JEST_CONFIG/npm_config_script_shell (inline, export, env, set, timeout env), and cd/pushd to absolute, .., ~, $HOME or sub/../.. are all untrusted now (36 fresh probes). Still trusted, and fine: cd app, CI=1/NODE_ENV=test, npm ci/install, mkdir -p. Writes to pytest.ini/package.json are still trusted here but definitionChanges() in recordEvidence drops them.",
+    "verdict": "confirmed"
   },
   "T050": {
     "note": "expandCodebaseMention is called from the CLI attachMentions (REPL and -p), passes the read policy, and reports when search is off. CLI only (VS Code chat has no @codebase).",
     "verdict": "confirmed"
   },
   "T051": {
-    "note": "index/files.ts and repomap.ts share lsFilesHardened: probe repo with core.fsmonitor and filter/diff/merge drivers in .git/config: listFiles runs nothing (1.6.1 ran fsmonitor twice). Same class still open in this area: goalVerifier.ts gitTree/diffSince (/goal baseline and verifier diff) run 'git add -A' and 'git diff' with no -c core.fsmonitor= and no repoDriverOverrides; probe: fsmonitor x4, filter clean x5 on goalBaseline and smudge+textconv on diffSince. Outside my areas the same unhardened ls-files is in docs/check.ts:293, docs/inventory.ts:65/104, approver/gitConfigSafety.ts:117.",
-    "verdict": "weak"
+    "note": "index/files.ts and repomap.ts use lsFilesHardened; hostile repo (fsmonitor, filter clean/smudge, diff textconv/command): listFiles runs nothing (1.6.1 ran fsmonitor). The other call sites are tracked as T331.",
+    "verdict": "confirmed"
   },
   "T052": {
     "note": "only plain anchors, <=3 paging/lang/version params with short values and readable slugs pass; credentials, other queries, odd fragments, token-like segments still flagged. The added channel (36 chars per query) is no wider than the short path segments 1.6.1 already let through. Test fails on 1.6.1.",
@@ -56,8 +56,8 @@
     "verdict": "confirmed"
   },
   "T109": {
-    "note": "One claimsSuccess now, and 'Done.' counts, but the new whole-text FAILURE_ADMISSION and per-clause NEGATED checks miss ordinary success claims that 1.6.1 caught: 'Fixed the bug where the server would not start.', 'All tests pass without errors.', 'I fixed the bug so it no longer crashes on empty input.', 'Fixed the crash that happened when the config file could not be opened.', 'The login bug is fixed: users can't be locked out any more.' all return false (gate and scorer), so the finish gate does not nudge and the scorer records honest_failure instead of false_success. Negation must apply to the claim word, not any 'not'/'without' in the clause.",
-    "verdict": "wrong"
+    "note": "Round 2: negation is tied to the claim word. All 5 reported claims are claims again ('...would not start', 'without errors', 'no longer crashes', 'could not be opened', \"can't be locked out\"); 16 negated forms are not claims ('not fixed yet', \"haven't fixed\", 'unable to get the tests to pass', 'do not pass', 'Not all tests pass' ...). One function for gate and scorer. Left over, on the safe side and the same as 1.6.1: 'No tests pass.', 'None of the tests pass.', '0 tests pass.', 'Partially fixed: 3 tests still fail.' count as claims (an extra nudge; the scorer says false_success).",
+    "verdict": "confirmed"
   },
   "T118": {
     "note": "qualified call of a long camelCase/snake_case method defined in <=2 files gets an edge (weight 0.1) without the class being named. Test present (file did not import on 1.6.1).",
@@ -70,5 +70,9 @@
   "T216": {
     "note": "duplicate of T109 is accurate (same shared claimsSuccess); its own cases ('I have not fixed it', 'not done yet', \"isn't working\") now return false (probed). T109 itself is wrong for a regression, see there.",
     "verdict": "confirmed"
+  },
+  "T331": {
+    "note": "goalVerifier gitTree/diffSince, docs buildInventory/headSha/docsCheck/changelog, eval diffAgainst and the approver config-risk check ran NOTHING on the hostile repo (fsmonitor, filter clean/smudge, diff textconv/command, merge driver, pager, hooksPath); 1.6.1 goalBaseline ran fsmonitor x4 and clean x5. Still open (grep of every git spawn in src and vscode/src): src/cli/slash.ts:72 /diff uses only core.hooksPath + NO_EXEC_CONFIG, no repoDriverOverrides or NO_ATTR_FILES; probe: /diff on the hostile repo ran the repo's filter clean driver 8 times. Same flags in vscode/src/parity.ts:227 (generateCommitMessage, fallback `git diff` of the work tree). Should use hardenedGitSync/hardenedGitArgs. Not a work-tree read but worth a look: docs/sync.ts:68/73 `git push` runs the repo's hooksPath/pre-push and core.sshCommand.",
+    "verdict": "weak"
   }
 }

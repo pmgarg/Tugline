@@ -1,7 +1,7 @@
 {
   "T003": {
-    "note": "bash now sets failed and agent.ts:2041 increments toolErrorStreak, but the >=8 thrash ceiling is only checked inside fail() (thrown errors). Probe: 12 different failing bash commands in a row (ls missing-N) ran all 12 and the run ended normally. Needs the ceiling check on the non-throw path too, and an agent-level test (the T003 test only checks the flag).",
-    "verdict": "weak"
+    "note": "Round 2: checkErrorCeiling() runs on the non-throw path too. Probe/test: 12 different failing bash commands stop the run at 8 (agent test fails on 1.6.1). Caveat for the owner: any non-zero exit counts, so 8 bash greps in a row with no match (exit 1) also stop a run.",
+    "verdict": "confirmed"
   },
   "T055": {
     "note": "18 probes: raw newline, ', ]', ',}', True/None/False, escaped quotes inside strings, fenced, prose-wrapped, single-quoted: no string content changed (1.6.1 changed 12 of them). Cut-off strings, raw NUL, backslash-newline are refused. Test fails on 1.6.1.",
@@ -48,8 +48,8 @@
     "verdict": "confirmed"
   },
   "T103": {
-    "note": "Security part holds: no read -> refused in validate and run; stale -> refused; symlink to outside present at read time and swapped after read -> refused at write time; link to a protected path inside the workspace -> refused. Regression: run() still calls ledger.forget(abs) after writing, so a second notebook_edit in a row now fails 'cannot edit nb.ipynb before reading it' (probed). Record the new version (recordRead) like edit_file's commit().",
-    "verdict": "weak"
+    "note": "Round 2: notebook_edit records the new version after writing. Probed: no read refused; three edits in a row all OK; external change after the edits refused as stale; symlink to a file outside the workspace refused at write time, target unchanged; link to a protected path refused (round 1).",
+    "verdict": "confirmed"
   },
   "T104": {
     "note": "Probed npm_config_//registry/:_authToken (both cases), _auth, _password, registry with user:pass@, proxy with userinfo, otp, scoped registry: all dropped (1.6.1 kept all). cache/userconfig kept. Side effect worth knowing: npm_config_https_proxy and cafile without credentials are dropped too.",
@@ -64,8 +64,8 @@
     "verdict": "confirmed"
   },
   "T108": {
-    "note": "All-or-none holds (staging failure leaves nothing; host failure rolls back; tests fail on 1.6.1). Regression on the disk host: the final renameSync replaces an in-workspace symlink with a regular file. Probe: link.txt -> real.txt, apply_patch Update link.txt: link became a plain file, real.txt unchanged (edit_file and 1.6.1 write through the link). Stage and rename onto the resolved target.",
-    "verdict": "weak"
+    "note": "Round 2: on the disk host the target is resolved after the confinement checks and staged/renamed onto the real file. Probed: link.txt -> real.txt patched: link stays a link, real.txt updated; a path through a directory symlink updates the real file; link to a protected path and link to outside the workspace refused, targets unchanged; no .tug- temp files left; a move of a symlinked file works. All-or-none tests still pass.",
+    "verdict": "confirmed"
   },
   "T112": {
     "note": "Rust mask matches only real char literals ('a', '\\n', '\\u{..}'), so lifetimes never open a string; dead guard gone. Test fails on 1.6.1.",
