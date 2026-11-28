@@ -27,6 +27,8 @@ import type { ChatViewProvider } from './chat.js';
 import type { HistoryProvider } from './historyView.js';
 import type { TerminalOutputTracker } from './terminal.js';
 import { deleteAllSessions, exportMessages, loadSessionMessages, sessionsSize, toggleFavorite, type SessionInfo } from './sessions.js';
+import { ideContextBlock } from './ideContext.js';
+export { ideContextBlock };
 import { gitPrefix } from '../../src/core/context/worktreeGit.js';
 import { admittedComplete } from './coreBridge.js';
 import { resolveProfile } from '../../src/core/config.js';
@@ -42,15 +44,6 @@ export interface ParityDeps {
   terminal: TerminalOutputTracker;
   log: (m: string) => void;
   workspace: () => string | undefined;
-}
-
-/** The IDE context block (Qwen open-files manager): open editors, the active file, cursor and selection. Opt-in. */
-export function ideContextBlock(o: { workspace: string; active?: { path: string; line: number; col: number; selection?: { startLine: number; endLine: number; text: string } }; open: string[] }): string {
-  const rel = (p: string) => (path.relative(o.workspace, p).startsWith('..') ? p : path.relative(o.workspace, p));
-  const lines = [`open editors: ${o.open.map(rel).join(', ') || '(none)'}`];
-  if (o.active) lines.push(`active: ${rel(o.active.path)} line ${o.active.line} col ${o.active.col}`);
-  if (o.active?.selection) lines.push(`selection (lines ${o.active.selection.startLine}-${o.active.selection.endLine}):\n${o.active.selection.text.slice(0, 2000)}`);
-  return `<attached_context source="ide" kind="editor">\n${lines.join('\n')}\n</attached_context>`;
 }
 
 export interface ParityApi {

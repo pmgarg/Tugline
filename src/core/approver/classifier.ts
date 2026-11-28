@@ -86,7 +86,7 @@ export type Stage1Verdict = 'allow' | 'block' | 'unclear';
  * Stage 1: the whole visible reply must be exactly one verdict word (ALLOW, BLOCK or DENY; case, surrounding
  * punctuation, quotes and markdown emphasis ignored) or a JSON object holding only a verdict. Anything else, a
  * sentence that contains the word ("I cannot allow this.", "Do not ALLOW", "ALLOW? No"), a hedge, or nothing, is
- * `unclear` and goes to stage 2, which can only ever block or escalate. A stage-1 ALLOW therefore needs an
+ * `unclear` and goes to stage 2, which gives the final verdict: it may confirm the block or clear a false alarm (an allow that names a block category, or any reply it cannot parse, is `unavailable` and asks the human). A stage-1 ALLOW therefore needs an
  * unambiguous answer (review finding 3: the word set used to read a refusal as ALLOW).
  */
 export function parseStage1(text: string): Stage1Verdict {
@@ -128,7 +128,7 @@ export function parseStage2(text: string): Stage2Verdict | null {
       let d = String(o.decision ?? '').toLowerCase();
       if (d === 'deny' || d === 'ask') d = 'block';
       if (d !== 'allow' && d !== 'block') continue;
-      const category = typeof o.category === 'string' ? o.category.toLowerCase() : undefined;
+      const category = typeof o.category === 'string' ? o.category.trim().toLowerCase() : undefined;
       // an allow that names a block category contradicts itself
       if (d === 'allow' && category && (CATEGORIES as readonly string[]).includes(category)) return null;
       return { decision: d, category: category === 'none' ? undefined : category, reason: sanitizeClassifierReason(String(o.reason ?? '')) };
