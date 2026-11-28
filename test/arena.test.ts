@@ -130,3 +130,14 @@ test('H6: --suite runs an eval suite with one arm per model (multi-task arena th
   assert.match(report, /\| lazy \| 1 \| 0 \|/);
   assert.ok(!/\| ignored \|/.test(report), 'the models replace the suite arms');
 });
+
+test('T197: a null / empty / boolean criterion is an unparseable verdict, not a score of 0', () => {
+  const all4 = { correctness: 4, completeness: 4, quality: 4, focus: 4, verification: 4 };
+  for (const bad of [null, '', true, [], '  ']) assert.deepEqual(scoreVerdict({ ...all4, focus: bad } as any), { score: null, pass: null }, JSON.stringify(bad));
+  assert.equal(scoreVerdict({ ...all4, focus: '3' } as any).score !== null, true, 'a numeric string still counts');
+});
+
+test('T198: a contestant that crashed ranks after one that ran and failed its check', () => {
+  const e = (model: string, outcome: ArenaEntry['outcome'], error?: string): ArenaEntry => ({ model, profile: model, label: 'A', outcome, stopReason: error ? 'error' : 'end_turn', finalText: '', files: 0, added: 0, removed: 0, diff: '', costUsd: 0, tokens: 0, seconds: 0, ...(error ? { error } : {}) });
+  assert.deepEqual(rank([e('crashed', 'unchecked', 'boom'), e('failed', 'fail'), e('unchecked', 'unchecked')]).map((x) => x.model), ['unchecked', 'failed', 'crashed']);
+});

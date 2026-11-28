@@ -47,6 +47,8 @@ export class Daemon {
   private watchers: fs.FSWatcher[] = [];
   private server?: { url: string; close: () => Promise<void> };
   private lastMinute = '';
+  /** the minute most recently handled (start of it), to notice a stall between two ticks */
+  private lastMinuteAt?: Date;
   private crons = new Map<string, CronSpec>();
   /** workspace → number of active runs, and when the last one ended (grace for trailing fs events). */
   private activeIn = new Map<string, { n: number; endedAt: number }>();
@@ -124,11 +126,24 @@ export class Daemon {
     if (cur && cur.key === key) fs.rmSync(f, { force: true });
   }
 
+  /** A tick that fails (e.g. a corrupt schedules.json) is recorded, never an uncaught exception that kills the daemon. */
+  private safeTick(): void {
+    try {
+      this.tick();
+    } catch (e) {
+      recordActivity(this.home, { kind: 'error', reason: 'tick_failed', detail: (e as Error).message.slice(0, 300) });
+      this.log(`tick failed: ${(e as Error).message}`);
+    }
+  }
+
   /** Evaluate one minute. Safe to call more often: each minute is handled once (and deduped across processes). */
   tick(now = new Date()): void {
     const mk = minuteKey(now);
     if (mk !== this.lastMinute) {
+      const prevAt = this.lastMinuteAt;
       this.lastMinute = mk;
+      this.lastMinuteAt = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+      if (prevAt) this.recordStalledMinutes(prevAt, this.lastMinuteAt);
       for (const s of loadSchedules(this.home)) {
         const c = this.cronOf(s);
         if (!c || !s.enabled || s.trigger.type !== 'cron') continue;
@@ -154,6 +169,29 @@ export class Daemon {
     for (const w of expiredWaits(this.home, now)) {
       if (claim(this.home, w.handle, 'expiry')) recordActivity(this.home, { kind: 'error', scheduleId: w.scheduleId, runId: w.runId, handle: w.handle, reason: 'wait_expired', detail: `${w.reason} (waited since ${w.createdAt})` });
     }
+  }
+
+  /**
+   * T252: the timer ran late (the machine slept, the event loop was blocked): cron minutes strictly between the
+   * previously handled minute and this one were never evaluated. Policy (as for a daemon that was down): they are
+   * not run late, but each one is written to the activity log, never skipped silently.
+   */
+  private recordStalledMinutes(prev: Date, cur: Date): number {
+    if (cur.getTime() - prev.getTime() <= 60_000) return 0;
+    let n = 0;
+    for (const s of loadSchedules(this.home)) {
+      const c = this.cronOf(s);
+      if (!c || !s.enabled || s.trigger.type !== 'cron') continue;
+      let t: Date | undefined = prev;
+      for (let i = 0; i < 20; i++) {
+        t = nextRun(c, t, s.trigger.tz ?? 'UTC');
+        if (!t || t >= cur) break;
+        recordActivity(this.home, { kind: 'skipped', scheduleId: s.id, reason: 'daemon_stalled', detail: `tick ${minuteKey(t)} missed (the daemon was not running ticks for ${Math.round((cur.getTime() - prev.getTime()) / 60_000)} min, e.g. the machine slept); missed ticks are not made up` });
+        n++;
+      }
+    }
+    if (n) this.log(`recorded ${n} cron tick(s) missed during a stall`);
+    return n;
   }
 
   /** Record cron ticks that fell between the last heartbeat and now (missed ticks are lost, but not silently). */
@@ -217,8 +255,8 @@ export class Daemon {
     const hb = () => beat(this.home, { pid: process.pid, startedAt: this.startedAt, url: this.server?.url });
     hb();
     this.timers.push(setInterval(hb, sc.heartbeatMs));
-    this.tick();
-    this.timers.push(setInterval(() => this.tick(), 15_000));
+    this.safeTick();
+    this.timers.push(setInterval(() => this.safeTick(), 15_000));
     this.startWatchers();
     if (opts.listen !== false) {
       this.server = await startHookServer(createHookHandler({ config: this.o.config, intake: this.intake }), opts.port ?? sc.port, opts.host ?? sc.host);

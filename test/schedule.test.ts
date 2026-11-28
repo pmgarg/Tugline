@@ -513,3 +513,201 @@ test('H1: the webhook listener binds loopback only; `tug daemon` and `tug schedu
   await getCliCommand('schedule')!.run([], { config, workspace: tmpWorkspace(), write: (t) => help.push(t) });
   assert.match(help.join('\n'), /default 7880[\s\S]*tug serve --with-daemon[\s\S]*binds 127\.0\.0\.1 only/);
 });
+
+// ------------------------------------------------------------ apps review fixes (T210-T214, T235-T238, T252, T253)
+
+test('T210: gpuShare 0 with a GPU-second ceiling does not abort the run at once (no infinite timer)', async () => {
+  const ws = tmpWorkspace();
+  const mock = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'sleep 0.4; echo slept' } }] } : { content: 'finished after the sleep' }));
+  servers.push(mock);
+  const config = testConfig(mock.url);
+  const s = addSchedule(config.homeDir, schedule({ workspace: ws, mode: 'yolo' }));
+  const rec = await runScheduled({ config, schedule: s, gpuShare: 0, gpuSecondsCeiling: 5 });
+  assert.equal(rec.status, 'done');
+  assert.equal(rec.stopReason, 'end_turn');
+  assert.match(rec.finalText ?? '', /finished after the sleep/);
+  assert.equal(rec.gpuSeconds, 0);
+});
+
+test('T211: a corrupt schedules.json is never replaced: a .corrupt copy is kept, add/remove refuse with a clear error', async () => {
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const dir = path.join(config.homeDir, 'schedule');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'schedules.json');
+  fs.writeFileSync(file, '{"schedules": [ {"id": "s_keep", "trigger"');
+  const { CorruptStoreError } = await import('../src/core/schedule/store.js');
+  assert.throws(() => loadSchedules(config.homeDir), CorruptStoreError);
+  assert.throws(() => addSchedule(config.homeDir, schedule({ workspace: tmpWorkspace() })), /not valid JSON/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"schedules": [ {"id": "s_keep", "trigger"', 'the damaged file is untouched');
+  const copies = fs.readdirSync(dir).filter((f) => f.startsWith('schedules.json.corrupt-'));
+  assert.equal(copies.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, copies[0]), 'utf8'), '{"schedules": [ {"id": "s_keep", "trigger"');
+  const out: string[] = [];
+  const run = (argv: string[]) => getCliCommand('schedule')!.run(argv, { config, workspace: tmpWorkspace(), write: (t) => out.push(t) });
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x']), 1);
+  assert.match(out.join('\n'), /not valid JSON.*copy was kept at .*schedules\.json\.corrupt-.*Fix the file or move it away/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"schedules": [ {"id": "s_keep", "trigger"');
+  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith('schedules.json.corrupt-')).length, 1, 'one copy per distinct content');
+  // fixed or moved away: it works again
+  fs.renameSync(file, `${file}.moved`);
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x']), 0);
+});
+
+test('T212: a malformed % escape in the hook path is a 404, not a 500', async () => {
+  const h = await hookSetup();
+  try {
+    assert.equal((await fetch(`${h.srv.url}/hooks/%E0%A4%A`, { method: 'POST', body: '{}' })).status, 404);
+  } finally {
+    await h.srv.close();
+  }
+});
+
+/** A raw POST whose body is never completed: returns the status as soon as the server answers. */
+function earlyStatus(url: string, headers: Record<string, string>, chunk?: Buffer): Promise<number> {
+  return new Promise(async (resolve, reject) => {
+    const http = await import('node:http');
+    const req = http.request(url, { method: 'POST', headers }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+      req.destroy();
+    });
+    req.on('error', (e) => ((e as any).code === 'ECONNRESET' ? undefined : reject(e)));
+    req.flushHeaders();
+    if (chunk) req.write(chunk);
+    // never req.end(): a server that waits for the whole body would hang here
+    setTimeout(() => reject(new Error('the server did not answer before the body was complete')), 5000).unref();
+  });
+}
+
+test('T213: unsigned, oversized and secretless requests are refused before the body is read; a signed oversized stream is cut at the cap', async () => {
+  const h = await hookSetup();
+  try {
+    const url = `${h.srv.url}/hooks/${h.s.id}`;
+    const big = String(5 * 1024 * 1024);
+    assert.equal(await earlyStatus(url, { 'content-length': big }), 401, 'no signature header: refused with no body sent');
+    assert.equal(await earlyStatus(url, { 'content-length': big, 'x-oh-signature': 'sha256=nothex' }), 401, 'malformed signature');
+    assert.equal(await earlyStatus(url, { 'content-length': big, 'x-oh-signature': signBody(h.secret, 'x') }), 413, 'declared length over the cap');
+    // chunked, no declared length: the cap applies while streaming
+    assert.equal(await earlyStatus(url, { 'transfer-encoding': 'chunked', 'x-oh-signature': signBody(h.secret, 'x') }, Buffer.alloc(2 * 1024 * 1024, 97)), 413);
+    assert.equal(h.mock.requests.length, 0, 'nothing ran');
+    // a correct signature over a streamed body is still accepted
+    const body = JSON.stringify({ type: 'ok', id: 't213' });
+    assert.equal((await h.post(body, { 'x-oh-signature': signBody(h.secret, body) })).status, 202);
+    await h.intake.idle();
+  } finally {
+    await h.srv.close();
+  }
+  const h2 = await hookSetup({ type: 'webhook' }, { secret: false });
+  try {
+    assert.equal(await earlyStatus(`${h2.srv.url}/hooks/${h2.s.id}`, { 'content-length': '100', 'x-oh-signature': signBody('x', 'x') }), 503, 'no secret: refused before reading');
+  } finally {
+    await h2.srv.close();
+  }
+});
+
+test('T214: install-service on Windows says it is unsupported instead of writing a systemd unit', async () => {
+  const { servicePaths, WINDOWS_SERVICE_UNSUPPORTED } = await import('../src/core/schedule/service.js');
+  assert.equal(servicePaths('win32', 'C:/Users/me').kind, 'unsupported');
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const out: string[] = [];
+  const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    assert.equal(await getCliCommand('schedule')!.run(['install-service'], { config, workspace: tmpWorkspace(), write: (t) => out.push(t) }), 2);
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+  }
+  assert.equal(out.join('\n'), WINDOWS_SERVICE_UNSUPPORTED);
+});
+
+test('T235: a non-numeric or negative --budget / --max-runs is an error (exit 2), not a silently stored null', async () => {
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const out: string[] = [];
+  const run = (argv: string[]) => getCliCommand('schedule')!.run(argv, { config, workspace: tmpWorkspace(), write: (t) => out.push(t) });
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x', '--budget', 'abc']), 2);
+  assert.match(out.join('\n'), /--budget expects a number >= 0, got "abc"/);
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x', '--max-runs', '-3']), 2);
+  assert.match(out.join('\n'), /--max-runs expects a whole number >= 0, got "-3"/);
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x', '--max-runs', '2.5']), 2);
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x', '--budget']), 2, 'a flag without a value');
+  assert.equal(loadSchedules(config.homeDir).length, 0, 'nothing was saved');
+  assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x', '--budget', '1.5', '--max-runs', '4', '--gpu-share', '0']), 0);
+  const s = loadSchedules(config.homeDir)[0];
+  assert.deepEqual([s.dailyBudgetUsd, s.maxRunsPerDay, s.gpuShare], [1.5, 4, 0]);
+});
+
+test('T236: an explicit undefined in the ide config does not erase a default', async () => {
+  const { ideConfig, DEFAULT_IDE } = await import('../src/core/host/vscode-contract.js');
+  const c = ideConfig({ ide: { autoSave: undefined, notifyAfterMs: undefined, autocomplete: { enabled: undefined, maxTokens: 64 } } } as any);
+  assert.equal(c.autoSave, DEFAULT_IDE.autoSave);
+  assert.equal(c.notifyAfterMs, DEFAULT_IDE.notifyAfterMs);
+  assert.equal(c.autocomplete.enabled, DEFAULT_IDE.autocomplete.enabled);
+  assert.equal(c.autocomplete.maxTokens, 64, 'a real override still wins');
+});
+
+test('T237: a resumed, cancelled or expired wait is removed from the parked index (and parking keeps the index consistent)', async () => {
+  const { park, claim, confirmClaim, cancelWait, newHandle } = await import('../src/core/schedule/parked.js');
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const home = config.homeDir;
+  const mk = (type: string): any => ({ handle: newHandle(), runId: 'r', scheduleId: 's', workspace: '/w', journals: [], waitFor: { event: { type } }, reason: 'x', createdAt: new Date().toISOString() });
+  const idx = () => JSON.parse(fs.readFileSync(path.join(home, 'schedule', 'parked', 'index.json'), 'utf8'));
+  const a = mk('ci.done');
+  const b = mk('ci.done');
+  const c = mk('pr.closed');
+  park(home, a);
+  park(home, b);
+  park(home, c);
+  assert.deepEqual(idx().byType['ci.done'].sort(), [a.handle, b.handle].sort());
+  assert.equal(claim(home, a.handle, 'resume', { leaseMs: 60_000 }), true);
+  assert.ok(idx().byType['ci.done'].includes(a.handle), 'a lease can still be given back: stays indexed');
+  confirmClaim(home, a.handle);
+  assert.deepEqual(idx().byType['ci.done'], [b.handle]);
+  assert.equal(cancelWait(home, c.handle, 'nope'), true);
+  assert.equal(idx().byType['pr.closed'], undefined, 'cancelled: gone');
+  assert.equal(claim(home, b.handle, 'expiry'), true);
+  assert.deepEqual(idx().byType, {});
+});
+
+test('T238: a killed job is reported as killed by the monitor, not as having exited', async () => {
+  const { startJob, killJob, monitorJob } = await import('../src/core/jobs/manager.js');
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const j = startJob({ file: '/bin/sh', args: ['-c', 'echo up; sleep 30'], cwd: tmpWorkspace(), env: process.env, command: 'sleep 30', sessionId: 't238', homeDir: config.homeDir });
+  await new Promise((r) => setTimeout(r, 300));
+  await killJob(j, 500);
+  const r = await monitorJob(j, /never-appears/, { timeoutMs: 2000 });
+  assert.equal(r.reason, 'killed');
+});
+
+test('T252: after a stall (sleep) the daemon records the cron minutes it never evaluated, instead of skipping them silently', () => {
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const s = addSchedule(config.homeDir, schedule({ workspace: tmpWorkspace(), trigger: { type: 'cron', cron: '*/5 * * * *' } }));
+  const d = new Daemon({ config, run: async (o) => ({ runId: 'r', scheduleId: o.schedule.id, sessionId: 'x', mode: 'ask', startedAt: '', status: 'done', costUsd: 0, refusals: [] }) });
+  d.tick(U('2026-10-27T10:01:00Z'));
+  d.tick(U('2026-10-27T10:02:00Z')); // normal: nothing missed
+  assert.equal(readActivity(config.homeDir).filter((a) => a.reason === 'daemon_stalled').length, 0);
+  d.tick(U('2026-10-27T10:17:30Z')); // the laptop slept for 15 minutes: 10:05, 10:10, 10:15 were never evaluated
+  const stalled = readActivity(config.homeDir).filter((a) => a.reason === 'daemon_stalled');
+  assert.deepEqual(stalled.map((a) => a.detail!.match(/tick (\S+)/)![1]), ['2026-10-27T10:05Z', '2026-10-27T10:10Z', '2026-10-27T10:15Z']);
+  assert.ok(stalled.every((a) => a.scheduleId === s.id && a.kind === 'skipped'));
+});
+
+test('T253: an event id taken from the body hash (no delivery id) is a duplicate only within its window; sender ids stay duplicates forever', async () => {
+  const { eventFromDelivery } = await import('../src/core/schedule/webhook.js');
+  const { markSeen } = await import('../src/core/schedule/store.js');
+  const body = Buffer.from('{"deploy":"prod"}');
+  const noId = eventFromDelivery('s1', { headers: {} }, body, JSON.parse(body.toString()));
+  assert.equal(noId.dedupeTtlMs, 24 * 3600_000);
+  const withId = eventFromDelivery('s1', { headers: { 'x-oh-delivery': 'd-1' } }, body, {});
+  assert.equal(withId.dedupeTtlMs, undefined);
+  const gh = eventFromDelivery('s1', { headers: { 'x-github-event': 'push', 'x-github-delivery': 'g-1' } }, body, {});
+  assert.equal(gh.dedupeTtlMs, undefined);
+  const config = testConfig('http://127.0.0.1:9/v1');
+  assert.equal(markSeen(config.homeDir, 'k', {}, 50), true);
+  assert.equal(markSeen(config.homeDir, 'k', {}, 50), false, 'inside the window');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(markSeen(config.homeDir, 'k', {}, 50), true, 'the window passed: a new event');
+  assert.equal(markSeen(config.homeDir, 'k', {}, 50), false);
+  assert.equal(markSeen(config.homeDir, 'forever', {}), true);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(markSeen(config.homeDir, 'forever', {}), false, 'no ttl: stays seen');
+});

@@ -275,3 +275,40 @@ test('N8 AC5 (harness): tug wiki judge scores each page against its cited source
   assert.equal(j.pass, true);
   assert.equal(j.meanAccuracy, 4.5);
 });
+
+// ------------------------------------------------------------ apps review fixes (T201, T202, T208, T209)
+
+test('T201: the wiki server serves only what git would track: a git-ignored file is 404 even though it is not secret-looking', async () => {
+  const ws = fixtureRepo({ '.gitignore': 'local-notes.ts\n', 'src/shown.ts': 'export const shown = 1;\n' });
+  fs.writeFileSync(path.join(ws, 'local-notes.ts'), 'export const notes = "private";\n'); // untracked AND ignored
+  const { config } = await setup();
+  const r = await buildWiki({ config, workspace: ws });
+  const s = await serveWiki(ws, r.outDir);
+  closers.push(s.close);
+  assert.equal((await fetch(`${s.url}__source/local-notes.ts`)).status, 404, 'git-ignored file');
+  assert.equal((await fetch(`${s.url}__source/src/shown.ts`)).status, 200, 'a tracked file is served');
+  assert.equal((await fetch(`${s.url}%E0%A4%A`)).status, 400, 'a malformed escape is a 400, not a crash');
+});
+
+test('T202: the note for a removed diagram keeps the reason (unbalanced bracket) instead of cutting it', () => {
+  const r = stripInvalidMermaid('```mermaid\nflowchart LR\n  A[x]] --> B\n```\n');
+  assert.equal(r.removed.length, 1);
+  assert.match(r.text, /\(unbalanced "\]" at line 2\)/);
+});
+
+test('T208: a model failure is not cached under the file hash: the next update summarises the file again; T209: a cut glossary says so', async () => {
+  const many = Object.fromEntries(Array.from({ length: 450 }, (_, i) => [`src/many/m${String(i).padStart(3, '0')}.ts`, `/** term ${i} */\nexport function term${String(i).padStart(3, '0')}() {}\n`]));
+  const ws = fixtureRepo(many);
+  const { config } = await setup();
+  const real = await docModel();
+  closers.push(real.close);
+  const down = (await import('../src/core/docs/llm.js')).docsModel;
+  const good = await down(testConfig(real.url, { docs: { wiki: { maxPages: 30 } } }), {});
+  const failing = { ...good, complete: async () => { throw new Error('model down'); } };
+  const first = await buildWiki({ config, workspace: ws, model: failing });
+  const second = await buildWiki({ config, workspace: ws, model: good });
+  assert.ok(second.summarized.length >= first.summarized.length, `retried: ${second.summarized.length} files`);
+  assert.ok(second.summarized.includes('src/agent/loop.ts'), 'a file whose summary failed is summarised again');
+  const gloss = fs.readFileSync(path.join(second.outDir, 'glossary.md'), 'utf8');
+  assert.match(gloss, /showing the first 400 of \d+ exported symbols/);
+});

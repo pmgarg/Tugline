@@ -81,7 +81,12 @@ WantedBy=default.target
 `;
 }
 
-export function servicePaths(platform: NodeJS.Platform = process.platform, home = os.homedir()): { kind: 'launchd' | 'systemd'; file: string; load: string; unload: string } {
+/** T214: there is no Windows service implementation; `tug schedule install-service` says so instead of writing a systemd unit under %USERPROFILE%. */
+export const WINDOWS_SERVICE_UNSUPPORTED =
+  'tug schedule install-service is not supported on Windows (no Windows service is implemented). Run `tug daemon` yourself, for example from Task Scheduler ("At log on", action: node <path-to>/cli/main.js daemon) or under WSL, where the systemd unit works.';
+
+export function servicePaths(platform: NodeJS.Platform = process.platform, home = os.homedir()): { kind: 'launchd' | 'systemd' | 'unsupported'; file: string; load: string; unload: string } {
+  if (platform === 'win32') return { kind: 'unsupported', file: '', load: '', unload: '' };
   if (platform === 'darwin') {
     const file = path.join(home, 'Library', 'LaunchAgents', 'dev.tugline.daemon.plist');
     return { kind: 'launchd', file, load: `launchctl bootstrap gui/$(id -u) ${file}`, unload: `launchctl bootout gui/$(id -u) ${file}` };

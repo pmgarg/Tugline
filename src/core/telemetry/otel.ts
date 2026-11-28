@@ -147,6 +147,36 @@ const host = (u: string) => {
     return undefined;
   }
 };
+/**
+ * T215: the GenAI `gen_ai.provider.name` of the endpoint. Known hosts get their semantic-convention value; every
+ * other endpoint speaks the OpenAI-compatible wire protocol (the only one Tugline sends), so it is "openai", with
+ * "ollama" for the usual local Ollama port.
+ */
+export function providerName(baseUrl: string): string {
+  let h = '';
+  let port = '';
+  try {
+    const u = new URL(baseUrl);
+    h = u.hostname.toLowerCase();
+    port = u.port;
+  } catch {
+    return 'openai';
+  }
+  if (/(^|\.)anthropic\.com$/.test(h)) return 'anthropic';
+  if (/(^|\.)openai\.azure\.com$|(^|\.)cognitiveservices\.azure\.com$/.test(h)) return 'azure.ai.openai';
+  if (/generativelanguage\.googleapis\.com$/.test(h)) return 'gcp.gemini';
+  if (/aiplatform\.googleapis\.com$/.test(h)) return 'gcp.vertex_ai';
+  if (/bedrock.*\.amazonaws\.com$/.test(h)) return 'aws.bedrock';
+  if (/(^|\.)mistral\.ai$/.test(h)) return 'mistral_ai';
+  if (/(^|\.)groq\.com$/.test(h)) return 'groq';
+  if (/(^|\.)deepseek\.com$/.test(h)) return 'deepseek';
+  if (/(^|\.)x\.ai$/.test(h)) return 'x_ai';
+  if (/(^|\.)cohere\.(com|ai)$/.test(h)) return 'cohere';
+  if (/(^|\.)perplexity\.ai$/.test(h)) return 'perplexity';
+  if (port === '11434') return 'ollama';
+  return 'openai';
+}
+
 const clip = (s: unknown, n = 4000) => {
   const t = typeof s === 'string' ? s : JSON.stringify(s);
   return t && t.length > n ? `${t.slice(0, n)}…` : t;
@@ -196,7 +226,7 @@ function onEvent(a: AgentApi, e: AgentEvent): void {
       const end = Date.now();
       const attrs: Record<string, unknown> = {
         'gen_ai.operation.name': 'chat',
-        'gen_ai.provider.name': 'openai',
+        'gen_ai.provider.name': providerName(a.llm.profile.baseUrl),
         'gen_ai.request.model': a.llm.profile.model,
         'gen_ai.response.model': e.model,
         'gen_ai.usage.input_tokens': e.usage.promptTokens,
@@ -292,7 +322,7 @@ async function onRunEnd(a: AgentApi, info: { runId: string; stopReason: string; 
       if (l.kind !== 'approver' || l.run !== info.runId || l.session !== rootSession(a.sessionId) || l.depth !== a.depth) continue;
       const at = new Date(l.ts).getTime();
       st.tracer
-        .startSpan('llm.call', { kind: api.SpanKind.CLIENT, startTime: at, attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai', 'gen_ai.request.model': l.model, 'gen_ai.usage.input_tokens': l.promptTokens, 'gen_ai.usage.output_tokens': l.completionTokens, 'tugline.cost_usd': l.costUsd, 'tugline.role': 'approver' } }, st.runCtx)
+        .startSpan('llm.call', { kind: api.SpanKind.CLIENT, startTime: at, attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': providerName(a.llm.profile.baseUrl), 'gen_ai.request.model': l.model, 'gen_ai.usage.input_tokens': l.promptTokens, 'gen_ai.usage.output_tokens': l.completionTokens, 'tugline.cost_usd': l.costUsd, 'tugline.role': 'approver' } }, st.runCtx)
         .end(at);
       st.costUsd += l.costUsd;
     }

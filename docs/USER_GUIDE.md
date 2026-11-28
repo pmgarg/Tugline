@@ -186,10 +186,10 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug bench terminal-bench\|swe-bench\|swe-bench-pro [--subset N] [--repeats N] [--arm default\|bash-only\|all\|cline\|aider\|openhands\|codex\|mini-swe-agent,…] [--isolation docker\|host] [--image name] [--network bridge\|none] [--gpu-share x] [--data path] [--fetch] [--out dir]`; `tug bench terminal-bench --harbor …`; `tug bench --compare <dirs>` | public benchmark subsets, each task in its own container when Docker is reachable; other agents as arms; the paired report |
 | `tug wiki build [--force] [--out dir] \| update \| serve [--port 8765] [--mermaid <script-url>] \| check \| judge [--judge profile] [--min 4]` | a cited codebase wiki written by your model ([§14](#14-documentation-wiki-docs-checks-qa-changelog)) |
 | `tug docs check [--format text\|github\|json] [--cli "<help argv>"] [files…]` | docs-as-code checks, no model; exit 1 on problems |
-| `tug docs sync [--base main] [--patch out.patch \| --pr] [--dry-run]` | the doc-sync agent: update docs a code change made stale |
+| `tug docs sync [--base main \| --range base..head] [--patch out.patch \| --pr] [--dry-run]` | the doc-sync agent: update docs a code change made stale |
 | `tug review --checks [dir] [--base main] [--format text\|github]` | run `.tugline/checks/*.md` rules as status checks |
 | `tug ask "<question>" [--json] [--k 8]` | answer from code, docs and wiki with validated citations, or "not found" (exit 3) |
-| `tug changelog --since <tag> [--until HEAD] [--format keepachangelog\|github] [--version X] [--summarize] [--repo-url URL] [--out CHANGELOG.md]` | release notes from git history |
+| `tug changelog --since <tag> [--until HEAD] [--format keepachangelog\|github] [--version X] [--summarize] [--repo-url URL] [--forge github\|gitlab\|gitea\|bitbucket] [--out CHANGELOG.md]` | release notes from git history |
 | `tug doc <file>[:<line>\|#<symbol>] [--all] [--dry-run] [-y]` | add or refresh docstrings (only comment/docstring bytes change) |
 
 Run a subcommand with no arguments (for example `tug schedule` or `tug channels`) to see its full usage.
@@ -983,7 +983,7 @@ tug schedule add --watch "src/**/*.py" --prompt "Run the tests and fix new failu
 tug schedule add --github pull_request.opened --prompt "Review the PR" --max-runs 10 --budget 2
 tug schedule add --webhook --prompt "Handle the alert in the payload"
 tug daemon                                     # runs them; Ctrl+C to stop
-tug schedule install-service                   # launchd plist (macOS) or systemd user unit (Linux)
+tug schedule install-service                   # launchd plist (macOS) or systemd user unit (Linux); Windows: not supported (it says so; run `tug daemon` from Task Scheduler or WSL)
 tug schedule report --since 24h                # what ran, what was refused, what is waiting
 ```
 Options for `add`: `--tz local` (cron is UTC by default), `--workspace`, `--profile`, `--mode`, `--name`, `--max-runs` (per day; default `schedule.defaultMaxRunsPerDay` 24), `--budget` (USD per day), `--run-budget` (USD per run), `--daily-tokens` / `--run-tokens`, `--daily-gpu-seconds` / `--run-gpu-seconds` with `--gpu-share 0..1`, `--isolation wait|worktree`, `--ignore-actor a,b`, `--debounce` (ms, for `--watch`).

@@ -113,3 +113,31 @@ test('N9: `tug <sub> --help` prints the registered command\'s full help, so docu
   assert.match(out, /tug schedule add \(--cron/);
   assert.match(out, /--max-runs N/);
 });
+
+// ------------------------------------------------------------ apps review fixes (T239, T240, T241)
+
+test('T239: a misspelled subcommand in the docs is a cli-command finding (the kind existed but was never reported)', async () => {
+  const { ws, config } = repo({ 'README.md': '# Fixture\n\n```bash\ntug rnu --verbose\ntug run --prompt hi\n```\n' });
+  const r = await docsCheck({ config, workspace: ws });
+  assert.deepEqual(r.findings.filter((f) => f.kind === 'cli-command').map((f) => `${f.file}:${f.line} ${f.message.split(':')[0]}`), ['README.md:4 tug rnu']);
+  assert.ok(!r.findings.some((f) => f.line === 5), 'a real subcommand passes');
+});
+
+test('T240: when the CLI cannot be started, the flag check is a finding (fails the check), not just a warning', async () => {
+  const ws = fixtureRepo({ 'README.md': '# Fixture\n\n```bash\ntug run --prompt hi\n```\n' });
+  const config = testConfig('http://127.0.0.1:9/v1', { docs: { check: { cli: ['definitely-not-an-installed-cli-xyz'] } } });
+  const r = await docsCheck({ config, workspace: ws });
+  assert.ok(r.warnings.some((w) => /CLI flag check skipped/.test(w)));
+  assert.ok(r.findings.some((f) => f.kind === 'cli-command' && /NOT checked/.test(f.message)), JSON.stringify(r.findings));
+  const out: string[] = [];
+  assert.equal(await getCliCommand('docs')!.run(['check', '--cli', 'definitely-not-an-installed-cli-xyz'], { config, workspace: ws, write: (t) => out.push(t) }), 1);
+});
+
+test('T241: a symbol that is only named in a source comment is still stale', async () => {
+  const { ws, config } = repo({
+    'docs/g.md': '# G\n\nCall `startEngine()` first.\n',
+    'src/note.ts': '// startEngine was removed in 2.0\n/* startEngine() too */\nexport const note = 1;\n',
+  });
+  const r = await docsCheck({ config, workspace: ws });
+  assert.deepEqual(r.findings.filter((f) => f.kind === 'symbol').map((f) => f.message), ['stale symbol reference: `startEngine()` — no source file defines or uses startEngine']);
+});
