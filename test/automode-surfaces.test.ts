@@ -194,7 +194,8 @@ test('N43 AC1: (VS Code) /mode, the settings value and the picker offer auto and
   assert.equal(prop.scope, 'application', 'a workspace settings file cannot select the mode (S7)');
   // the chat's picker handler validates and warns
   const chat = fs.readFileSync('vscode/src/chat.ts', 'utf8');
-  assert.match(chat, /case 'setMode':\s*\n\s*\/\/ N43[^\n]*\n\s*if \(!isPermissionMode\(m\.mode\)\)[^\n]*\n\s*if \(m\.mode === 'yolo'\) void vscode\.window\.showWarningMessage/);
+  // T291 turned the one-line rejection into a block (it also resends the mode really in force), so the guard is `{ … return; }`
+  assert.match(chat, /case 'setMode':\s*\n\s*\/\/ N43[^\n]*\n\s*if \(!isPermissionMode\(m\.mode\)\) \{[\s\S]*?\breturn;\s*\}\s*\n\s*if \(m\.mode === 'yolo'\) void vscode\.window\.showWarningMessage/);
 });
 
 test('N43 AC1: (TS SDK) permissionMode auto/yolo is accepted and validated; the mode list is exported', async () => {

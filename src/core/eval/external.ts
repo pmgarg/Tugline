@@ -394,10 +394,12 @@ function run(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: nu
     child.stderr.on('data', onData);
     child.on('error', (e) => {
       clearTimeout(t);
+      (spec as { onExit?: () => void }).onExit?.();
       log?.end();
       resolve({ exitCode: 127, timedOut, output: `failed to start: ${e.message}` });
     });
     child.on('close', (code) => {
+      (spec as { onExit?: () => void }).onExit?.();
       clearTimeout(t);
       log?.end();
       resolve({ exitCode: code, timedOut, output: out });

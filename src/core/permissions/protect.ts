@@ -243,7 +243,7 @@ const sandboxPlaceholders = new Set<string>();
 export function noteSandboxPlaceholder(abs: string): void {
   sandboxPlaceholders.add(abs);
 }
-function reapSandboxPlaceholders(ws: string): void {
+export function reapSandboxPlaceholders(ws: string): void {
   for (const abs of [...sandboxPlaceholders]) {
     if (!abs.startsWith(ws + path.sep)) continue;
     try {

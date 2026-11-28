@@ -44,7 +44,7 @@ import { registerCommandWrapper, setContainerReadOnlyHook, setExpectedRunnerHook
 import { registerAgentExtension } from '../agent/extensions.js';
 import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
-import { guardedGlobs, noteSandboxPlaceholder, setGitConfigSandboxedHook } from '../permissions/protect.js';
+import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, setGitConfigSandboxedHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
@@ -679,7 +679,7 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     if (sel.kind === 'bwrap') {
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
-      return { ...spec, file: 'bwrap', args: bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets }), env, runner: 'bwrap' };
+      return { ...spec, file: 'bwrap', args: bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets }), env, runner: 'bwrap', onExit: () => reapSandboxPlaceholders(ws) };
     }
     if (sel.kind === 'landlock') {
       const abi = Math.min(landlockProbe().abi, sb.landlock?.maxAbi ?? 99);
