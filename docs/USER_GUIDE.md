@@ -164,7 +164,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug --container [docker\|podman] …` | run the whole session in a container ([§5](#whole-session-container-mode)) |
 | `tug serve [--port N] [--stdio] [--remote] [--allow-local-repos] [--with-daemon]` | local JSON-RPC server ([§11](#server-mode)) |
 | `tug remote run --server <ws-url> [--token T] [--repo URL] [--branch B] [--mode M] [--yes\|--no-apply] [--patch-file f] "<prompt>"` | run on a remote `tug serve`, apply the patch locally |
-| `tug mcp search <query> \| login <server> \| logout <server> \| list` | MCP registry, OAuth login, list servers |
+| `tug mcp search <query> \| login <server> \| logout <server> \| approve <server> \| list` | MCP registry, OAuth login, accept changed tool definitions, list servers |
 | `tug plugin install <src> [--trust] [--ref <branch>]` | install a plugin from a path, git URL or `name@marketplace` |
 | `tug plugin list \| info <name> \| remove <name> \| enable <name> \| disable <name>` | manage installed plugins |
 | `tug plugin trust <name> [--yes] \| untrust <name>` | allow or stop a plugin's hooks and MCP servers |
@@ -430,7 +430,7 @@ Shell commands are not trusted to stay offline just because they look local (a s
   "Stop": [{ "command": "npm test --silent" }]
 }
 ```
-Events: `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SessionStart`, `SessionEnd`, `PreCompact`, `SubagentStart`, `SubagentStop`, `PermissionRequest`, `Notification`. The contract is Claude Code's: JSON on stdin, exit 2 blocks (stderr goes to the model), `{"decision":"block"}` blocks, `hookSpecificOutput.permissionDecision: "deny"` from PreToolUse blocks. A PermissionRequest hook may deny any ask, but may only allow calls the approver prefilter does not flag.
+Events: `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SessionStart`, `SessionEnd`, `PreCompact`, `SubagentStart`, `SubagentStop`, `PermissionRequest`, `Notification`. The contract is Claude Code's: JSON on stdin, exit 2 blocks (stderr goes to the model), `{"decision":"block"}` blocks, `hookSpecificOutput.permissionDecision: "deny"` from PreToolUse blocks. A PermissionRequest hook may deny any ask, but may only allow calls the approver prefilter does not flag. The stdin payload carries both Tugline's field names (`tool`, `args`) and Claude Code's (`tool_name`, `tool_input`, `tool_response`, `hook_event_name`), so a hook copied from Claude Code works unchanged. A `PreToolUse` hook that crashes, exits with a code other than 0 or 2, or times out blocks the call (it fails closed, with a message naming the hook); any other event carries on without the failed hook. Every such failure is journaled as `hook_error`. Output of a `SessionStart` hook reaches the model as hook context. A subagent that selects some hooks still inherits all of its parent's `PreToolUse`, `PermissionRequest`, `PermissionDenied` and `UserPromptSubmit` hooks.
 
 Hooks in your user config run as written. **Project hooks** run only when the workspace is trusted **and** you approved the exact hook: `/hooks` lists them, `/hooks approve` (or `approve all`, `approve <n>`) records sha256(event, matcher, command) in `~/.tugline/trusted-hooks.json`. A changed hook needs approval again.
 
@@ -942,7 +942,7 @@ See `examples/sdk/basic.mts`. `defineTool` requires `kind` so you choose the per
 
 ### MCP
 - Configure servers in `mcpServers` or `.mcp.json` (stdio `command`/`args`/`env`, or `url`/`headers`). Calls ask unless the server is `trusted: true` or an allow rule matches.
-- Tools appear as `mcp__<server>__<tool>`. Definitions are fingerprinted at connect; if they change, calls are blocked until restart. Descriptions are scanned for injection.
+- Tools appear as `mcp__<server>__<tool>`. Each tool's definition (name, description, input and output schema, annotations) is fingerprinted at connect, in any server order. If a definition changes during the session, or the server cannot be re-listed before a call, the call is blocked (fail closed). The fingerprints are also kept per server in `~/.tugline/mcp-pins.json`: a tool whose definition changed while the session was closed is not offered after a restart (the warning says so) until you review it and run `tug mcp approve <server>`, which forgets the pin so the next connect pins what the server offers. Descriptions, parameter descriptions and hidden or bidirectional-control characters are scanned for injection. Tool names cut to 64 characters or colliding after sanitising get a hash suffix, so no tool is dropped.
 - `mcp_resource {server, uri?}` lists or reads resources. Prompts become `/mcp:<server>:<prompt>`.
 - Elicitation forms are shown by the surface, or asked one field at a time; with no UI they are declined.
 - OAuth: add `"oauth": true` (or `{clientId, clientSecret?, scope?, redirectPort?}`) to a `url` server and run `tug mcp login <server>`. Tokens go to `~/.tugline/mcp-oauth/<server>.json` (0600), bound to the server URL. `tug mcp logout <server>` removes them.

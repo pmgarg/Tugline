@@ -38,7 +38,7 @@ import { shellWriteTargets } from '../permissions/shellWrites.js';
 import picomatch from 'picomatch';
 import { registerAgentExtension, type AgentApi, type ApprovalDecision, type ApprovalQuery } from '../agent/extensions.js';
 import { registerSlashCommand } from '../commands.js';
-import { runHooks } from '../agent/hooks.js';
+import { journalHookErrors, runHooks } from '../agent/hooks.js';
 import { taintCategory } from '../context/taint.js';
 import type { BriefEntry } from '../context/brief.js';
 import type { ChatMessage, ModelProfile, Usage } from '../types.js';
@@ -773,6 +773,7 @@ export async function approveAutoMode(a: AgentApi, q: ApprovalQuery): Promise<Ap
       try {
         const r = await runHooks(hooks, 'PermissionDenied', { session_id: a.sessionId, tool: q.tool, args: q.args, command: q.input.command, reason: dec.reason, category: dec.category }, a.workspace);
         a.journal({ type: 'hook', event: 'PermissionDenied', block: r.block, decision: r.decision });
+        journalHookErrors((rec) => a.journal(rec), r);
       } catch {
         /* a failing hook never changes the decision */
       }

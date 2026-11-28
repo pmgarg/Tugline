@@ -123,7 +123,7 @@ run(prompt):
     for each tool call (consecutive task calls in parallel):
       parse/repair args → coerce types → check required
       policy.check → allow | deny (recorded) | ask → approve extensions → UI (headless = deny)
-      PreToolUse hooks → beforeShell extensions → run → cap output → afterTool extensions → PostToolUse hooks
+      PreToolUse hooks → beforeShell extensions → run → cap output → PostToolUse hooks → afterTool extensions
       bookkeeping: files changed, commands (+afterLastEdit), thrash detection, tool activation
     append tool results (+ images for vision models)
   onRunEnd extensions · run queued prompts
@@ -202,7 +202,7 @@ One client speaks OpenAI Chat Completions, which nearly every self-hosted server
 
 ### 3.5 Skills, custom agents, subagents
 
-- **Skills** (agentskills.io format). Discovery, most specific first: `.tugline/skills`, `.claude/skills`, `.agents/skills`, `.codex/skills`, config dirs, `~/.tugline/skills`, `~/.claude/skills`, `~/.codex/skills`, plugin skills, then the bundled ones. Level 1 (name + description) is always in the prompt, level 2 (the body) comes via `load_skill`, level 3 (sibling files) via `read_file`. Bundled: `python-bugfix`, `test-driven-fix`, `web-pages`, `code-review`, `web-research`, `git-workflow`, `skill-creator`.
+- **Skills** (agentskills.io format). Discovery, most specific first: `.tugline/skills`, `.claude/skills`, `.agents/skills`, `.codex/skills`, config dirs, `~/.tugline/skills`, `~/.claude/skills`, `~/.codex/skills`, plugin skills, then the bundled ones. Level 1 (name + description) is always in the prompt, level 2 (the body) comes via `load_skill`, level 3 (sibling files) via `read_file`. Bundled: `python-bugfix`, `test-driven-fix`, `web-pages`, `code-review`, `web-research`, `git-workflow`, `skill-creator`, `team-coordinate`.
 - **Custom agents**: `.tugline/agents/*.md`, `.claude/agents/*.md`, `~/.claude/agents/*.md` and plugin agents, with frontmatter `name`, `description`, `tools` (allowlist) and `model` (profile). Bundled: `reviewer`.
 - **Subagent semantics.** Fresh context, a tool allowlist (explore: read-only plus web; validator: read plus `bash`, no edit; general: everything except `task`, so depth is at most 1), the parent's permission engine and approval UI, the parent's abort signal, and cost merged into the parent's stats.
 - **Validator** (S17 §10: *"fresh context, hostile brief, no hands"*). A validator that ran no command is reported as `UNVERIFIED`. With `agent.autoValidate`, the agent must pass a validator before finishing a task that changed files.

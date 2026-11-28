@@ -6,10 +6,9 @@
  *   tug plugin trust <name> [--yes] | untrust <name>
  *   tug plugin marketplace add <path|git-url|https://…/marketplace.json> | list | remove <name>
  */
-import fs from 'node:fs';
 import readline from 'node:readline/promises';
 import { registerCliCommand, registerSlashCommand } from '../commands.js';
-import { addMarketplace, describeCode, describePlugin, installPlugin, isTrusted, readMarketplaceIndex, readState, removePlugin, setEnabled, trustPlugin, untrustPlugin, writeState } from './store.js';
+import { addMarketplace, describeCode, describePlugin, installPlugin, isTrusted, readMarketplaceIndex, readState, removeMarketplace, removePlugin, setEnabled, trustPlugin, untrustPlugin } from './store.js';
 import { readManifest, runsCode } from './manifest.js';
 import { pluginDir } from './store.js';
 
@@ -105,12 +104,7 @@ registerCliCommand({
             return 0;
           }
           if (msub === 'remove' && src) {
-            const s = readState(home);
-            const m = s.marketplaces[src];
-            if (m) fs.rmSync(m.dir, { recursive: true, force: true });
-            delete s.marketplaces[src];
-            writeState(home, s);
-            ctx.write(m ? `removed marketplace ${src}` : `no marketplace ${src}`);
+            ctx.write(removeMarketplace(home, src) ? `removed marketplace ${src}` : `no marketplace ${src}`);
             return 0;
           }
           const s = readState(home);

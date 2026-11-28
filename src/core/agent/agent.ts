@@ -38,7 +38,7 @@ import { ReadLedger, ToolError, type SubagentRequest, type ToolContext, type Too
 import { buildSystemPrompt, EXPLORE_ROLE, GENERAL_ROLE, VALIDATOR_ROLE } from './prompt.js';
 import { compact, findCut, assembleCompacted, mechanicalSummary, safeCut, spanFingerprint, summarize } from './compaction.js';
 import { Journal, JournalChainError } from './journal.js';
-import { runHooks } from './hooks.js';
+import { journalHookErrors, runHooks } from './hooks.js';
 import { capOutput, contentToText, estimateMessagesTokens, estimateTokens, shortId, truncateLine } from '../util/text.js';
 import { parseJsonLenient } from '../util/json.js';
 import { bashBackgroundTool, bashTool, checkAllowlisted, commandWrapperFor, containerSandboxFor, execCommand, registerSecretValues, resetSessionCwd, scrubbedEnv } from '../tools/shell.js';
@@ -1324,6 +1324,7 @@ export class Agent {
       else this.messages.unshift({ role: 'system', content: sys });
       if (this.depth === 0) this.journal?.write({ type: 'manifest', runId, model: this.llm.profile.model, baseUrl: this.llm.profile.baseUrl, toolMode: this.llm.profile.toolMode, permissionMode: this.policy.mode, shellMode: this.config.shell.mode, protectedPaths: this.config.permissions.protectedPaths, workspace: this.workspace, tools: this.tools.map((t) => t.name) });
       const pre = await runHooks(this.config.hooks.UserPromptSubmit, 'UserPromptSubmit', { prompt: promptText }, this.workspace);
+      journalHookErrors((r) => this.journal?.write(r), pre);
       if (pre.block) {
         finalText = `Prompt blocked by hook: ${pre.reason}`;
         stopReason = 'error';
@@ -1341,7 +1342,9 @@ export class Agent {
       if (promptEnv) this.markTainted(`${promptEnv} (in the prompt)`);
       if (!this.sessionStarted) {
         this.sessionStarted = true;
-        await this.runExt('onSessionStart', (e) => e.onSessionStart!(this.api()));
+        const startCtx = (await this.runExt<string | void>('onSessionStart', (e) => e.onSessionStart!(this.api()))).filter((c): c is string => typeof c === 'string' && c.trim() !== '');
+        // T032: SessionStart hook context reaches the model: a separate synthetic message (never the user's words), as data
+        if (startCtx.length) this.push({ role: 'user', content: attachmentBlock('hook_context', { event: 'SessionStart' }, startCtx.join('\n')), _meta: { synthetic: true } });
       }
       await this.runExt('onRunStart', (e) => e.onRunStart!(this.api(), promptText));
       let emptyNudges = 0;
@@ -1442,6 +1445,7 @@ export class Agent {
         if (!calls.length) {
           // Candidate final answer: stop hooks and optional independent validation.
           const stopHook = await runHooks(this.config.hooks.Stop, 'Stop', { finalText: res.text, filesChanged: this.stats.filesChanged }, this.workspace);
+          journalHookErrors((r) => this.journal?.write(r), stopHook);
           if (stopHook.block && stopHookBlocks < 3) {
             stopHookBlocks++;
             this.push({ role: 'user', content: `A project hook did not accept stopping yet: ${stopHook.reason}`, _meta: { synthetic: true } });
@@ -1922,6 +1926,7 @@ export class Agent {
 
     // ---- hooks before
     const preHook = await runHooks(this.config.hooks.PreToolUse, 'PreToolUse', { tool: tool.name, args }, this.workspace);
+    journalHookErrors((r) => this.journal?.write(r), preHook);
     if (preHook.block) {
       this.stats.refusals++;
       this.emit({ type: 'refusal', tool: tool.name, reason: `hook: ${preHook.reason}`, args });
@@ -2007,6 +2012,7 @@ export class Agent {
 
     // ---- hooks after
     const postHook = await runHooks(this.config.hooks.PostToolUse, 'PostToolUse', { tool: tool.name, args, output: out.output.slice(0, 20_000), isError: !!out.isError }, this.workspace);
+    journalHookErrors((r) => this.journal?.write(r), postHook);
     if (postHook.block) out.output += `\n\n[project hook feedback] ${postHook.reason}`;
     else if (postHook.context) out.output += `\n\n[project hook] ${postHook.context}`;
     for (const extra of await this.runExt<AfterToolResult | void>('afterTool', (e) => e.afterTool!(this.api(), { id: call.id, tool: tool.name, args, ok: !out.isError, output: out.output, meta, durationMs: Date.now() - started }))) {
@@ -2523,6 +2529,9 @@ export class Agent {
     if (hookSel || inlineHooks) {
       const parentHooks = this.config.hooks ?? {};
       const out: HarnessConfig['hooks'] = {};
+      // T038: a child never loses a parent's guard hooks. The selection only narrows the other events; the events
+      // that can stop a call (PreToolUse, PermissionRequest, PermissionDenied, UserPromptSubmit) are always inherited whole.
+      for (const ev of ['PreToolUse', 'PermissionRequest', 'PermissionDenied', 'UserPromptSubmit']) if (parentHooks[ev]?.length) out[ev] = [...parentHooks[ev]!];
       grantedHooks = [];
       for (const sel of hookSel ?? []) {
         const [ev, matcher] = sel.split(':');
