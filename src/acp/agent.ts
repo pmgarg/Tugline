@@ -73,7 +73,7 @@ export function acpToolKind(tool: string, kind: ToolKind): acp.ToolKind {
   }
 }
 
-function mapStop(r: StopReason): acp.StopReason {
+export function mapStop(r: StopReason): acp.StopReason {
   switch (r) {
     case 'end_turn':
       return 'end_turn';
@@ -83,6 +83,13 @@ function mapStop(r: StopReason): acp.StopReason {
       return 'max_turn_requests';
     case 'budget':
       return 'max_tokens';
+    case 'thrashing':
+    case 'blocked':
+      return 'refusal'; // the agent stopped without doing the task (its reason was sent as a message)
+    case 'error':
+    case 'llm_unavailable':
+      // ACP has no "failed" stop reason: a failed turn is a request error, never a normal end of turn
+      throw acp.RequestError.internalError(undefined, `the run failed (${r})`);
     default:
       return 'end_turn';
   }

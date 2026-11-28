@@ -60,7 +60,10 @@ async function driverOf(ctx: ToolContext): Promise<{ s: DesktopSession; d: ScanA
     }
     return { s, d };
   } catch (e) {
-    throw new ToolError(`error_code: ${(e as BackendError).code === 'killed' ? 'killed' : 'permission_denied'} · desktop backend unavailable: ${(e as Error).message}`);
+    // the code says what failed: only a permission problem is permission_denied (a missing driver, a wrong version or a timeout is not)
+    const c = String((e as BackendError).code ?? '');
+    const code = c === 'killed' ? 'killed' : /permission/.test(c) ? 'permission_denied' : c === 'timeout' ? 'timeout' : c === 'unavailable' || c === 'version_mismatch' || c === 'unsupported' ? 'backend_unavailable' : 'interaction_failed';
+    throw new ToolError(`error_code: ${code} · desktop backend unavailable: ${(e as Error).message}`);
   }
 }
 

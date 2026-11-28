@@ -289,6 +289,31 @@ function restrictOnly(layer: any, source: string, ignored: string[]): any {
 }
 
 /**
+ * Desktop control (WS6): a project file can never switch it on, name auto-approved apps, or choose the driver or
+ * sidecar command (that runs code). It may only tighten: switch it off, deny more apps, require `expect` for
+ * destructive actions. Applied to every trusted project layer, including one the user let loosen the sandbox.
+ */
+const PROJECT_DESKTOP_KEYS = new Set(['enabled', 'denyApps', 'requireExpectForDestructive']);
+function clampDesktopLayer(out: any, source: string, note: (msg: string) => void): void {
+  if (out.desktop === undefined) return;
+  if (!isObj(out.desktop)) {
+    delete out.desktop;
+    note(`${source}: desktop ignored: not an object (it would replace your whole section)`);
+    return;
+  }
+  const d: any = { ...out.desktop };
+  for (const k of Object.keys(d)) {
+    const ok = PROJECT_DESKTOP_KEYS.has(k) && (k === 'enabled' ? d[k] === false : k === 'denyApps' ? Array.isArray(d[k]) && d[k].every((x: unknown) => typeof x === 'string') : d[k] === true);
+    if (!ok) {
+      delete d[k];
+      note(`${source}: desktop.${k} ignored: desktop control is user or managed scope (a project may only switch it off, deny more apps or require expect)`);
+    }
+  }
+  if (Object.keys(d).length) out.desktop = d;
+  else delete out.desktop;
+}
+
+/**
  * N43 / S7: whatever the trust, a project layer can never loosen the approval mode. It may ask for a STRICTER
  * mode (ask, plan); `acceptEdits`, `auto` and `yolo`, and the auto-mode and classifier-approver settings, are
  * user or managed scope only.
@@ -316,6 +341,7 @@ function noProjectLoosening(layer: any, source: string, ignored: string[], proje
     ignored.push(`${source}: ${k} (user or managed config only)`);
     delete out[k];
   }
+  clampDesktopLayer(out, source, (m) => ignored.push(m));
   return out;
 }
 
@@ -473,6 +499,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
   }
   // N43: modes are a partial order (`auto` and `acceptEdits` incomparable, `yolo` loosest): a project mode must be within the user's
   if (out.permissionMode !== undefined && !modeWithin(String(out.permissionMode), base.permissionMode)) drop(out, 'permissionMode', `permissionMode ${JSON.stringify(out.permissionMode)}`, `it is looser than the user's "${base.permissionMode}"`);
+  clampDesktopLayer(out, source, (m) => clamped.push(m));
   if (isObj(out.approver)) {
     const ap: any = { ...out.approver };
     if (ap.enabled !== undefined && ap.enabled !== false && (base as any).approver?.enabled !== true) drop(ap, 'enabled', 'approver.enabled', 'a project cannot turn on auto-approval');
@@ -508,6 +535,8 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     // T062: a trusted project's allow rules are ADDED to the user's, never replace them (only reached when the user
     // let this project loosen settings; otherwise clampProjectLayer already dropped them)
     if (Array.isArray(layer?.permissions?.allow)) merged.permissions.allow = [...new Set([...(base.permissions.allow ?? []), ...layer.permissions.allow])];
+    // a project's denyApps adds to the user's list, never replaces it
+    if (Array.isArray(layer?.desktop?.denyApps)) (merged as any).desktop = { ...(merged as any).desktop, denyApps: [...new Set([...(((base as any).desktop?.denyApps as string[] | undefined) ?? []), ...layer.desktop.denyApps])] };
     return merged;
   };
   for (const f of ['config.json', 'config.local.json']) {

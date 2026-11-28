@@ -4,7 +4,7 @@
  *
  *   TUG_BASE_URL=http://localhost:11434/v1 TUG_MODEL=qwen3-coder:30b npx tsx examples/sdk/basic.mts "What is 6 times 7?"
  *
- * In an installed package, import from 'tugline/dist/sdk/index.js' instead.
+ * In an installed package, import from 'tugline/sdk' instead.
  */
 import { createAgent, defineSkill, defineTool, type PermissionRequest } from '../../src/sdk/index.js';
 

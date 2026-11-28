@@ -67,7 +67,7 @@ test('I3 AC1: a recorded passing trajectory exits 0 under `tug replay --check`; 
   const mock = await startMockServer(script);
   closers.push(mock.close);
   const ws = tmpWorkspace({ 'note.txt': 'hello\n' });
-  const cfg = testConfig(mock.url, { permissionMode: 'yolo', web: { searchProvider: 'none', fetchMaxChars: 40000, allowHosts: ['127.0.0.1'] }, browser: { enabled: true } });
+  const cfg = testConfig(mock.url, { permissionMode: 'yolo', web: { searchProvider: 'none', fetchMaxChars: 40000, allowHosts: ['127.0.0.1'] }, browser: { enabled: true, allowPayments: true } });
   const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
   const res = await agent.run('place the order');
   await agent.dispose();
@@ -78,13 +78,17 @@ test('I3 AC1: a recorded passing trajectory exits 0 under `tug replay --check`; 
   // 2. CI: the real CLI, with the user config a CI job would have (localhost allowed for the browser).
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-ci-home-'));
   fs.mkdirSync(path.join(home, '.tugline'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify({ web: { allowHosts: ['127.0.0.1'] }, browser: { enabled: true } }));
+  fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify({ web: { allowHosts: ['127.0.0.1'] }, browser: { enabled: true, allowPayments: true } }));
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
   for (const k of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(k)) delete env[k]; // a proxy cannot reach 127.0.0.1
   const relRun = path.relative(ws, runDir);
   const ok = await cli(['replay', '--check', relRun], ws, env);
   assert.equal(ok.code, 0, ok.out);
   assert.match(ok.out, /PASS: 5 steps replayed/);
+  // B24-ch02: --check is read: it is a verdict only, so it refuses to be combined with --heal (which rewrites the recording)
+  const mixed = await cli(['replay', '--check', '--heal', relRun], ws, env);
+  assert.equal(mixed.code, 2, mixed.out);
+  assert.match(mixed.out, /cannot be combined/);
 
   // 3. The site changes under the recording (the submit button is relabelled): the check fails.
   const form = path.join(siteDir, 'form.html');

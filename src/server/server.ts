@@ -16,6 +16,7 @@
  *    unanswered approvals are denied and recorded (sessions.ts).
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -26,7 +27,13 @@ import { remoteRun } from './remote.js';
 import { rpcMethods, upgradeHandlerFor } from '../core/serverHooks.js';
 import { clientPrincipal, OWNER, TokenStore } from './tokens.js';
 
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version as string;
+  } catch {
+    return '1.0.0';
+  }
+})();
 
 export function newToken(): string {
   return crypto.randomBytes(32).toString('base64url');
@@ -79,9 +86,10 @@ export function bindConnection(host: SessionHost, conn: ClientConn, opts: { requ
   peer.handle('tokens/list', () => (ownerOnly(), { tokens: (opts.tokens ?? TokenStore.forHome(host.opts.config.homeDir)).list().map(({ hash: _h, ...t }) => t) }));
   peer.handle('tokens/revoke', (p) => {
     ownerOnly();
-    const ok = (opts.tokens ?? TokenStore.forHome(host.opts.config.homeDir)).revoke(String(p?.id ?? ''));
-    if (ok) host.revokePrincipal(clientPrincipal(String(p?.id)));
-    return { revoked: ok };
+    // by id or by label: every token removed has its open connections closed (a label may match several)
+    const ids = (opts.tokens ?? TokenStore.forHome(host.opts.config.homeDir)).revokeIds(String(p?.id ?? ''));
+    for (const id of ids) host.revokePrincipal(clientPrincipal(id));
+    return { revoked: ids.length > 0 };
   });
   peer.handle('initialize', () => ({
     server: 'tugline',
@@ -242,12 +250,24 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   port = (httpServer.address() as { port: number }).port;
   const url = `ws://127.0.0.1:${port}`;
   opts.log?.(`Tugline server listening on ${url}`);
+  // `tug serve tokens revoke` runs in another process: it only edits the token file, so the server notices by
+  // checking that every connected client token is still stored (a corrupt file revokes nothing)
+  const sweep = setInterval(() => {
+    try {
+      const live = new Set(tokens.list().map((t) => clientPrincipal(t.id)));
+      for (const c of [...host.connections]) if (c.principal && c.principal !== OWNER && !live.has(c.principal)) host.revokePrincipal(c.principal);
+    } catch {
+      /* unreadable store: leave connections as they are */
+    }
+  }, 1000);
+  sweep.unref();
   return {
     url,
     port,
     token,
     host,
     async close() {
+      clearInterval(sweep);
       for (const s of sockets) s.terminate();
       await host.close();
       await new Promise<void>((r) => wss.close(() => r()));

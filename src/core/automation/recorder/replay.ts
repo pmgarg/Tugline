@@ -33,6 +33,8 @@ export interface HealRequest {
 export interface ReplayOptions {
   mode: 'strict' | 'heal';
   guard?: Guard;
+  /** Called before each step with its recorded `expect` (the destructive check needs to know it). */
+  onStep?: (expect: Expect | undefined) => void;
   /** L2b healing: return a ref from the tree for the step's intent, or undefined. */
   heal?: (req: HealRequest) => Promise<string | undefined>;
   log?: (s: string) => void;
@@ -153,6 +155,7 @@ export async function replayTrajectory(driver: PlaywrightBrowserDriver, steps: T
     const step = bound === recorded ? recorded : Object.assign(bound, { target: recorded.target });
     const a = step.args as any;
     count++;
+    o.onStep?.(step.expect);
     let r: DriverActResult | undefined;
     if (step.tool === 'browser_open' || step.tool === 'browser_navigate') {
       const nav = await (step.tool === 'browser_open' ? driver.open(String(a.url)) : driver.navigate(String(a.url)));
@@ -165,8 +168,11 @@ export async function replayTrajectory(driver: PlaywrightBrowserDriver, steps: T
       continue;
     }
     if (step.tool === 'browser_key') r = await driver.key(String(a.keys), { expect: step.expect, guard: o.guard });
-    else if (step.tool === 'browser_dialog') r = await driver.dialog(a.action === 'dismiss' ? 'dismiss' : 'accept', a.text);
-    else if (step.tool === 'browser_tabs') {
+    else if (step.tool === 'browser_dialog') {
+      const v = await o.guard?.(undefined, 'act', `dialog_${a.action === 'dismiss' ? 'dismiss' : 'accept'}`);
+      if (v && !v.ok) return fail(step.seq, `${v.code ?? 'policy_denied'}: ${v.message ?? 'refused by policy'}`);
+      r = await driver.dialog(a.action === 'dismiss' ? 'dismiss' : 'accept', a.text);
+    } else if (step.tool === 'browser_tabs') {
       await driver.tabs(a.op, { index: a.index, url: a.url });
       continue;
     } else if (step.tool === 'browser_point') r = await driver.point(Number(a.x), Number(a.y), a.action ?? 'click', { expect: step.expect, guard: o.guard });
@@ -177,7 +183,11 @@ export async function replayTrajectory(driver: PlaywrightBrowserDriver, steps: T
         if (!loc.ref) return fail(step.seq, loc.why ?? 'target not found');
         if (step.tool === 'browser_type') r = await driver.type(String(a.text ?? ''), { ref: loc.ref, secret: a.secret, submit: a.submit, clear: a.clear, expect: step.expect, guard: o.guard });
         else if (step.tool === 'browser_download') r = await driver.download(loc.ref, { guard: o.guard });
-        else if (step.tool === 'browser_scroll') r = await driver.scroll(a.direction ?? 'down', { ref: loc.ref });
+        else if (step.tool === 'browser_scroll') {
+          const v = await o.guard?.(undefined, 'act', `scroll_${a.direction ?? 'down'}`);
+          if (v && !v.ok) return fail(step.seq, `${v.code ?? 'policy_denied'}: ${v.message ?? 'refused by policy'}`);
+          r = await driver.scroll(a.direction ?? 'down', { ref: loc.ref });
+        }
         else r = await driver.act(loc.ref, a.action ?? 'click', { value: a.value, expect: step.expect, guard: o.guard });
         if (loc.patch && r.target) {
           recorded.target = step.target = { ...step.target!, ...loc.patch, selector: r.target.selector ?? step.target!.selector, key: (loc.patch.key as SemanticKey | undefined) ?? r.target.semantic ?? step.target!.key };

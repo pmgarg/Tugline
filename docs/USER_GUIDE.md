@@ -171,7 +171,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug plugin marketplace add <src> \| list \| remove <name>` | manage marketplaces |
 | `tug usage [--since YYYY-MM-DD\|Nd\|today] [--json]` | spend and tokens per day and per model |
 | `tug replay <runDir> [--check] [--heal] [--export f.spec.ts] [--recipe name [--match urlPrefix]] [--html [out.html]]` | replay, check, heal, export or report a browser run |
-| `tug desktop-replay <runDir> [--check]` | strictly replay a recorded desktop run |
+| `tug desktop-replay <runDir> [--check] [--dry-run]` | strictly replay a recorded desktop run; every step goes through the same safety checks as a live action (STOP file and kill switch, self-protection, destructive rule, rate limit). `--dry-run` only validates the recording and those checks; nothing is started or done |
 | `tug desktop-sandbox up [--build] \| down \| status` | the Docker Linux desktop |
 | `tug emergency-stop [--clear]` | stop all automation in every process (writes `~/.tugline/STOP`) |
 | `tug schedule add … \| list [--json] \| remove <id> \| run-now <id> [--force] \| enable <id> \| disable <id> \| waits [<id>] \| cancel <handle> \| secret <id> \| report [--since 24h\|7d\|ISO] \| status \| install-service [--print] [--port N]` | scheduled tasks and triggers ([§12](#schedules-and-triggers)) |
@@ -879,6 +879,7 @@ Turn it on with:
 ```jsonc
 "desktop": { "enabled": true, "autoApproveApps": ["Calculator"] }
 ```
+Desktop control is user or managed scope only: a project's `.tugline/config.json` can never switch it on, set `autoApproveApps` or choose the driver command. It may only tighten (`enabled: false`, more `denyApps`, `requireExpectForDestructive: true`); anything else is ignored and reported with the other ignored project settings.
 
 **Backends** (`desktop.backend`):
 - `cua` — cua-driver (`pip install cua-driver`; pinned to 0.37 by `desktop.cuaDriverVersion`). On macOS grant Accessibility to CuaDriver.app.
@@ -924,7 +925,7 @@ tug serve tokens revoke ci-runner
 ```
 - A client token sees and addresses only the sessions it created or loaded, from any number of connections. Another client's session id answers "unknown session", exactly like a missing one, so the id is not even confirmed.
 - `session/list` and the saved-session list show only the client's own sessions.
-- The server token (the owner) can address every session and manage tokens over RPC (`tokens/issue`, `tokens/list`, `tokens/revoke`). A revocation over RPC also closes that client's open connections. A revocation with the CLI takes effect at the client's next `auth`.
+- The server token (the owner) can address every session and manage tokens over RPC (`tokens/issue`, `tokens/list`, `tokens/revoke`). Revoking by id or by label, over RPC or with the CLI, closes every open connection of that token (a running server notices a CLI revocation within a second). A corrupt `server-tokens.json` is never overwritten: a `.corrupt` copy is kept, no token is issued or accepted until you fix or remove the file, and the error says so.
 - This separates the clients of one user's server. It is not multi-user authorisation (no SSO or roles).
 
 - Binds 127.0.0.1 only. The token is random (or `TUG_SERVER_TOKEN`) and also written to `~/.tugline/server.json` (0600, removed on exit). The first message must be `auth {token}`.

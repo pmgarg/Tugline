@@ -69,17 +69,62 @@ export function createBackend(cfg: DesktopConfig, platform: NodeJS.Platform = pr
   return sidecar();
 }
 
-const DESTRUCTIVE_NAME = /\b(delete|remove|close|quit|exit|discard|erase|send|destroy|wipe|purge|empty trash|move to trash|uninstall|format|log ?out|sign ?out|shut ?down|restart|don'?t save)\b/i;
-const DESTRUCTIVE_KEYS = /^(cmd|command|meta|super|ctrl|control)\+(q|w|backspace|delete)$|^alt\+f4$|^shift\+delete$/i;
+/**
+ * Labels that mean "this commits something": delete/remove/close/quit, sending, paying, confirming, proceeding,
+ * replacing, installing, signing out. Matched on whole words of the lower-cased label, so "Confirm and pay",
+ * "Proceed", "Continue to checkout" and "Yes, delete" all count, and "Resend"/"Trash can" do not by accident.
+ */
+const DESTRUCTIVE_NAME = new RegExp(
+  '\\b(' +
+    [
+      'delete', 'remove', 'close', 'quit', 'exit', 'discard', 'erase', 'destroy', 'wipe', 'purge', 'drop', 'uninstall', 'format',
+      'empty trash', 'move to trash', 'log ?out', 'sign ?out', 'shut ?down', 'power off', 'restart', 'reboot', 'terminate', 'kill', 'force quit',
+      "don'?t save", 'overwrite', 'replace', 'reset', 'revoke', 'disable', 'deactivate', 'unsubscribe', 'cancel (my )?(subscription|order|account)',
+      'send', 'submit', 'publish', 'share', 'transfer', 'pay', 'payment', 'purchase', 'buy', 'order', 'checkout', 'check out', 'place order', 'subscribe', 'donate',
+      'confirm', 'proceed', 'continue', 'yes', 'accept', 'agree', 'authori[sz]e', 'approve', 'allow', 'grant', 'install', 'apply',
+    ].join('|') +
+    ')\\b',
+  'i',
+);
+
+const MODIFIER_ALIASES: Record<string, string> = { cmd: 'cmd', command: 'cmd', meta: 'cmd', super: 'cmd', win: 'cmd', windows: 'cmd', ctrl: 'ctrl', control: 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', shift: 'shift' };
+
+/** "ctrl+shift+w" -> {mods, key}; a trailing "+" is the plus key ("ctrl++"). */
+function parseChord(spec: string): { mods: Set<string>; key: string } {
+  const s = spec.replace(/\s+/g, '').toLowerCase();
+  const parts = s === '+' ? ['+'] : s.endsWith('++') ? [...s.slice(0, -2).split('+').filter(Boolean), '+'] : s.split('+').filter(Boolean);
+  const key = parts.length ? parts[parts.length - 1] : '';
+  const mods = new Set<string>();
+  for (const m of parts.slice(0, -1)) mods.add(MODIFIER_ALIASES[m] ?? m);
+  return { mods, key };
+}
+
+/** Why a key chord is destructive (close/quit/log out/delete-like with a modifier, force quit), or undefined. */
+export function destructiveChord(spec: string): string | undefined {
+  // a sequence of chords is separated by spaces: "ctrl+a Delete"; any destructive step counts
+  for (const one of spec.trim().split(/\s+/).filter(Boolean)) {
+    const { mods, key } = parseChord(one);
+    const m = (n: string) => mods.has(n);
+    const primary = m('cmd') || m('ctrl');
+    if (primary && ['q', 'w', 'f4'].includes(key)) return `the shortcut ${one} (closes or quits)`;
+    if (m('alt') && key === 'f4') return `the shortcut ${one} (closes or quits)`;
+    if (mods.size > 0 && ['delete', 'del', 'backspace', 'forwarddelete'].includes(key)) return `the shortcut ${one} (deletes)`;
+    if ((key === 'escape' || key === 'esc') && m('cmd') && m('alt')) return `the shortcut ${one} (force quit)`;
+    if (m('ctrl') && m('alt') && ['delete', 'del', 'backspace'].includes(key)) return `the shortcut ${one} (system menu)`;
+  }
+  return undefined;
+}
 
 /** Destructive desktop actions need an explicit `expect` (S10: verification is mandatory for them). */
 export function desktopDestructiveCheck(t: { kind: DesktopActionKind; action: string; name?: string; hasExpect: boolean }, required: boolean): PolicyVerdict {
   if (!required || t.hasExpect) return { ok: true };
   let why: string | undefined;
+  const label = (t.name ?? '').replace(/[‘’]/g, "'");
   if (t.kind === 'quit') why = 'quitting an app';
-  else if (t.kind === 'key' && DESTRUCTIVE_KEYS.test(t.action.replace(/\s+/g, ''))) why = `the shortcut ${t.action}`;
-  else if (t.kind === 'menu' && DESTRUCTIVE_NAME.test(t.action.split('>').pop() ?? '')) why = `the menu item "${t.action}"`;
-  else if ((t.kind === 'act' || t.kind === 'point') && t.action !== 'focus' && DESTRUCTIVE_NAME.test(t.name ?? '')) why = `"${t.name}"`;
+  else if (t.kind === 'key') why = destructiveChord(t.action);
+  else if (t.kind === 'menu' && DESTRUCTIVE_NAME.test((t.action.split('>').pop() ?? '').replace(/[‘’]/g, "'"))) why = `the menu item "${t.action}"`;
+  // focus never presses anything (the backend sends a real focus action, never a click); every other action on such a label counts
+  else if ((t.kind === 'act' || t.kind === 'point') && t.action !== 'focus' && DESTRUCTIVE_NAME.test(label)) why = `"${t.name}"`;
   if (!why) return { ok: true };
   return { ok: false, code: 'policy_denied', message: `${why} looks destructive: repeat the call with an explicit "expect" describing the intended result (e.g. {"window_present":{"title_regex":"Saved"}} or {"element_absent":{"name":"Draft"}}). The harness verifies it after acting.` };
 }
@@ -212,20 +257,33 @@ export class DesktopSession {
   }
 
   /** The policy guard (runs after resolving the target, before acting). */
-  guard: DesktopGuard = async (t: DesktopTarget, kind: DesktopActionKind, action: string): Promise<PolicyVerdict> => {
+  guard: DesktopGuard = async (t, kind, action) => this.check(t, kind, action, true);
+
+  /**
+   * Guard for `tug desktop-replay`: every check a live action gets (kill switch and STOP file, self-protection,
+   * deny list, the destructive rule, the rate limit) except the fence rule, which exists because a model acts blind
+   * between turns and no model is choosing here.
+   */
+  replayGuard: DesktopGuard = async (t, kind, action) => this.check(t, kind, action, false);
+
+  private check(t: DesktopTarget, kind: DesktopActionKind, action: string, fence: boolean): PolicyVerdict {
     const k = this.killed();
     if (!k.ok) return k;
     const sp = selfProtectCheck(t.window, this.cfg.denyApps);
     if (!sp.ok) return sp;
     const d = desktopDestructiveCheck({ kind, action, name: t.node?.name, hasExpect: !!t.hasExpect }, this.cfg.requireExpectForDestructive);
     if (!d.ok) return d;
-    const f = this.fenceCheck(t, kind, action);
-    if (!f.ok) return f;
-    const r = this.limiter.take(`${kind}:${action}:${t.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t.ref ?? t.window.windowId}`);
+    if (fence) {
+      const f = this.fenceCheck(t, kind, action);
+      if (!f.ok) return f;
+    }
+    // typing is not a loop: "7777" is four identical key presses. Only repeated identical clicks/actions on one target are limited.
+    const typing = kind === 'type' || kind === 'set_value' || (kind === 'key' && [...action].length === 1);
+    const r = this.limiter.take(`${kind}:${action}:${t.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t.ref ?? t.window.windowId}`, { identicalOk: typing });
     if (!r.ok) return r;
-    this.fenceRecord(t, kind, action);
+    if (fence) this.fenceRecord(t, kind, action);
     return { ok: true };
-  };
+  }
 
   /** Desktop-only fences: menus, app switches and blind pixel clicks change what is on screen. */
   private desktopFence(kind: DesktopActionKind): string | undefined {

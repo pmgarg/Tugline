@@ -66,6 +66,13 @@ export class TrajectoryRecorder {
     this.metaFile = path.join(dir, 'meta.json');
     this.meta = { startedAt: new Date().toISOString(), ...meta };
     if (fs.existsSync(this.file)) {
+      // a crash can leave a half-written last line: end it, so the next step starts on its own line instead of gluing to it
+      try {
+        const buf = fs.readFileSync(this.file);
+        if (buf.length && buf[buf.length - 1] !== 0x0a) fs.appendFileSync(this.file, '\n');
+      } catch {
+        /* unreadable: the read below skips what it cannot parse */
+      }
       for (const s of readTrajectory(dir).steps) {
         this.steps.push(s);
         this.seq = Math.max(this.seq, s.seq);

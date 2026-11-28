@@ -335,11 +335,18 @@ for _k in "0123456789":
 XKEYS.update({"+": "plus", "-": "minus", "*": "asterisk", "/": "slash", "=": "equal", ".": "period"})
 
 
+def split_chord(spec):
+    """"ctrl+shift+t" -> [ctrl, shift, t]; a trailing "+" is the plus key: "ctrl++" -> [ctrl, +], "+" -> [+]."""
+    s = spec.replace(" ", "")
+    if s == "+":
+        return ["+"]
+    if s.endswith("++"):
+        return [x for x in s[:-2].split("+") if x] + ["+"]
+    return [x for x in s.split("+") if x]
+
+
 def xkey(spec):
-    if spec in ("+",):
-        return "plus"
-    parts = [x for x in spec.replace(" ", "").split("+") if x] if spec != "+" else ["+"]
-    return "+".join(XKEYS.get(x.lower(), x) for x in parts)
+    return "+".join(XKEYS.get(x.lower(), x) for x in split_chord(spec))
 
 
 def focus_window(window_id):
@@ -479,12 +486,23 @@ def launch(p):
     proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     LAUNCHED[proc.pid] = proc
     deadline = time.time() + float(p.get("wait_s", 8))
+    base = os.path.basename(app).lower()
+    handed_off = False
     while time.time() < deadline:
         if any(w["pid"] == proc.pid for w in windows()):
             return {"effect": "confirmed", "pid": proc.pid}
-        if proc.poll() is not None:
-            raise RpcError("%s exited with %s" % (app, proc.returncode), "launch_failed")
+        rc = proc.poll()
+        if rc is not None:
+            if rc != 0:
+                raise RpcError("%s exited with %s" % (app, rc), "launch_failed")
+            # exit 0: a single-instance app handed the request to its running instance; look for that instance's window
+            handed_off = True
+            hit = next((w for w in windows() if base and base in (w.get("app") or "").lower()), None)
+            if hit:
+                return {"effect": "confirmed", "pid": hit["pid"], "summary": "handed off to a running instance"}
         time.sleep(0.2)
+    if handed_off:
+        return {"effect": "unverifiable", "pid": proc.pid, "summary": "the app handed off to a running instance; no window of it was found"}
     return {"effect": "unverifiable", "pid": proc.pid, "summary": "launched, but no accessible window appeared yet"}
 
 
@@ -513,12 +531,35 @@ def activate(p):
     return {"effect": "unverifiable", "summary": "no window manager activation available"}
 
 
+def pid_alive(pid):
+    proc = LAUNCHED.get(pid)
+    if proc is not None:
+        return proc.poll() is None  # also reaps a child so it does not linger as a zombie
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
 def quit_app(p):
     pid = resolve_pid(p)
     if not pid:
         raise RpcError("app is not running", "not_found")
     os.kill(pid, signal.SIGTERM)
-    return {"effect": "confirmed"}
+    # SIGTERM is a request: only report the app gone once it has actually exited
+    deadline = time.time() + float(p.get("wait_s", 3))
+    while time.time() < deadline:
+        if not pid_alive(pid):
+            return {"effect": "confirmed"}
+        time.sleep(0.1)
+    raise RpcError("sent SIGTERM to pid %s but it is still running (it may be asking to save)" % pid, "quit_pending")
 
 
 def health(_p):

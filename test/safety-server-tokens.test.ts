@@ -2,6 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getCliCommand } from '../src/core/commands.js';
+import '../src/server/cli.js';
 import { startServer } from '../src/server/server.js';
 import { OhClient } from '../src/server/client.js';
 import { TokenStore } from '../src/server/tokens.js';
@@ -94,4 +98,90 @@ test('R16: only the owner manages client tokens; a revoked token can no longer a
     await srv.close();
     await llm.close();
   }
+});
+
+// ------------------------------------------------------------ review fixes (apps-2)
+
+test('B24-ch03: revoking by LABEL (RPC) closes every open connection using a token of that label', async () => {
+  const { llm, srv } = await setup();
+  const O = await OhClient.connect(srv.url, srv.token);
+  try {
+    const a = await O.request('tokens/issue', { label: 'ci' });
+    const b = await O.request('tokens/issue', { label: 'ci' });
+    const A = await OhClient.connect(srv.url, a.token);
+    const B = await OhClient.connect(srv.url, b.token);
+    const closedA = new Promise<void>((r) => (A as any).ws.once('close', () => r()));
+    const closedB = new Promise<void>((r) => (B as any).ws.once('close', () => r()));
+    assert.deepEqual(await O.request('tokens/revoke', { id: 'ci' }), { revoked: true });
+    await Promise.all([closedA, closedB]);
+  } finally {
+    O.close();
+    await srv.close();
+    await llm.close();
+  }
+});
+
+test('S6: `tug serve tokens revoke` (another process editing the file) closes the open connections of that token', async () => {
+  const { llm, srv, store } = await setup();
+  const O = await OhClient.connect(srv.url, srv.token);
+  try {
+    const issued = await O.request('tokens/issue', { label: 'laptop' });
+    const C = await OhClient.connect(srv.url, issued.token);
+    const closed = new Promise<void>((r) => (C as any).ws.once('close', () => r()));
+    const out: string[] = [];
+    const config = testConfig(llm.url, {});
+    // the CLI only edits the token file: the server notices on its own
+    const code = await getCliCommand('serve')!.run(['tokens', 'revoke', 'laptop'], { config: { ...config, homeDir: path.dirname(store.file) }, workspace: process.cwd(), write: (t) => out.push(t) });
+    assert.equal(code, 0, out.join(''));
+    await Promise.race([closed, new Promise((_r, rej) => setTimeout(() => rej(new Error('connection still open 5s after the CLI revoked its token')), 5000))]);
+    await assert.rejects(OhClient.connect(srv.url, issued.token), /authentication failed/);
+  } finally {
+    O.close();
+    await srv.close();
+    await llm.close();
+  }
+});
+
+test('B24-ch03: a corrupt token file is never replaced: a .corrupt copy is kept, nothing is issued, nobody authenticates', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-tok-'));
+  const store = new TokenStore(path.join(dir, 'server-tokens.json'));
+  const first = store.issue('keep-me');
+  fs.writeFileSync(store.file, '{"tokens": [ {oops');
+  assert.throws(() => store.issue('new'), /corrupt/);
+  assert.equal(fs.readFileSync(store.file, 'utf8'), '{"tokens": [ {oops', 'the corrupt file is untouched');
+  assert.equal(fs.readFileSync(`${store.file}.corrupt`, 'utf8'), '{"tokens": [ {oops');
+  assert.equal(store.verify(first.token), undefined, 'a corrupt store authenticates nobody');
+  assert.throws(() => store.revoke('keep-me'), /corrupt/);
+  // fixing the file (removing it) brings the store back
+  fs.rmSync(store.file);
+  assert.equal(store.issue('fresh').label, 'fresh');
+});
+
+test('B24-ch02: server.json is 0600 even when it already exists with a looser mode', async () => {
+  const { writeServerInfo } = await import('../src/server/cli.js');
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sj-')), 'server.json');
+  fs.writeFileSync(f, '{"old":true}', { mode: 0o644 });
+  fs.chmodSync(f, 0o644);
+  writeServerInfo(f, { url: 'ws://127.0.0.1:1', token: 't', pid: 1 });
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).token, 't');
+});
+
+test('B24-ch03: a sync-throwing onAsk / onPlan / onElicit is answered safely (no unhandled rejection, a reply is sent)', async () => {
+  const handlers = new Map<string, (p: any) => Promise<void> | void>();
+  const sent: { method: string; params: any }[] = [];
+  const peer: any = { onNotification: (m: string, f: any) => handlers.set(m, f), request: async (method: string, params: any) => void sent.push({ method, params }) };
+  const boom = () => {
+    throw new Error('sync boom');
+  };
+  new (OhClient as any)(peer, {}, { onAsk: boom, onPlan: boom, onElicit: boom });
+  await handlers.get('session/ask')!({ sessionId: 's', requestId: 'a', question: 'q?' });
+  await handlers.get('session/plan')!({ sessionId: 's', requestId: 'p', plan: 'do it' });
+  await handlers.get('session/elicit')!({ sessionId: 's', requestId: 'e', request: {} });
+  assert.deepEqual(sent.map((s) => [s.method, s.params.answer ?? s.params.approved ?? s.params.action]), [['session/askReply', ''], ['session/planReply', false], ['session/elicitReply', 'cancel']]);
+});
+
+test('B24-ch03 (C): the server reports the package version', async () => {
+  const { SERVER_VERSION } = await import('../src/server/server.js');
+  assert.equal(SERVER_VERSION, JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
 });

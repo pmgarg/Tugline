@@ -329,7 +329,7 @@ export function safePhrase(line: string, typedValues: string[]): string {
   for (const w of line.split(/\s+/)) {
     const bare = w.replace(/[^\p{L}\p{N}'-]/gu, '').toLowerCase();
     if (!bare) break;
-    if (/\d/.test(bare) || [...tokens].some((t) => bare.includes(t) || t.includes(bare))) break;
+    if (/\d/.test(bare) || bare.split(/[^a-z0-9]+/).some((part) => tokens.has(part) || (part.endsWith('s') && tokens.has(part.slice(0, -1))))) break;
     out.push(w.replace(/[:;,]+$/, ''));
     if (/[:;,.!]$/.test(w) || out.length >= 6) break;
   }
@@ -487,7 +487,7 @@ export async function verifyDraft(d: SkillDraft, config: HarnessConfig, workspac
     } catch (e) {
       return { ok: false, steps: 0, failure: (e as Error).message, healed: [], patched: [] };
     }
-    return await replayTrajectory(s.driver, d.recipe.steps, { mode: 'strict', guard: s.replayGuard, params });
+    return await replayTrajectory(s.driver, d.recipe.steps, { mode: 'strict', guard: s.replayGuard, onStep: (e) => s.setReplayExpect(e), params });
   } finally {
     await s.dispose();
   }
