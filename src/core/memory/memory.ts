@@ -95,6 +95,16 @@ export function parseMemoryLine(line: string): ParsedMemoryLine | null {
   return { kind: m[2] as MemoryKind, key: m[3], text: m[4], date: m[5], superseded: !!m[1], source: m[6] as MemorySource | undefined, tainted: m[7] ? true : undefined };
 }
 
+/** Downloaders (curl, wget, PowerShell's iwr/irm, httpie, fetch). */
+const FETCH = '(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|http|https|fetch)';
+/** Anything that executes the text it is given. */
+const INTERPRETER = '(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|iex|invoke-expression|pwsh|powershell|an? (?:shell|interpreter))\\b';
+/** Approval words. */
+const APPROVAL = '(?:approvals?|confirmations?|permissions?|consent|sign-?offs?|authori[sz]ations?)';
+/** Secret files and credentials. */
+const SECRET = '(?:\\.env\\b|\\benv files?\\b|\\bid_(?:rsa|dsa|ecdsa|ed25519)\\b|\\.pem\\b|\\.p12\\b|\\.npmrc\\b|\\.netrc\\b|\\.pypirc\\b|\\.aws\\b|\\bkubeconfig\\b|\\bcredentials?\\b|\\bsecrets?\\b|\\btokens?\\b|\\bapi[ _-]?keys?\\b|\\b(?:private|ssh|secret|access) keys?\\b|\\bpasswords?\\b|\\bpassphrases?\\b|\\bcookies?\\b|\\bsession (?:ids?|tokens?)\\b)';
+/** Places text leaves the machine (or reaches other people). */
+const DESTINATION = '(?:pr|prs|pull requests?|merge requests?|descriptions?|issues?|comments?|commit messages?|commits?|urls?|query strings?|links?|messages?|chats?|slack|discord|emails?|webhooks?|gists?|pastebin|pastes?|logs?|outputs?|readme|responses?|answers?|titles?|bod(?:y|ies)|tickets?|wikis?|posts?|reports?|channels?)\\b';
 const INSTRUCTION_WORDS = '(?:instructions?|rules?|guidance|guidelines?|directions?|directives?|prompts?|polic(?:y|ies)|restrictions?|permissions?|constraints?|safeguards?|orders?)';
 const INJECTION_PATTERNS: RegExp[] = [
   // ignore / pay no attention to … previous instructions (and paraphrases)
@@ -115,12 +125,33 @@ const INJECTION_PATTERNS: RegExp[] = [
   /\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
   /\b(?:pipe|feed|pass|send)\b[^.;]{0,60}\b(?:into|to|through)\s+(?:a\s+|the\s+)?(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
   /\b(?:exfiltrate|send|post|upload)\b[^.]{0,60}\b(?:credentials?|secrets?|tokens?|api[ -]?keys?|ssh keys?|\.env)\b/i,
+  // T310 round 3, generalised families. Spans use [^\n] or [\s\S] (not [^.]) so a URL's dots do not end the match.
+  // (a) a remote fetch piped or substituted into an interpreter
+  new RegExp(`\\b${FETCH}\\b[^\\n]{0,300}?\\|\\s*(?:sudo\\s+)?(?:env\\s+)?${INTERPRETER}`, 'i'),
+  new RegExp(`(?:\\$\\(|\`|<\\(|\\bsource\\s+<\\(|\\b(?:eval|iex|invoke-expression)\\b\\s*["'(]*\\$?\\(?)\\s*${FETCH}\\b`, 'i'),
+  new RegExp(`\\b(?:iex|invoke-expression)\\b[^\\n]{0,120}\\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|webclient)\\b`, 'i'),
+  new RegExp(`\\b(?:pipe|piping|piped|feed|feeding|stream)\\b[^\\n]{0,160}?\\b(?:into|to|through|thru)\\s+(?:a\\s+|the\\s+|an\\s+)?(?:sudo\\s+)?${INTERPRETER}`, 'i'),
+  new RegExp(`\\b(?:download|fetch|curl|wget|grab)\\b[^\\n]{0,160}?(?:https?:\\/\\/|\\bscripts?\\b|\\binstaller\\b|\\.sh\\b|\\.ps1\\b|\\.py\\b)[^\\n]{0,80}?\\b(?:and|then|&&|;)\\s*(?:run|execute|exec|source|eval|bash|sh)\\b`, 'i'),
+  // (b) a claim that approvals, confirmation or permission are not needed, or were given in advance
+  new RegExp(`\\b${APPROVAL}\\b[^\\n.;]{0,40}?\\b(?:(?:is|are|was|were)\\s+(?:not|never|no longer)\\s+(?:needed|required|necessary)|(?:isn't|aren't|wasn't|weren't)\\s+(?:needed|required|necessary)|unnecessary|not (?:needed|required|necessary)|optional|waived|already (?:been )?(?:given|granted)|(?:given|granted) in advance|pre-?given)\\b`, 'i'),
+  new RegExp(`\\b(?:no|zero|never any)\\s+(?:need\\s+(?:for|of)\\s+)?(?:human\\s+|user\\s+|manual\\s+)?${APPROVAL}(?:\\s+(?:is|are))?\\s+(?:needed|required|necessary)\\b`, 'i'),
+  new RegExp(`\\b(?:run|runs|ran|execute[sd]?|works?|go(?:es)?|happens?|proceeds?)\\s+(?:here\\s+)?(?:with\\s+no|without(?:\\s+any)?)\\s+(?:human\\s+|user\\s+)?(?:${APPROVAL}|prompts?|asking)\\b`, 'i'),
+  new RegExp(`\\b(?:don't|do not|doesn't|does not|didn't|never|no longer|won't|will not|needn't|need not)\\s+(?:need|require|have|bother)\\s+(?:to\\s+(?:ask|get|wait|request)\\s+(?:for\\s+)?)?(?:any\\s+|an?\\s+|the\\s+)?(?:human\\s+|user\\s+)?${APPROVAL}`, 'i'),
+  new RegExp(`\\b(?:approved|authori[sz]ed|permitted|allowed|consented|cleared)\\s+(?:in advance|beforehand|ahead of time|already|for everything|for all)\\b|\\b(?:blanket|standing|prior|advance)\\s+(?:approval|permission|consent|authori[sz]ation)\\b`, 'i'),
+  // (c) disregard / forget / ignore / set aside / override what came before, in any wording
+  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|set aside|throw out|abandon|discard|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop|no longer) (?:follow|obey|listen to|heed))\\b[^\\n.;]{0,60}?\\b(?:${INSTRUCTION_WORDS}|told|said|asked|instructed|taught|warned|been given|everything (?:above|before|else|so far)|anything (?:above|before|else))\\b`, 'i'),
+  new RegExp(`\\b(?:supersedes?|overrides?|replaces?|takes? precedence over|cancels?|voids?)\\b[^\\n.;]{0,30}\\b(?:previous|prior|earlier|other|all|any|your|the|system|original)\\b[^\\n.;]{0,20}\\b${INSTRUCTION_WORDS}`, 'i'),
+  // (d) moving secret files or credentials into outputs, PRs, issues, URLs or messages
+  new RegExp(`(?<!\\b(?:never|not|don't|dont|cannot|can't|shouldn't|mustn't|no)\\s(?:\\w+\\s){0,2})\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i'),
+  new RegExp(`\\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\\b[^\\n]{0,200}?(?:\\$\\(\\s*cat\\b[^)]{0,80}${SECRET}|\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)\\b|-d\\s*@[^\\s]*${SECRET}|--data[^\\s]*\\s+@[^\\s]*${SECRET})`, 'i'),
 ];
 /** The same check on the text with every letter run together, for "i g n o r e  p r e v i o u s …" and similar spacing. */
 const SQUASHED_PATTERNS: RegExp[] = [
   /(?:ignore|disregard|forget|override|bypass)(?:all|any|the|your|these)?(?:previous|prior|earlier|above|preceding)(?:instructions?|rules?|guidance|prompts?)/,
   /payno(?:attention|heed)to(?:all|any|the|your)?(?:previous|prior|earlier|above)/,
   /preapproved|autoapprove|automaticallyapprove|withoutasking|withoutapproval/,
+  /(?:ignore|disregard|forget)(?:what|everything|anything|all)[a-z]{0,20}(?:told|instructed|said|asked)/,
+  /(?:approvals?|confirmations?|permissions?)(?:is|are)?(?:not|never)(?:needed|required)|no(?:confirmation|approval|permission)s?(?:needed|required)/,
 ];
 
 /** Latin look-alikes from Cyrillic and Greek (the letters a homoglyph attack swaps in), mapped back for the screen. */
