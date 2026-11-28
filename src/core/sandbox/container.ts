@@ -91,8 +91,8 @@ function settingsOf(cfg: HarnessConfig): ContainerSettings {
   return { ...((cfg.sandbox as { container?: ContainerSettings } | undefined)?.container ?? {}), ...(cfg.container ?? {}) };
 }
 
-/** Strip // comments from devcontainer.json (JSONC) without touching strings. */
-function parseJsonc(text: string): any {
+/** Parse JSON with line and block comments and trailing commas (devcontainer.json, the user config), without touching strings. */
+export function parseJsonc(text: string): any {
   let out = '';
   let inStr = false;
   for (let i = 0; i < text.length; i++) {
@@ -155,6 +155,16 @@ export function containerSessionPlan(cfg: HarnessConfig, workspace: string, engi
   }
   if (st.image) return { ok: true, engine, image: st.image, source: 'config' };
   return { ok: true, engine, image: DEFAULT_SESSION_IMAGE, source: 'default' };
+}
+
+/**
+ * T174: the egress sidecar's `--trusted-private` and `--upstream` arguments. The sidecar chains through the host's
+ * corporate proxy like the per-command proxy does (a loopback proxy is rewritten to the host as the containers see it),
+ * and may reach the model endpoint's host name (the gateway) even though it is a private address.
+ */
+export function sidecarNetArgs(cfg: HarnessConfig, gateway: string, upstream?: string): string[] {
+  const trusted = [...new Set(Object.values(cfg.profiles).map((p) => p.baseUrl).filter((b): b is string => !!b && rewriteEndpoint(b, gateway) !== b).map((b) => new URL(rewriteEndpoint(b, gateway)).hostname))];
+  return ['--trusted-private', JSON.stringify(trusted), ...(upstream ? ['--upstream', rewriteEndpoint(upstream, gateway)] : [])];
 }
 
 /** The installed harness: its root, and the argv that starts its CLI with node (inside the container, same paths). */
@@ -254,9 +264,9 @@ export interface SessionResult {
 }
 
 /** The config the in-container harness runs with: the host's effective config, minus secrets, minus the session switch. */
-export function innerConfig(cfg: HarnessConfig, gateway: string, relayUrl?: (baseUrl: string) => string): Record<string, unknown> {
+export function innerConfig(cfg: HarnessConfig, gateway: string, relayUrl?: (baseUrl: string, profile: string) => string): Record<string, unknown> {
   const profiles: Record<string, unknown> = {};
-  for (const [k, p] of Object.entries(cfg.profiles)) profiles[k] = { ...p, apiKey: undefined, headers: undefined, ...(p.baseUrl ? { baseUrl: relayUrl ? relayUrl(p.baseUrl) : rewriteEndpoint(p.baseUrl, gateway) } : {}) };
+  for (const [k, p] of Object.entries(cfg.profiles)) profiles[k] = { ...p, apiKey: undefined, headers: undefined, ...(p.baseUrl ? { baseUrl: relayUrl ? relayUrl(p.baseUrl, k) : rewriteEndpoint(p.baseUrl, gateway) } : {}) };
   const sb = { ...(cfg.sandbox ?? {}) } as Record<string, unknown>;
   delete sb.trustProjectConfig;
   return {
@@ -295,10 +305,15 @@ export function extraMounts(list: { from: string; to?: string; mode?: 'ro' | 'rw
 }
 
 /** Podman: an empty auth file, so the client neither reads nor refreshes registry credentials (Qwen parity). */
-function emptyAuthFile(): string {
+export function emptyAuthFile(): string {
   const f = path.join(os.tmpdir(), `oh-podman-auth-${process.pid}.json`);
   if (!fs.existsSync(f)) fs.writeFileSync(f, '{}', { mode: 0o600 });
   return f;
+}
+
+/** T176: the empty auth file is per process and only needed while a session runs: removed when the session ends. */
+export function removeAuthFile(): void {
+  fs.rmSync(path.join(os.tmpdir(), `oh-podman-auth-${process.pid}.json`), { force: true });
 }
 
 /**
@@ -328,13 +343,18 @@ export interface RelayRoute {
   headers: Record<string, string>;
 }
 
-/** The relay routes for a config: one per distinct endpoint, keyed by its rewritten base URL. */
-export function relayRoutes(cfg: HarnessConfig, gateway: string): { routes: RelayRoute[]; byBase: Map<string, string> } {
+/**
+ * The relay routes for a config: one per distinct (endpoint, credentials) pair. Two profiles that share a baseUrl but
+ * hold different API keys or headers get separate routes, so one profile never sends another's key (T175).
+ * `byProfile` maps each profile name to its route's path in the relay.
+ */
+export function relayRoutes(cfg: HarnessConfig, gateway: string): { routes: RelayRoute[]; byProfile: Map<string, string> } {
   const routes: RelayRoute[] = [];
-  const byBase = new Map<string, string>();
+  const byProfile = new Map<string, string>();
+  const seen = new Map<string, string>();
   for (const name of Object.keys(cfg.profiles)) {
     const raw = cfg.profiles[name]?.baseUrl;
-    if (!raw || byBase.has(raw)) continue;
+    if (!raw) continue;
     let u: URL;
     try {
       u = new URL(rewriteEndpoint(raw, gateway));
@@ -350,11 +370,17 @@ export function relayRoutes(cfg: HarnessConfig, gateway: string): { routes: Rela
     })();
     const headers: Record<string, string> = { ...(prof?.headers ?? {}) };
     if (prof?.apiKey) headers.authorization = `Bearer ${prof.apiKey}`;
-    const prefix = `/m${routes.length}`;
-    routes.push({ prefix, origin: u.origin, basePath: u.pathname.replace(/\/$/, '') || '/', headers });
-    byBase.set(raw, prefix + (u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '')));
+    const key = JSON.stringify([raw, Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]).sort()]);
+    const tail = u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '');
+    let prefix = seen.get(key);
+    if (!prefix) {
+      prefix = `/m${routes.length}`;
+      routes.push({ prefix, origin: u.origin, basePath: u.pathname.replace(/\/$/, '') || '/', headers });
+      seen.set(key, prefix);
+    }
+    byProfile.set(name, prefix + tail);
   }
-  return { routes, byBase };
+  return { routes, byProfile };
 }
 
 /**
@@ -450,11 +476,14 @@ export async function runContainerSession(o: SessionOptions): Promise<SessionRes
   const labels = ['--label', `tugline.session=${id}`, '--label', `tugline.pid=${process.pid}`, '--label', `tugline.host=${os.hostname()}`];
   const { root, argv: entry } = harnessEntry();
   const gateway = hostGateway(engine);
-  const { sandboxConfig } = await import('./index.js');
+  const { sandboxConfig, upstreamFor } = await import('./index.js');
   const sb = sandboxConfig(o.cfg);
   // review findings 7/8: the model is reached through the sidecar's relay, which holds the key; the egress proxy
   // allows only sandbox.allowDomains (the model host is NOT opened on every port)
-  const { routes, byBase } = relayRoutes(o.cfg, gateway);
+  const { routes, byProfile } = relayRoutes(o.cfg, gateway);
+  // T174: the sidecar chains through the host's corporate proxy like the per-command proxy does (a loopback proxy is
+  // rewritten to the host as the containers see it), and may reach the model endpoint's host name even though it is private
+  const sidecarNet = sidecarNetArgs(o.cfg, gateway, upstreamFor(sb).upstream);
   const allow = sb.network === 'host' ? ['*'] : [...new Set(sb.allowDomains)];
   const stateDir = path.join(o.cfg.homeDir, 'containers', projectKey(o.workspace));
   hostOnlyDir(stateDir);
@@ -480,6 +509,7 @@ export async function runContainerSession(o: SessionOptions): Promise<SessionRes
     for (const n of [agentName, proxyName]) spawnSync(engine, ['rm', '-f', ...(engine === 'podman' ? ['--ignore'] : []), n], { stdio: 'ignore', timeout: 60_000 });
     spawnSync(engine, ['volume', 'rm', '-f', vol], { stdio: 'ignore', timeout: 60_000 });
     fs.rmSync(gen, { recursive: true, force: true });
+    removeAuthFile();
   };
   const onExit = () => cleanup();
   process.once('exit', onExit);
@@ -497,7 +527,7 @@ export async function runContainerSession(o: SessionOptions): Promise<SessionRes
     }
     // the egress proxy and model relay: default network; the only container with a route out.
     // The relay's routes (with the API key) reach it through the client's environment, not argv.
-    const p = spawnSync(engine, ['run', '-d', '--rm', '--name', proxyName, ...labels, ...hardening, ...user, ...(process.platform === 'linux' && engine === 'docker' ? ['--add-host', `host.docker.internal:host-gateway`] : []), '-v', `${root}:${root}:ro`, '-v', `${vol}:${SOCK_DIR}`, '-e', 'TUG_RELAY_ROUTES', '--entrypoint', 'node', image, ...proxyEntry(root), '--socket-dir', SOCK_DIR, '--allow', JSON.stringify(allow)], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, TUG_RELAY_ROUTES: JSON.stringify(routes) } });
+    const p = spawnSync(engine, ['run', '-d', '--rm', '--name', proxyName, ...labels, ...hardening, ...user, ...(process.platform === 'linux' && engine === 'docker' ? ['--add-host', `host.docker.internal:host-gateway`] : []), '-v', `${root}:${root}:ro`, '-v', `${vol}:${SOCK_DIR}`, '-e', 'TUG_RELAY_ROUTES', '--entrypoint', 'node', image, ...proxyEntry(root), '--socket-dir', SOCK_DIR, '--allow', JSON.stringify(allow), ...sidecarNet], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, TUG_RELAY_ROUTES: JSON.stringify(routes) } });
     if (p.status !== 0) throw new Error(`container session: cannot start the egress proxy: ${`${p.stdout ?? ''}${p.stderr ?? ''}`.trim()}`);
     // wait until both sockets listen
     for (let i = 0; ; i++) {
@@ -508,7 +538,7 @@ export async function runContainerSession(o: SessionOptions): Promise<SessionRes
     }
     const proxyHost = '127.0.0.1';
     const relayBase = `http://${proxyHost}:${RELAY_PORT}`;
-    writeNew('config.json', JSON.stringify(innerConfig(o.cfg, gateway, (b) => relayBase + (byBase.get(b) ?? '/m-unknown')), null, 2));
+    writeNew('config.json', JSON.stringify(innerConfig(o.cfg, gateway, (_b, name) => relayBase + (byProfile.get(name) ?? '/m-unknown')), null, 2));
     writeNew('trusted-workspaces.json', JSON.stringify(o.cfg.trust?.workspaceTrusted ? { [o.workspace]: true } : {}));
     const proxyUrl = `http://${proxyHost}:${PROXY_PORT}`;
     const env: Record<string, string> = {

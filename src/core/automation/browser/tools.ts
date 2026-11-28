@@ -362,7 +362,7 @@ const browserScroll: ToolDef<{ direction?: 'up' | 'down' | 'left' | 'right'; ref
   async run(a, ctx) {
     const s = session(ctx);
     ensureOpen(s);
-    const r = await s.driver.scroll(a.direction ?? 'down', { ref: a.ref, amount: a.amount });
+    const r = await s.driver.scroll(a.direction ?? 'down', { ref: a.ref, amount: a.amount, guard: s.guard });
     s.record('browser_scroll', a, r);
     return actOutput(s, r, 'browser_scroll');
   },
@@ -378,7 +378,7 @@ const browserDialog: ToolDef<{ action: 'accept' | 'dismiss'; text?: string }> = 
   async run(a, ctx) {
     const s = session(ctx);
     ensureOpen(s);
-    const r = await s.driver.dialog(a.action === 'accept' ? 'accept' : 'dismiss', a.text);
+    const r = await s.driver.dialog(a.action === 'accept' ? 'accept' : 'dismiss', a.text, { guard: s.guard });
     s.record('browser_dialog', a, r);
     return actOutput(s, r, 'browser_dialog');
   },
@@ -429,7 +429,7 @@ const browserScreenshot: ToolDef<{ scope?: string; marks?: boolean }> = {
     if (p.backend === 'ocr') {
       const regions = await ocrRegions(shot.png, { command: p.ocr?.command, lang: p.ocr?.lang, omniparserUrl: p.ocr?.omniparserUrl, wrap: commandWrapperFor(ctx.config), workDir: ctx.artifactsDir });
       for (const r of regions) r.text = s.mask(r.text);
-      lastRegions.set(ctx.sessionId, { regions, scopeOffset: a.scope ? s.driver.nodeFor(a.scope)?.box : undefined });
+      lastRegions.set(ctx.sessionId, { regions, url: s.driver.page.url(), scopeOffset: a.scope ? s.driver.nodeFor(a.scope)?.box : undefined });
       s.record('browser_screenshot', a, { path: 'L3', outcome: 'confirmed' });
       return { output: `OCR text regions (${regions.length}) · path: L3 · click one with browser_point {"region":"rN"}\n${untrusted(s.driver.latest?.url ?? '', renderRegions(regions))}`, meta: { path: 'L3', regions: regions.length } };
     }
@@ -438,7 +438,8 @@ const browserScreenshot: ToolDef<{ scope?: string; marks?: boolean }> = {
   },
 };
 
-const lastRegions = new Map<string, { regions: Region[]; scopeOffset?: { x: number; y: number } }>();
+/** The OCR regions of each session's last screenshot, and the page they were read from. Dropped when the page changes, the browser closes or the session ends (T234). */
+export const lastRegions = new Map<string, { regions: Region[]; url: string; scopeOffset?: { x: number; y: number } }>();
 
 const browserPoint: ToolDef<{ region?: string; instruction?: string; x?: number; y?: number; action?: 'click' | 'dblclick' | 'drag_to'; to?: [number, number]; expect?: Expect }> = {
   name: 'browser_point',
@@ -460,7 +461,11 @@ const browserPoint: ToolDef<{ region?: string; instruction?: string; x?: number;
     let y: number;
     let how: string;
     if (a.region) {
-      const lr = lastRegions.get(ctx.sessionId);
+      let lr = lastRegions.get(ctx.sessionId);
+      if (lr && lr.url !== s.driver.page.url()) {
+        lastRegions.delete(ctx.sessionId);
+        lr = undefined;
+      }
       const r = lr?.regions.find((q) => q.id === a.region);
       if (!r) throw new ToolError(`unknown region ${a.region}: call browser_screenshot first and use an id from its list`);
       [x, y] = centre(r.box);
@@ -499,6 +504,7 @@ const browserClose: ToolDef<Record<string, never>> = {
   async run(_a, ctx) {
     const s = peekBrowserSession(ctx.sessionId);
     const stats = s?.stats().text;
+    lastRegions.delete(ctx.sessionId);
     await closeBrowserSession(ctx.sessionId);
     return { output: `browser closed${stats ? ` · path stats: ${stats}` : ''}` };
   },
@@ -556,6 +562,8 @@ registerAgentExtension({
     a.journal({ type: 'automation_stats', surface: 'browser', pathStats: s.stats().stats, trajectory: s.recorder.file });
   },
   onSessionEnd: async (a) => {
+    lastRegions.delete(a.sessionId);
+    lastRegions.delete(`${a.sessionId}-sub`);
     await closeBrowserSession(a.sessionId);
     await closeBrowserSession(`${a.sessionId}-sub`);
   },
@@ -578,6 +586,7 @@ registerSlashCommand({
     const sid: string | undefined = ctx.agent?.sessionId;
     if (sub === 'stop') {
       killAutomation('stopped by the user');
+      lastRegions.clear();
       await closeAllBrowserSessions();
       ctx.write('automation stopped: all browsers closed; /browser resume to allow it again\n');
       return;

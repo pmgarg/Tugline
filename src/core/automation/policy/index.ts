@@ -14,6 +14,7 @@
  * Surface-agnostic on purpose: WS6 desktop reuses it with its own targets.
  */
 import type { AutomationErrorCode } from '../types.js';
+import { hostMatches } from '../../tools/web.js';
 
 export interface PolicyVerdict {
   ok: boolean;
@@ -155,7 +156,7 @@ export interface PageFacts {
 }
 
 export interface HandoffTarget {
-  kind: 'act' | 'type' | 'key' | 'point';
+  kind: 'act' | 'type' | 'key' | 'point' | 'scroll' | 'dialog';
   name?: string;
   submit?: boolean;
   /** The target itself is a card / OTP field. */
@@ -187,13 +188,7 @@ export function destructiveCheck(t: { name?: string; action?: string; hasExpect:
 
 // ------------------------------------------------------------ domains
 
-/** `example.com` matches itself, `*.example.com` matches subdomains, `*` matches all. */
+/** `example.com` matches itself, `*.example.com` the apex and subdomains, `*` all: the one matcher shared with the egress guard (tools/web.ts). */
 export function domainAllowed(host: string, patterns: string[]): boolean {
-  const h = host.toLowerCase().replace(/\.$/, '');
-  return patterns.some((p) => {
-    const q = p.toLowerCase().trim();
-    if (q === '*') return true;
-    if (q.startsWith('*.')) return h.endsWith(q.slice(1)) || h === q.slice(2);
-    return h === q;
-  });
+  return hostMatches(host, patterns);
 }

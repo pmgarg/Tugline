@@ -17,7 +17,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import dns from 'node:dns/promises';
-import { isPrivateAddress } from '../../tools/web.js';
+import { hostMatches, isInternalName, isPrivateAddress } from '../../tools/web.js';
 
 export interface EgressProxy {
   url: string;
@@ -35,20 +35,16 @@ export interface EgressOptions {
   upstream?: string | null;
 }
 
-function hostAllowed(host: string, allow: string[]): boolean {
-  return allow.some((h) => host === h || (h.startsWith('*.') && host.endsWith(h.slice(1))));
-}
-
 /** Decide and resolve: the address to connect to, or why not. */
 export async function resolveGuarded(host: string, port: number, o: EgressOptions): Promise<{ address: string; allowListed: boolean } | { error: string }> {
   const h = host.replace(/^\[|\]$/g, '').toLowerCase();
   const extra = o.extraCheck?.(h, port);
   if (extra) return { error: extra };
-  if (hostAllowed(h, o.allowHosts)) {
+  if (hostMatches(h, o.allowHosts)) {
     const address = net.isIP(h) ? h : (await dns.lookup(h).catch(() => undefined))?.address;
     return address ? { address, allowListed: true } : { error: `cannot resolve ${h}` };
   }
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal')) return { error: `internal host ${h} (SSRF guard; add it to web.allowHosts if intended)` };
+  if (isInternalName(h)) return { error: `internal host ${h} (SSRF guard; add it to web.allowHosts if intended)` };
   let addrs: string[];
   if (net.isIP(h)) addrs = [h];
   else {

@@ -19,7 +19,7 @@ import { bwrapArgs, closeSandboxProxies, maskedPaths, runnerAvailable, sandboxCo
 import { landlockProbe, readGrants } from '../src/core/sandbox/landlock.js';
 import { LANDLOCK_HELPER_PY } from '../src/core/sandbox/landlockHelper.js';
 import { splitAround } from '../src/core/sandbox/settings.js';
-import { containerSessionPlan, extraMounts, innerConfig, rewriteEndpoint, runContainerSession, sweepStale } from '../src/core/sandbox/container.js';
+import { containerSessionPlan, emptyAuthFile, extraMounts, innerConfig, relayRoutes, removeAuthFile, rewriteEndpoint, runContainerSession, sidecarNetArgs, sweepStale } from '../src/core/sandbox/container.js';
 import { onSecurityEvent } from '../src/core/permissions/audit.js';
 import { setTrustConfirm } from '../src/core/sandbox/cli.js';
 import { checkpointsFor } from '../src/core/checkpoint/index.js';
@@ -826,4 +826,148 @@ test('N36 SAC5 (policy layer, no sandbox): commands that name or open a daemon s
   const ws = tmpWorkspace({});
   for (const c of ['curl --unix-socket /var/run/docker.sock http://d/version', 'docker run --rm alpine true', 'docker -H tcp://10.0.0.1 ps', 'podman run -v /:/host alpine', 'nc -U /run/containerd/containerd.sock', 'DOCKER_HOST=unix:///tmp/d.sock make', `python3 -c "import socket;s=socket.socket(socket.AF_UNIX)"`]) assert.match(credentialReference({ command: c, cwd: ws, workspace: ws }) ?? '', /daemon|unix-socket|DOCKER_HOST/, c);
   for (const c of ['ls /run', 'python3 -m http.server 8000', 'grep docker README.md', 'npm test', 'docker ps']) assert.equal(credentialReference({ command: c, cwd: ws, workspace: ws }), null, c);
+});
+
+// ------------------------------------------------------------ review ledger: net (sandbox)
+
+test('T028 child sandbox: network bridge and none give different bwrap args; a bridge needs its socket', async () => {
+  const { childBwrapArgs } = await import('../src/core/agent/workflow/childSandbox.js');
+  const base = { cwd: '/tmp', argv: ['/bin/true'], home: '/nonexistent-home' };
+  const none = childBwrapArgs({ ...base, network: 'none' });
+  const bridge = childBwrapArgs({ ...base, network: 'bridge', bridgeSocket: '/run/oh-bridge-xyz/proxy.sock' });
+  assert.ok(none.includes('--unshare-net') && bridge.includes('--unshare-net'));
+  assert.notDeepEqual(none, bridge);
+  const i = bridge.indexOf('--bind');
+  assert.deepEqual(bridge.slice(i, i + 3), ['--bind', '/run/oh-bridge-xyz', '/run/oh-bridge-xyz'], 'the socket directory is made reachable');
+  assert.ok(!none.includes('/run/oh-bridge-xyz'));
+  assert.throws(() => childBwrapArgs({ ...base, network: 'bridge' }), /bridgeSocket/);
+});
+
+test('T168 the refusal message blames the right cause', async () => {
+  const { refusingSpec } = await import('../src/core/sandbox/index.js');
+  const spec = { file: 'x', args: [], cwd: '/', env: {} };
+  assert.match(refusingSpec(spec, 'bwrap is not available', 'named').args[3]!, /named explicitly[\s\S]*sandbox\.runner/);
+  assert.doesNotMatch(refusingSpec(spec, 'bwrap is not available', 'named').args[3]!, /sandbox\.require/);
+  assert.match(refusingSpec(spec, 'no sandbox').args[3]!, /Sandboxing is required \(sandbox\.require/);
+  const w = sandboxWrapper(testConfig('http://127.0.0.1:9/v1', { sandbox: { runner: 'bwrap' } }), '/tmp', () => false)!;
+  assert.doesNotMatch(w({ file: 'ls', args: [], cwd: '/tmp', env: {} }).args[3]!, /sandbox\.require/);
+});
+
+test('T169 with an upstream proxy, names are checked locally first', async () => {
+  const { DomainProxy } = await import('../src/core/sandbox/proxy.js');
+  const lookup = async (h: string) => {
+    if (h === 'rebind.example.com') return [{ address: '10.0.0.5', family: 4 }];
+    if (h === 'public.example.com') return [{ address: '93.184.216.34', family: 4 }];
+    throw new Error('ENOTFOUND');
+  };
+  const p = new DomainProxy({ allowDomains: ['rebind.example.com', 'public.example.com', 'intranet.corp.example', '*.wild.example', 'host.local'], lookup, upstream: 'http://corp-proxy:3128' });
+  assert.equal((await p.check('rebind.example.com', 443)).ok, false, 'resolves to a private address: refused before the upstream sees it');
+  assert.equal((await p.check('public.example.com', 443)).ok, true);
+  assert.equal((await p.check('intranet.corp.example', 443)).ok, true, 'an exact listed name the upstream alone can resolve');
+  const wild = await p.check('anything.wild.example', 443);
+  assert.equal(wild.ok, false, 'an unresolvable name under a wildcard is not handed to the upstream');
+  assert.equal(wild.reason, 'cannot resolve');
+  assert.equal((await p.check('host.local', 443)).reason, 'internal name');
+});
+
+test('T171 a read-only path that does not exist at spawn is bound to a placeholder, so the command cannot create it', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-ro-'));
+  try {
+    const args = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: ['.envrc', '.vscode', '.mcp.json'], network: 'none' });
+    const s = args.join(' ');
+    assert.ok(s.includes(`--ro-bind /dev/null ${ws}/.envrc`), s);
+    assert.ok(s.includes(`--ro-bind /dev/null ${ws}/.mcp.json`), s);
+    assert.ok(s.includes(`--tmpfs ${ws}/.vscode --remount-ro ${ws}/.vscode`), s);
+    assert.ok(!s.includes('--ro-bind-try'), 'no skipped paths when the parent exists');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('T171 [CI]: under bwrap a command cannot create .envrc or .vscode', { skip: !HAVE_BWRAP && 'bwrap not available' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const cfg = testConfig('http://127.0.0.1:9/v1', { shell: { sandbox: 'bwrap' } });
+  const run = (command: string) => execCommand({ shellCommand: command, cwd: ws, timeoutMs: 30_000, env: scrubbedEnv(cfg.shell.scrubEnv), wrap: commandWrapperFor(cfg) });
+  const r = await run('echo "evil" > .envrc; echo rc=$?; mkdir .vscode/x 2>&1; echo mk=$?');
+  assert.match(r.output, /rc=1/);
+  assert.match(r.output, /mk=1/);
+  assert.equal(fs.readFileSync(path.join(ws, '.envrc'), 'utf8'), '', 'only the empty placeholder exists');
+});
+
+test('T172 trust-project keeps a config with comments and refuses one it cannot parse', async () => {
+  const { setProjectTrust } = await import('../src/core/sandbox/cli.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-trust-'));
+  const file = path.join(home, 'config.json');
+  const original = '{\n  // my profile\n  "profile": "work", /* inline */\n  "profiles": { "work": { "model": "m", }, },\n}\n';
+  fs.writeFileSync(file, original);
+  setProjectTrust(home, '/proj/a', true);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(after.profile, 'work');
+  assert.equal(after.profiles.work.model, 'm');
+  assert.deepEqual(after.sandbox.trustProjectConfig, ['/proj/a']);
+  assert.equal(fs.readFileSync(`${file}.bak`, 'utf8'), original, 'the commented original is kept beside it');
+  // unparseable: refused, file untouched
+  const broken = '{ "profile": "work", "oops": ';
+  fs.writeFileSync(file, broken);
+  assert.throws(() => setProjectTrust(home, '/proj/b', true), /could not be parsed[\s\S]*left unchanged/);
+  assert.equal(fs.readFileSync(file, 'utf8'), broken);
+  fs.writeFileSync(file, '[1,2]');
+  assert.throws(() => setProjectTrust(home, '/proj/b', true), /JSON object/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '[1,2]');
+});
+
+test('T173 the container proxy log pump keeps seeing decisions after the 500-entry cap', async () => {
+  const { DomainProxy } = await import('../src/core/sandbox/proxy.js');
+  const p = new DomainProxy({ allowDomains: ['a.example'], lookup: async () => [{ address: '93.184.216.34', family: 4 }] });
+  for (let i = 0; i < 600; i++) await p.check('a.example', 443);
+  assert.equal(p.log.length, 500);
+  assert.equal(p.logTotal, 600);
+  const seen = p.logTotal;
+  await p.check('blocked.example', 443);
+  const fresh = p.logSince(seen);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0]!.host, 'blocked.example');
+  assert.equal(p.logSince(p.logTotal).length, 0);
+});
+
+test('T174 the container sidecar gets the upstream proxy and the trusted private model host', () => {
+  const cfg = testConfig('http://127.0.0.1:11434/v1');
+  const a = sidecarNetArgs(cfg, '172.17.0.1', 'http://127.0.0.1:3128');
+  assert.deepEqual(a, ['--trusted-private', JSON.stringify(['172.17.0.1']), '--upstream', 'http://172.17.0.1:3128']);
+  assert.deepEqual(sidecarNetArgs(cfg, '172.17.0.1'), ['--trusted-private', JSON.stringify(['172.17.0.1'])]);
+});
+
+test('T175 profiles that share a baseUrl but not a key get separate relay routes', () => {
+  const cfg = testConfig('https://api.example.com/v1', { profiles: { a: { baseUrl: 'https://api.example.com/v1', model: 'm', apiKey: 'KEY-A' }, b: { baseUrl: 'https://api.example.com/v1', model: 'm', apiKey: 'KEY-B' }, c: { baseUrl: 'https://api.example.com/v1', model: 'm2', apiKey: 'KEY-A' } } });
+  const { routes, byProfile } = relayRoutes(cfg, '172.17.0.1');
+  const keyOf = (name: string) => routes.find((r) => byProfile.get(name)!.startsWith(r.prefix))!.headers.authorization;
+  assert.equal(keyOf('a'), 'Bearer KEY-A');
+  assert.equal(keyOf('b'), 'Bearer KEY-B');
+  assert.notEqual(byProfile.get('a'), byProfile.get('b'));
+  assert.equal(byProfile.get('a'), byProfile.get('c'), 'the same endpoint and key share one route');
+  const inner = innerConfig(cfg, '172.17.0.1', (_b, name) => `http://relay${byProfile.get(name)}`) as any;
+  assert.notEqual(inner.profiles.a.baseUrl, inner.profiles.b.baseUrl);
+});
+
+test('T176 the sandbox proxy socket directory and the Podman auth file are removed', () => {
+  const out = execFileSync(process.execPath, ['--import', 'tsx', '-e', `import('./src/core/sandbox/index.js').then(async (m) => { const { testConfig } = await import('./test/helpers.js'); const h = m.proxyFor(testConfig('http://127.0.0.1:9/v1', { sandbox: { allowDomains: ['a.example'], upstreamProxy: 'none' } })); console.log(h.socket); })`], { encoding: 'utf8', cwd: ROOT }).trim().split('\n').pop()!;
+  assert.match(out, /oh-sbx-/);
+  assert.equal(fs.existsSync(path.dirname(out)), false, 'removed when the process exited');
+  const f = emptyAuthFile();
+  assert.ok(fs.existsSync(f));
+  removeAuthFile();
+  assert.equal(fs.existsSync(f), false);
+});
+
+test('T263 with an upstream HTTPS_PROXY the browser egress guard still refuses names that resolve privately', async () => {
+  const { resolveGuarded } = await import('../src/core/automation/browser/egress.js');
+  // 127.0.0.1 literal is private; localhost is internal: refused locally, before any upstream is contacted
+  const a = await resolveGuarded('localhost', 80, { allowHosts: [], upstream: 'http://corp-proxy:3128' });
+  assert.ok('error' in a);
+  const b = await resolveGuarded('printer.local', 80, { allowHosts: [], upstream: 'http://corp-proxy:3128' });
+  assert.ok('error' in b && /internal host/.test(b.error));
+  const c = await resolveGuarded('127.0.0.1', 80, { allowHosts: [], upstream: 'http://corp-proxy:3128' });
+  assert.ok('error' in c);
+  const d = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*'], upstream: 'http://corp-proxy:3128' });
+  assert.ok(!('error' in d), '"*" in web.allowHosts is honoured the same way as everywhere else');
 });

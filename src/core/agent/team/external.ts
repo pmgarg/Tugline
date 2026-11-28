@@ -77,6 +77,7 @@ export function externalBwrapArgs(o: { worktree: string; state: string; socket: 
     writable: [o.worktree, o.state],
     readOnlyOver: [path.join(o.worktree, '.git')],
     network: 'bridge',
+    bridgeSocket: o.socket,
     cwd: o.worktree,
     argv: [process.execPath, '-e', BRIDGE_JS, o.socket, String(BRIDGE_PORT), '/bin/bash', '-c', o.command],
   });

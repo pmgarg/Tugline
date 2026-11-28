@@ -11,6 +11,8 @@
 import { wrapUntrusted } from '../util/untrusted.js';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
 import { ToolError, type ToolContext, type ToolDef } from './types.js';
 import { capOutput } from '../util/text.js';
 
@@ -22,16 +24,35 @@ export interface SearchResult {
   snippet: string;
 }
 
+/** A numeric character reference, or the character itself left as written when it is not a valid code point. */
+function fromCodePoint(n: number, raw: string): string {
+  if (!Number.isInteger(n) || n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return raw;
+  return String.fromCodePoint(n);
+}
+
+/**
+ * One pass over the entities, so "&amp;lt;" becomes "&lt;" (not "<"): decoding &amp; first and then &lt; decoded twice.
+ * An out-of-range numeric reference (&#99999999;) is left as written instead of throwing a RangeError.
+ */
 function decodeEntities(s: string): string {
-  return s
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&#x27;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, d) => String.fromCodePoint(Number(d)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => String.fromCodePoint(parseInt(h, 16)));
+  return s.replace(/&(nbsp|amp|lt|gt|quot|apos|#39|#x27|#(\d+)|#x([0-9a-f]+));/gi, (m, name: string, dec?: string, hex?: string) => {
+    if (dec !== undefined) return fromCodePoint(Number(dec), m);
+    if (hex !== undefined) return fromCodePoint(parseInt(hex, 16), m);
+    switch (name.toLowerCase()) {
+      case 'nbsp':
+        return ' ';
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      default:
+        return "'";
+    }
+  });
 }
 
 /** An HTML tag, allowing '>' inside quoted attribute values. */
@@ -101,17 +122,110 @@ export function isPrivateAddress(ip: string): boolean {
   return /^(fc|fd|fe8|fe9|fea|feb|ff)/.test(v);
 }
 
-/** SSRF guard (EAG S12): resolve the host and refuse internal targets unless explicitly allowed. */
-export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promise<void> {
-  const host = u.hostname.replace(/^\[|\]$/g, '');
-  if (allowHosts.some((h) => host === h || (h.startsWith('*.') && host.endsWith(h.slice(1))))) return;
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal') || host === 'metadata.google.internal') throw new ToolError(`refusing to fetch internal host ${host} (SSRF guard). Add it to web.allowHosts if this is intended.`);
-  const addrs = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true }).catch(() => [])).map((a) => a.address);
-  if (addrs.some(isPrivateAddress)) throw new ToolError(`refusing to fetch ${host}: it resolves to a private/loopback/metadata address (SSRF guard). Add it to web.allowHosts if this is an intranet site you trust.`);
+/**
+ * The one host-list matcher (web.allowHosts, browser.attachedAllowDomains, the egress guard, the browser policy):
+ * an exact host, "*.example.com" (the apex example.com AND every subdomain), or "*" (everything). Case-insensitive.
+ */
+export function hostMatches(host: string, patterns: readonly string[]): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return patterns.some((p) => {
+    const q = String(p).toLowerCase().trim();
+    if (!q) return false;
+    if (q === '*') return true;
+    if (q.startsWith('*.')) return h.endsWith(q.slice(1)) || h === q.slice(2);
+    return h === q;
+  });
 }
 
-export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
-  const res = await fetch(url, { redirect: 'follow', ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) });
+/** Names that are internal by themselves, whatever DNS says (same list as the browser extension's policy.js). */
+export function isInternalName(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local') || h === 'metadata.google.internal';
+}
+
+/**
+ * SSRF guard (EAG S12): resolve the host and refuse internal targets unless explicitly allowed.
+ * Fails CLOSED: a name that does not resolve is refused. Returns the address that was checked, so the caller can
+ * connect to exactly that address (pass it to fetchText as `pin`); a DNS answer that changes between the check and
+ * the connection (DNS rebinding) then cannot move the request to an internal host. Returns undefined when there is
+ * nothing to pin (an allowed host, or an IP literal, which is checked and used as written).
+ */
+export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promise<string | undefined> {
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (hostMatches(host, allowHosts)) return undefined;
+  if (isInternalName(host)) throw new ToolError(`refusing to fetch internal host ${host} (SSRF guard). Add it to web.allowHosts if this is intended.`);
+  if (net.isIP(host)) {
+    if (isPrivateAddress(host)) throw new ToolError(`refusing to fetch ${host}: it is a private/loopback/metadata address (SSRF guard). Add it to web.allowHosts if this is an intranet site you trust.`);
+    return undefined;
+  }
+  let addrs: string[];
+  try {
+    addrs = (await dns.lookup(host, { all: true })).map((a) => a.address);
+  } catch (e) {
+    throw new ToolError(`refusing to fetch ${host}: its address could not be resolved, so it cannot be checked (SSRF guard): ${(e as Error).message}`);
+  }
+  if (!addrs.length) throw new ToolError(`refusing to fetch ${host}: it resolved to no address, so it cannot be checked (SSRF guard).`);
+  if (addrs.some(isPrivateAddress)) throw new ToolError(`refusing to fetch ${host}: it resolves to a private/loopback/metadata address (SSRF guard). Add it to web.allowHosts if this is an intranet site you trust.`);
+  return addrs[0];
+}
+
+const MAX_BODY = 5_000_000;
+
+/** One request to `url` that connects to `address` (already checked) while keeping the Host header and TLS name. */
+function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const headers: Record<string, string> = {};
+    new Headers(init.headers as HeadersInit | undefined).forEach((v, k) => (headers[k] = v));
+    const body = typeof init.body === 'string' ? init.body : undefined;
+    if (body !== undefined) headers['content-length'] = String(Buffer.byteLength(body));
+    const family = net.isIPv6(address) ? 6 : 4;
+    const req = lib.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname.replace(/^\[|\]$/g, ''),
+        port: u.port || undefined,
+        path: `${u.pathname}${u.search}`,
+        method: init.method ?? 'GET',
+        headers,
+        servername: net.isIP(u.hostname.replace(/^\[|\]$/g, '')) ? undefined : u.hostname,
+        lookup: ((_h: string, opts: { all?: boolean }, cb: (...a: unknown[]) => void) => (opts?.all ? cb(null, [{ address, family }]) : cb(null, address, family))) as never,
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const done = () => {
+          const loc = res.headers.location;
+          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+        };
+        res.on('data', (c: Buffer) => {
+          total += c.length;
+          chunks.push(c);
+          if (total > MAX_BODY) {
+            res.destroy();
+            done();
+          }
+        });
+        res.on('end', done);
+        res.on('error', reject);
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+/**
+ * Fetch a URL as text. `pin` (from assertPublicUrl) makes the connection go to that exact address, keeping the
+ * Host header and TLS server name, so the name cannot resolve to something else between the check and the request.
+ */
+export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+  const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  if (pin) return pinnedRequest(url, init, sig, pin);
+  const res = await fetch(url, { redirect: 'follow', ...init, signal: sig });
   const type = res.headers.get('content-type') ?? '';
   const reader = res.body?.getReader();
   let text = '';
@@ -123,7 +237,7 @@ export async function fetchText(url: string, init: RequestInit, signal: AbortSig
       if (done) break;
       total += value.length;
       text += dec.decode(value, { stream: true });
-      if (total > 5_000_000) {
+      if (total > MAX_BODY) {
         await reader.cancel();
         break;
       }
@@ -172,7 +286,8 @@ async function searchDuckDuckGoLite(q: string, n: number, signal: AbortSignal): 
 }
 
 async function searchSearxng(base: string, q: string, n: number, signal: AbortSignal): Promise<SearchResult[]> {
-  const u = new URL('/search', base);
+  // keep the base path (https://host/searx -> https://host/searx/search)
+  const u = new URL('search', base.endsWith('/') ? base : `${base}/`);
   u.searchParams.set('q', q);
   u.searchParams.set('format', 'json');
   const r = await fetchText(u.toString(), { headers: { 'User-Agent': UA, Accept: 'application/json' } }, signal);
@@ -282,16 +397,23 @@ export const webFetchTool: ToolDef<{ url: string; prompt?: string; max_chars?: n
     const allow = ctx.config.web.allowHosts ?? [];
     let current = url;
     let r: Awaited<ReturnType<typeof fetchText>> | undefined;
-    for (let hop = 0; hop < 6; hop++) {
-      await assertPublicUrl(current, allow);
-      r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, ctx.signal);
+    for (let hop = 0; ; hop++) {
+      const pin = await assertPublicUrl(current, allow);
+      r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, ctx.signal, 30_000, pin);
       if (r.status >= 300 && r.status < 400 && r.location) {
-        current = new URL(r.location, current);
+        if (hop >= 5) throw new ToolError(`too many redirects fetching ${url}`);
+        let next: URL;
+        try {
+          next = new URL(r.location, current);
+        } catch {
+          throw new ToolError(`invalid redirect target from ${current}: ${r.location}`);
+        }
+        if (!/^https?:$/.test(next.protocol)) throw new ToolError(`refusing redirect to non-http(s) URL ${next.protocol}`);
+        current = next;
         continue;
       }
       break;
     }
-    if (!r) throw new ToolError('too many redirects');
     if (r.status >= 400) throw new ToolError(`HTTP ${r.status} fetching ${url}`);
     let title = '';
     let body: string;
@@ -306,7 +428,8 @@ export const webFetchTool: ToolDef<{ url: string; prompt?: string; max_chars?: n
         body = r.text;
       }
     } else body = r.text;
-    const max = Math.min(a.max_chars ?? ctx.config.web.fetchMaxChars, 200_000);
+    const wanted = Number(a.max_chars);
+    const max = Math.min(Number.isFinite(wanted) && wanted > 0 ? Math.floor(wanted) : ctx.config.web.fetchMaxChars, 200_000);
     if (a.prompt && body.length > 2000) {
       const res = await ctx.smallLlm.complete({
         messages: [

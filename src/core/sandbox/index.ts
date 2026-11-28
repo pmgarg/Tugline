@@ -2,8 +2,9 @@
  * OS sandbox for shell commands (SPEC C2, N30, N36).
  *
  * `sandbox.runner` (alias `sandbox.mode`, legacy `shell.sandbox`) selects the runner:
- *   auto     (default) seatbelt on macOS; on Linux bwrap, else Landlock (N36),
- *            else none with a visible warning (refused under sandbox.require)
+ *   auto     (default) on macOS Seatbelt once it is verified on this Mac (device check or sandbox.macosSeatbelt),
+ *            otherwise none; on Linux bwrap, else Landlock (N36), else none with a visible warning (refused under
+ *            sandbox.require)
  *   none     run on the host
  *   docker   throwaway container per command (tools/shell.ts)
  *   podman   the same with Podman (N36)
@@ -267,7 +268,6 @@ export function runnerAvailable(kind: AvailKind): boolean {
   return ok;
 }
 
-/** Which runner to use for this config, and why not the requested one if it is unavailable. */
 /** Where the macOS device check (C2 AC3, scripts/device-checks/sandbox-macos.sh) records a pass. */
 export function seatbeltPassMarker(cfg: HarnessConfig): string {
   return path.join(cfg.homeDir, 'device-checks', 'sandbox-macos.pass');
@@ -282,6 +282,7 @@ export function seatbeltVerified(cfg: HarnessConfig): boolean {
   return fs.existsSync(seatbeltPassMarker(cfg)) || fs.existsSync(path.join(os.homedir(), '.tugline', 'device-checks', 'sandbox-macos.pass'));
 }
 
+/** Which runner to use for this config, and why not the requested one if it is unavailable. */
 export function selectRunner(cfg: HarnessConfig, avail: (k: AvailKind) => boolean = runnerAvailable, platform: NodeJS.Platform = process.platform): { kind: RunnerKind; unavailable?: string; chain?: string[] } {
   const want = requestedRunner(cfg);
   if (want === 'none') return { kind: 'none', chain: ['sandbox runner is "none" (the user turned the sandbox off)'] };
@@ -442,6 +443,12 @@ export function childSandboxArgs(cfg: HarnessConfig, o: { workspace: string; arg
   return [...base, ...(o.network === 'host' ? [] : ['--unshare-net']), '--unshare-pid', '--die-with-parent', '--chdir', o.cwd ?? ws, '--', ...o.argv];
 }
 
+/** Files among the read-only paths (an extension, or .envrc / config); everything else is a directory. */
+function placeholderIsFile(p: string): boolean {
+  const b = path.basename(p);
+  return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config';
+}
+
 export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy }): string[] {
   const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host' });
   // Persistence vectors, protected paths and agent-control files stay read-only even inside the writable workspace.
@@ -452,7 +459,21 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     // workspace). Bind the `.git` file itself read-only instead, so the agent cannot repoint the worktree's gitdir.
     const parent = path.dirname(abs);
     if (parent !== opts.workspace && fs.existsSync(parent) && !fs.statSync(parent).isDirectory()) abs = parent;
-    if (!a.includes(abs)) a.push('--ro-bind-try', abs, abs);
+    if (a.includes(abs)) continue;
+    // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
+    // .envrc, .vscode/, .git/hooks/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null
+    // for a file, an empty read-only tmpfs for a directory. bwrap leaves the empty mount point behind in the
+    // workspace. A path whose parent is missing too (.git/hooks before `git init`) is left alone so `git init` works.
+    let exists = true;
+    try {
+      fs.lstatSync(abs);
+    } catch {
+      exists = false;
+    }
+    if (!exists && within(abs, opts.workspace) && abs !== opts.workspace && fs.existsSync(path.dirname(abs))) {
+      if (placeholderIsFile(abs)) a.push('--ro-bind', '/dev/null', abs);
+      else a.push('--tmpfs', abs, '--remount-ro', abs);
+    } else a.push('--ro-bind-try', abs, abs);
   }
   if (opts.network === 'proxy' && opts.proxySocket) a.push('--bind', path.dirname(opts.proxySocket), path.dirname(opts.proxySocket));
   if (opts.network !== 'host') a.push('--unshare-net');
@@ -468,11 +489,6 @@ function sbplString(s: string): string {
   return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
 
-/**
- * SBPL profile: read everywhere, write only to the workspace, temp and cache
- * dirs (persistence paths re-denied), network only to the proxy port (or none).
- * In SBPL the last matching rule wins, so the denies after the allows take effect.
- */
 /**
  * N36: the base of the "restrictive" Seatbelt profile (sandbox.seatbelt: "restrictive"): deny by default, then
  * reads, process execution, signals to self and the sysctls ordinary programs read.
@@ -494,6 +510,11 @@ const RESTRICTIVE_BASE = [
   '  (sysctl-name-prefix "hw.perflevel"))',
 ];
 
+/**
+ * SBPL profile: read everywhere, write only to the workspace, temp and cache
+ * dirs (persistence paths re-denied), network only to the proxy port (or none).
+ * In SBPL the last matching rule wins, so the denies after the allows take effect.
+ */
 export function seatbeltProfile(opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxyPort?: number; tmpDirs?: string[]; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; style?: 'permissive' | 'restrictive'; unixSockets?: UnixSocketPolicy }): string {
   const ws = realOr(opts.workspace);
   const tmp = [...new Set(['/private/tmp', '/private/var/folders', ...(opts.tmpDirs ?? []).map(realOr)])];
@@ -543,8 +564,9 @@ interface ProxyHandle {
   socket: string;
 }
 const proxies = new Map<string, ProxyHandle>();
+let exitHooked = false;
 
-function upstreamFor(sb: SandboxConfig): { upstream?: string; noProxy: string[] } {
+export function upstreamFor(sb: SandboxConfig): { upstream?: string; noProxy: string[] } {
   const noProxy = (process.env.NO_PROXY ?? process.env.no_proxy ?? '').split(',').filter(Boolean);
   if (sb.upstreamProxy === 'none') return { noProxy };
   if (sb.upstreamProxy !== 'env') return { upstream: sb.upstreamProxy, noProxy };
@@ -564,6 +586,13 @@ export function proxyFor(cfg: HarnessConfig): ProxyHandle {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sbx-'));
     const socket = path.join(dir, 'proxy.sock');
     proxy.listenUnix(socket);
+    // T176: the socket directory is removed when the process ends (it used to stay in the temp dir for good)
+    if (!exitHooked) {
+      exitHooked = true;
+      process.once('exit', () => {
+        for (const x of proxies.values()) fs.rmSync(path.dirname(x.socket), { recursive: true, force: true });
+      });
+    }
     h = { proxy, socket };
     proxies.set(key, h);
   }
@@ -591,8 +620,9 @@ function proxyEnv(env: NodeJS.ProcessEnv, url: string): NodeJS.ProcessEnv {
 }
 
 /** A spec that fails with an explanation (fail closed). */
-export function refusingSpec(spec: SpawnSpec, why: string): SpawnSpec {
-  const msg = `Tugline: command not run: ${why}. Sandboxing is required (sandbox.require / managed forceSandbox); run \`tug sandbox status\` to see why.`;
+export function refusingSpec(spec: SpawnSpec, why: string, cause: 'required' | 'named' = 'required'): SpawnSpec {
+  const because = cause === 'required' ? 'Sandboxing is required (sandbox.require / managed forceSandbox)' : 'The sandbox runner was named explicitly (sandbox.runner), so commands are refused instead of running unsandboxed; set sandbox.runner to "auto" or "none" to change that';
+  const msg = `Tugline: command not run: ${why}. ${because}; run \`tug sandbox status\` to see why.`;
   return { ...spec, file: '/bin/sh', args: ['-c', 'printf "%s\\n" "$1" >&2; exit 126', 'oh-sandbox', msg], runner: 'refused' };
 }
 
@@ -630,7 +660,7 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
   if (sel.kind === 'docker' || sel.kind === 'podman') return undefined; // shell.ts runs the container itself
   if (sel.kind === 'none') {
     const explicit = EXPLICIT.has(requestedRunner(cfg));
-    if (sel.unavailable && (explicit || sb.required)) return (spec) => refusingSpec(spec, sel.unavailable!);
+    if (sel.unavailable && (explicit || sb.required)) return (spec) => refusingSpec(spec, sel.unavailable!, sb.required ? 'required' : 'named');
     if (sb.required) return (spec) => refusingSpec(spec, 'no sandbox selected (the runner is "none")');
     // R1 (B): no filesystem sandbox, but a command still cannot outlive the harness (or leave processes behind).
     // Not inside an eval container: the command then runs in `docker exec` (which may have no bwrap), and the

@@ -19,7 +19,7 @@ import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import type { HarnessConfig } from '../config.js';
 import { commandWrapperFor, containerSandboxFor, execCommand, scrubbedEnv } from '../tools/shell.js';
 import { closeSandboxProxies, sandboxConfig, sandboxStatus } from './index.js';
-import { containerSessionPlan } from './container.js';
+import { containerSessionPlan, parseJsonc } from './container.js';
 import { denyReadPaths, LANDLOCK_LIMITS } from './settings.js';
 
 export function statusReport(cfg: HarnessConfig, workspace: string): { text: string; json: Record<string, unknown> } {
@@ -92,6 +92,9 @@ export async function verifyProbes(cfg: HarnessConfig, workspace: string): Promi
   return out;
 }
 
+/** The user config exists but cannot be read as a JSON object: nothing was written. */
+class ConfigUnreadable extends Error {}
+
 /** Add or remove a workspace in the user config's sandbox.trustProjectConfig. */
 export function setProjectTrust(homeDir: string, workspace: string, on: boolean): string {
   const file = path.join(homeDir, 'config.json');
@@ -101,17 +104,39 @@ export function setProjectTrust(homeDir: string, workspace: string, on: boolean)
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
+  // T172: never replace a config this cannot read with a fresh one. Comments are allowed (the config loader accepts
+  // them); anything else unparseable is refused and the file is left untouched.
   let cfg: any = {};
+  let raw: string | undefined;
   try {
-    cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    cfg = {};
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  let hadComments = false;
+  if (raw !== undefined && raw.trim()) {
+    try {
+      cfg = JSON.parse(raw);
+    } catch {
+      try {
+        cfg = parseJsonc(raw);
+        hadComments = true;
+      } catch (e) {
+        throw new ConfigUnreadable(`${file} could not be parsed (${(e as Error).message}); it was left unchanged. Fix it by hand, then run the command again.`);
+      }
+    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new ConfigUnreadable(`${file} does not hold a JSON object; it was left unchanged.`);
   }
   const ws = path.resolve(workspace);
   const list: string[] = Array.isArray(cfg.sandbox?.trustProjectConfig) ? cfg.sandbox.trustProjectConfig : [];
   const next = on ? [...new Set([...list, ws])] : list.filter((p) => path.resolve(p) !== ws);
   cfg.sandbox = { ...(cfg.sandbox ?? {}), trustProjectConfig: next };
   fs.mkdirSync(homeDir, { recursive: true });
+  // rewriting drops the comments: keep the original beside it
+  if (hadComments && raw !== undefined) {
+    fs.rmSync(`${file}.bak`, { force: true });
+    fs.writeFileSync(`${file}.bak`, raw, { mode: 0o600, flag: 'wx' });
+  }
   // a new file renamed over the old one: replaces a link, never follows it
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600, flag: 'wx' });
@@ -175,7 +200,14 @@ export async function sandboxCommand(argv: string[], ctx: { config: HarnessConfi
       ctx.write(`not changed: granting needs a yes at an interactive terminal (\`tug sandbox trust-project\` run by a script or an agent is refused). Revoking needs no confirmation.`);
       return 1;
     }
-    const file = setProjectTrust(ctx.config.homeDir, dir, !revoke);
+    let file: string;
+    try {
+      file = setProjectTrust(ctx.config.homeDir, dir, !revoke);
+    } catch (e) {
+      if (!(e instanceof ConfigUnreadable)) throw e;
+      ctx.write(`not changed: ${e.message}`);
+      return 1;
+    }
     ctx.write(revoke ? `${path.resolve(dir)}: its project config can no longer loosen sandbox, network or approval settings (${file}).` : `${path.resolve(dir)}: its .tugline/config may now loosen sandbox, network and approval settings (recorded in ${file}). Undo with \`tug sandbox trust-project --revoke\`.`);
     return 0;
   }

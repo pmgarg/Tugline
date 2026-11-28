@@ -200,3 +200,85 @@ test('untrusted wrapper cannot be closed early by page content', async () => {
   assert.ok(!/<untrusted_tool_output>/.test(w));
   assert.match(w, /source="https:\/\/x\/&quot;&gt;&lt;b"/);
 });
+
+// ------------------------------------------------------------ review ledger: net (web.ts)
+
+async function localServer(handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void): Promise<{ port: number; close: () => void }> {
+  const http = await import('node:http');
+  const srv = http.createServer(handler);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  return { port: (srv.address() as import('node:net').AddressInfo).port, close: () => srv.close() };
+}
+const webCtx = (web: any): any => ({ config: { web: { fetchMaxChars: 40_000, ...web } }, signal: new AbortController().signal });
+
+test('T066 web_fetch reports "too many redirects" instead of an empty success', async () => {
+  const { webFetchTool } = await import('../src/core/tools/web.js');
+  const s = await localServer((req, res) => res.writeHead(302, { location: `http://127.0.0.1:${req.socket.localPort as number}/again` }).end());
+  try {
+    await assert.rejects(() => webFetchTool.run({ url: `http://127.0.0.1:${s.port}/` }, webCtx({ allowHosts: ['127.0.0.1'] })), /too many redirects/);
+  } finally {
+    s.close();
+  }
+});
+
+test('T067 HTML entities are decoded once; a huge numeric reference does not throw', async () => {
+  const { htmlToMarkdown } = await import('../src/core/tools/web.js');
+  assert.equal(htmlToMarkdown('<p>&amp;lt;b&amp;gt; &amp;amp;</p>').markdown, '&lt;b&gt; &amp;');
+  assert.doesNotThrow(() => htmlToMarkdown('<p>a &#99999999; b &#xFFFFFFFFF; c &#55296; d</p>'));
+  assert.match(htmlToMarkdown('<p>x &#65; &#x42; &lt;y&gt;</p>').markdown, /x A B <y>/);
+});
+
+test('T068 assertPublicUrl fails closed when the name does not resolve', async () => {
+  await assert.rejects(() => assertPublicUrl(new URL('http://no-such-host.invalid/')), /could not be resolved|resolved to no address/);
+});
+
+test('T068 fetchText with a pin connects to the checked address and keeps the Host header', async () => {
+  const { fetchText } = await import('../src/core/tools/web.js');
+  let seenHost = '';
+  const s = await localServer((req, res) => {
+    seenHost = String(req.headers.host);
+    res.writeHead(200, { 'content-type': 'text/plain' }).end('pinned');
+  });
+  try {
+    const r = await fetchText(`http://pinned.example.test:${s.port}/x`, {}, new AbortController().signal, 5000, '127.0.0.1');
+    assert.equal(r.text, 'pinned');
+    assert.equal(seenHost, `pinned.example.test:${s.port}`);
+  } finally {
+    s.close();
+  }
+});
+
+test('T069 the SearXNG base path is kept; max_chars 0 does not return the whole page', async () => {
+  const { webSearch, webFetchTool } = await import('../src/core/tools/web.js');
+  let seen = '';
+  const s = await localServer((req, res) => {
+    seen = req.url ?? '';
+    if (req.url?.startsWith('/searx/search')) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ results: [{ title: 't', url: 'https://x.test', content: 'c' }] }));
+    else res.writeHead(200, { 'content-type': 'text/plain' }).end('y'.repeat(100_000));
+  });
+  try {
+    const r = await webSearch({ config: { web: { searchProvider: 'searxng', searxngUrl: `http://127.0.0.1:${s.port}/searx` } }, signal: new AbortController().signal } as any, 'q');
+    assert.equal(r.length, 1);
+    assert.match(seen, /^\/searx\/search\?q=q/);
+    const out = await webFetchTool.run({ url: `http://127.0.0.1:${s.port}/big`, max_chars: 0 }, webCtx({ allowHosts: ['127.0.0.1'], fetchMaxChars: 1000 }));
+    assert.ok(out.output.length < 5000, `output was ${out.output.length} chars`);
+  } finally {
+    s.close();
+  }
+});
+
+test('T070 searchProvider none removes web_search only; web_fetch stays', async () => {
+  const { builtinTools } = await import('../src/core/tools/index.js');
+  const names = builtinTools(testConfig('http://127.0.0.1:9/v1', { web: { searchProvider: 'none' } })).map((t) => t.name);
+  assert.ok(names.includes('web_fetch'));
+  assert.ok(!names.includes('web_search'));
+});
+
+test('T227 one host matcher: *.x matches the apex, * matches all, .local is internal for web_fetch too', async () => {
+  const { hostMatches, isInternalName } = await import('../src/core/tools/web.js');
+  assert.ok(hostMatches('example.com', ['*.example.com']) && hostMatches('a.b.example.com', ['*.example.com']) && !hostMatches('evilexample.com', ['*.example.com']));
+  assert.ok(hostMatches('anything.test', ['*']) && !hostMatches('a.test', []));
+  assert.ok(isInternalName('printer.local') && isInternalName('x.internal') && isInternalName('localhost') && !isInternalName('example.com'));
+  await assert.rejects(() => assertPublicUrl(new URL('http://printer.local/')), /internal host/);
+  await assertPublicUrl(new URL('http://corp.example.com/'), ['*.example.com']); // allowed host: no lookup needed
+});
