@@ -154,3 +154,58 @@ test('T145: with limits.ledger false a daily cost limit still trips on this proc
   assert.match(notes[0]!, /limits\.ledger is false/);
   resetProcessSpend();
 });
+
+test('T145: limits.maxCostUsdPerSession survives a resume in a new process (ledger on and off): the spend is saved with the session state', async () => {
+  const { resetSessionSpend, sessionSpend } = await import('../src/core/context/sessionState.js');
+  const { Journal } = await import('../src/core/agent/journal.js');
+  for (const ledger of [true, false]) {
+    const ws = tmpWorkspace({});
+    const srv = await startMockServer(() => ({ content: 'ok' }));
+    const cfg = testConfig(srv.url, { ...PRICED, permissionMode: 'yolo', agent: { repoMapTokens: 0, requireVerification: false }, limits: { ledger, maxCostUsdPerSession: 1.0001 } });
+    const sid = `sess-t145-${ledger}`;
+    try {
+      const a = await Agent.create({ workspace: ws, config: cfg, mcp: false, sessionId: sid });
+      assert.equal((await a.run('one')).stopReason, 'end_turn');
+      const spent = sessionSpend(sid).costUsd;
+      assert.ok(spent > 0);
+      const file = a.journalFile!;
+      await a.dispose();
+      const state = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, '') + '.state.json', 'utf8'));
+      assert.equal(state.spend.costUsd, spent, `ledger ${ledger}: the spend is in the session state`);
+      // a new process: nothing in memory
+      resetSessionSpend();
+      // the same session restarted
+      const b = await Agent.create({ workspace: ws, config: cfg, mcp: false, sessionId: sid });
+      assert.equal(sessionSpend(sid).costUsd, spent);
+      const rb = await b.run('two');
+      assert.equal(rb.stopReason, 'budget', `ledger ${ledger}: the restarted session still counts its earlier spend`);
+      assert.match(rb.finalText, /maxCostUsdPerSession/);
+      await b.dispose();
+      // resumed into a new session id (tug --resume): the earlier session's spend is carried, once
+      resetSessionSpend();
+      const c = await Agent.create({ workspace: ws, config: cfg, mcp: false, sessionId: `${sid}-resumed` });
+      c.loadHistory(Journal.loadMessages(file));
+      c.loadHistory(Journal.loadMessages(file));
+      assert.equal(sessionSpend(`${sid}-resumed`).costUsd, spent, 'carried once, not per loadHistory');
+      assert.equal((await c.run('three')).stopReason, 'budget');
+      await c.dispose();
+    } finally {
+      await srv.close();
+      resetSessionSpend();
+    }
+  }
+});
+
+test('T145: with the ledger off, the start warning also says what the session limit counts', async () => {
+  const { globalExtensions } = await import('../src/core/agent/extensions.js');
+  const x = globalExtensions().find((e) => e.id === 'ws3-limits');
+  const notes: string[] = [];
+  const cfg = testConfig('http://unused', { limits: { ledger: false, maxCostUsdPerSession: 1 } });
+  x!.onSessionStart!({ config: cfg, depth: 0, notice: (_l: string, m: string) => notes.push(m) } as any);
+  assert.equal(notes.length, 1, 'a session limit alone is mentioned too');
+  assert.match(notes[0]!, /limits\.maxCostUsdPerSession/);
+  assert.match(notes[0]!, /saved with the session state/);
+  const both = testConfig('http://unused', { limits: { ledger: false, maxCostUsdPerSession: 1, maxCostUsdPerDay: 1 } });
+  x!.onSessionStart!({ config: both, depth: 0, notice: (_l: string, m: string) => notes.push(m) } as any);
+  assert.match(notes[1]!, /daily limit .* only counts what this process spends.*session limit/);
+});

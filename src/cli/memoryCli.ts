@@ -100,15 +100,17 @@ registerCliCommand({
       const chosen = parseSelection(sel, items.length).map((n) => items[n - 1]!);
       const done: string[] = [];
       const refused: string[] = [];
+      const notes: string[] = [];
       for (const it of chosen) {
         try {
           const r = addMemory(file, { kind: 'fact', key: deriveKey(it.text, it.section ? `${it.section} ${it.n}` : undefined), text: it.text.slice(0, 500), source: 'import' });
           done.push(r.line);
+          if (r.warning) notes.push(`${it.n}: ${r.warning}`); // T310: shown, not refused
         } catch (e) {
           refused.push(`${it.n}: ${(e as Error).message}`);
         }
       }
-      ctx.write(`imported ${done.length} item(s) into ${file}${refused.length ? `\nnot imported:\n  ${refused.join('\n  ')}` : ''}`);
+      ctx.write(`imported ${done.length} item(s) into ${file}${notes.length ? `\nnote:\n  ${notes.join('\n  ')}` : ''}${refused.length ? `\nnot imported:\n  ${refused.join('\n  ')}` : ''}`);
       return refused.length ? 1 : 0;
     }
     ctx.write('usage: tug memory list | tug memory import codex [--source dir] [--select …]');

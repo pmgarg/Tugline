@@ -38,6 +38,7 @@ import type { HarnessConfig } from '../config.js';
 import type { AgentEvent, PermissionAnswer, PermissionRequest } from '../types.js';
 import { policyForConfig } from '../permissions/fromConfig.js';
 import { Journal } from '../agent/journal.js';
+import { askSafely } from '../agent/approval.js';
 import { exportMessages } from '../../cli/sessions.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { commandWrapperFor } from '../tools/shell.js';
@@ -690,7 +691,7 @@ export class Board extends EventEmitter {
    * Land a card. In order: conflict check → dirty-overlap check → permission (D2 ask path) →
    * verify in a scratch worktree at HEAD (harness check) → merge into the user's branch → cleanup.
    */
-  async merge(id: string, o: { ui?: BoardUI; force?: boolean; message?: string } = {}): Promise<MergeOutcome> {
+  async merge(id: string, o: { ui?: BoardUI; force?: boolean; message?: string; signal?: AbortSignal } = {}): Promise<MergeOutcome> {
     let c = this.get(id);
     if (this.running.has(c.id)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is still running` };
     if (!['review', 'conflict', 'failed', 'interrupted'].includes(c.state)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is ${c.state}` };
@@ -729,7 +730,8 @@ export class Board extends EventEmitter {
       // agent-control files (CI, hooks, agent config) always need a person: not answerable by --yes
       const control = df?.decision === 'ask' && /controls the agent|always need approval/.test(df.reason);
       const req: PermissionRequest = { id: `merge_${c.id}_${Date.now().toString(36)}`, tool: control ? 'worktree_merge_control' : 'worktree_merge', kind: 'execute', title: `Merge card "${c.title}" (${c.branch})`, detail: `${command}\n\n${st.stat}`, reason: d.reason };
-      const ans = await o.ui.requestPermission(req, c.id);
+      // T270/T287: a throwing handler is a denial; an abort (o.signal) ends the wait
+      const ans = await askSafely(o.ui.requestPermission, req, { signal: o.signal, rest: [c.id] });
       const by = (ans as { by?: string }).by ?? 'user';
       decided(ans.decision, by, d.reason);
       if (ans.decision !== 'allow') return { merged: false, reason: 'denied', message: `merge of ${c.branch} declined${ans.decision === 'deny' && ans.feedback ? `: ${ans.feedback}` : ''}` };
@@ -818,7 +820,7 @@ export class Board extends EventEmitter {
       // review F5: the check is planned in the user's tree (not the card's), and a card that changed its inputs is "altered"
       const rel = this.workspaceRel ?? '';
       const inWs = changed?.map((f) => (rel ? (f.startsWith(`${rel}/`) ? f.slice(rel.length + 1) : `../${f}`) : f));
-      return await runTreeCheck(ws, this.config, { ask: ui?.requestPermission ? async (command, reason) => (await ui.requestPermission!({ id: `chk_${c.id}`, tool: 'bash', kind: 'execute', title: `Verify card "${c.title}": ${command}`, detail: command, reason }, c.id)).decision === 'allow' : undefined, ...(changed ? { baseDir: rel ? path.join(this.repo, rel) : this.repo, changed: inWs } : {}) });
+      return await runTreeCheck(ws, this.config, { ask: ui?.requestPermission ? async (command, reason) => (await askSafely(ui.requestPermission!, { id: `chk_${c.id}`, tool: 'bash', kind: 'execute', title: `Verify card "${c.title}": ${command}`, detail: command, reason }, { rest: [c.id] })).decision === 'allow' : undefined, ...(changed ? { baseDir: rel ? path.join(this.repo, rel) : this.repo, changed: inWs } : {}) });
     } finally {
       await this.git(this.repo, ['worktree', 'remove', '--force', dir]).catch(() => undefined);
       if (fs.existsSync(dir)) fs.rmSync(assertContained(this.root, dir), { recursive: true, force: true });

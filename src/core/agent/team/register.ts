@@ -279,7 +279,7 @@ registerAgentExtension({
     const t = teamOf(api.sessionId);
     if (!t) return;
     const agent = api.agent as Agent;
-    for (const m of t.team.drainInbox(t.name)) agent.deliver(m.text, { taint: m.taint });
+    for (const m of t.team.drainInbox(t.name)) agent.deliver(m.text, { taint: m.taint, harness: m.harness });
   },
 });
 

@@ -138,7 +138,7 @@ export type AgentEvent =
   | { type: 'tool_start'; id: string; name: string; args: unknown; title: string }
   | { type: 'tool_end'; id: string; name: string; ok: boolean; output: string; durationMs: number; meta?: Record<string, unknown> }
   | { type: 'permission'; request: PermissionRequest; answer: PermissionAnswer; auto: boolean }
-  | { type: 'refusal'; tool: string; reason: string; args: unknown }
+  | { type: 'refusal'; tool: string; reason: string; args: unknown; /** T059: the tool call this refusal answers, when it was refused before it ran */ id?: string }
   | { type: 'todos'; todos: TodoItem[] }
   | { type: 'usage'; usage: Usage; costUsd: number; latencyMs: number; model: string; /** D10: main | planner | explore | summarizer | approver | editor | <subagent type> */ role?: string }
   | { type: 'compaction'; beforeTokens: number; afterTokens: number; strategy: string }

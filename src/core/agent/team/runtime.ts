@@ -23,7 +23,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Agent, RunResult } from '../agent.js';
+import type { Agent, HarnessMessageKind, RunResult } from '../agent.js';
+
+/** A message waiting in a member's (or the lead's) inbox. */
+export interface InboxEntry {
+  text: string;
+  taint?: string;
+  /** T313: set by the harness when it built the text itself (Agent.deliver wraps everything else as a peer's) */
+  harness?: HarnessMessageKind;
+}
 import { newBudgetPool, type BudgetPool } from '../../llm/admission.js';
 import { wrapUntrusted } from '../../util/untrusted.js';
 import { shortId, truncateLine } from '../../util/text.js';
@@ -81,7 +89,8 @@ export interface Member {
   external?: { ref: string; arm: ExternalArm; usage: ExternalUsage; abort?: AbortController; pool?: BudgetPool; sessionId: string; instructions?: string };
   status: MemberStatus;
   runs: number;
-  pending: { text: string; taint?: string }[];
+  /** T313: `harness` is set here, by the harness, never from the text */
+  pending: InboxEntry[];
   /** what the member's loop gave back to the board when it ended (F6) */
   requeued?: string[];
   wake?: () => void;
@@ -209,6 +218,8 @@ export class Team {
     // v1.2 N34: external agent CLIs: presets or the user's own config only, the OS sandbox, a git worktree, and one approval
     const externals = spec.members.filter((m) => m.external !== undefined).map((m) => ({ m, ...resolveExternalMember(lead.config, m.external) }));
     if (externals.length) {
+      // T004: an external agent CLI has a shell of its own; a lead without bash (--exclude-tools bash …) cannot start one
+      if (!lead.mayRunShell) throw new ChildRefusal('not_approved', `the external agent member(s) ${externals.map((x) => x.m.name).join(', ')} run an agent CLI with its own shell, and this agent may not run shell commands (bash is not one of its tools)`);
       if (!externalSandboxKind()) throw new ChildRefusal('sandbox_unavailable', 'external agent members run only inside the OS sandbox (bwrap on Linux, Seatbelt on macOS), which is not available here');
       try {
         await repoRootOf(lead.workspace);
@@ -217,8 +228,8 @@ export class Team {
       }
       const detail = externals.map((x) => `${x.m.name}: ${x.name} → ${x.arm.command}`).join('\n');
       const request = { id: shortId('ext_'), tool: 'team_create', kind: 'execute' as const, title: `Team "${spec.name}": run ${externals.length} external agent CLI member(s)`, detail, reason: 'each runs in its own worktree inside the OS sandbox; its model calls go through the metering proxy and the team budget; its output is untrusted data' };
-      const ask = lead.opts.ui?.requestPermission;
-      const answer = ask ? await ask(request) : { decision: 'deny' as const, feedback: 'no user is available to approve external agents' };
+      // T270/T287: a throwing handler is a denial; an abort ends the wait
+      const answer = await lead.requestApproval(request, 'no user is available to approve external agents');
       lead.journalWrite({ type: 'team_external_approval', team: spec.name, members: externals.map((x) => ({ member: x.m.name, external: x.name, command: x.arm.command })), decision: answer.decision });
       lead.emitEvent({ type: 'permission', request, answer, auto: false });
       if (answer.decision !== 'allow') throw new ChildRefusal('not_approved', `the external agent member(s) ${externals.map((x) => x.m.name).join(', ')} were not approved${'feedback' in answer && answer.feedback ? ` (${answer.feedback})` : ''}`);
@@ -304,6 +315,7 @@ export class Team {
   /** v1.2 N34: an external agent CLI member: its own worktree, the harness drives the board for it. */
   private async addExternalMember(m: MemberSpec, i: number): Promise<void> {
     const s = teamSettings(this.lead.config);
+    if (!this.lead.mayRunShell) throw new ChildRefusal('not_approved', `${m.name} is an external agent CLI with its own shell, and the lead may not run shell commands (T004)`);
     const { name: ref, arm } = resolveExternalMember(this.lead.config, m.external);
     const wt = await this.lead.createChildWorktree(`external member ${m.name}`);
     const pool = s.memberMaxTokens !== undefined || s.memberMaxCostUsd !== undefined ? newBudgetPool(`${m.name} (per-member cap)`, { maxTokens: s.memberMaxTokens, maxCostUsd: s.memberMaxCostUsd }) : undefined;
@@ -499,12 +511,12 @@ export class Team {
   }
 
   /** Messages for `name` waiting to be delivered at its next turn (the beforeTurn inbox). */
-  drainInbox(name: string): { text: string; taint?: string }[] {
+  drainInbox(name: string): InboxEntry[] {
     if (name === LEAD) return this.leadInbox.splice(0);
     const m = this.members.get(name);
     return m ? m.pending.splice(0) : [];
   }
-  private leadInbox: { text: string; taint?: string }[] = [];
+  private leadInbox: InboxEntry[] = [];
 
   /** Send a message (S4: as untrusted data; S8: journaled; taint carried; rate-limited). */
   send(from: string, to: string, text: string, taint?: string): TeamMessage {
@@ -529,7 +541,7 @@ export class Team {
     for (const n of new Set([from, ...targets])) if (n !== LEAD) this.log(n, `message ${from} → ${to}: ${truncateLine(body, 200)}`);
     const wrapped = wrapUntrusted('team_message', { from, to, team: this.name }, body);
     for (const t of targets) {
-      const entry = { text: wrapped, taint: taint ? `team message from ${from} (${taint})` : undefined };
+      const entry: InboxEntry = { text: wrapped, taint: taint ? `team message from ${from} (${taint})` : undefined, harness: 'wrapped' };
       if (t === LEAD) this.leadInbox.push(entry);
       else this.members.get(t)!.pending.push(entry);
     }
@@ -544,7 +556,7 @@ export class Team {
     this.lead.journalWrite({ type: 'team_user_message', teamId: this.id, member: name, text });
     this.lead.emitEvent({ type: 'team', teamId: this.id, name: this.name, phase: 'message', message: { from: 'user', to: name, text } });
     if (m.agent?.isRunning) m.agent.steer(text);
-    else m.pending.push({ text: `[user] ${text}` });
+    else m.pending.push({ text: `[user] ${text}`, harness: 'user_steer' });
     this.notifyChange();
   }
 
