@@ -102,6 +102,9 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** The lock's owner: `<pid>@<host>`. A pid is only meaningful on the machine that wrote it. */
+const LOCK_OWNER = () => `${process.pid}@${os.hostname()}`;
+
 /** Run `fn` holding `<file>` as an exclusive lock. Throws (typed) if it cannot be had within `waitMs`. */
 export function withLock<T>(lock: string, fn: () => T, waitMs = 10_000): T {
   const deadline = Date.now() + waitMs;
@@ -109,20 +112,27 @@ export function withLock<T>(lock: string, fn: () => T, waitMs = 10_000): T {
   for (;;) {
     try {
       fd = fs.openSync(lock, 'wx', 0o600);
-      fs.writeSync(fd, `${process.pid}\n`);
+      fs.writeSync(fd, `${LOCK_OWNER()}\n`);
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       let stale = false;
+      let seen: fs.Stats | undefined;
       try {
-        const pid = Number(fs.readFileSync(lock, 'utf8').trim());
-        stale = (!Number.isNaN(pid) && !pidAlive(pid)) || Date.now() - fs.statSync(lock).mtimeMs > 30_000;
+        seen = fs.statSync(lock);
+        const [pidText, host] = fs.readFileSync(lock, 'utf8').trim().split('@');
+        const pid = Number(pidText);
+        // a dead owner counts only on the machine that wrote the lock; elsewhere only age says it is stale
+        const sameHost = host === undefined || host === os.hostname();
+        stale = (sameHost && !Number.isNaN(pid) && !pidAlive(pid)) || Date.now() - seen.mtimeMs > 30_000;
       } catch {
         stale = false; // vanished between open and read: retry
       }
-      if (stale) {
+      if (stale && seen) {
+        // T033: remove only the lock we judged (same file: inode and mtime); another waiter may have replaced it already
         try {
-          fs.rmSync(lock);
+          const now = fs.statSync(lock);
+          if (now.ino === seen.ino && now.mtimeMs === seen.mtimeMs) fs.rmSync(lock);
         } catch {
           /* someone else removed it */
         }
@@ -169,8 +179,10 @@ export class Board {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.boardFile = path.join(dir, 'board.jsonl');
     this.messagesFile = path.join(dir, 'messages.jsonl');
-    // the lock lives outside the workspace (the protected-path guard would see it come and go), keyed by the board
-    this.lockFile = path.join(os.tmpdir(), `oh-team-${crypto.createHash('sha256').update(path.resolve(dir)).digest('hex').slice(0, 24)}.lock`);
+    // T034: the lock lives NEXT TO the board (O_EXCL on the shared directory), not in this machine's temp directory:
+    // a board host on another machine that shares the team directory must take the same lock for its claims to be atomic.
+    // It is written by the harness itself with fs (never through a tool), so the protected-path guard does not see it.
+    this.lockFile = path.join(dir, 'board.lock');
   }
 
   /**

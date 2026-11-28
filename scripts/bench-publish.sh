@@ -17,7 +17,38 @@ if [ "${1:-}" = "--rerun" ]; then
   cmd=$(cat "$dir/command.txt")
   tug=${TUG_BIN:-tug}
   echo "re-running: $cmd"
-  eval "$tug ${cmd#tug }"
+  # T025: command.txt is data (it can come from a published or downloaded result directory): it is never evaluated by
+  # a shell. It is parsed into an argument list (bare words of [A-Za-z0-9_@%+=:,./-] and single-quoted strings, the
+  # only forms `tug bench` writes) and run as an argv. Anything else (; | & $ ` ( ) < > double quotes, newlines) is refused.
+  parsed=$(CMD="$cmd" node -e '
+    const s = process.env.CMD.replace(/\n$/, "");
+    const Q = String.fromCharCode(39);
+    const out = [];
+    let i = 0;
+    const fail = (why) => { process.stderr.write("refusing to run command.txt: " + why + "\n"); process.exit(3); };
+    while (i < s.length) {
+      if (s[i] === " ") { i++; continue; }
+      let word = "";
+      while (i < s.length && s[i] !== " ") {
+        if (s[i] === Q) {
+          const end = s.indexOf(Q, i + 1);
+          if (end < 0) fail("unterminated quote");
+          const part = s.slice(i + 1, end);
+          if (/[\n\r\0]/.test(part)) fail("a line break inside an argument");
+          word += part;
+          i = end + 1;
+        } else if (s[i] === "\\" && s[i + 1] === Q) { word += Q; i += 2; }
+        else if (/[\w@%+=:,.\/-]/.test(s[i])) word += s[i++];
+        else fail("unsupported character " + JSON.stringify(s[i]));
+      }
+      out.push(word);
+    }
+    if (out[0] !== "tug" || out[1] !== "bench") fail("it must start with `tug bench`");
+    process.stdout.write(out.slice(1).join("\n") + "\n");
+  ') || exit 1
+  mapfile -t args <<< "$parsed"
+  read -r -a tugcmd <<< "$tug"
+  "${tugcmd[@]}" "${args[@]}"
   exit $?
 fi
 [ $# -ge 1 ] || { sed -n '2,12p' "$0"; exit 2; }

@@ -27,6 +27,11 @@ import { ChildRefusal } from './clamp.js';
 import { codeFields, renderCommand, renderTemplate, type WorkflowSpec } from './spec.js';
 import { workflowSettings } from './settings.js';
 
+/** T027: the branch a collected worktree's note reports, only when the item's changes were committed on it. */
+export function committedBranch(note: string): string | undefined {
+  return note.match(/committed on branch (oh\/\S+?)[\s)]/)?.[1];
+}
+
 export type ItemStatus = 'ok' | 'failed' | 'skipped';
 
 export interface ItemResult {
@@ -260,7 +265,8 @@ export async function runWorkflow(agent: Agent, spec: WorkflowSpec, o: WorkflowO
         let text = sanitizeText(r.finalText);
         if (spawned.worktree) {
           const note = await agent.collectWorktree(spawned.worktree, `${spec.name} item ${index + 1} (Tugline workflow)`);
-          branch = note.match(/branch (oh\/\S+?)[\s)]/)?.[1];
+          // T027: only a committed branch is reported; for an item with no changes the note says the branch was removed
+          branch = committedBranch(note);
           text += note;
         }
         last = { index, item, status, attempts: attempt, text, reason, stopReason: r.stopReason, output, branch, startedAt, endedAt: Date.now(), tokens };

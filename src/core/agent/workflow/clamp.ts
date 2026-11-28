@@ -88,6 +88,8 @@ export function clampChild(req: ChildRequest, parent: ParentAuthority): Granted 
     out.tools = ok;
   }
   if (req.mode !== undefined) {
+    // T029: `default` is Claude Code's name for what Tugline calls `ask`; it is a known mode, not an error
+    if (String(req.mode) === 'default') req = { ...req, mode: 'ask' as PermissionMode };
     const known = ['plan', 'ask', 'acceptEdits', 'auto', 'yolo'].includes(String(req.mode));
     // N43: S2 is a partial order (modeWithin): a child mode must be the parent's or narrower; `auto` and `acceptEdits`
     // are incomparable, so neither can be granted under the other, and `yolo` only under `yolo`

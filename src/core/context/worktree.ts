@@ -12,15 +12,13 @@
  * Only branches under oh/ can be merged by the tool, and the harness's git
  * invocations never read the model's input as options.
  */
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { registerToolProvider } from '../tools/registry.js';
 import { ToolError, type ToolDef } from '../tools/types.js';
-import { commandWrapperFor, scrubbedEnv, type CommandWrap } from '../tools/shell.js';
-import { noExecConfigEnv } from './worktreeGit.js';
+import { commandWrapperFor, type CommandWrap } from '../tools/shell.js';
+import { safeGit } from './worktreeGit.js';
 import { noteHarnessWrite } from '../permissions/harnessWrites.js';
 
 /** F18 (v1.2): git metadata the harness itself changes when it collects or removes a worktree; the R1 guard adopts it. */
@@ -28,24 +26,18 @@ function noteGitMetadata(repoRoot: string): void {
   for (const f of ['config', 'packed-refs', 'HEAD']) noteHarnessWrite(path.join(repoRoot, '.git', f));
 }
 
-const pexec = promisify(execFile);
-
 /** Identity for harness-made commits; avoids failing on machines without user.name. */
 const IDENT = ['-c', 'user.name=Tugline', '-c', 'user.email=tugline@localhost', '-c', 'commit.gpgsign=false'];
 
 /**
- * Harness git calls never run the user's hooks (they are not the agent's to run,
- * and must not see the harness's environment): hooks are disabled for the call,
- * and the env is scrubbed of credentials like any command the agent starts.
+ * Harness git calls never run the user's hooks (they are not the agent's to run, and must not see the harness's
+ * environment). T085: they go through `safeGit` like every other harness git call, so the repository's own program
+ * settings are switched off too: hooks, fsmonitor, external diff and textconv drivers, filter and merge drivers
+ * from the repo's config, attribute files outside the repository. (`protocol.file.allow=never` is kept.)
  */
-const NO_HOOKS = ['-c', `core.hooksPath=${os.devNull}`, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'protocol.file.allow=never'];
-
 async function git(cwd: string, args: string[], timeout = 60_000, wrap?: CommandWrap, scrub: string[] = []): Promise<string> {
   try {
-    let spec = { file: 'git', args: [...NO_HOOKS, ...args], cwd, env: { ...scrubbedEnv(scrub), GIT_TERMINAL_PROMPT: '0', ...noExecConfigEnv() } as NodeJS.ProcessEnv };
-    if (wrap) spec = wrap(spec);
-    const { stdout } = await pexec(spec.file, spec.args, { cwd: spec.cwd, timeout, maxBuffer: 32 * 1024 * 1024, env: spec.env });
-    return stdout.toString();
+    return await safeGit(cwd, ['-c', 'protocol.file.allow=never', '-c', 'core.untrackedCache=false', ...args], { timeoutMs: timeout, wrap, scrub });
   } catch (e: any) {
     const msg = `${e.stderr?.toString?.() ?? ''}${e.stdout?.toString?.() ?? ''}`.trim() || e.message;
     throw new ToolError(`git ${args.filter((a) => !a.startsWith('user.')).join(' ')} failed: ${msg}`);
@@ -133,7 +125,7 @@ export async function finishWorktree(wt: Worktree, message: string): Promise<Wor
   } finally {
     await removeWorktree(wt);
   }
-  const diffStat = committed ? (await git(wt.repoRoot, ['diff', '--stat', `${wt.base}..${wt.branch}`])).trim() : '(no changes)';
+  const diffStat = committed ? (await git(wt.repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--stat', `${wt.base}..${wt.branch}`])).trim() : '(no changes)';
   if (!committed) await git(wt.repoRoot, ['branch', '-D', wt.branch]).catch(() => undefined);
   noteGitMetadata(wt.repoRoot);
   return { branch: wt.branch, committed, diffStat };

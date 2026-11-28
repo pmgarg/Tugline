@@ -137,8 +137,8 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 - `--yolo` (= `--mode yolo`, also spelled `-y`, `--yes`), `--no-sandbox`, `--include-directories`, `--mcp-config` and `--hooks-dir` print a warning, are written to the journal and the security events, and the first two are refused (exit 2, a typed error, never silently clamped) when your organisation's managed policy has `disableAutoMode` or `disableYoloMode` / `forceSandbox`.
 - MCP and hooks: `--mcp-config <file>` adds the servers in a `{"mcpServers": …}` file to yours (a server you already have keeps your definition; a `"trusted"` field in the file is ignored, so their tools ask until you trust the server yourself; managed `allowMcpServers` still filters), `--disable-mcp-server a,b` leaves some out, `--hooks-dir <dir>` adds the hooks in `<dir>/hooks.json` to yours (per event, never replacing them; a directory inside the workspace needs the same approval as project hooks, `/hooks approve`), `--disabled-slash-commands a,b` switches REPL commands off.
 - Headless output (text, json, stream-json, streamed chunks included) goes through the journal's secret redaction. Wrong flag values print the message (exit 2), not a stack trace.
-- Certificates: the OS certificate store is trusted together with Node's roots and `NODE_EXTRA_CA_CERTS` (corporate TLS proxies, internal endpoints); `--no-system-ca` or `"cli": {"systemCa": false}` turns it off; `tug doctor` shows whether it is trusted. Runtime log: `~/.tugline/logs/oh.log` (`TUG_LOG_ENABLED=0`, `TUG_LOG_LEVEL=error|warn|info|debug|silent`, `TUG_LOG_PATH`), secrets redacted.
-- `--theme dark|light|high-contrast|none` (`/theme`, `"cli": {"theme": …}`; NO_COLOR and `--screen-reader` give plain text), `--vim` (`/vim`, `"cli": {"vim": true}`), a trailing `\` continues a prompt on the next line, `/fork`. `tug completion bash|zsh|fish`, `tug config [show|get <key>|path]` (secrets redacted), `--home <dir>` (instead of `~/.tugline`), `tug version`.
+- Certificates: the OS certificate store is trusted together with Node's roots and `NODE_EXTRA_CA_CERTS` (corporate TLS proxies, internal endpoints); `--no-system-ca` or `"cli": {"systemCa": false}` turns it off; `tug doctor` shows whether it is trusted. Runtime log: `~/.tugline/logs/tug.log` (`TUG_LOG_ENABLED=0`, `TUG_LOG_LEVEL=error|warn|info|debug|silent`, `TUG_LOG_PATH`), secrets redacted.
+- `--theme dark|light|high-contrast|none` (`/theme`, `"cli": {"theme": …}`; NO_COLOR and `--screen-reader` give plain text), `--vim` (`/vim`, `"cli": {"vim": true}`), a trailing `\` continues a prompt on the next line, `/fork` (the fork keeps this session's `--no-mcp`, `--system-prompt` and `--allowed-tools` / `--exclude-tools`). `tug completion bash|zsh|fish`, `tug config [show|get <key>|path]` (secrets redacted), `--home <dir>` (instead of `~/.tugline`), `tug version`.
 
 ## 3. `tug` subcommands
 
@@ -148,7 +148,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug doctor` | diagnose the endpoint, tool calling and optional tools |
 | `tug doctor fix` \| `tug doctor log` | remove stale leases, board locks, a dead server's `server.json` and leftover worktrees (never kills a process) · the runtime log's path and last lines |
 | `tug attach [<session>] [--server ws://… --token T]` | join a session running in `tug serve`: stream it, send prompts, answer its approvals; Ctrl+D detaches |
-| `tug batch run <plan.json> [--dry-run] [--expect <digest>] [--parallel N]` \| `status\|retry\|cancel\|clean <task>` \| `check` | one task over many items (`{"prompt": "… {{source}} → {{target}}", "items": [{"id","source","target"}]}`); a ledger in `~/.tugline/batch/` is written before anything runs; `retry` reruns failed items only |
+| `tug batch run <plan.json> [--dry-run] [--expect <digest>] [--parallel N]` \| `status\|retry\|cancel\|clean <task>` \| `check` | one task over many items (`{"prompt": "… {{source}} → {{target}}", "items": [{"id","source","target"}]}`); a ledger in `~/.tugline/batch/` is written before anything runs; `retry` reruns failed items only, and items a crashed run left running; a `cancel` from another terminal is not overwritten by the running task |
 | `tug memory list [--scope user\|project]` \| `tug memory import codex [--source dir] [--select 1,3\|all]` | durable memory records; import Codex memories (preview unless you select items) |
 | `tug models` | list models at the endpoint |
 | `tug sessions` | list saved sessions for this workspace |
@@ -310,7 +310,7 @@ A command rule matches a compound command only if every segment matches, so `bas
 
 ### Workspace trust
 
-A repository's `.tugline/config*.json` and `.mcp.json` come from whoever wrote the repo. Until you trust the workspace, project config may only **add restrictions**: `permissions.deny`, `permissions.protectedPaths` and `skills.disabled`. Every other key is ignored and listed. It may not change the endpoint, start MCP servers, run hooks, add allow rules, change modes, or enable browser or desktop automation. The CLI asks once; `--trust` trusts without asking. Trust is stored in `~/.tugline/trusted-workspaces.json`. VS Code also requires VS Code's own Workspace Trust, and endpoint, MCP, mode, shell, terminal, browser and approver settings are application-scoped so a repo's `.vscode/settings.json` cannot set them.
+A repository's `.tugline/config*.json` and `.mcp.json` come from whoever wrote the repo. Until you trust the workspace, project config may only **add restrictions**: `permissions.deny`, `permissions.ask`, `permissions.protectedPaths` and `skills.disabled`. Every other key is ignored and listed. It may not change the endpoint, start MCP servers, run hooks, add allow rules, change modes, or enable browser or desktop automation. The CLI asks once; `--trust` trusts without asking. Trust is stored in `~/.tugline/trusted-workspaces.json`. VS Code also requires VS Code's own Workspace Trust, and endpoint, MCP, mode, shell, terminal, browser and approver settings are application-scoped so a repo's `.vscode/settings.json` cannot set them.
 
 ### Checkpoints
 
@@ -681,7 +681,7 @@ Cards from an issue or a pull request start tainted (untrusted content: network 
 
 How a merge works: conflicts are found with `git merge-tree` before anything changes; every file the merge brings in is checked by the permission engine (a protected file is refused even if the card changed it only in git's index; CI and agent-control files always need you, not `--yes`), and the decision is journaled (`~/.tugline/sessions/<project>/board-*.jsonl` and the security events); a card that would touch a file you have uncommitted changes in is refused; the merge is asked like any `git merge` the agent would run (modes, deny rules, managed policy); the project check (`agent.verifyCommands`, AGENTS.md or detection, planned in your tree, never the card's) runs on the exact merged commit in a scratch worktree; a card that changed the check's own inputs (package.json scripts, runner config, existing tests, conftest.py, the scripts the check runs, CI files) is "altered", not verified, and needs `--force`; only then does the merge land, with your staged and unstaged work carried over. A check that already fails on HEAD is reported as pre-existing and does not block. Repository hooks and repo-named programs (`core.fsmonitor`, external diff drivers, the repository's own filter/merge/diff drivers from `.git/config` and `.git/info/attributes`) never run in harness git calls unless you set `"worktree": {"trustHooks": true}` in `~/.tugline/config.json`.
 
-Settings (`worktree`): `maxParallel` (3), `verifyBeforeMerge` (true), `include` (copy files listed in `.worktreeinclude`), and, at user scope only, `root`, `symlinkDirs` (e.g. `["node_modules"]`), `trustHooks`, `autoStart` (start linked cards when their dependency merges). `boardTools: true` lets the agent add cards (`board_add_card`) when you ask it to break work down.
+Settings (`worktree`): `maxParallel` (3), `verifyBeforeMerge` (true; it can be turned off in your own config or by managed policy, never by a project file), `include` (copy files listed in `.worktreeinclude`), and, at user scope only, `root`, `symlinkDirs` (e.g. `["node_modules"]`), `trustHooks`, `autoStart` (start linked cards when their dependency merges). `boardTools: true` lets the agent add cards (`board_add_card`) when you ask it to break work down.
 
 **Arena** (`tug arena`, `/arena`, *Tugline: Open Arena*). One task, several contestants in parallel worktrees, live side by side:
 
@@ -1175,7 +1175,7 @@ On by default but worth knowing: checkpoints (`checkpoints.enabled`), post-edit 
 
 ## Configuration reference
 
-Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<ws>/.tugline/config.json` → `<ws>/.tugline/config.local.json` → `<ws>/.mcp.json` → environment → CLI flags / VS Code settings → plugins → managed policy. JSON files may contain `//` comment lines. Untrusted project config keeps only `permissions.deny`, `permissions.protectedPaths` and `skills.disabled`.
+Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<ws>/.tugline/config.json` → `<ws>/.tugline/config.local.json` → `<ws>/.mcp.json` → environment → CLI flags / VS Code settings → plugins → managed policy. JSON files may contain `//` comment lines. `<ws>/.mcp.json` only adds MCP servers: a server with the same name as one in your own config keeps your definition. Env model variables (`TUG_MODEL` and the like) apply to the profile that ends up selected, `--profile` included. A trusted project's `permissions.allow` (only where `sandbox.trustProjectConfig` lists the workspace) is added to your allow rules, never replaces them; your deny and ask rules always stay. Untrusted project config keeps only `permissions.deny`, `permissions.ask`, `permissions.protectedPaths` and `skills.disabled`. `worktree.verifyBeforeMerge: false` is honoured from your own config only, never from a project file.
 
 ### Top level
 | Key | Default | Meaning |
@@ -1210,7 +1210,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | Key | Default |
 |---|---|
 | `allow` / `deny` | `[]` |
-| `protectedPaths` | `[".git/**", ".tugline/config*.json", ".mcp.json"]` (always kept) |
+| `protectedPaths` | `[".git/**", ".tugline/config*.json", ".mcp.json"]` (always kept: a list you or a project set is added to these, it never replaces them) |
 | `additionalDirectories` | `[]` |
 | `ignoreMode` | `"ask"` (`deny`) |
 | `gitignoreReads` | `"allow"` (`ask`) |
