@@ -252,7 +252,7 @@ test('R8: "disk" (or agent.unsavedBuffers: "disk", or no user) runs against the 
 });
 
 test('T049: a command with a destructive or unrelated segment is never trusted evidence', () => {
-  for (const c of ['rm -rf tests && pytest', 'git checkout -- tests && npm test', 'git reset --hard && npm test', 'mv tests /tmp/x && pytest', 'echo 1 > tests/test_a.py && pytest', 'pytest && rm -rf build', 'cp /dev/null test/a.test.ts && npm test', 'find . -delete && npm test', 'npm test $(rm -rf src)', 'sed -i s/a/b/ tests/x.py && pytest', 'cat x | tee tests/y.py && pytest'])
+  for (const c of ['rm -rf tests && pytest', 'git checkout -- tests && npm test', 'git reset --hard && npm test', 'mv tests /tmp/x && pytest', 'echo 1 > tests/test_a.py && pytest', 'pytest && rm -rf build', 'cp /dev/null test/a.test.ts && npm test', 'find . -delete && npm test', 'npm test $(rm -rf src)', 'sed -i.bak s/a/b/ tests/x.py && pytest', 'cat x | tee tests/y.py && pytest'])
     assert.equal(classifyCheck(c).trusted, false, c);
   for (const c of ['cd pkg && npm ci && npm test', 'export CI=1; npm test', 'git status && npm test', 'npm test > /dev/null 2>&1', 'npm test 2>&1', 'pytest > /tmp/out.txt'])
     assert.equal(classifyCheck(c).trusted, true, c);
