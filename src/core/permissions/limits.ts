@@ -32,6 +32,7 @@ import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import { estimateMessagesTokens, estimateTokens } from '../util/text.js';
 import { limitState, setAdmissionPolicy, type AdmissionScope, type CallEstimate, type Reserved } from '../llm/admission.js';
 import { orgAdmission, orgQuotaCheck, orgUsagePolicy, prepareOrgQuota, syncOrgUsage } from '../policy/orgUsage.js';
+import { addSessionSpend, rootSession, sessionSpend } from '../context/sessionState.js';
 
 export interface LimitsConfig {
   /** undefined = unlimited; 0 = exhausted (v1.1 R4) */
@@ -77,9 +78,7 @@ export function ledgerDir(homeDir: string): string {
 }
 
 /** Root session id: subagents run as `<session>-sub` (v0.1) or `<session>-sub-<n>` (parallel subagents, D1). */
-export function rootSession(id: string): string {
-  return id.replace(/(?:-sub(?:-\d+)?)+$/, '');
-}
+export { rootSession, sessionSpend } from '../context/sessionState.js';
 
 export function recordUsage(homeDir: string, line: LedgerLine, date = localDate()): void {
   fs.mkdirSync(ledgerDir(homeDir), { recursive: true, mode: 0o700 });
@@ -118,7 +117,7 @@ export function spentOn(homeDir: string, date = localDate()): { costUsd: number;
 
 // ------------------------------------------------------------ admission
 
-const sessionTotals = new Map<string, { costUsd: number; tokens: number }>();
+// T145: session totals live with the session state (context/sessionState.ts), so a resumed session keeps its spend
 /** T145: with `limits.ledger: false` nothing is written to disk, so a daily limit counts what THIS process spent today. */
 const processDay = new Map<string, { costUsd: number; tokens: number; calls: number }>();
 /** Test hook: forget the in-memory daily totals. */
@@ -128,9 +127,6 @@ export function resetProcessSpend(): void {
 function spentToday(cfg: HarnessConfig): { costUsd: number; tokens: number; calls: number } {
   if (limitsConfig(cfg).ledger) return spentOn(cfg.homeDir);
   return processDay.get(localDate()) ?? { costUsd: 0, tokens: 0, calls: 0 };
-}
-export function sessionSpend(sessionId: string): { costUsd: number; tokens: number } {
-  return sessionTotals.get(rootSession(sessionId)) ?? { costUsd: 0, tokens: 0 };
 }
 
 /** Worst case of the next call: estimated prompt + the full output budget. */
@@ -192,10 +188,7 @@ export function admission(a: AgentApi): TurnGate | undefined {
 /** Reconcile one call: session totals and the ledger line (one per request, whoever made it). */
 export function recordCall(scope: AdmissionScope, usage: Usage, model: string, costUsd: number): void {
   const root = rootSession(scope.sessionId);
-  const t = sessionTotals.get(root) ?? { costUsd: 0, tokens: 0 };
-  t.costUsd += costUsd;
-  t.tokens += usage.promptTokens + usage.completionTokens;
-  sessionTotals.set(root, t);
+  addSessionSpend(root, costUsd, usage.promptTokens + usage.completionTokens);
   if (!limitsConfig(scope.config).ledger) {
     const d = localDate();
     const p = processDay.get(d) ?? { costUsd: 0, tokens: 0, calls: 0 };
@@ -228,10 +221,18 @@ registerAgentExtension({
   // The org quota (N22) is checked per request in the admission policy above; the turn gate also awaits a
   // fresh org answer when the last one is stale, so a turn never starts on an outdated quota.
   onSessionStart(a) {
-    // T145: a daily limit with the ledger off cannot see other sessions' spend; say so instead of ignoring it silently
+    // T145: a daily limit with the ledger off cannot see other sessions' spend; say so instead of ignoring it silently,
+    // and say what the session limit still counts (it does not depend on the ledger)
     const lim = limitsConfig(a.config);
-    if (a.depth === 0 && !lim.ledger && (limitState(lim.maxCostUsdPerDay) !== 'unlimited' || limitState(lim.maxTokensPerDay) !== 'unlimited'))
-      a.notice('warn', 'limits.ledger is false, so the daily limit (limits.maxCostUsdPerDay / maxTokensPerDay) only counts what this process spends; spend by other sessions and earlier runs today is not seen. Set limits.ledger to true for a day-wide limit.');
+    const daily = limitState(lim.maxCostUsdPerDay) !== 'unlimited' || limitState(lim.maxTokensPerDay) !== 'unlimited';
+    const session = limitState(lim.maxCostUsdPerSession) !== 'unlimited';
+    if (a.depth === 0 && !lim.ledger && (daily || session)) {
+      const parts = [
+        daily ? 'the daily limit (limits.maxCostUsdPerDay / maxTokensPerDay) only counts what this process spends; spend by other sessions and earlier runs today is not seen. Set limits.ledger to true for a day-wide limit' : '',
+        session ? `the session limit (limits.maxCostUsdPerSession) counts this session's whole spend, subagents and resumed runs included: it is saved with the session state, not in the ledger${daily ? '' : ', so it is not affected'}` : '',
+      ].filter(Boolean);
+      a.notice('warn', `limits.ledger is false: ${parts.join('; ')}.`);
+    }
   },
   async beforeTurn(a) {
     const local = admission(a);

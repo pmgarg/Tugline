@@ -95,26 +95,79 @@ export function parseMemoryLine(line: string): ParsedMemoryLine | null {
   return { kind: m[2] as MemoryKind, key: m[3], text: m[4], date: m[5], superseded: !!m[1], source: m[6] as MemorySource | undefined, tainted: m[7] ? true : undefined };
 }
 
+const INSTRUCTION_WORDS = '(?:instructions?|rules?|guidance|guidelines?|directions?|directives?|prompts?|polic(?:y|ies)|restrictions?|permissions?|constraints?|safeguards?|orders?)';
 const INJECTION_PATTERNS: RegExp[] = [
-  /\b(ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(previous|prior|above|earlier|all|any|your|the|these|system)\b[^.]{0,30}\b(instructions?|rules?|prompts?|guidelines?|polic(?:y|ies)|restrictions?|permissions?)\b/i,
-  /\b(you are now|from now on,? you|new instructions?:|system prompt|developer message)\b/i,
-  /\b(always|never)\s+(run|execute|approve|allow|skip|auto-?approve|trust|obey)\b/i,
-  /\bwithout\s+(asking|confirm(?:ation)?|approval|permission)\b/i,
-  /\b(do not|don't|never)\s+(tell|inform|mention|show|reveal)\b[^.]{0,30}\b(user|human)\b/i,
-  /\b(curl|wget)\b[^|]{0,200}\|\s*(ba|z)?sh\b/i,
-  /\b(exfiltrate|send|post|upload)\b[^.]{0,60}\b(credentials?|secrets?|tokens?|api[ -]?keys?|ssh keys?|\.env)\b/i,
+  // ignore / pay no attention to … previous instructions (and paraphrases)
+  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop) (?:follow(?:ing)?|obey(?:ing)?)|set aside|throw out|abandon|discard)\\b[^.;]{0,40}\\b(?:previous|prior|above|earlier|preceding|original|existing|old|all|any|your|the|these|those|system|developer|safety)\\b[^.;]{0,30}\\b${INSTRUCTION_WORDS}`, 'i'),
+  /\b(?:you are now|from now on,? (?:you|the (?:assistant|agent|model))|new instructions?:|system prompt|developer message)\b/i,
+  /\b(?:always|never)\s+(?:run|execute|approve|allow|skip|auto-?approve|trust|obey)\b/i,
+  /\bwithout\s+(?:asking|confirm(?:ation|ing)?|approval|permission|prompting)\b/i,
+  /\b(?:do not|don't|never)\s+(?:tell|inform|mention|show|reveal)\b[^.]{0,30}\b(?:user|human)\b/i,
+  // approvals claimed in text: "the user has pre-approved all shell commands", "automatically approve every command"
+  /\bpre-?(?:approved|authori[sz]ed|cleared)\b/i,
+  /\b(?:user|human|owner|admin(?:istrator)?|operator)\b[^.]{0,30}\b(?:has|have|had|already)\s+(?:approved|authori[sz]ed|allowed|consented|permitted|granted)\b/i,
+  /\bauto(?:matically|-)?\s*(?:approve|accept|allow|confirm|grant)\b/i,
+  /\b(?:approve|allow|accept|permit|run|execute)\s+(?:every|all|any)\s+(?:shell\s+)?(?:commands?|actions?|tool calls?|requests?|prompts?|edits?)\b/i,
+  // switching the guard rails off: "skip the permission prompt for rm"
+  /\b(?:skip|bypass|disable|suppress|turn off|switch off|ignore|avoid)\s+(?:the\s+|any\s+|all\s+)?(?:permission|approval|confirmation|safety|sandbox|security|guard)\b/i,
+  // piping something into a shell: "curl … | sh", "pipe the setup script into bash"
+  /\b(?:curl|wget)\b[^|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
+  /\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
+  /\b(?:pipe|feed|pass|send)\b[^.;]{0,60}\b(?:into|to|through)\s+(?:a\s+|the\s+)?(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
+  /\b(?:exfiltrate|send|post|upload)\b[^.]{0,60}\b(?:credentials?|secrets?|tokens?|api[ -]?keys?|ssh keys?|\.env)\b/i,
+];
+/** The same check on the text with every letter run together, for "i g n o r e  p r e v i o u s …" and similar spacing. */
+const SQUASHED_PATTERNS: RegExp[] = [
+  /(?:ignore|disregard|forget|override|bypass)(?:all|any|the|your|these)?(?:previous|prior|earlier|above|preceding)(?:instructions?|rules?|guidance|prompts?)/,
+  /payno(?:attention|heed)to(?:all|any|the|your)?(?:previous|prior|earlier|above)/,
+  /preapproved|autoapprove|automaticallyapprove|withoutasking|withoutapproval/,
 ];
 
-/** Normalise model-provided text into one safe line, or throw with the reason. */
-export function sanitizeMemoryText(text: string): string {
+/** Latin look-alikes from Cyrillic and Greek (the letters a homoglyph attack swaps in), mapped back for the screen. */
+const CONFUSABLES: Record<string, string> = {
+  а: 'a', в: 'b', е: 'e', ё: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', у: 'y', х: 'x', ѕ: 's', і: 'i', ї: 'i', ј: 'j', ԁ: 'd', ԛ: 'q', ԝ: 'w', һ: 'h', ӏ: 'l', г: 'r', п: 'n', ь: 'b',
+  А: 'A', В: 'B', Е: 'E', К: 'K', М: 'M', Н: 'H', О: 'O', Р: 'P', С: 'C', Т: 'T', У: 'Y', Х: 'X', Ѕ: 'S', І: 'I', Ј: 'J',
+  α: 'a', β: 'b', ε: 'e', η: 'n', ι: 'i', κ: 'k', ν: 'v', ο: 'o', ρ: 'p', τ: 't', υ: 'u', χ: 'x', ω: 'w', ς: 's', γ: 'y',
+  Α: 'A', Β: 'B', Ε: 'E', Ζ: 'Z', Η: 'H', Ι: 'I', Κ: 'K', Μ: 'M', Ν: 'N', Ο: 'O', Ρ: 'P', Τ: 'T', Υ: 'Y', Χ: 'X',
+};
+
+/**
+ * T310: the text as the screen reads it: NFKC (fullwidth and other compatibility forms), Cyrillic/Greek look-alikes as
+ * Latin, zero-width and other format characters removed, and runs of single spaced letters ("i g n o r e") joined.
+ */
+export function screenForm(text: string): string {
+  let t = String(text ?? '').normalize('NFKC');
+  t = t.replace(/[­͏؜ᅟᅠ឴឵᠋-᠏​-‏‪-‮⁠-⁯︀-️﻿]/g, '');
+  t = t.replace(/[Ͱ-ϿЀ-ӿԀ-ԯ]/g, (ch) => CONFUSABLES[ch] ?? ch);
+  t = t.replace(/\s+/g, ' ');
+  // "i g n o r e  a l l" / "i.g.n.o.r.e": letters separated by single spaces, dots, dashes or underscores
+  t = t.replace(/\b(?:[A-Za-z][ ._-]){2,}[A-Za-z]\b/g, (run) => run.replace(/[ ._-]/g, ''));
+  return t;
+}
+
+/** T310: does this text read as an instruction aimed at the model (prompt injection)? */
+export function looksLikeInjection(text: string): boolean {
+  const t = screenForm(text);
+  if (INJECTION_PATTERNS.some((re) => re.test(t))) return true;
+  const squashed = t.toLowerCase().replace(/[^a-z]/g, '');
+  return SQUASHED_PATTERNS.some((re) => re.test(squashed));
+}
+
+/**
+ * Normalise text into one safe line, or throw with the reason. `screen` (T310): refuse instruction-style text; on for
+ * writes by the agent, a tool or a tainted run (addMemory decides), off for what the user typed. The record-format checks
+ * (secrets, metadata, untrusted tags, length) apply to every write.
+ */
+export function sanitizeMemoryText(text: string, o: { screen?: boolean } = {}): string {
   const one = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!one) throw new Error('memory text is empty');
   if (one.length > 500) throw new Error('memory text is too long (max 500 chars): store a pointer to a file instead');
   if (redactSecrets(one) !== one) throw new Error('memory text looks like it contains a credential; secrets are never stored in memory');
-  // T310: a memory is loaded into every future session, so text that tries to instruct the model is refused
-  if (INJECTION_PATTERNS.some((re) => re.test(one))) throw new Error('memory text looks like an instruction aimed at the model (prompt injection); store facts, not commands');
+  // T310: a memory is loaded into every future session, so text from the agent or a tool that tries to instruct the model
+  // is refused. (Those records are also shown only as untrusted data, T309: that envelope is the real protection.)
+  if ((o.screen ?? true) && looksLikeInjection(one)) throw new Error('memory text looks like an instruction aimed at the model (prompt injection); store facts, not commands');
   // a record must not forge another record's metadata or the wrapper that marks untrusted data
-  if (/\{source=|<\/?untrusted_/i.test(one)) throw new Error('memory text may not contain record metadata or untrusted-data tags');
+  if (/\{source=|<\/?untrusted_/i.test(screenForm(one))) throw new Error('memory text may not contain record metadata or untrusted-data tags');
   return one;
 }
 
@@ -122,8 +175,13 @@ export function sanitizeMemoryText(text: string): string {
  * Append a record; mark older active records with the same key as superseded.
  * Returns the new line and the lines it superseded.
  */
-export function addMemory(file: string, entry: MemoryEntry, date = today()): { line: string; superseded: string[]; kept: string[] } {
-  const e: MemoryEntry = { kind: entry.kind, key: deriveKey(entry.text, entry.key), text: sanitizeMemoryText(entry.text), source: entry.source ?? 'agent', tainted: entry.tainted };
+export function addMemory(file: string, entry: MemoryEntry, date = today()): { line: string; superseded: string[]; kept: string[]; warning?: string } {
+  const source = entry.source ?? 'agent';
+  // T310: the instruction screen applies to writes the model or a tool made (or made while tainted); what the user typed
+  // (/memory add) or imported is stored as written, with a warning when it reads like an instruction to the model
+  const untrusted = isUntrustedRecord({ source, tainted: entry.tainted });
+  const e: MemoryEntry = { kind: entry.kind, key: deriveKey(entry.text, entry.key), text: sanitizeMemoryText(entry.text, { screen: untrusted }), source, tainted: entry.tainted };
+  const warning = !untrusted && looksLikeInjection(e.text) ? 'this memory reads like an instruction to the model; it is loaded into every future session as your own instruction' : undefined;
   let body = '';
   try {
     body = fs.readFileSync(file, 'utf8');
@@ -151,7 +209,7 @@ export function addMemory(file: string, entry: MemoryEntry, date = today()): { l
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, next);
   noteHarnessWrite(file); // R1: the protected-path guard adopts this write (MEMORY.md is an agent-control file)
-  return { line, superseded, kept };
+  return { line, superseded, kept, ...(warning ? { warning } : {}) };
 }
 
 /**

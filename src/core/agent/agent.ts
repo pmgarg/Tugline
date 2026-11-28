@@ -56,7 +56,7 @@ import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workf
 import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
 import { sandboxConfig } from '../sandbox/index.js';
-import { emptyState, loadStateForJournal, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
+import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
 import { addToBrief, briefFromMessages, briefToolText, renderBrief, type TaskBrief } from '../context/brief.js';
 import { agentsMdVerifyCommands, classifyCheck, completionStatus, definitionChanges, fileVersion, onlyNewTests, snapshotCheckDefinitions, verificationNudge, zeroTestsReported } from '../context/verification.js';
 import { cleanCheckEnv, makeCheckHome, outputTail, planChecks, prepareCheckPlan, programsInWorkspace, runnerUnavailable, untrustedChanges, type CheckPlan } from '../context/harnessCheck.js';
@@ -67,6 +67,7 @@ import { diskHost, type WorkspaceHost } from '../host/workspace.js';
 import { globalExtensions, type AgentApi, type AgentExtension, type AfterToolResult, type ApprovalDecision, type TurnGate } from './extensions.js';
 import { stabilizeSystemPrompt, stableSystemPrompt } from '../cache/prefix.js'; // WS10 N10
 import { fitLargeInput } from './largeInput.js';
+import { askSafely } from './approval.js';
 import { promptCacheSettings } from '../cache/settings.js'; // WS10 N10
 
 export interface AgentUI {
@@ -193,6 +194,9 @@ const HIDDEN_UNTIL_USED = new Set(['task_result', 'worktree_merge', 'job_output'
 const isMcpTool = (t: ToolDef) => t.kind === 'mcp' || !!t.mcpServer;
 
 /** Tool messages must answer a call of the assistant message that opened the current exchange. */
+/** T313: set by harness code only (never derived from a message's text): a team message it wrapped itself, or a user steer. */
+export type HarnessMessageKind = 'wrapped' | 'user_steer';
+
 export function dropOrphanToolMessages(msgs: ChatMessage[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   let open = new Set<string>();
@@ -810,11 +814,24 @@ export class Agent {
 
   /** The session's durable state: requests and constraints, tasks, evidence across runs, completions. */
   sessionState(): SessionState {
-    return { ...emptyState(this.sessionId, this.workspace), resumedFrom: [...this.resumedFrom], requests: [...this.brief.entries], tasks: [...this.todos], evidence: [...this.sessionEvidence], completions: [...this.completions], ...(this.taint ? { taint: this.taint.source } : {}) };
+    return { ...emptyState(this.sessionId, this.workspace), resumedFrom: [...this.resumedFrom], requests: [...this.brief.entries], tasks: [...this.todos], evidence: [...this.sessionEvidence], completions: [...this.completions], ...(this.taint ? { taint: this.taint.source } : {}), ...this.spendState() };
   }
+
+  /** T145: the session's spend so far (for limits.maxCostUsdPerSession after a resume in a new process). */
+  private spendState(): { spend?: { costUsd: number; tokens: number } } {
+    const s = sessionSpend(this.sessionId);
+    return s.costUsd > 0 || s.tokens > 0 ? { spend: s } : {};
+  }
+  /** T145: sessions whose saved spend was already carried into this one (each counts once) */
+  private spendCarried = new Set<string>();
 
   private adoptState(s: SessionState | undefined): void {
     if (!s) return;
+    // T145: the spend saved with the state counts toward this session's limit: its own (a restart) or an earlier session's (a resume)
+    if (s.spend && this.depth === 0 && !this.spendCarried.has(s.sessionId)) {
+      this.spendCarried.add(s.sessionId);
+      carrySessionSpend(this.sessionId, s.spend, s.sessionId === this.sessionId ? 'same' : 'resumed');
+    }
     if (s.requests.length) this.brief = { entries: s.requests.map((e) => ({ ...e })) };
     if (s.tasks.length) this.todos = s.tasks.map((t) => ({ ...t }));
     this.sessionEvidence = [...s.evidence];
@@ -1188,14 +1205,16 @@ export class Agent {
    * when the sender had read untrusted content (inter-agent messages carry taint).
    * An idle agent keeps it for its next run.
    */
-  deliver(text: string, o: { taint?: string; from?: string } = {}): void {
+  deliver(text: string, o: { taint?: string; from?: string; harness?: HarnessMessageKind } = {}): void {
     let t = String(text ?? '').trim();
     if (!t) return;
     if (o.taint) this.markTainted(o.taint);
     // T313: a peer's message enters the conversation as a user-role message, so it is always inside an untrusted block that names it
-    // as a peer's (data, never the user's words): the model and the classifier transcript read it as such. Already-wrapped team messages
-    // keep their own envelope; "[user] …" is the human speaking through the team (steer), written by the harness, never by a peer.
-    if (!/^<untrusted_([a-z_]+)\b[\s\S]*<\/untrusted_\1>$/.test(t) && !t.startsWith('[user] ')) t = wrapUntrusted('peer_message', { from: o.from ?? 'another agent' }, t);
+    // as a peer's (data, never the user's words): the model and the classifier transcript read it as such. Only the harness says
+    // otherwise, with `harness`: 'wrapped' (it built the untrusted envelope itself: team messages) or 'user_steer' (the human speaking
+    // through the team). The text's shape decides nothing: a peer string that starts with "[user] " or holds balanced untrusted tags
+    // is wrapped like any other.
+    if (o.harness !== 'wrapped' && o.harness !== 'user_steer') t = wrapUntrusted('peer_message', { from: o.from ?? 'another agent' }, t);
     this.inbound.push(t);
   }
 
@@ -1737,6 +1756,8 @@ export class Agent {
     this.totals.completionTokens += res.usage.completionTokens;
     this.totals.costUsd += cost;
     this.emit({ type: 'usage', usage: res.usage, costUsd: cost, latencyMs: res.latencyMs, model: res.model, role: planning ? 'planner' : (this.opts.role ?? 'main') });
+    // T145: the session's spend is part of its durable state (a run cut off by a crash or Ctrl-C still counts after a resume)
+    if (cost > 0) this.saveState();
     if (res.toolCalls.some((c) => c.parseError)) this.stats.unparseableReplies++;
     return res;
   }
@@ -1852,24 +1873,26 @@ export class Agent {
    * T270: a handler that throws or rejects is a denial too; the exception never escapes the run.
    */
   private async askUser(request: PermissionRequest): Promise<PermissionAnswer> {
-    const sig = this.abortCtl?.signal;
-    if (sig?.aborted) return { decision: 'deny', feedback: 'cancelled: the run was aborted' };
-    let onAbort: (() => void) | undefined;
-    const cancelled = new Promise<PermissionAnswer>((resolve) => {
-      onAbort = () => resolve({ decision: 'deny', feedback: 'cancelled: the run was aborted before this was answered' });
-      sig?.addEventListener('abort', onAbort, { once: true });
-    });
-    const asked = (async () => this.opts.ui!.requestPermission!(request))();
-    asked.catch(() => undefined); // an answer that arrives after the abort, or a late failure, must not become an unhandled rejection
-    try {
-      const a = await Promise.race([asked, cancelled]);
-      return a && (a.decision === 'allow' || a.decision === 'deny') ? a : { decision: 'deny', feedback: 'the permission handler returned no valid answer; treated as a denial' };
-    } catch (e) {
-      this.log('warn', `permission handler failed (${(e as Error).message}); the action was denied`);
-      return { decision: 'deny', feedback: `the permission handler failed (${(e as Error).message}); treated as a denial` };
-    } finally {
-      if (onAbort) sig?.removeEventListener('abort', onAbort);
-    }
+    return askSafely(this.opts.ui!.requestPermission!, request, { signal: this.abortCtl?.signal, warn: (m) => this.log('warn', m) });
+  }
+
+  /**
+   * T270/T287: ask the human through the same fail-closed path as tool calls (a throwing handler is a denial, an abort
+   * ends the wait), for approvals the harness asks outside a tool call: workflow commands, external team members.
+   * No requestPermission handler: a denial with `noUser`.
+   */
+  async requestApproval(request: PermissionRequest, noUser: string): Promise<PermissionAnswer> {
+    if (!this.opts.ui?.requestPermission) return { decision: 'deny', feedback: noUser };
+    return this.askUser(request);
+  }
+
+  /**
+   * T004: may this agent start a shell command of its own choosing (workflow commands, external agent CLIs)? Only when
+   * `bash` is one of its tools: --exclude-tools bash, --allowed-tools without bash, a deny rule or a child without
+   * bash cannot reach a shell another way.
+   */
+  get mayRunShell(): boolean {
+    return this.baseToolNames.includes('bash');
   }
 
   /**
@@ -1943,7 +1966,7 @@ export class Agent {
     }
     if (decision.decision === 'deny') {
       this.stats.refusals++;
-      this.emit({ type: 'refusal', tool: tool.name, reason: decision.reason, args });
+      this.emit({ type: 'refusal', tool: tool.name, reason: decision.reason, args, id: call.id });
       this.journal?.write({ type: 'refusal', tool: tool.name, reason: decision.reason, args });
       return fail(`Refused: ${decision.reason}`, tool.name);
     }
@@ -1996,7 +2019,7 @@ export class Agent {
       if (extDecision?.decision !== 'allow') this.emit({ type: 'permission', request, answer, auto: false });
       if (answer.decision === 'deny') {
         this.stats.refusals++;
-        this.emit({ type: 'refusal', tool: tool.name, reason: answer.feedback ?? 'denied by user', args });
+        this.emit({ type: 'refusal', tool: tool.name, reason: answer.feedback ?? 'denied by user', args, id: call.id });
         // T287: a pending approval ended by an abort is a cancellation, not the user's no
         if (this.abortCtl?.signal.aborted) return fail('Cancelled by the user.', tool.name);
         // T158: same advice as a classifier block (approver/denial.ts DENIAL_GUIDANCE): not another way round, not the same call again
@@ -2011,7 +2034,7 @@ export class Agent {
     journalHookErrors((r) => this.journal?.write(r), preHook);
     if (preHook.block) {
       this.stats.refusals++;
-      this.emit({ type: 'refusal', tool: tool.name, reason: `hook: ${preHook.reason}`, args });
+      this.emit({ type: 'refusal', tool: tool.name, reason: `hook: ${preHook.reason}`, args, id: call.id });
       return fail(`Blocked by a project hook: ${preHook.reason}`, tool.name);
     }
 
@@ -2162,7 +2185,8 @@ export class Agent {
     if (!this.opts.ui?.requestPermission) return `running it needs approval and no user is available (${d.reason})`;
     // T137: an ask no allow rule can lift offers no "Always" here either
     const request: PermissionRequest = { id: shortId('chk_'), tool: 'bash', kind: 'execute', title: `Verify the work: ${command}`, detail: command, reason: `the harness runs the project's check itself to verify the agent's work; ${d.reason}`, suggestedRule: d.noAlways ? undefined : PermissionPolicy.suggestRule(input, this.workspace), ...(d.noAlways ? { noAlways: true } : {}) };
-    const answer = await this.opts.ui.requestPermission(request);
+    // T270/T287: the same fail-closed path as tool calls: a throwing handler is a denial, an abort ends the wait
+    const answer = await this.askUser(request);
     this.emit({ type: 'permission', request, answer, auto: false });
     if (answer.decision === 'deny') return `the user declined to run it${answer.feedback ? ` (${answer.feedback})` : ''}`;
     if (answer.always && request.suggestedRule) this.policy.addSessionRule(request.suggestedRule);
@@ -2562,9 +2586,11 @@ export class Agent {
     const planMode = (spec.mode ?? def?.meta?.permissionMode) === 'plan' || this.policy.mode === 'plan';
     // T037: the plan goes to the human through the parent's UI (approvePlan, forwarded below for every child, not only teammates);
     // with no UI that can answer (headless) the answer is "not approved", as for the main agent.
+    let planExit = false;
     if (!spec.toolDefs && planMode && this.baseToolNames.includes('exit_plan_mode')) {
       const ep = this.shared.allTools.find((t) => t.name === 'exit_plan_mode');
       if (ep && !base.includes(ep)) base = [...base, ep];
+      planExit = !!ep;
     }
     // N34 F12: a member whose persona (agent definition) lists its own tools still gets the team's coordination tools
     if (spec.member && !spec.toolDefs) {
@@ -2634,8 +2660,10 @@ export class Agent {
       if (!inWs.length && !rootDirs.length) rootWrites = [];
     }
     const writeOnly = spec.writeOnly ?? rootWrites;
-    const narrow = !!wt || (granted.mode !== undefined && granted.mode !== this.policy.mode) || granted.roots !== undefined || writeOnly !== undefined;
-    const policy = narrow ? this.policyFor(workspace, { mode: granted.mode, roots: rootDirs ?? (granted.roots ? [] : undefined), writeOnly }) : this.shared.policy;
+    // T323: a child that can leave plan mode (exit_plan_mode) always gets its own policy: approving ITS plan switches
+    // the child to acceptEdits, never the parent (with a shared policy the parent session left plan mode too)
+    const narrow = !!wt || planExit || (granted.mode !== undefined && granted.mode !== this.policy.mode) || granted.roots !== undefined || writeOnly !== undefined;
+    const policy = narrow ? this.policyFor(workspace, { mode: granted.mode, roots: rootDirs ?? (granted.roots ? [] : undefined), writeOnly, planExit }) : this.shared.policy;
     // config: a child never runs longer, or reaches more domains, than its parent
     const defTurns = Number(def?.meta?.maxTurns);
     const turns = Math.min(this.config.agent.maxTurns, spec.maxTurns ?? Infinity, Number.isFinite(defTurns) && defTurns > 0 ? defTurns : Infinity);
@@ -2822,7 +2850,7 @@ export class Agent {
   }
 
   /** A permission policy like this agent's but rooted at another workspace (worktree children). */
-  private policyFor(workspace: string, narrow: { mode?: PermissionMode; roots?: string[]; writeOnly?: string[] } = {}): PermissionPolicy {
+  private policyFor(workspace: string, narrow: { mode?: PermissionMode; roots?: string[]; writeOnly?: string[]; planExit?: boolean } = {}): PermissionPolicy {
     const o = this.policy.opts;
     // N18: roots and write globs only ever narrow (clampChild already removed anything outside the parent's)
     const writeOnly = narrow.writeOnly ? (o.writeOnly ? narrow.writeOnly.filter((g) => o.writeOnly!.includes(g)) : [...narrow.writeOnly]) : o.writeOnly ? [...o.writeOnly] : undefined;
@@ -2832,7 +2860,23 @@ export class Agent {
     // and can narrow itself, never widen past the parent.
     // N43: modes are a partial order (modeWithin): never broader, never sideways (auto ⟂ acceptEdits)
     let own: PermissionMode | undefined = narrow.mode && narrow.mode !== parent.mode && modeWithin(narrow.mode, parent.mode) ? narrow.mode : undefined;
-    Object.defineProperty(p.opts, 'mode', { get: () => (own && own !== parent.mode && modeWithin(own, parent.mode) ? own : parent.mode), set: (m: PermissionMode) => (own = m), enumerable: true });
+    // T323: the one widening a child may make on its own: the human approved its plan (exit_plan_mode → acceptEdits) while
+    // the parent is still planning. The approval is the child's alone; the parent stays in plan mode. Any other mode the
+    // parent moves to afterwards governs the child again (follows the parent when that is narrower or sideways).
+    let planApproved = false;
+    const effective = (): PermissionMode => {
+      if (own && own !== parent.mode && modeWithin(own, parent.mode)) return own;
+      if (planApproved && own === 'acceptEdits' && parent.mode === 'plan') return own;
+      return parent.mode;
+    };
+    Object.defineProperty(p.opts, 'mode', {
+      get: effective,
+      set: (m: PermissionMode) => {
+        if (narrow.planExit && m === 'acceptEdits' && effective() === 'plan') planApproved = true;
+        own = m;
+      },
+      enumerable: true,
+    });
     return p;
   }
 

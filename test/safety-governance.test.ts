@@ -643,3 +643,102 @@ test('T153: the harness version is read from the package (never the made-up 1.0.
   assert.equal(m.TUGLINE_VERSION_KNOWN, true);
   assert.equal(m.TUGLINE_VERSION, pkg.version);
 });
+
+// ---- round 2 (review/verified/memory.json: T146/T151 weak)
+
+const unkeyedLines = (bodies: string[]) => {
+  let prev = 'genesis';
+  return bodies.map((body) => {
+    const h = crypto.createHash('sha256').update(prev + body).digest('hex').slice(0, 32);
+    prev = h;
+    return `${body.slice(0, -1)},"_h":"${h}"}`;
+  });
+};
+const verifyAll = (home: string) => {
+  let out = '';
+  const code = auditCommand(['verify'], { config: testConfig('http://unused', { homeDir: home }), write: (t: string) => (out += t) });
+  return { code, out };
+};
+
+test('T146/T151: a keyed log rewritten in the unkeyed format (minus its last lines) with a backdated mtime is BROKEN, not legacy', async () => {
+  const { home, file } = await writeAuditEvents(4);
+  const bodies = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(0, 2).map((l) => l.replace(/,"_h":"[0-9a-f]+"\}$/, '') + '}');
+  fs.writeFileSync(file, unkeyedLines(bodies).join('\n') + '\n');
+  const old = new Date(Date.now() - 86_400_000 * 30);
+  fs.utimesSync(file, old, old); // older than audit.key: the round-1 mtime check passed this
+  const r = verifyHashChain(file);
+  assert.notEqual(r.broken, 0);
+  assert.notEqual(r.legacy, true);
+  assert.match(r.why ?? '', /signed tail record|not in the signed list/);
+  // the same with the tail deleted too: an unkeyed log that is not a listed pre-key log
+  fs.rmSync(path.join(home, 'audit-anchors', `${path.basename(file)}.tail`));
+  const r2 = verifyHashChain(file);
+  assert.notEqual(r2.broken, 0);
+  assert.match(r2.why ?? '', /not in the signed list of logs written before the audit key/);
+  assert.equal(verifyAll(home).code, 1);
+});
+
+test('T146/T151: a stale tail restored after truncating a keyed log is BROKEN (the signed index has the newer count)', async () => {
+  const { home, file } = await writeAuditEvents(2);
+  const tail = path.join(home, 'audit-anchors', `${path.basename(file)}.tail`);
+  const savedLines = fs.readFileSync(file, 'utf8');
+  const savedTail = fs.readFileSync(tail, 'utf8');
+  // two more events in the same log (the chain for this home is still open in this process)
+  const { recordSecurityEvent } = await import('../src/core/permissions/audit.js');
+  const api: any = { config: testConfig('http://unused', { homeDir: home }), sessionId: 's1', runId: 'r1', depth: 0, workspace: tmpWorkspace({}), agent: {} };
+  for (let i = 0; i < 2; i++) recordSecurityEvent(api, { type: 'refusal', category: 'execute', decision: 'deny', by: 'human', reason: `incriminating ${i}`, tool: 'bash' });
+  assert.equal(verifyHashChain(file).broken, 0);
+  assert.equal(verifyHashChain(file).lines, 4);
+  // cut the two incriminating lines and put the earlier tail back
+  fs.writeFileSync(file, savedLines);
+  fs.writeFileSync(tail, savedTail);
+  const r = verifyHashChain(file);
+  assert.notEqual(r.broken, 0, 'an older tail does not make a truncated log verify');
+  assert.match(r.why ?? '', /signed audit index says 4 line/);
+});
+
+test('T146/T151: deleting a whole log together with its tail is reported (exit 1), not "no audit files"', async () => {
+  const { home, file } = await writeAuditEvents(2);
+  fs.rmSync(file);
+  fs.rmSync(path.join(home, 'audit-anchors', `${path.basename(file)}.tail`));
+  const v = verifyAll(home);
+  assert.equal(v.code, 1);
+  assert.match(v.out, /BROKEN .*listed in the signed audit index but missing \(deleted\)/);
+  assert.doesNotMatch(v.out, /no audit files/);
+  // and an index that was edited is reported too
+  const idx = path.join(home, 'audit-anchors', 'index.json');
+  const o = JSON.parse(fs.readFileSync(idx, 'utf8'));
+  o.body = o.body.replace(/"seq":\d+/, '"seq":1');
+  fs.writeFileSync(idx, JSON.stringify(o));
+  assert.match(verifyAll(home).out, /index .* is invalid/);
+});
+
+test('T146/T151: logs written before the key (1.6.1) stay legacy after the key is made; changing one afterwards is BROKEN', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-audit-pk-'));
+  fs.mkdirSync(auditDir(home), { recursive: true });
+  const pre = path.join(auditDir(home), 'security-20260101T000000Z-1-abc.jsonl');
+  const lines = unkeyedLines(['{"v":1,"n":1}', '{"v":1,"n":2}', '{"v":1,"n":3}']);
+  fs.writeFileSync(pre, lines.join('\n') + '\n');
+  // keyed logging starts: the key is made and the pre-key log is listed in the signed index
+  const { recordSecurityEvent } = await import('../src/core/permissions/audit.js');
+  const api: any = { config: testConfig('http://unused', { homeDir: home }), sessionId: 's1', runId: 'r1', depth: 0, workspace: tmpWorkspace({}), agent: {} };
+  recordSecurityEvent(api, { type: 'approval', category: 'execute', decision: 'allow', by: 'human', reason: 'x', tool: 'bash' });
+  assert.ok(fs.existsSync(path.join(home, 'audit.key')));
+  const r = verifyHashChain(pre);
+  assert.equal(r.broken, 0);
+  assert.equal(r.legacy, true);
+  const v = verifyAll(home);
+  assert.equal(v.code, 0, v.out);
+  assert.match(v.out, /^legacy .*security-20260101/m);
+  assert.match(v.out, /^ok {4}/m);
+  // the pre-key log cut short (still a valid unkeyed chain) no longer matches what the index recorded
+  fs.writeFileSync(pre, lines.slice(0, 2).join('\n') + '\n');
+  assert.notEqual(verifyHashChain(pre).broken, 0);
+  assert.match(verifyHashChain(pre).why ?? '', /pre-key log changed since the audit key was made/);
+  // a new unkeyed log that appears after the key is a downgrade
+  fs.writeFileSync(pre, lines.join('\n') + '\n');
+  const forged = path.join(auditDir(home), 'security-20250101T000000Z-9-fff.jsonl');
+  fs.writeFileSync(forged, unkeyedLines(['{"v":1,"n":9}']).join('\n') + '\n');
+  assert.notEqual(verifyHashChain(forged).broken, 0);
+  assert.equal(verifyAll(home).code, 1);
+});

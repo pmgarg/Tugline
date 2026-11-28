@@ -50,6 +50,67 @@ export interface SessionState {
   completions: RunCompletion[];
   /** T306: where untrusted content entered the session; sticky across compaction, truncation and resume */
   taint?: string;
+  /** T145: what the session has spent so far (subagents and the sessions it was resumed from included), for limits.maxCostUsdPerSession */
+  spend?: SessionSpend;
+}
+
+// ------------------------------------------------------------ session spend (T145)
+
+export interface SessionSpend {
+  costUsd: number;
+  tokens: number;
+}
+
+/** Root session id: subagents run as `<session>-sub` (v0.1) or `<session>-sub-<n>` (parallel subagents, D1). */
+export function rootSession(id: string): string {
+  return id.replace(/(?:-sub(?:-\d+)?)+$/, '');
+}
+
+/**
+ * The spend of each root session in this process (every model call, subagents and helper calls included). It is saved
+ * with the session state, so limits.maxCostUsdPerSession counts a resumed session's earlier spend too, in a new process
+ * and whether or not the usage ledger is written.
+ */
+const sessionTotals = new Map<string, SessionSpend>();
+
+export function sessionSpend(sessionId: string): SessionSpend {
+  const t = sessionTotals.get(rootSession(sessionId));
+  return t ? { ...t } : { costUsd: 0, tokens: 0 };
+}
+
+export function addSessionSpend(sessionId: string, costUsd: number, tokens: number): void {
+  const root = rootSession(sessionId);
+  const t = sessionTotals.get(root) ?? { costUsd: 0, tokens: 0 };
+  t.costUsd += costUsd;
+  t.tokens += tokens;
+  sessionTotals.set(root, t);
+}
+
+/**
+ * Carry a saved spend into `sessionId`. `same`: the state is this session's own (a restart of the same session): the total
+ * is at least what was saved. `resumed`: the state belongs to an earlier session this one continues: its spend is added.
+ */
+export function carrySessionSpend(sessionId: string, saved: SessionSpend | undefined, how: 'same' | 'resumed'): void {
+  const cost = Number(saved?.costUsd);
+  const tokens = Number(saved?.tokens);
+  if (!(cost > 0) && !(tokens > 0)) return;
+  const root = rootSession(sessionId);
+  const t = sessionTotals.get(root) ?? { costUsd: 0, tokens: 0 };
+  const c = cost > 0 ? cost : 0;
+  const k = tokens > 0 ? tokens : 0;
+  if (how === 'same') {
+    t.costUsd = Math.max(t.costUsd, c);
+    t.tokens = Math.max(t.tokens, k);
+  } else {
+    t.costUsd += c;
+    t.tokens += k;
+  }
+  sessionTotals.set(root, t);
+}
+
+/** Test hook: forget every session's in-memory spend (as a new process would). */
+export function resetSessionSpend(): void {
+  sessionTotals.clear();
 }
 
 export function emptyState(sessionId: string, workspace: string): SessionState {

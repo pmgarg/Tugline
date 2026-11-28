@@ -21,7 +21,7 @@ import picomatch from 'picomatch';
 import { estimateTokens, redactSecrets } from '../util/text.js';
 import { registerToolProvider } from '../tools/registry.js';
 import type { ToolDef } from '../tools/types.js';
-import { coreSettings } from './settings.js';
+import { coreSettings, DEFAULT_CORE_SETTINGS } from './settings.js';
 import { indexDir } from './index/key.js';
 import type { HarnessConfig } from '../config.js';
 import { grammarFor, parseText, treeSitterAvailable, type TsNode } from '../edit/treesitter.js';
@@ -603,7 +603,7 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
 // ------------------------------------------------------------ ranking
 
 export interface RepoMapOptions {
-  /** token budget (default 1500) */
+  /** token budget (default DEFAULT_CORE_SETTINGS.repoMapTokens, 1800) */
   tokens?: number;
   /** files to personalise towards (workspace-relative or absolute) */
   focusFiles?: string[];
@@ -682,7 +682,7 @@ function mentionedFiles(text: string, rels: string[]): Set<string> {
 }
 
 export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {}): Promise<RepoMap> {
-  const budget = opts.tokens ?? 1500;
+  const budget = opts.tokens ?? DEFAULT_CORE_SETTINGS.repoMapTokens;
   const ignored = ignoreMatcher([...readLines(path.join(workspace, '.tuglineignore'))]);
   const excluded = picomatch(opts.exclude ?? DEFAULT_REPOMAP_EXCLUDE, { dot: true });
   const include = (rel: string, abs: string) => !SECRET_PATH(rel) && !ignored(rel) && !excluded(rel) && (!opts.canRead || opts.canRead(abs));
@@ -968,13 +968,13 @@ export const repoMapTool: ToolDef<{ focus?: string; tokens?: number }> = {
     type: 'object',
     properties: {
       focus: { type: 'string', description: 'e.g. "src/agent.ts, compactNow"' },
-      tokens: { type: 'integer', description: 'Token budget (default: agent.repoMapTokens or 1500, max 8000)' },
+      tokens: { type: 'integer', description: 'Token budget (default: agent.repoMapTokens or 1800, max 8000)' },
     },
   },
   title: (a) => `Repo map${a.focus ? ` (focus: ${a.focus})` : ''}`,
   async run(a, ctx) {
     const focus = String(a.focus ?? '').split(/[,\s]+/).filter(Boolean);
-    const tokens = Math.max(200, Math.min(Number(a.tokens) || coreSettings(ctx.config).repoMapTokens || 1500, 8000));
+    const tokens = Math.max(200, Math.min(Number(a.tokens) || coreSettings(ctx.config).repoMapTokens || DEFAULT_CORE_SETTINGS.repoMapTokens, 8000));
     const m = await buildRepoMap(ctx.workspace, { tokens, focusFiles: focus.filter((f) => /[./]/.test(f)), focusText: focus.join(' '), canRead: readableBy(ctx.policy), exclude: coreSettings(ctx.config).repoMapExclude, cacheDir: repoMapCacheDir(ctx.config)(ctx.workspace), maxFiles: coreSettings(ctx.config).repoMapMaxFiles });
     if (!m.text) return { output: 'No source definitions found in this workspace.' };
     return { output: `Repo map (${m.files.length} of ${m.totalFiles} source files, ${m.engine}; ⋮ = elided code):\n${m.text}` };

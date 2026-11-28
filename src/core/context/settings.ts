@@ -106,7 +106,7 @@ export const DEFAULT_CORE_SETTINGS: CoreSettings = {
   modelOverlays: true,
   backgroundJobs: false,
   autoMemory: false,
-  repoMapTokens: 1500,
+  repoMapTokens: 1800, // T075: ~5.7k chars at 3.2 chars/token, about what 1500 tokens held at the old 3.6 estimate
   repoMapExclude: ['**/evals/**/tasks/**'],
   repoMapMaxFiles: 0,
   repoMapCache: true,

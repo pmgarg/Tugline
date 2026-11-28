@@ -90,6 +90,18 @@ const CLIP_MAX_NODES = 4000;
  * capped: 20 array items, 30 keys per object, and CLIP_MAX_NODES values in all. Iterative, so a very deep value cannot
  * overflow the stack.
  */
+/**
+ * T321: an object key is text the classifier reads too, so it is redacted (and clipped) like a value. Two keys that
+ * redact to the same text both stay (a counter suffix), so redaction never hides a value by overwriting another.
+ */
+function safeKey(dst: object, k: string, n: number): string {
+  const r = clip(k, Math.min(n, 200));
+  if (r === k || !Object.prototype.hasOwnProperty.call(dst, r)) return r;
+  let i = 2;
+  while (Object.prototype.hasOwnProperty.call(dst, `${r}#${i}`)) i++;
+  return `${r}#${i}`;
+}
+
 function clipDeep(v: unknown, n: number): unknown {
   if (typeof v === 'string') return clip(v, n);
   if (v === null || typeof v !== 'object') return v;
@@ -97,7 +109,7 @@ function clipDeep(v: unknown, n: number): unknown {
   const root = make(v);
   const stack: [object, any][] = [[v, root]];
   let budget = CLIP_MAX_NODES;
-  const put = (dst: any, k: string | number, val: unknown) => Object.defineProperty(dst, k, { value: val, enumerable: true, writable: true, configurable: true });
+  const put = (dst: any, k: string | number, val: unknown) => Object.defineProperty(dst, typeof k === 'string' ? safeKey(dst, k, n) : k, { value: val, enumerable: true, writable: true, configurable: true });
   while (stack.length) {
     const [src, dst] = stack.pop()!;
     const entries: [string | number, unknown][] = Array.isArray(src) ? src.slice(0, 20).map((x, i) => [i, x]) : Object.entries(src as Record<string, unknown>).slice(0, 30);
@@ -125,7 +137,8 @@ export function projectArgs(tool: string, args: unknown, n = 600): unknown {
   for (const [k, v] of Object.entries(a)) {
     // file bodies matter less than where they go; keep a head so a planted payload is still visible
     const body = /^(?:content|new_string|old_string|patch|text|code|input|body|data)$/.test(k);
-    out[k] = typeof v === 'string' ? clip(v, body ? Math.min(n, 400) : n) : clipDeep(v, body ? 200 : n);
+    // T321: the key itself is redacted too (a secret can be a key at any depth)
+    Object.defineProperty(out, safeKey(out, k, n), { value: typeof v === 'string' ? clip(v, body ? Math.min(n, 400) : n) : clipDeep(v, body ? 200 : n), enumerable: true, writable: true, configurable: true });
   }
   return out;
 }

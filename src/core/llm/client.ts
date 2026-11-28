@@ -486,6 +486,8 @@ export class LLMClient {
     let content = '';
     let reasoning = '';
     let finishReason = '';
+    /** T322: the server's explicit end-of-stream marker */
+    let sawDone = false;
     let usage: Usage | undefined;
     let timings: any;
     let firstAt: number | undefined;
@@ -547,7 +549,10 @@ export class LLMClient {
         buf = buf.slice(idx + 1);
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
+        if (data === '[DONE]') {
+          sawDone = true;
+          continue;
+        }
         let j: any;
         try {
           j = JSON.parse(data);
@@ -598,8 +603,13 @@ export class LLMClient {
     }
     if (pendingTag && !inThink) req.onTextDelta?.(pendingTag);
     const nativeCalls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => ({ id: c.id, name: c.name, args: c.args }));
-    // T087: a stream that ends without a finish_reason was cut (dropped connection, proxy reset); it is not a complete reply
-    if (!finishReason) throw new LLMError('stream ended without a finish_reason (the connection was cut before the reply was complete)', 'network');
+    // T087: a stream that just ends, with neither a finish_reason nor the [DONE] marker, was cut (dropped connection, proxy
+    // reset); it is not a complete reply. T322: [DONE] is the server saying the stream is complete, so a server that sends it
+    // without a finish_reason (several OpenAI-compatible servers do) ended cleanly: "stop".
+    if (!finishReason) {
+      if (!sawDone) throw new LLMError('stream ended without a finish_reason or [DONE] (the connection was cut before the reply was complete)', 'network');
+      finishReason = 'stop';
+    }
     return { content, reasoning, nativeCalls, finishReason, usage, firstAt };
   }
 
