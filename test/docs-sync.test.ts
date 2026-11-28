@@ -119,3 +119,42 @@ test('N9 AC3: a check file .tugline/checks/no-todo.md produces pass/fail output 
   const c = parseCheckFile('x.md', '---\nname: N\nseverity: warning\npaths: [src/**, "lib/**"]\n---\nRule text\n');
   assert.deepEqual([c.name, c.severity, c.paths, c.rule], ['N', 'warning', ['src/**', 'lib/**'], 'Rule text']);
 });
+
+// ------------------------------------------------------------ apps review fixes (T205, T206, T207)
+
+test('T205: the right side of --range base..head is used for the diff and the removed symbols (HEAD alone no longer decides)', async () => {
+  const ws = renamedRepo(); // feature: runLoop renamed
+  git(ws, 'checkout', '-q', 'main'); // HEAD is main: the old code diffed main...HEAD and found nothing
+  const config = testConfig('http://127.0.0.1:9/v1', { docs: { check: { cli: [] } } });
+  const { syncCandidates } = await import('../src/core/docs/sync.js');
+  const none = await syncCandidates(config, ws, 'main');
+  assert.equal(none.changed.length, 0);
+  const r = await syncCandidates(config, ws, 'main', 'feature');
+  assert.deepEqual(r.changed.sort(), ['src/agent/loop.ts', 'src/cli/main.ts']);
+  assert.ok(r.candidates.some((c) => c.file === 'docs/guide.md' && /runLoop/.test(c.message)), JSON.stringify(r.candidates));
+  // editing happens at HEAD: another head must be checked out first, with a clear error
+  await assert.rejects(docsSync({ config, workspace: ws, base: 'main', head: 'feature' }), /check out feature first/);
+});
+
+test('T206: --pr with no doc edits leaves no docs-sync branch behind', async () => {
+  const ws = renamedRepo();
+  const srv = await startMockServer(() => ({ content: 'nothing to change' }));
+  closers.push(srv.close);
+  setDocsForge({ name: 'fake', openPullRequest: async () => ({ url: 'x' }) });
+  const config = testConfig(srv.url, { docs: { check: { cli: [] } } });
+  const r = await docsSync({ config, workspace: ws, base: 'main', pr: true });
+  assert.deepEqual(r.edited, []);
+  assert.equal(git(ws, 'branch', '--list', 'oh/docs-sync-*'), '', 'the empty branch was deleted');
+});
+
+test('T207: a renamed file does not hide the symbols it no longer defines', async () => {
+  const ws = fixtureRepo();
+  git(ws, 'checkout', '-q', '-b', 'feature');
+  git(ws, 'mv', 'src/agent/loop.ts', 'src/agent/run.ts');
+  fs.writeFileSync(path.join(ws, 'src/agent/run.ts'), fs.readFileSync(path.join(ws, 'src/agent/run.ts'), 'utf8').replace(/runLoop/g, 'runAgent'));
+  git(ws, 'commit', '-qam', 'move and rename');
+  const config = testConfig('http://127.0.0.1:9/v1', { docs: { check: { cli: [] } } });
+  const { syncCandidates } = await import('../src/core/docs/sync.js');
+  const r = await syncCandidates(config, ws, 'main');
+  assert.ok(r.candidates.some((c) => c.file === 'docs/guide.md' && /runLoop removed or renamed in src\/agent\/run\.ts/.test(`${c.message} ${c.cause ?? ''}`)), `candidates: ${JSON.stringify(r.candidates)}`);
+});

@@ -193,3 +193,15 @@ test('H4: the OTLP/HTTP exporter really sends the spans to a collector endpoint'
     await new Promise<void>((r) => collector.close(() => r()));
   }
 });
+
+test('T215: gen_ai.provider.name follows the endpoint (anthropic, azure, gemini, ollama, ...) and is openai only for the OpenAI-compatible default', async () => {
+  const { providerName } = await import('../src/core/telemetry/otel.js');
+  assert.equal(providerName('https://api.anthropic.com/v1'), 'anthropic');
+  assert.equal(providerName('https://myco.openai.azure.com/openai/v1'), 'azure.ai.openai');
+  assert.equal(providerName('https://generativelanguage.googleapis.com/v1beta/openai'), 'gcp.gemini');
+  assert.equal(providerName('https://api.mistral.ai/v1'), 'mistral_ai');
+  assert.equal(providerName('http://localhost:11434/v1'), 'ollama');
+  assert.equal(providerName('https://api.openai.com/v1'), 'openai');
+  assert.equal(providerName('http://127.0.0.1:8080/v1'), 'openai');
+  assert.equal(providerName('not a url'), 'openai');
+});

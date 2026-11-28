@@ -50,6 +50,8 @@ export interface Changelog {
   omitted: { commit: Commit; reason: string }[];
   summaries: Partial<Record<Section, string>>;
   repoUrl?: string;
+  /** link style of the forge (default: guessed from the repo URL) */
+  forge?: Forge;
 }
 
 function git(ws: string, args: string[]): string {
@@ -145,7 +147,7 @@ export function repoWebUrl(ws: string): string | undefined {
   }
 }
 
-export async function buildChangelog(o: { config?: HarnessConfig; workspace: string; since: string; until?: string; summarize?: boolean; repoUrl?: string; model?: DocsModel }): Promise<Changelog> {
+export async function buildChangelog(o: { config?: HarnessConfig; workspace: string; since: string; until?: string; summarize?: boolean; repoUrl?: string; forge?: Forge; model?: DocsModel }): Promise<Changelog> {
   const ws = path.resolve(o.workspace);
   const until = o.until ?? 'HEAD';
   const commits = readCommits(ws, o.since, until);
@@ -179,17 +181,39 @@ export async function buildChangelog(o: { config?: HarnessConfig; workspace: str
       }
     }
   }
-  return { since: o.since, until, commits, entries, omitted, summaries, repoUrl: o.repoUrl ?? repoWebUrl(ws) };
+  return { since: o.since, until, commits, entries, omitted, summaries, repoUrl: o.repoUrl ?? repoWebUrl(ws), ...(o.forge ? { forge: o.forge } : {}) };
 }
 
-function commitLink(sha: string, url?: string): string {
+export type Forge = 'github' | 'gitlab' | 'gitea' | 'bitbucket';
+
+/** T204: the forge's URL style: `--forge` when given, else guessed from the host (gitlab.*, bitbucket.org, codeberg/gitea), else GitHub's. */
+export function forgeOf(url: string, forge?: string): Forge {
+  if (forge === 'github' || forge === 'gitlab' || forge === 'gitea' || forge === 'bitbucket') return forge;
+  let host = url;
+  let pathname = '';
+  try {
+    const u = new URL(url);
+    host = u.hostname;
+    pathname = u.pathname;
+  } catch {
+    /* not a URL: match the text */
+  }
+  if (/(^|[.-])gitlab([.-]|$)/i.test(host) || /gitlab/i.test(url) || /\/-\//.test(pathname)) return 'gitlab';
+  if (/(^|\.)bitbucket\./i.test(host)) return 'bitbucket';
+  if (/(^|[.-])(gitea|codeberg|forgejo)([.-]|$)/i.test(host)) return 'gitea';
+  return 'github';
+}
+
+function commitLink(sha: string, url?: string, forge?: string): string {
   if (!url) return `\`${sha}\``;
-  return `[\`${sha}\`](${url}${/gitlab/i.test(url) ? '/-/commit/' : '/commit/'}${sha})`;
+  const f = forgeOf(url, forge);
+  return `[\`${sha}\`](${url}${f === 'gitlab' ? '/-/commit/' : f === 'bitbucket' ? '/commits/' : '/commit/'}${sha})`;
 }
 
-function prLink(n: number, url?: string): string {
+function prLink(n: number, url?: string, forge?: string): string {
   if (!url) return `#${n}`;
-  return `[#${n}](${url}${/gitlab/i.test(url) ? '/-/merge_requests/' : '/pull/'}${n})`;
+  const f = forgeOf(url, forge);
+  return `[#${n}](${url}${f === 'gitlab' ? '/-/merge_requests/' : f === 'bitbucket' ? '/pull-requests/' : f === 'gitea' ? '/pulls/' : '/pull/'}${n})`;
 }
 
 export function formatChangelog(c: Changelog, format: 'keepachangelog' | 'github' = 'keepachangelog', version = 'Unreleased', date = new Date().toISOString().slice(0, 10)): string {
@@ -203,11 +227,11 @@ export function formatChangelog(c: Changelog, format: 'keepachangelog' | 'github
     if (!es.length) continue;
     out.push('', `### ${titles[s]}`);
     if (c.summaries[s]) out.push('', c.summaries[s]!, '');
-    for (const e of es) out.push(`- ${e.scope ? `**${e.scope}:** ` : ''}${e.text} (${e.commits.map((x) => commitLink(x, c.repoUrl)).join(', ')}${e.pr ? `, ${prLink(e.pr, c.repoUrl)}` : ''})`);
+    for (const e of es) out.push(`- ${e.scope ? `**${e.scope}:** ` : ''}${e.text} (${e.commits.map((x) => commitLink(x, c.repoUrl, c.forge)).join(', ')}${e.pr ? `, ${prLink(e.pr, c.repoUrl, c.forge)}` : ''})`);
   }
   if (c.omitted.length) {
     out.push('', format === 'github' ? '<details><summary>Not included</summary>' : '<!-- coverage: commits in range that are not in a bullet -->', '');
-    for (const o of c.omitted) out.push(`- ${commitLink(o.commit.short, c.repoUrl)} ${o.commit.subject} — ${o.reason}`);
+    for (const o of c.omitted) out.push(`- ${commitLink(o.commit.short, c.repoUrl, c.forge)} ${o.commit.subject} — ${o.reason}`);
     if (format === 'github') out.push('', '</details>');
   }
   out.push('', `_${c.commits.length} commit(s) in ${c.since}..${c.until}; ${c.commits.length - c.omitted.length} in bullets, ${c.omitted.length} listed as not included._`);

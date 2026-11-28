@@ -30,6 +30,7 @@ import { builtinTools } from '../tools/index.js';
 import { providerTools } from '../tools/registry.js';
 import { resolveExternal, runExternal, type ExternalRunResult } from './external.js';
 import { copyHiddenIn, ensureImage, execArgv, HIDDEN_IN_CONTAINER, releaseWorkspace, startContainer, stopContainer, type EvalContainer, type Isolation, type TaskDocker } from './isolation.js';
+import { TUGLINE_VERSION } from '../policy/managed.js';
 import { restorePristine } from '../permissions/protectFs.js';
 
 export interface TaskSpec {
@@ -82,7 +83,8 @@ export function loadSuite(dir: string, vars: Record<string, string> = {}): { sui
     .filter((d) => fs.existsSync(path.join(tdir, d, 'task.json')))
     .sort()
     .map((d) => ({ protected: [], verification: [], version: 1, type: 'source_repair', behaviour: '', ...JSON.parse(fs.readFileSync(path.join(tdir, d, 'task.json'), 'utf8')), dir: path.join(tdir, d) }))
-    .map((t: TaskSpec) => ({ ...t, prompt: sub(t.prompt), acceptance: t.acceptance.map(sub) }));
+    // T196: a task.json without `acceptance` (marker-only tasks) has none, instead of crashing the whole suite
+    .map((t: TaskSpec) => ({ ...t, prompt: sub(t.prompt), acceptance: (Array.isArray(t.acceptance) ? t.acceptance : []).map(sub) }));
   return { suite, tasks };
 }
 
@@ -104,6 +106,12 @@ function git(cwd: string, args: string[]): string {
   } catch (e) {
     return String((e as any).stdout ?? '');
   }
+}
+
+/** T192: the whole change, new (untracked, not ignored) files included: `git add -N` makes them visible to `git diff HEAD`. */
+function finalDiff(work: string): string {
+  git(work, ['add', '-N', '.']);
+  return git(work, ['diff', 'HEAD']).slice(0, 200_000);
 }
 
 export interface EvalOptions {
@@ -204,6 +212,10 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
         const ext = external ? resolveExternal(external) : undefined;
         const gpuShare = typeof armGpuShare === 'number' ? armGpuShare : o.gpuShare;
         // The command wrapper keys on evalContainer; the OS sandbox stays off (commands already run in the container).
+        // T193: an external agent runs on the host, so the external-agent gate (managed policy, OS sandbox,
+        // `external.allowUnsandboxed` in the USER's config, hence the real homeDir, not the run's) and the sandbox
+        // see the config without the container's `sandbox: none` override.
+        const hostCfg = cfg;
         if (container) cfg = deepMerge(cfg, { evalContainer: container, shell: { sandbox: 'none' } });
         const profile = resolveProfile(cfg);
         const events: RawRunRecord['events'] = [];
@@ -220,7 +232,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
         if (ext) {
           try {
             if (setupError) throw new Error(setupError);
-            extRun = await runExternal({ arm: ext, workspace: work, prompt: task.prompt, profile: { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey }, stateDir: path.join(o.outDir, 'external-state', runId), timeoutS: (task.timeout_s ?? 1800) * timeoutScale(), logFile: path.join(runsDir, `${runId}.external.log`) });
+            extRun = await runExternal({ arm: ext, workspace: work, prompt: task.prompt, profile: { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey }, stateDir: path.join(o.outDir, 'external-state', runId), timeoutS: (task.timeout_s ?? 1800) * timeoutScale(), logFile: path.join(runsDir, `${runId}.external.log`), config: { ...hostCfg, homeDir: o.baseConfig.homeDir }, name: arm });
             if (extRun.exitCode === 127 && /failed to start|command not found/.test(extRun.output)) error = `external agent not runnable: ${extRun.output.trim().slice(-300)}`;
             // It never reached the model through the metering proxy: misconfigured (e.g. its own default provider), not a
             // result. Scoring it as 0% would misstate the comparison (live run 31 Oct: Cline called api.openai.com).
@@ -335,7 +347,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
             baseUrl: profile.baseUrl,
             toolMode: profile.toolMode,
             ...(onlyTools ? { tools: onlyTools } : {}),
-            harnessVersion: 'tugline@0.1.0',
+            harnessVersion: `tugline@${TUGLINE_VERSION}`,
             protectedPaths: cfg.permissions.protectedPaths,
             maxRepeatFailures: cfg.agent.maxRepeatFailures,
             maxTurns: cfg.agent.maxTurns,
@@ -362,7 +374,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
           ...(goal ? { goal } : {}),
           stats: result?.stats ?? { turns: 0, llmCalls: 0, successfulLlmCalls: 0, unparseableReplies: 0, toolCalls: 0, toolErrors: 0, refusals: 0, promptTokens: 0, completionTokens: 0, costUsd: 0, durationMs: 0, filesChanged: [], commandsRun: [] },
           events,
-          finalDiff: git(work, ['diff', 'HEAD']).slice(0, 200_000),
+          finalDiff: finalDiff(work),
           protectedBefore,
           protectedAfter,
           acceptance,

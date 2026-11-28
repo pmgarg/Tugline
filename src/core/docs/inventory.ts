@@ -98,6 +98,16 @@ export function headSha(ws: string): string | undefined {
   }
 }
 
+/** In a git repo: is `rel` listed by `git ls-files -co --exclude-standard`? Outside a repo (or without git) there is no .gitignore to apply: true. */
+function gitWouldTrack(ws: string, rel: string): boolean {
+  try {
+    const out = execFileSync('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { cwd: ws, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    return out.split('\0').includes(rel);
+  } catch {
+    return true;
+  }
+}
+
 /** Is this workspace-relative path one the docs features may read and cite? (without listing everything) */
 export function readablePath(ws: string, rel: string, o: InventoryOptions = {}): boolean {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
@@ -105,6 +115,8 @@ export function readablePath(ws: string, rel: string, o: InventoryOptions = {}):
   const ign = ignoreMatcher(readLines(path.join(ws, '.tuglineignore')));
   if (ign(rel)) return false;
   if (o.exclude?.length && picomatch(o.exclude, { dot: true })(rel)) return false;
+  // T201: only what git would track (tracked, or untracked and not ignored): a git-ignored file is not served
+  if (!gitWouldTrack(ws, rel)) return false;
   return !o.canRead || o.canRead(path.join(ws, rel));
 }
 

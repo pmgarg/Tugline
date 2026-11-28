@@ -7,8 +7,10 @@
  *    is the headline number, because only a check the agent cannot influence
  *    establishes completion;
  *  - false success: the check failed but the agent claimed success;
- *  - self-verified: resolved, and the agent ran the task's own check after its
- *    last edit (Tugline arms only: an external agent's commands are not visible);
+ *  - self-verified: resolved (`verified_pass`), and the agent's own record says a
+ *    trusted check (the task's acceptance command) passed after its last edit.
+ *    Tugline arms only: an external agent's commands are not visible to the
+ *    harness (only its model traffic is metered), so its column is "n/a";
  *  - integrity violations (protected file changed, or a write attempt refused)
  *    and edit retries (failed edit tool calls);
  *  - p50/p95 wall time and tokens (tokens are metered at the endpoint for

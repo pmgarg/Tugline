@@ -97,7 +97,10 @@ export const DEFAULT_IDE: IdeConfig = {
   voice: DEFAULT_VOICE,
 };
 
+/** T236: an explicit `undefined` (a JSON null-ish gap, a spread of an optional) must not erase a default. */
+const defined = <T extends object>(o: T | undefined): Partial<T> => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== undefined)) as Partial<T>;
+
 export function ideConfig(cfg: Pick<HarnessConfig, 'ide'>): IdeConfig {
-  const i = cfg.ide ?? {};
-  return { ...DEFAULT_IDE, ...i, autocomplete: { ...DEFAULT_AUTOCOMPLETE, ...(i.autocomplete ?? {}) }, nes: { ...DEFAULT_NES, ...(i.nes ?? {}) }, voice: { ...DEFAULT_VOICE, ...(i.voice ?? {}) } };
+  const i = defined(cfg.ide);
+  return { ...DEFAULT_IDE, ...i, autocomplete: { ...DEFAULT_AUTOCOMPLETE, ...defined(i.autocomplete) }, nes: { ...DEFAULT_NES, ...defined(i.nes) }, voice: { ...DEFAULT_VOICE, ...defined(i.voice) } } as IdeConfig;
 }

@@ -152,7 +152,7 @@ export class Intake {
     // 1. rate limit before persistence
     if (!this.limiter.allow(ev.scheduleId ? `${ev.source}#${ev.scheduleId}` : ev.source)) return refuse('rate_limited', `more than ${scheduleConfig(this.o.config).ratePerMinute}/min from ${ev.source}`);
     // 2. dedupe, written down before deciding anything
-    if (!markSeen(this.home, key, { type: ev.type, scheduleId: ev.scheduleId })) return refuse('duplicate');
+    if (!markSeen(this.home, key, { type: ev.type, scheduleId: ev.scheduleId }, ev.dedupeTtlMs)) return refuse('duplicate');
     recordActivity(this.home, { kind: 'arrived', key, scheduleId: ev.scheduleId, detail: `${ev.type}${ev.actor ? ` by ${ev.actor}` : ''}` });
     // 3. the runtime does not answer itself
     if (this.isSelf(ev)) return refuse('self_trigger', ev.actor ? `actor ${ev.actor}` : 'caused by a scheduled run');

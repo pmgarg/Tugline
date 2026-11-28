@@ -89,7 +89,7 @@ export function stripInvalidMermaid(md: string): { text: string; removed: { erro
       return '```mermaid\n' + body.replace(/\s+$/, '') + '\n```';
     }
     removed.push({ error: r.error ?? 'invalid' });
-    const why = (r.error ?? 'invalid').replace(/:?\s*(in\s*)?".*"$/, '').replace(/[`\n]/g, ' ').trim();
+    const why = (r.error ?? 'invalid').replace(/(?:\s+in|:)\s+".*"$/, '').replace(/[`\n]/g, ' ').trim();
     return `> Note: a generated diagram was removed because it is not valid Mermaid (${why}${r.line ? ` at line ${r.line}` : ''}).`;
   });
   return { text, removed, kept };

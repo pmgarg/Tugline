@@ -48,7 +48,11 @@ export function startLoad(o: LoadOptions): LoadGenerator {
         const r = await f(url, { method: 'POST', headers: { 'content-type': 'application/json', ...(o.apiKey ? { authorization: `Bearer ${o.apiKey}` } : {}) }, body: body(i, n), signal: ctl.signal });
         await r.text();
         if (r.ok) stats.requests++;
-        else stats.errors++;
+        else {
+          // T200: a refusing endpoint (429/5xx) must not be hammered in a tight loop
+          stats.errors++;
+          await new Promise((res) => setTimeout(res, 500));
+        }
       } catch {
         if (stopped) break;
         stats.errors++;

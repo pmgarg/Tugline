@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerCliCommand } from '../commands.js';
+import type { HarnessConfig } from '../config.js';
 import type { PermissionMode } from '../types.js';
 import { SecretVault } from '../secrets/vault.js';
 import { CronError, describeNext, parseCron, type CronTz } from './cron.js';
@@ -17,8 +18,8 @@ import { Intake, type Admission } from './intake.js';
 import { cancelWait, listWaiting, loadParked } from './parked.js';
 import { morningReport } from './report.js';
 import { runScheduled } from './run.js';
-import { launchdPlist, servicePaths, systemdUnit } from './service.js';
-import { addSchedule, getSchedule, loadSchedules, newScheduleId, recordActivity, removeSchedule, saveSchedules } from './store.js';
+import { launchdPlist, servicePaths, systemdUnit, WINDOWS_SERVICE_UNSUPPORTED } from './service.js';
+import { addSchedule, getSchedule, loadSchedules, newScheduleId, recordActivity, removeSchedule, saveSchedules, CorruptStoreError } from './store.js';
 import { scheduleConfig, type Schedule, type Trigger } from './types.js';
 import { LOOPBACK_NOTICE, webhookSecretName } from './webhook.js';
 
@@ -40,6 +41,18 @@ export function parseFlags(argv: string[], booleans: string[] = []): { _: string
     } else out._.push(a);
   }
   return out;
+}
+
+/**
+ * T235: a numeric flag. Absent: undefined. Present but not a finite number >= 0 (or, with `integer`, not a whole
+ * number): an error message, never a silently stored null/NaN/negative.
+ */
+export function numberFlag(f: { [k: string]: string | boolean | string[] }, name: string, o: { integer?: boolean } = {}): { value?: number; error?: string } {
+  const raw = f[name];
+  if (raw === undefined) return {};
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n < 0 || (o.integer && !Number.isInteger(n))) return { error: `--${name} expects ${o.integer ? 'a whole number' : 'a number'} >= 0, got ${typeof raw === 'string' ? `"${raw}"` : 'no value'}` };
+  return { value: n };
 }
 
 const MODES: PermissionMode[] = [...PERMISSION_MODES];
@@ -89,6 +102,21 @@ registerCliCommand({
   help: () => USAGE,
   needsModel: false,
   async run(argv, ctx) {
+    try {
+      return await runSchedule(argv, ctx);
+    } catch (e) {
+      // T211: a corrupt schedules.json is reported (the copy is kept, nothing is overwritten), not a stack trace
+      if (e instanceof CorruptStoreError) {
+        ctx.write(e.message);
+        return 1;
+      }
+      throw e;
+    }
+  },
+});
+
+async function runSchedule(argv: string[], ctx: { config: HarnessConfig; workspace: string; write: (t: string) => void }): Promise<number> {
+  {
     const f = parseFlags(argv, ['json', 'webhook', 'force', 'print']);
     const sub = f._[0];
     const home = ctx.config.homeDir;
@@ -110,7 +138,7 @@ registerCliCommand({
             return 2;
           }
           trigger = { type: 'cron', cron: f.cron, tz: f.tz === 'local' ? 'local' : 'UTC' };
-        } else if (typeof f.watch === 'string') trigger = { type: 'watch', glob: f.watch, debounceMs: f.debounce ? Number(f.debounce) : undefined };
+        } else if (typeof f.watch === 'string') trigger = { type: 'watch', glob: f.watch, debounceMs: numberFlag(f, 'debounce', { integer: true }).value };
         else if (typeof f.github === 'string') trigger = { type: 'github', events: f.github.split(',').map((x) => x.trim()).filter(Boolean) };
         else if (f.webhook) trigger = { type: 'webhook' };
         else {
@@ -126,6 +154,22 @@ registerCliCommand({
           ctx.write(`--mode must be one of ${MODES.join(', ')}`);
           return 2;
         }
+        const nums = {
+          maxRuns: numberFlag(f, 'max-runs', { integer: true }),
+          budget: numberFlag(f, 'budget'),
+          runBudget: numberFlag(f, 'run-budget'),
+          dailyTokens: numberFlag(f, 'daily-tokens', { integer: true }),
+          runTokens: numberFlag(f, 'run-tokens', { integer: true }),
+          dailyGpu: numberFlag(f, 'daily-gpu-seconds'),
+          runGpu: numberFlag(f, 'run-gpu-seconds'),
+          gpuShare: numberFlag(f, 'gpu-share'),
+          debounce: numberFlag(f, 'debounce', { integer: true }),
+        };
+        const bad = Object.values(nums).find((x) => x.error);
+        if (bad) {
+          ctx.write(bad.error!);
+          return 2;
+        }
         const s: Schedule = {
           id: newScheduleId(),
           name: typeof f.name === 'string' ? f.name : undefined,
@@ -134,14 +178,14 @@ registerCliCommand({
           workspace: path.resolve(ctx.workspace, typeof f.workspace === 'string' ? f.workspace : '.'),
           profile: typeof f.profile === 'string' ? f.profile : undefined,
           mode,
-          maxRunsPerDay: f['max-runs'] ? Number(f['max-runs']) : undefined,
-          dailyBudgetUsd: f.budget ? Number(f.budget) : undefined,
-          runBudgetUsd: f['run-budget'] ? Number(f['run-budget']) : undefined,
-          dailyTokens: f['daily-tokens'] ? Number(f['daily-tokens']) : undefined,
-          runTokens: f['run-tokens'] ? Number(f['run-tokens']) : undefined,
-          dailyGpuSeconds: f['daily-gpu-seconds'] ? Number(f['daily-gpu-seconds']) : undefined,
-          runGpuSeconds: f['run-gpu-seconds'] ? Number(f['run-gpu-seconds']) : undefined,
-          gpuShare: f['gpu-share'] ? Number(f['gpu-share']) : undefined,
+          maxRunsPerDay: nums.maxRuns.value,
+          dailyBudgetUsd: nums.budget.value,
+          runBudgetUsd: nums.runBudget.value,
+          dailyTokens: nums.dailyTokens.value,
+          runTokens: nums.runTokens.value,
+          dailyGpuSeconds: nums.dailyGpu.value,
+          runGpuSeconds: nums.runGpu.value,
+          gpuShare: nums.gpuShare.value,
           isolation: f.isolation === 'worktree' ? 'worktree' : f.isolation === 'wait' ? 'wait' : undefined,
           ignoreActors: typeof f['ignore-actor'] === 'string' ? f['ignore-actor'].split(',').map((x) => x.trim()) : undefined,
           enabled: true,
@@ -303,6 +347,10 @@ registerCliCommand({
         const args = f.port ? ['--port', String(f.port)] : [];
         const spec = { node: process.execPath, cli, args, homeDir: home, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' } };
         const p = servicePaths();
+        if (p.kind === 'unsupported') {
+          ctx.write(WINDOWS_SERVICE_UNSUPPORTED);
+          return 2;
+        }
         const text = p.kind === 'launchd' ? launchdPlist(spec) : systemdUnit(spec);
         if (f.print) {
           ctx.write(text);
@@ -318,8 +366,8 @@ registerCliCommand({
         ctx.write(USAGE);
         return sub ? 2 : 0;
     }
-  },
-});
+  }
+}
 
 registerCliCommand({
   name: 'daemon',

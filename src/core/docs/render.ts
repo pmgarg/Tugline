@@ -157,12 +157,24 @@ export async function serveWiki(ws: string, dir: string, o: { port?: number; mer
       return send(400, 'bad request', 'text/plain');
     }
     const nav = readNav(dir);
-    const p = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    let p: string;
+    try {
+      p = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    } catch {
+      return send(400, 'bad request', 'text/plain');
+    }
     if (p.startsWith('__source/')) {
       const rel = p.slice('__source/'.length);
       if (!readablePath(ws, rel)) return send(404, 'not available', 'text/plain');
       const abs = path.resolve(ws, rel);
       if (!abs.startsWith(ws + path.sep) || !fs.existsSync(abs)) return send(404, 'not found', 'text/plain');
+      // a symlink inside the workspace must not lead outside it
+      try {
+        const real = fs.realpathSync(abs);
+        if (real !== abs && !real.startsWith(fs.realpathSync(ws) + path.sep)) return send(404, 'not available', 'text/plain');
+      } catch {
+        return send(404, 'not found', 'text/plain');
+      }
       return send(200, htmlPage(rel, sourceHtml(rel, fs.readFileSync(abs, 'utf8')), nav, o));
     }
     if (p === 'nav.json') return send(200, JSON.stringify(nav), 'application/json');

@@ -45,20 +45,40 @@ export function verifySignature(secret: string, body: Buffer, header: string | u
 
 class BodyTooLarge extends Error {}
 
-function readBody(req: http.IncomingMessage, max: number): Promise<Buffer> {
+/** The signature header's digest (`sha256=<hex>`) as bytes, or undefined when absent or malformed. */
+function signatureDigest(h: string | undefined): Buffer | undefined {
+  const m = h?.trim().match(/^sha256=([0-9a-fA-F]{64})$/);
+  return m ? Buffer.from(m[1], 'hex') : undefined;
+}
+
+/**
+ * Read the body and compute its HMAC while it streams (T213): the size cap is enforced as bytes arrive, and the
+ * signature is checked the moment the last byte is in, so a body is never parsed or acted on before verification.
+ * `valid` is the constant-time comparison with the digest the sender claimed.
+ */
+function readSignedBody(req: http.IncomingMessage, max: number, secret: string, claimed: Buffer): Promise<{ body: Buffer; valid: boolean }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    const mac = crypto.createHmac('sha256', secret);
     let n = 0;
+    let over = false;
     req.on('data', (c: Buffer) => {
+      if (over) return; // the sender keeps talking: nothing more is kept or hashed
       n += c.length;
       if (n > max) {
+        over = true;
+        chunks.length = 0;
         reject(new BodyTooLarge());
-        req.destroy();
         return;
       }
+      mac.update(c);
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => {
+      if (over) return;
+      const want = mac.digest();
+      resolve({ body: Buffer.concat(chunks), valid: want.length === claimed.length && crypto.timingSafeEqual(want, claimed) });
+    });
     req.on('error', reject);
   });
 }
@@ -91,11 +111,14 @@ export function eventFromDelivery(scheduleId: string, req: { headers: Record<str
   const gh = h('x-github-event');
   const receivedAt = new Date().toISOString();
   const bodyHash = crypto.createHash('sha256').update(body).digest('hex').slice(0, 32);
+  // T253: an id taken from the body (no delivery id from the sender) only dedupes within this window
+  const BODY_HASH_TTL_MS = 24 * 3600_000;
   if (gh) {
     const action = payload && typeof payload === 'object' && typeof payload.action === 'string' ? `.${payload.action}` : '';
     const num = payload?.pull_request?.number ?? payload?.issue?.number ?? payload?.check_suite?.pull_requests?.[0]?.number;
     return {
       id: h('x-github-delivery') || bodyHash,
+      ...(h('x-github-delivery') ? {} : { dedupeTtlMs: BODY_HASH_TTL_MS }),
       source: `github:${scheduleId}`,
       type: `${gh}${action}`,
       subject: num !== undefined ? String(num) : typeof payload?.ref === 'string' ? payload.ref : undefined,
@@ -106,8 +129,10 @@ export function eventFromDelivery(scheduleId: string, req: { headers: Record<str
     };
   }
   const obj = payload && typeof payload === 'object' ? payload : {};
+  const senderId = h('x-oh-delivery') || h('idempotency-key') || (typeof obj.id === 'string' || typeof obj.id === 'number' ? String(obj.id) : '');
   return {
-    id: h('x-oh-delivery') || h('idempotency-key') || (typeof obj.id === 'string' || typeof obj.id === 'number' ? String(obj.id) : bodyHash),
+    id: senderId || bodyHash,
+    ...(senderId ? {} : { dedupeTtlMs: BODY_HASH_TTL_MS }),
     source: `webhook:${scheduleId}`,
     type: typeof obj.type === 'string' ? obj.type : 'webhook',
     subject: typeof obj.subject === 'string' ? obj.subject : undefined,
@@ -145,7 +170,14 @@ export function createHookHandler(o: HookHandlerOptions): HookHandler {
   return async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://local');
     if (!url.pathname.startsWith(`${prefix}/`)) return false;
-    const rest = decodeURIComponent(url.pathname.slice(prefix.length + 1));
+    let rest: string;
+    try {
+      rest = decodeURIComponent(url.pathname.slice(prefix.length + 1));
+    } catch {
+      // T212: a malformed % escape is a bad request for a route that cannot exist, not a 500
+      send(res, 404, { error: 'not found' });
+      return true;
+    }
     if (rest === '_liveness' && req.method === 'GET') {
       const l = liveness(home, scheduleConfig(o.config).staleMs);
       send(res, l.ok ? 200 : 503, l);
@@ -164,13 +196,14 @@ export function createHookHandler(o: HookHandlerOptions): HookHandler {
       send(res, 404, { error: 'no webhook schedule with this id' });
       return true;
     }
-    let body: Buffer;
-    try {
-      body = await readBody(req, scheduleConfig(o.config).maxBodyBytes);
-    } catch (e) {
-      send(res, e instanceof BodyTooLarge ? 413 : 400, { error: e instanceof BodyTooLarge ? 'body too large' : 'bad request' });
-      return true;
-    }
+    // T213: everything that can be decided without the body is decided first, so an unsigned or oversized request
+    // is refused before a single byte of it is read: no secret (fail closed), no/malformed signature header, a
+    // declared length over the cap. Only a signed request within the cap is read, and its HMAC is verified as the
+    // body streams in.
+    const early = (status: number, error: string) => {
+      res.setHeader('Connection', 'close');
+      send(res, status, { error });
+    };
     let secret = '';
     try {
       secret = await vault.resolve(webhookSecretName(s.id));
@@ -179,10 +212,33 @@ export function createHookHandler(o: HookHandlerOptions): HookHandler {
     }
     if (!secret) {
       recordActivity(home, { kind: 'refused', scheduleId: s.id, reason: 'no_secret', detail: 'webhook secret is not set; deliveries are refused' });
-      send(res, 503, { error: `webhook secret not configured (set it with: tug schedule secret ${s.id})` });
+      early(503, `webhook secret not configured (set it with: tug schedule secret ${s.id})`);
       return true;
     }
-    if (!verifySignature(secret, body, header(req, 'x-hub-signature-256') ?? header(req, 'x-oh-signature'))) {
+    const claimed = signatureDigest(header(req, 'x-hub-signature-256') ?? header(req, 'x-oh-signature'));
+    if (!claimed) {
+      recordActivity(home, { kind: 'refused', scheduleId: s.id, reason: 'bad_signature', detail: `unsigned request from ${req.socket.remoteAddress ?? '?'}` });
+      early(401, 'bad signature');
+      return true;
+    }
+    const maxBody = scheduleConfig(o.config).maxBodyBytes;
+    const declared = Number(header(req, 'content-length'));
+    if (Number.isFinite(declared) && declared > maxBody) {
+      early(413, 'body too large');
+      return true;
+    }
+    let body: Buffer;
+    let valid: boolean;
+    try {
+      ({ body, valid } = await readSignedBody(req, maxBody, secret, claimed));
+    } catch (e) {
+      // answer first, then drop the connection (destroying the request before this would lose the answer)
+      res.setHeader('Connection', 'close');
+      res.once('finish', () => req.destroy());
+      send(res, e instanceof BodyTooLarge ? 413 : 400, { error: e instanceof BodyTooLarge ? 'body too large' : 'bad request' });
+      return true;
+    }
+    if (!valid) {
       recordActivity(home, { kind: 'refused', scheduleId: s.id, reason: 'bad_signature', detail: `from ${req.socket.remoteAddress ?? '?'}` });
       send(res, 401, { error: 'bad signature' });
       return true;

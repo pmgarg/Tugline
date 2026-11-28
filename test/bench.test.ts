@@ -310,3 +310,10 @@ test('G5: swe-bench in a python base image — the repo is at /testbed, the test
   assert.match(report, new RegExp(`isolated: docker[\\s\\S]*from \`${PY_IMAGE.replace(/[./]/g, '\\$&')}\`[\\s\\S]*bind-mounted at /testbed`));
   assert.match(out.join('\n'), /isolation: docker/);
 });
+
+test('T199: miniYaml reads the old Terminal-Bench `descriptions:` list of maps (the instruction is not silently missing)', async () => {
+  const { miniYaml } = await import('../src/core/eval/bench.js');
+  const y = miniYaml('descriptions:\n  - key: base\n    description: |\n      Fix the bug.\n      Then run the tests.\n  - key: hard\n    description: "second"\nmax_agent_timeout_sec: 300.0\n') as any;
+  assert.deepEqual(y.descriptions, [{ key: 'base', description: 'Fix the bug.\nThen run the tests.' }, { key: 'hard', description: 'second' }]);
+  assert.equal(y.max_agent_timeout_sec, '300.0');
+});

@@ -357,7 +357,9 @@ export function scoreVerdict(criteria: Record<string, unknown> | undefined): Jud
   if (!criteria) return { score: null, pass: null };
   const vals: Record<string, number> = {};
   for (const c of RUBRIC) {
-    const v = Number(criteria[c.key]);
+    // T197: null / '' / booleans are not scores (Number(null) is 0 and would have been accepted as a real 0)
+    const raw = criteria[c.key];
+    const v = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
     if (!Number.isFinite(v) || v < 0 || v > 4) return { score: null, pass: null };
     vals[c.key] = v;
   }
@@ -402,7 +404,8 @@ export async function judgeEntries(o: ArenaOptions, entries: ArenaEntry[]): Prom
 /** Pass first, then judge score (null last), then cheaper, then smaller diff. */
 export function rank(entries: ArenaEntry[]): ArenaEntry[] {
   // a contestant that changed the judge (review F5) ranks after one that failed it honestly
-  const o = (e: ArenaEntry) => (e.outcome === 'pass' ? 0 : e.outcome === 'unchecked' ? 1 : e.outcome === 'fail' ? 2 : 3);
+  // T198: a contestant that crashed (no verdict, an error) ranks after one that ran and failed
+  const o = (e: ArenaEntry) => (e.outcome === 'pass' ? 0 : e.outcome === 'unchecked' ? (e.error ? 2.5 : 1) : e.outcome === 'fail' ? 2 : 3);
   const g = (e: ArenaEntry) => (e.goal?.verdict === 'unmet' ? 1 : 0);
   return [...entries].sort((a, b) => o(a) - o(b) || g(a) - g(b) || (b.judge?.score ?? -1) - (a.judge?.score ?? -1) || a.costUsd - b.costUsd || a.added + a.removed - (b.added + b.removed));
 }

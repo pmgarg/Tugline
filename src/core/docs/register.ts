@@ -21,7 +21,7 @@ import { docsModel } from './llm.js';
 import { registerSlashCommand } from '../commands.js';
 import { registerToolProvider } from '../tools/registry.js';
 import type { ToolDef } from '../tools/types.js';
-import { buildChangelog, coverage, formatChangelog } from './changelog.js';
+import { buildChangelog, coverage, formatChangelog, type Forge } from './changelog.js';
 import { generateDocs, onlyDocsChanged, parseDocArgs, type DocEdit } from './docstring.js';
 import { langOf } from './inventory.js';
 import type { HarnessConfig } from '../config.js';
@@ -74,7 +74,7 @@ registerCliCommand({
 registerCliCommand({
   name: 'docs',
   description: 'docs-as-code: check (links, stale code refs, CLI flags, snippets; exit 1 on problems) | sync (doc-sync agent for a git range)',
-  usage: 'check [--format text|github|json] [--cli "<help argv>"] [files…] | sync [--range base..head] [--patch out.patch | --pr] [--dry-run]',
+  usage: 'check [--format text|github|json] [--cli "<help argv>"] [files…] | sync [--base main | --range base..head] [--patch out.patch | --pr] [--dry-run]',
   needsModel: false,
   async run(argv, ctx) {
     const f = parseFlags(argv, ['pr', 'dry-run']);
@@ -153,7 +153,7 @@ registerToolProvider({ id: 'ws12-ask', tools: (cfg) => (docsConfig(cfg).ask.tool
 registerCliCommand({
   name: 'changelog',
   description: 'release notes from git history: Keep-a-Changelog or GitHub sections, breaking changes from the diff, every bullet linked to its commits, a coverage list of commits left out',
-  usage: '--since <tag> [--until HEAD] [--format keepachangelog|github] [--version X] [--summarize] [--repo-url https://…] [--out CHANGELOG.md]',
+  usage: '--since <tag> [--until HEAD] [--format keepachangelog|github] [--version X] [--summarize] [--repo-url https://…] [--forge github|gitlab|gitea|bitbucket] [--out CHANGELOG.md]',
   needsModel: false,
   async run(argv, ctx) {
     const f = parseFlags(argv, ['summarize']);
@@ -162,7 +162,7 @@ registerCliCommand({
       return 2;
     }
     const format = f.format === 'github' ? 'github' : 'keepachangelog';
-    const c = await buildChangelog({ config: ctx.config, workspace: ctx.workspace, since: f.since, until: typeof f.until === 'string' ? f.until : undefined, summarize: !!f.summarize, repoUrl: typeof f['repo-url'] === 'string' ? f['repo-url'] : undefined });
+    const c = await buildChangelog({ config: ctx.config, workspace: ctx.workspace, since: f.since, until: typeof f.until === 'string' ? f.until : undefined, summarize: !!f.summarize, repoUrl: typeof f['repo-url'] === 'string' ? f['repo-url'] : undefined, forge: ['github', 'gitlab', 'gitea', 'bitbucket'].includes(String(f.forge)) ? (f.forge as Forge) : undefined });
     const text = formatChangelog(c, format, typeof f.version === 'string' ? f.version : 'Unreleased');
     const miss = coverage(c).missing;
     if (typeof f.out === 'string') {

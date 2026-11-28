@@ -119,15 +119,26 @@ const PATHLIKE = /^(?:\.{1,2}\/)?(?:[\w@.-]+\/)+[\w@.-]+\.[A-Za-z][\w]*$/;
 const BUILD_DIRS = /(^|\/)(dist|build|out|node_modules|coverage|target|\.venv|venv)\//;
 /** Per-user or per-workspace config locations (`.tugline/config.json`, `.vscode/settings.json`) and import specifiers (`../x.js`) are not repository paths. */
 const NOT_REPO_PATH = /^(\.[\w-]+\/|\.\.\/|~)/;
+/** Commands every CLI answers that its `--help` need not list (`tug version`). */
+const BUILTIN_SUBS = new Set(['help', 'version']);
 const ALWAYS_FLAGS = new Set(['--help', '-h', '--version', '-v', '-V']);
 const GLOBAL_IDENTS = new Set('require import console process setTimeout setInterval clearTimeout fetch JSON Math Object Array Promise String Number Date Error RegExp Map Set Symbol Buffer URL print len range open str int dict list super self this main help exit'.split(' '));
+
+/** Source text without comments (approximate: a `//` or `#` counts as a comment start only after whitespace or at the line start, so URLs in strings survive). */
+export function stripComments(text: string, lang?: string): string {
+  if (lang === 'py' || lang === 'rb') return text.replace(/(^|\s)#.*$/gm, '$1');
+  let t = text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/.*$/gm, '$1');
+  if (lang === 'php') t = t.replace(/(^|\s)#.*$/gm, '$1');
+  return t;
+}
 
 /** Every identifier used in the code (definitions and uses), for stale-symbol checks. */
 function identifierSet(inv: Inventory): Set<string> {
   const ids = new Set<string>();
   for (const f of inv.files) {
     if (f.kind !== 'code') continue;
-    for (const m of inv.read(f.rel).matchAll(/[A-Za-z_$][\w$]*/g)) ids.add(m[0]);
+    // T241: a name that only appears in a comment is not a use
+    for (const m of stripComments(inv.read(f.rel), f.lang).matchAll(/[A-Za-z_$][\w$]*/g)) ids.add(m[0]);
   }
   return ids;
 }
@@ -314,13 +325,18 @@ export async function docsCheck(o: DocsCheckOptions): Promise<DocsCheckResult> {
   // CLI help, fetched once per subcommand
   const cliArgv = o.cli ?? dc.cli;
   let globalHelp: CliHelp | undefined | null;
+  let cliUnrunnable: string | undefined;
   const subHelp = new Map<string, CliHelp | undefined>();
   const help = (sub?: string): CliHelp | undefined => {
     if (!cliArgv.length) return undefined;
     if (globalHelp === undefined) {
       const t = runHelp([...cliArgv, '--help'], ws);
       globalHelp = t ? parseHelp(t, dc.cliName) : null;
-      if (!globalHelp) warnings.push(`could not run "${cliArgv.join(' ')} --help": CLI flag check skipped (set docs.check.cli)`);
+      if (!globalHelp) {
+        warnings.push(`could not run "${cliArgv.join(' ')} --help": CLI flag check skipped (set docs.check.cli)`);
+        // T240: the docs do use the CLI, and nothing could be checked: that fails the check instead of passing quietly
+        cliUnrunnable = `could not run "${cliArgv.join(' ')} --help", so CLI flags and commands in the docs were NOT checked (fix docs.check.cli or build the CLI)`;
+      }
     }
     if (!globalHelp) return undefined;
     if (!sub) return globalHelp;
@@ -406,9 +422,17 @@ export async function docsCheck(o: DocsCheckOptions): Promise<DocsCheckResult> {
     for (const inv_ of cliInvocations(text, dc.cliName)) {
       if (!inv_.flags.length && !inv_.sub) continue;
       const g = help();
-      if (!g) return;
-      const known = g.subcommands.size > 0 && inv_.sub && !g.subcommands.has(inv_.sub);
-      const h = inv_.sub && !known ? help(inv_.sub) : g;
+      if (!g) {
+        if (cliUnrunnable) {
+          add(rel, line, 'cli-command', cliUnrunnable);
+          cliUnrunnable = undefined; // once
+        }
+        return;
+      }
+      // T203/T239: a subcommand the CLI's own help does not list (a misspelling) is a finding, not a pass
+      const unknownSub = g.subcommands.size > 0 && !!inv_.sub && !g.subcommands.has(inv_.sub) && !BUILTIN_SUBS.has(inv_.sub);
+      if (unknownSub) add(rel, line, 'cli-command', `${dc.cliName} ${inv_.sub}: unknown command (not listed in \`${dc.cliName} --help\`)`);
+      const h = inv_.sub && !unknownSub ? help(inv_.sub) : g;
       for (const fl of inv_.flags) if (h && !ALWAYS_FLAGS.has(fl) && !h.flags.has(fl)) add(rel, line, 'cli-flag', `${dc.cliName}${inv_.sub ? ` ${inv_.sub}` : ''}: unknown flag ${fl} (not in \`${dc.cliName}${inv_.sub ? ` ${inv_.sub}` : ''} --help\`)`);
     }
   }
