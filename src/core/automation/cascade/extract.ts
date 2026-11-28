@@ -40,8 +40,8 @@ export async function guardedFetch(url: string, allowHosts: string[], signal: Ab
   let current = new URL(url);
   if (!/^https?:$/.test(current.protocol)) throw new Error('only http(s) URLs');
   for (let hop = 0; hop < 6; hop++) {
-    await assertPublicUrl(current, allowHosts);
-    const r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, signal, 20_000);
+    const pin = await assertPublicUrl(current, allowHosts); // connect to the address that was checked
+    const r = await fetchText(current.toString(), { headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5' }, redirect: 'manual' }, signal, 20_000, pin);
     if (r.status >= 300 && r.status < 400 && r.location) {
       current = new URL(r.location, current);
       continue;

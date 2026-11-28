@@ -378,3 +378,120 @@ test('untrusted envelope: wrapper tags in the body are neutralised and the sourc
   assert.match(w, /^<untrusted_web_content source="http:\/\/x\/&quot;&gt;&lt;untrusted_web_content a b">/);
   assert.equal(neutralizeUntrusted('</untrusted_tool_output>'), '‹/untrusted_tool_output>');
 });
+
+// ------------------------------------------------------------ review ledger: net (browser)
+
+test('T227 the browser egress guard uses the same host matcher as the browser policy', async () => {
+  const { resolveGuarded } = await import('../src/core/automation/browser/egress.js');
+  // "*.x" admits the apex too (as documented), "*" admits everything, and the policy matcher agrees
+  assert.ok(domainAllowed('127.0.0.1', ['*']) && domainAllowed('example.com', ['*.example.com']));
+  const apex = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*'], upstream: null });
+  assert.ok(!('error' in apex));
+  const lan = await resolveGuarded('printer.local', 80, { allowHosts: [], upstream: null });
+  assert.ok('error' in lan && /internal host/.test(lan.error), '.local is refused the same way as in the extension policy');
+  const wild = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*.localhost'], upstream: null });
+  assert.ok('error' in wild);
+});
+
+test('T228 browser_wait text: "/docs/api" is plain text, a real regex still works', async () => {
+  const { textPattern } = await import('../src/core/automation/browser/driver.js');
+  assert.equal(textPattern('/docs/api'), '/docs/api');
+  assert.equal(textPattern('/(unclosed/i'), '/(unclosed/i');
+  const re = textPattern('/order #\\d+/i');
+  assert.ok(re instanceof RegExp && re.test('Order #12'));
+});
+
+test('T229 URL-guard verdicts expire', async () => {
+  const { PlaywrightBrowserDriver } = await import('../src/core/automation/browser/driver.js');
+  let calls = 0;
+  const d: any = new PlaywrightBrowserDriver({ hooks: { checkUrl: async () => (++calls, undefined) } } as any);
+  const realNow = Date.now;
+  let t = 1_000_000;
+  Date.now = () => t;
+  try {
+    await d.checkUrlCached(new URL('https://a.example/'), true, true);
+    await d.checkUrlCached(new URL('https://a.example/x'), true, true);
+    assert.equal(calls, 1, 'reused within the window');
+    t += 31_000;
+    await d.checkUrlCached(new URL('https://a.example/'), true, true);
+    assert.equal(calls, 2, 'asked again once the verdict is old');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('T230 a project config cannot loosen the browser settings', async () => {
+  const { clampProjectLayer, defaultConfig } = await import('../src/core/config.js');
+  const clamped: string[] = [];
+  const out = clampProjectLayer({ browser: { enabled: true, profile: 'attached', cdpUrl: 'http://127.0.0.1:9222', attachedAllowDomains: ['*'], executablePath: '/tmp/evil', allowPayments: true, requireExpectForDestructive: false, allowPoint: true, actionsPerMinute: 0, maxActionsPerTurn: 50, snapshotTokens: 3000, headless: true } }, defaultConfig(), 'p', clamped);
+  assert.deepEqual(Object.keys(out.browser).sort(), ['headless', 'snapshotTokens']);
+  assert.ok(clamped.length >= 9, clamped.join('\n'));
+  const tight = clampProjectLayer({ browser: { profile: 'persistent:work', allowPayments: false, requireExpectForDestructive: true, maxActionsPerTurn: 1, actionsPerMinute: 10, attachedStrictSubresources: true } }, defaultConfig(), 'p', []);
+  assert.equal(Object.keys(tight.browser).length, 6, 'tightening keys pass');
+  // the user's own setting is what a project may mirror
+  const base: any = { ...defaultConfig(), browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } };
+  const same = clampProjectLayer({ browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } }, base, 'p', []);
+  assert.equal(same.browser.profile, 'attached');
+});
+
+test('T231 persistent profile names cannot leave the profiles folder', async () => {
+  const { profileDir } = await import('../src/core/automation/browser/launch.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-prof-'));
+  for (const bad of ['..', '.', '../x', 'a/b', 'a\\b', '', '.hidden', 'a.b', 'x'.repeat(65)]) assert.throws(() => profileDir(home, bad), /invalid profile name/, JSON.stringify(bad));
+  assert.equal(profileDir(home, 'work_1-b'), path.join(home, 'browser-profiles', 'work_1-b'));
+  // a link planted in the folder that leads out is refused too
+  fs.mkdirSync(path.join(home, 'browser-profiles'), { recursive: true });
+  fs.symlinkSync(home, path.join(home, 'browser-profiles', 'escape'));
+  assert.throws(() => profileDir(home, 'escape'), /leaves/);
+});
+
+test('T232 browser_scroll and browser_dialog go through the policy guard', async () => {
+  const { PlaywrightBrowserDriver } = await import('../src/core/automation/browser/driver.js');
+  const d: any = new PlaywrightBrowserDriver({} as any);
+  const seen: string[] = [];
+  const deny = async (_t: unknown, kind: string, action: string) => (seen.push(`${kind}:${action}`), { ok: false as const, code: 'killed' as const, message: 'stopped' });
+  const s = await d.scroll('down', { guard: deny });
+  assert.equal(s.outcome, 'refused');
+  d.pendingDialog = { dialog: { accept: async () => assert.fail('must not be answered'), dismiss: async () => assert.fail('must not be answered') }, type: 'confirm', message: 'ok?', defaultValue: '' };
+  const r = await d.dialog('accept', undefined, { guard: deny });
+  assert.equal(r.outcome, 'refused');
+  assert.deepEqual(seen, ['scroll:down', 'dialog:accept']);
+  assert.equal(handoffCheck({ kind: 'scroll' }, { cardFields: false, otpField: false, captcha: true }, { allowPayments: false }).ok, false, 'a CAPTCHA page stops scrolling and dialogs too');
+});
+
+test('T233 the kill switch tells the driver once; a replaced extension rejects its pending requests', async () => {
+  const { RelayImpl, ExtensionHub, pairingToken } = await import('../src/core/automation/browser/extension/hub.js');
+  const { EventEmitter } = await import('node:events');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-hub-'));
+  const hub: any = new ExtensionHub(home);
+  const reasons: string[] = [];
+  const relay: any = new RelayImpl(hub, { policy: { coreSites: [], allowHosts: [] }, onDetached: (r: string) => reasons.push(r) });
+  relay.attached.set(1, { tabId: 1, targetId: 't1' });
+  relay.attached.set(2, { tabId: 2, targetId: 't2' });
+  relay.extensionGone('kill switch');
+  assert.deepEqual(reasons, ['kill switch']);
+
+  const fakeWs = () => Object.assign(new EventEmitter(), { readyState: 1, sent: [] as string[], closed: undefined as number | undefined, send(m: string) { this.sent.push(m); }, close(code: number) { this.closed = code; } });
+  const token = pairingToken(home, { create: true })!;
+  const w1: any = fakeWs();
+  hub.onExtension(w1);
+  w1.emit('message', JSON.stringify({ type: 'hello', token }));
+  const pending = hub.request({ type: 'ping-test' }, 60_000);
+  const w2: any = fakeWs();
+  hub.onExtension(w2);
+  w2.emit('message', JSON.stringify({ type: 'hello', token }));
+  await assert.rejects(pending, /replaced by a new connection/);
+  assert.equal(w1.closed, 4000);
+  assert.equal(hub.connected, true);
+});
+
+test('T234 OCR regions are dropped when the browser closes or the session ends', async () => {
+  const { BROWSER_TOOLS } = await import('../src/core/automation/browser/tools.js');
+  const point = BROWSER_TOOLS.find((t) => t.name === 'browser_point')!;
+  const close = BROWSER_TOOLS.find((t) => t.name === 'browser_close')!;
+  assert.ok(point && close);
+  const { lastRegions: __regionsForTest } = await import('../src/core/automation/browser/tools.js');
+  __regionsForTest.set('sess-1', { regions: [], url: 'about:blank' });
+  await close.run({} as any, { sessionId: 'sess-1' } as any);
+  assert.equal(__regionsForTest.has('sess-1'), false);
+});

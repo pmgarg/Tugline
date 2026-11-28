@@ -19,12 +19,15 @@
  * still use the hostname) and plain HTTP keeps the original Host header.
  *
  * When the harness itself sits behind a corporate proxy (HTTPS_PROXY in its own
- * environment), allowed traffic is chained through it.
+ * environment), allowed traffic is chained through it. The name is still resolved and checked here first: a name
+ * that resolves to a private address is refused, and a name that cannot be resolved here is sent upstream only
+ * when it is listed exactly (no wildcard). Limit: the corporate proxy resolves the name again on its side and
+ * may get a different answer (split DNS, rebinding); only the proxy can close that.
  */
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import net from 'node:net';
-import { isPrivateAddress } from '../tools/web.js';
+import { isInternalName, isPrivateAddress } from '../tools/web.js';
 
 export interface ProxyOptions {
   allowDomains: string[];
@@ -111,6 +114,8 @@ function noProxyMatch(host: string, list: string[]): boolean {
 
 export class DomainProxy {
   readonly log: ProxyLogEntry[] = [];
+  /** Decisions ever recorded (`log` keeps only the last 500, so its length stops growing): lets a reader tell what is new. */
+  logTotal = 0;
   private server: http.Server;
   private listeners: net.Server[] = [];
   private tcpPort?: number;
@@ -128,12 +133,16 @@ export class DomainProxy {
     const isPrivate = this.opts.isPrivate ?? isPrivateAddress;
     const record = (ok: boolean, reason?: string, address?: string): CheckResult => {
       this.log.push({ ts: Date.now(), host, port, allowed: ok, reason, address });
+      this.logTotal++;
       if (this.log.length > 500) this.log.splice(0, this.log.length - 500);
       return { ok, reason, address };
     };
     if (!entry) return record(false, 'not in sandbox.allowDomains');
     const bare = host.replace(/^\[|\]$/g, '');
     if (net.isIP(bare)) return isLiteralEntry(entry, bare) || !isPrivate(bare) ? record(true, undefined, bare) : record(false, 'private address');
+    const privateOk = (this.opts.privateOk ?? []).some((h) => h.toLowerCase() === host.toLowerCase());
+    // internal names (.local, .internal, .localhost, metadata) are refused by name, the same rule as the web and browser guards
+    if (!isLiteralEntry(entry, host) && !privateOk && isInternalName(host)) return record(false, 'internal name');
     let addrs: { address: string; family: number }[] = [];
     try {
       addrs = await (this.opts.lookup ?? ((h: string) => dns.lookup(h, { all: true })))(host);
@@ -141,13 +150,21 @@ export class DomainProxy {
       addrs = [];
     }
     if (!addrs.length) {
-      // Unresolvable here: only an upstream proxy can reach it (it resolves names itself).
-      return this.useUpstream(host) ? record(true) : record(false, 'cannot resolve');
+      // Unresolvable here. Names are checked locally BEFORE they are handed to an upstream proxy; one that cannot be
+      // resolved here goes upstream only when the user listed that exact name (not a wildcard, not "*"): the
+      // upstream resolves it itself and the private-address block then depends on the corporate proxy (documented limit).
+      const exact = !splitEntry(entry).e.includes('*') && !splitEntry(entry).e.startsWith('.');
+      return this.useUpstream(host) && exact ? record(true) : record(false, 'cannot resolve');
     }
-    const privateOk = (this.opts.privateOk ?? []).some((h) => h.toLowerCase() === host.toLowerCase());
     if (!isLiteralEntry(entry, host) && !privateOk && addrs.some((a) => isPrivate(a.address))) return record(false, 'resolves to a private address');
     const pick = addrs.find((a) => a.family === 4) ?? addrs[0]!;
     return record(true, undefined, pick.address);
+  }
+
+  /** The decisions recorded since `seenTotal` (a previous `logTotal`); at most the last 500 when more arrived. */
+  logSince(seenTotal: number): ProxyLogEntry[] {
+    const n = Math.min(this.logTotal - seenTotal, this.log.length);
+    return n > 0 ? this.log.slice(this.log.length - n) : [];
   }
 
   private useUpstream(host: string): boolean {

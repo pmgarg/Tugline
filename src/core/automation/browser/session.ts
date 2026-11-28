@@ -147,11 +147,21 @@ export class BrowserSession {
     return this.close();
   }
 
+  private passiveActions = 0;
+
   /** The policy guard run by the driver after resolving the target and before acting. */
   guard = async (t: TargetInfo | undefined, kind: ActionKind, action: string): Promise<PolicyVerdict> => {
     const killed = assertNotKilled();
     if (!killed.ok) return killed;
     const facts = await this.driver.pageFacts();
+    if (kind === 'scroll' || kind === 'dialog') {
+      // T232: scrolling and answering a dialog go through the guard too: kill switch, CAPTCHA / payment handoff and the
+      // per-minute rate. Not the fence rule (neither changes what the model must re-read) and not the identical-action
+      // loop breaker (scrolling the same way several times is normal), hence the counter in the signature.
+      const h = handoffCheck({ kind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
+      if (!h.ok) return h;
+      return this.limiter.take(`${kind}:${action}:${++this.passiveActions}`);
+    }
     const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : kind === 'key' ? /Enter/.test(action) && facts.cardFields : false;
     const h = handoffCheck({ kind, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
     if (!h.ok) return h;

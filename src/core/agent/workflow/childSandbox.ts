@@ -27,6 +27,8 @@ export interface ChildSandbox {
   hide?: string[];
   /** 'none' (default): no network at all; 'bridge': only a unix socket, bridged inside by the caller's command */
   network?: 'none' | 'bridge';
+  /** with network 'bridge': the unix socket the caller's command bridges to; its directory is bound read-write when it is not already visible */
+  bridgeSocket?: string;
   cwd: string;
   /** program and arguments to run inside */
   argv: string[];
@@ -58,8 +60,13 @@ export function childBwrapArgs(o: ChildSandbox): string[] {
   for (const w of o.writable ?? []) if (fs.existsSync(w)) a.push('--bind', w, w);
   for (const r of o.readOnlyOver ?? []) if (fs.existsSync(r)) a.push('--ro-bind', r, r);
   for (const h of o.hide ?? []) if (fs.existsSync(h)) a.push(fs.statSync(h).isDirectory() ? '--tmpfs' : '--ro-bind', ...(fs.statSync(h).isDirectory() ? [h] : ['/dev/null', h]));
+  // the network namespace is private in both modes; 'none' adds nothing, 'bridge' makes the one socket reachable
+  a.push('--unshare-net');
   if (o.network === 'bridge') {
-    // --unshare-all already removed the network; the caller's argv bridges one socket inside
+    if (!o.bridgeSocket) throw new Error("childBwrapArgs: network 'bridge' needs bridgeSocket (the unix socket to bridge to)");
+    const dir = path.dirname(o.bridgeSocket);
+    const visible = [...(o.writable ?? []), ...(o.readOnly ?? [])].some((p) => dir === p || dir.startsWith(p.endsWith('/') ? p : p + '/'));
+    if (!visible) a.push('--bind', dir, dir);
   }
   a.push('--setenv', 'HOME', o.envHome ?? (home && home !== '/' ? home : '/tmp'), '--chdir', o.cwd, '--', ...o.argv);
   return a;

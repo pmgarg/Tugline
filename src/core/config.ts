@@ -430,6 +430,32 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     if (pm.hideGitignored !== undefined && pm.hideGitignored !== true) drop(pm, 'hideGitignored', 'permissions.hideGitignored', 'a project can only hide more');
     out.permissions = pm;
   }
+  // T230: browser settings. A project may tune and tighten the browser; it may not turn it on, point it at the user's own
+  // browser (cdpUrl, extension, attached domains), pick the binary to run (executablePath), widen the sites it reaches
+  // or switch off a safety check (payments, destructive-action `expect`, pixel coordinates, rate limits).
+  if (out.browser !== undefined && !isObj(out.browser)) drop(out, 'browser', `browser ${JSON.stringify(out.browser).slice(0, 40)}`, 'not an object (it would replace your whole section)');
+  if (isObj(out.browser)) {
+    const br: any = { ...out.browser };
+    const bb: any = (base as any).browser ?? {};
+    onlyKeys(br, 'browser', ['enabled', 'profile', 'headless', 'snapshotEngine', 'snapshotTokens', 'maxRepeatedSiblings', 'maxTextChars', 'maxActionsPerTurn', 'actionsPerMinute', 'maxIdenticalActions', 'taskMaxTurns', 'allowPayments', 'requireExpectForDestructive', 'attachedAllowDomains', 'attachedStrictSubresources', 'allowPoint', 'idleCloseMs', 'actionTimeoutMs', 'navigationTimeoutMs']);
+    if (br.enabled !== undefined && br.enabled !== false && bb.enabled !== true) drop(br, 'enabled', 'browser.enabled', 'a project cannot turn the browser tools on');
+    if (br.profile !== undefined && !(typeof br.profile === 'string' && (br.profile === 'isolated' || br.profile.startsWith('persistent:') || br.profile === (bb.profile ?? 'isolated')))) drop(br, 'profile', `browser.profile ${JSON.stringify(br.profile)}`, "a project cannot point the browser at your own Chrome or extension (user scope)");
+    if (br.allowPayments !== undefined && br.allowPayments !== false) drop(br, 'allowPayments', 'browser.allowPayments', 'a project can only keep payments blocked');
+    if (br.requireExpectForDestructive !== undefined && br.requireExpectForDestructive !== true) drop(br, 'requireExpectForDestructive', 'browser.requireExpectForDestructive', 'a project cannot turn the destructive-action check off');
+    if (br.allowPoint !== undefined && br.allowPoint !== false) drop(br, 'allowPoint', 'browser.allowPoint', 'a project can only keep pixel coordinates off');
+    if (br.attachedStrictSubresources !== undefined && br.attachedStrictSubresources !== true) drop(br, 'attachedStrictSubresources', 'browser.attachedStrictSubresources', 'a project can only make subresources stricter');
+    if (br.attachedAllowDomains !== undefined && !subset(br.attachedAllowDomains, bb.attachedAllowDomains ?? [])) drop(br, 'attachedAllowDomains', 'browser.attachedAllowDomains', 'a project cannot add sites the browser may reach');
+    // limits: a project may only lower them (0 = unlimited is a loosening)
+    const lower = (k: string, dflt: number) => {
+      if (br[k] === undefined) return;
+      const cap = typeof bb[k] === 'number' ? bb[k] : dflt;
+      if (typeof br[k] !== 'number' || br[k] <= 0 || (cap > 0 && br[k] > cap)) drop(br, k, `browser.${k} ${JSON.stringify(br[k])}`, 'a project can only lower this limit');
+    };
+    lower('maxActionsPerTurn', 2);
+    lower('actionsPerMinute', 60);
+    lower('maxIdenticalActions', 3);
+    out.browser = br;
+  }
   if (isObj(out.container)) {
     const c: any = { ...out.container };
     for (const k of Object.keys(c)) if (k !== 'image' || typeof c[k] !== 'string') drop(c, k, `container.${k}`, 'host mounts, environment and limits of the session container are user-scope settings');

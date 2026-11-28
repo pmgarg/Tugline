@@ -60,7 +60,7 @@ export interface TargetInfo {
   selector?: string;
 }
 
-export type ActionKind = 'act' | 'type' | 'key' | 'point';
+export type ActionKind = 'act' | 'type' | 'key' | 'point' | 'scroll' | 'dialog';
 export type Guard = (t: TargetInfo | undefined, kind: ActionKind, action: string) => PolicyVerdict | Promise<PolicyVerdict>;
 
 export interface PageFacts {
@@ -135,6 +135,22 @@ interface StoredSnap {
 }
 
 const SETTLE_MS = 150;
+/**
+ * browser_wait text: "/pattern/flags" is a regular expression only when the flags are real ones and the pattern
+ * compiles; "/docs/api" (a path) is plain text, not a regex with flags "api" (T228).
+ */
+export function textPattern(value: string): string | RegExp {
+  const re = /^\/(.+)\/([dgimsuvy]*)$/.exec(value);
+  if (!re) return value;
+  try {
+    return new RegExp(re[1]!, re[2]);
+  } catch {
+    return value;
+  }
+}
+
+/** How long a URL-guard verdict for a host is reused (T229): a long session must see DNS and policy changes. */
+const HOST_VERDICT_TTL_MS = 30_000;
 
 function sha(s: string): string {
   return crypto.createHash('sha1').update(s).digest('hex').slice(0, 12);
@@ -157,7 +173,8 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   private pendingDownloads: Promise<void>[] = [];
   private notes: string[] = [];
   private lastStatus?: number;
-  private hostCache = new Map<string, Promise<string | undefined>>();
+  /** URL-guard verdicts per host and request kind; each entry expires after HOST_VERDICT_TTL_MS (a host's DNS can change). */
+  private hostCache = new Map<string, { p: Promise<string | undefined>; at: number }>();
   private egress?: EgressProxy;
   private blockedSeen = 0;
   private egressSeen = 0;
@@ -386,11 +403,10 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
 
   private checkUrlCached(u: URL, navigation: boolean, mainFrame: boolean): Promise<string | undefined> {
     const k = `${u.hostname}|${navigation && mainFrame ? 'nav' : navigation ? 'frame' : 'sub'}`;
-    let p = this.hostCache.get(k);
-    if (!p) {
-      p = this.opts.hooks!.checkUrl!(u, { navigation, mainFrame }).catch((e) => (e as Error).message);
-      this.hostCache.set(k, p);
-    }
+    const hit = this.hostCache.get(k);
+    if (hit && Date.now() - hit.at < HOST_VERDICT_TTL_MS) return hit.p;
+    const p = this.opts.hooks!.checkUrl!(u, { navigation, mainFrame }).catch((e) => (e as Error).message);
+    this.hostCache.set(k, { p, at: Date.now() });
     return p;
   }
 
@@ -874,7 +890,11 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     return this.verifyAfter(pre, opts.expect, { preHash: this.latest?.hash });
   }
 
-  async scroll(direction: 'up' | 'down' | 'left' | 'right', opts: { ref?: string; amount?: number } = {}): Promise<DriverActResult> {
+  async scroll(direction: 'up' | 'down' | 'left' | 'right', opts: { ref?: string; amount?: number; guard?: Guard } = {}): Promise<DriverActResult> {
+    if (opts.guard) {
+      const v = await opts.guard(undefined, 'scroll', opts.ref ? 'into_view' : direction);
+      if (!v.ok) return { outcome: 'refused', errorCode: v.code, message: v.message };
+    }
     const pre = { full: this.latestFull, url: this.page.url() };
     try {
       if (opts.ref) {
@@ -920,9 +940,13 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     return { ...(await this.verifyAfter(pre, opts.expect, { preHash: this.latest?.hash })), path: 'L3' };
   }
 
-  async dialog(action: 'accept' | 'dismiss', text?: string): Promise<DriverActResult> {
+  async dialog(action: 'accept' | 'dismiss', text?: string, opts: { guard?: Guard } = {}): Promise<DriverActResult> {
     const d = this.pendingDialog;
     if (!d) return { outcome: 'failed', errorCode: 'interaction_failed', message: 'no dialog is open' };
+    if (opts.guard) {
+      const v = await opts.guard(undefined, 'dialog', action);
+      if (!v.ok) return { outcome: 'refused', errorCode: v.code, message: v.message };
+    }
     const pre = { full: this.latestFull, url: this.page.url() };
     try {
       if (action === 'accept') await d.dialog.accept(d.type === 'prompt' ? text ?? d.defaultValue : undefined);
@@ -997,8 +1021,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       if (kind === 'time') await page.waitForTimeout(Math.min(Number(value) || 1000, 10_000));
       else if (kind === 'load') await page.waitForLoadState((['load', 'domcontentloaded', 'networkidle'].includes(value) ? value : 'load') as any, { timeout });
       else if (kind === 'text') {
-        const re = /^\/(.+)\/([a-z]*)$/.exec(value);
-        await page.getByText(re ? new RegExp(re[1], re[2]) : value).first().waitFor({ state: 'visible', timeout });
+        await page.getByText(textPattern(value)).first().waitFor({ state: 'visible', timeout });
       } else if (kind === 'ref_gone') await this.locate(value).waitFor({ state: 'detached', timeout });
       else if (kind === 'url') await page.waitForURL((u: URL) => u.toString().includes(value), { timeout });
       return { ok: true, message: `ok: ${kind} ${value}` };

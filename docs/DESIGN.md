@@ -176,7 +176,7 @@ One client speaks OpenAI Chat Completions, which nearly every self-hosted server
 | `bash` | execute | Shell or allowlist mode, timeout kills the process group, head+tail cap, scrubbed env, command wrappers (sandbox), optional background jobs, visible-terminal host |
 | `monitor`, `job_output`, `job_kill` | meta/execute | Background jobs (D5); hidden until a job exists |
 | `web_search` | network | DuckDuckGo HTML (no key, with a Lite fallback) / SearXNG / Brave / Tavily |
-| `web_fetch` | network | HTML → markdown; optional cheap-model extraction; **SSRF guard** re-checked on every redirect; output wrapped as untrusted |
+| `web_fetch` | network | HTML → markdown; optional cheap-model extraction; **SSRF guard**: fails closed when the name does not resolve, the request connects to the address that was checked (DNS rebinding cannot swap it), every redirect hop is re-checked and a loop ends in "too many redirects"; output wrapped as untrusted |
 | `screenshot` | network | Headless page check (JS errors, console errors, visible text, JS-disabled text) or desktop capture |
 | `todo_write`, `load_skill`, `ask_user`, `exit_plan_mode` | meta | Task list, skill disclosure, clarification, plan approval |
 | `task`, `task_result`, `worktree_merge` | meta/execute | Subagents (parallel, background, worktree) |
