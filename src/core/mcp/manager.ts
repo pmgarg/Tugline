@@ -399,7 +399,7 @@ export class McpManager {
     for (const c of this.conns.values()) for (const t of c.tools) (owners.get(t.name) ?? owners.set(t.name, new Set()).get(t.name)!).add(c.name);
     for (const [tool, servers] of owners) {
       if (servers.size < 2) continue;
-      const msg = `tool name ${tool} is claimed by servers ${[...servers].join(' and ')}; it is disabled on both so a permission rule cannot apply to the wrong server`;
+      const msg = `tool name ${tool} is claimed by servers ${[...servers].sort().join(' and ')}; it is disabled on both so a permission rule cannot apply to the wrong server`;
       for (const c of this.conns.values()) {
         if (!servers.has(c.name)) continue;
         c.tools = c.tools.filter((t) => t.name !== tool);

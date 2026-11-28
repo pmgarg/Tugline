@@ -36,6 +36,7 @@ import { platformSpawnArgs } from '../util/procs.js';
 import { registerAgentExtension, type AgentApi } from './extensions.js';
 import { registerSlashCommand } from '../commands.js';
 import { prefilter } from '../approver/prefilter.js';
+import { parsePatch } from '../edit/applyPatch.js';
 import { parseJsonc } from '../util/jsonc.js';
 
 export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SessionEnd', 'PreCompact', 'SubagentStart', 'SubagentStop', 'PermissionRequest', 'Notification', 'PermissionDenied'] as const; // N43: PermissionDenied fires when auto mode blocks a call
@@ -122,8 +123,10 @@ export function claudeCodeInputs(tool: string | undefined, args: unknown, cwd: s
   const a = { ...(args as Record<string, unknown>) };
   const abs = (p: unknown) => (typeof p === 'string' && p ? path.resolve(cwd, p) : p);
   if (tool === 'apply_patch') {
-    const files = patchFiles(String(a.input ?? a.patch ?? ''));
-    return (files.length ? files : ['']).map((f) => ({ ...a, ...(f ? { file_path: abs(f), path: f } : {}) }));
+    const { files, parsed } = patchFiles(String(a.input ?? a.patch ?? ''));
+    // unparsed: the guard still runs, with the raw input and `patch_unparsed: true` (the tool itself refuses such a patch)
+    const extra = parsed ? {} : { patch_unparsed: true };
+    return (files.length ? files : ['']).map((f) => ({ ...a, ...extra, ...(f ? { file_path: abs(f), path: f } : {}) }));
   }
   if (typeof a.path === 'string' && !('file_path' in a) && ['read_file', 'edit_file', 'multi_edit', 'write_file'].includes(tool ?? '')) a.file_path = abs(a.path);
   if (tool === 'notebook_edit') {
@@ -136,14 +139,23 @@ export function claudeCodeInputs(tool: string | undefined, args: unknown, cwd: s
   return [a];
 }
 
-/** The files a V4A patch names (Add/Update/Delete File and Move to). */
-function patchFiles(patch: string): string[] {
-  const out: string[] = [];
-  for (const m of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm)) {
-    const f = (m[1] ?? m[2] ?? '').trim();
-    if (f && !out.includes(f)) out.push(f);
+/**
+ * T122 (round 3): the files a V4A patch touches, from the same parser the apply_patch tool uses (parsePatch trims
+ * each line, so an indented header is a header there too). When it cannot parse the patch, the header lines are
+ * looked for leniently (any indentation) and the result is marked unparsed.
+ */
+function patchFiles(patch: string): { files: string[]; parsed: boolean } {
+  try {
+    const out: string[] = [];
+    for (const h of parsePatch(patch)) {
+      for (const p of [h.path, h.kind === 'update' ? h.movePath : undefined]) if (p && !out.includes(p)) out.push(p);
+    }
+    return { files: out, parsed: true };
+  } catch {
+    const out: string[] = [];
+    for (const m of patch.matchAll(/^\s*\*\*\* (?:(?:Add|Update|Delete) File|Move to): *(.+?)\s*$/gm)) if (m[1] && !out.includes(m[1])) out.push(m[1]);
+    return { files: out, parsed: false };
   }
-  return out;
 }
 
 /** The stdin payload: Tugline's field names plus Claude Code's, so copied Claude Code hooks work. */

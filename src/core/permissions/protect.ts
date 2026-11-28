@@ -50,6 +50,7 @@ import { ProtectedContentStore, diffProtected, fingerprintProtected, MAX_ENTRIES
 import { recordSecurityEvent } from './audit.js';
 import { harnessWrites } from './harnessWrites.js';
 import { judgeGitConfigChange, sha256Buf } from './gitConfigAdopt.js';
+import { isNestedGitEntry, neutralizeNestedRepo } from './nestedGit.js';
 import { GUARD_ENV, killProcessesWithGuardId, newCommandId, processesWithGuardId, PROCESS_TOKEN } from './agentProcs.js';
 
 /** The guarded globs for a config: protected paths plus agent-control files. */
@@ -278,12 +279,31 @@ export function reapSandboxPlaceholders(ws: string): void {
 export function checkAndRestore(s: WsState, what: string, against: ProtectedFingerprint | undefined = s.trusted, adoptAbs: string[] = [], o: { userEdit?: boolean } = {}): GuardViolation | null {
   if (!against) return null;
   reapSandboxPlaceholders(s.ws);
-  const now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
+  let now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
   let changes = diffProtected(against, now);
   if (!changes.length) {
     s.trusted = now;
     return null;
   }
+  // T329: a nested repository the command created (`vendor/lib/.git`, a clone or `git init`) is kept, but everything in
+  // it that would make the user's git run a program is removed first (nestedGit.ts); its files are then accepted.
+  // Existing nested repositories stay protected: a changed config or hook there is restored below.
+  const newRepos = changes.filter((c) => c.kind === 'created' && isNestedGitEntry(c.rel)).map((c) => c.rel);
+  const neutralised: string[] = [];
+  if (newRepos.length) {
+    for (const r of newRepos) {
+      try {
+        neutralised.push(...neutralizeNestedRepo(s.ws, r));
+      } catch (e) {
+        // cannot neutralise it: remove it (fail closed)
+        fs.rmSync(path.join(s.ws, r), { recursive: true, force: true });
+        neutralised.push(`${r} (could not be checked: ${(e as Error).message}; removed)`);
+      }
+    }
+    now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
+    changes = diffProtected(against, now);
+  }
+  const inNewRepo = (rel: string) => newRepos.some((r) => rel === r || rel.startsWith(r + '/'));
   // Accepted changes: files the harness wrote itself (a tool reported them, or noteHarnessWrite with the same
   // content), and files the user accepted explicitly (/protect accept, with the same content). Everything else
   // is restored.
@@ -303,7 +323,7 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
     const h = c.kind === 'deleted' ? undefined : sha256(abs);
     const byHarness = adoptAbs.includes(abs) || (h !== undefined && harnessWrites.get(abs) === h);
     const byUser = (h !== undefined && accepted[c.rel] === h) || (c.kind === 'deleted' && accepted[c.rel] === ACCEPTED_DELETION);
-    if (byHarness || byUser) {
+    if (byHarness || byUser || inNewRepo(c.rel)) {
       adopt.add(c.rel);
       harnessWrites.delete(abs);
       if (byUser) delete accepted[c.rel];
@@ -339,7 +359,7 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
     if (!changes.length) {
       s.trusted = snapshot(s);
       pinJudged();
-      return null;
+      return neutralised.length ? neutralisedReport(what, newRepos, neutralised) : null;
     }
   }
   const backup = backupChanged(s, changes);
@@ -348,11 +368,21 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
   s.trusted = snapshot(s);
   pinJudged();
   const message =
+    (neutralised.length ? `${neutralisedReport(what, newRepos, neutralised).message}\n` : '') +
     `[harness] ERROR: ${what} changed protected files: ${describe(changes)}. ` +
     (failed.length ? `They could NOT all be restored (${failed.slice(0, 8).join(', ')}); tell the user. ` : 'They were restored. ') +
     (backup ? `The changed versions were kept in ${backup} (to keep a change you made yourself: /protect accept <path>). ` : '') +
     'Protected files are the judge (tests, CI, agent config): change the code, not the judge.';
   return { changes, failed, backup, message };
+}
+
+/** T329: the guard report for a nested repository that was kept but had code-running settings removed. */
+function neutralisedReport(what: string, repos: string[], removed: string[]): GuardViolation {
+  return {
+    changes: repos.map((rel) => ({ rel, kind: 'created' as const })),
+    failed: [],
+    message: `[harness] ERROR: ${what} created a nested git repository (${repos.join(', ')}). It was kept, but what would make your git run a program there was removed: ${removed.slice(0, 12).join('; ')}${removed.length > 12 ? `; and ${removed.length - 12} more` : ''}. Hooks, fsmonitor, filters, pagers, credential helpers and includes cannot be set in nested repositories from a command; the user can set them in a terminal.`,
+  };
 }
 
 function report(a: AgentApi, v: GuardViolation, command: string, args: unknown): void {

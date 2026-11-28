@@ -48,6 +48,8 @@ export class BrowserSession {
   /** Consent for attached mode, asked once per session (E6 AC3). */
   attachConsent?: boolean;
   consentAsks = 0;
+  /** T330: profiles other than "isolated" and the configured one that the user allowed (or refused) for this session. */
+  profileConsent = new Map<string, boolean>();
   private idleTimer?: NodeJS.Timeout;
   private offKill: () => void;
   private turn: number | string = 0;

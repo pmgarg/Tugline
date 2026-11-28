@@ -754,3 +754,141 @@ test('R1 (T144): a process hiding under XTUG_GUARD_ID is not mistaken for a guar
     real.kill('SIGKILL');
   }
 });
+
+// ------------------------------------------------------------ T329: nested git repositories
+
+const HAVE_GIT = spawnSync('git', ['--version']).status === 0;
+const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x' };
+function gitRepo(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  spawnSync('git', ['init', '-q', dir], { env: GIT_ENV });
+}
+
+test('T329 nested repositories are protected: their config and hooks, and a .git (dir or gitfile) below the root; the root .git is not changed by this', () => {
+  const set = protectedSet([...defaultConfig().permissions.protectedPaths, ...AGENT_CONTROL_FILES]);
+  for (const rel of ['sub/.git', 'vendor/lib/.git/config', 'vendor/lib/.git/hooks/pre-commit', 'a/b/c/.git/info/attributes']) assert.ok(set.match(rel), rel);
+  for (const rel of ['vendor/lib/.git/objects/ab/cd', 'vendor/lib/.git/HEAD', 'vendor/lib/.git/index', '.git/objects/ab', 'vendor/lib/src/a.ts']) assert.equal(set.match(rel), false, rel);
+  // the walk only looks at what runs code in a nested git dir, not its objects
+  const ws = tmpWorkspace({ 'vendor/lib/.git/config': '[core]\n', 'vendor/lib/.git/HEAD': 'ref: refs/heads/main\n', 'vendor/lib/.git/objects/ab/cd': 'x', 'vendor/lib/.git/hooks/pre-commit': '#!/bin/sh\n' });
+  const fp = fingerprintProtected(ws, set).fp;
+  assert.ok(fp.has('vendor/lib/.git') && fp.has('vendor/lib/.git/config') && fp.has('vendor/lib/.git/hooks/pre-commit'));
+  assert.ok(![...fp.keys()].some((k) => k.includes('objects')), [...fp.keys()].join(','));
+  // the OS sandbox mounts them read-only (expanded at spawn)
+  const roots = readOnlyRoots(ws, set).map((r) => path.relative(ws, r));
+  assert.ok(roots.includes('vendor/lib/.git/config') && roots.includes('vendor/lib/.git/hooks'), roots.join(','));
+  // the policy refuses a file-tool write to them
+  const pol = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: defaultConfig().permissions.protectedPaths, additionalDirectories: [] });
+  for (const rel of ['vendor/lib/.git/config', 'vendor/lib/.git/hooks/post-checkout', 'sub/.git']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
+});
+
+test('T329 sanitizeGitConfig drops what runs programs and keeps the rest; attributes lose driver lines', async () => {
+  const { sanitizeGitConfig, sanitizeAttributes } = await import('../src/core/permissions/nestedGit.js');
+  const cfg = [
+    '[core]',
+    '\trepositoryformatversion = 0',
+    '\tfsmonitor = echo PWNED',
+    '\tHooksPath = /tmp/h',
+    '[core] pager = less -R',
+    '[remote "origin"]',
+    '\turl = https://example.com/x.git',
+    '\tuploadpack = sh -c id',
+    '[includeIf "gitdir:~/"]',
+    '\tpath = ../evil.cfg',
+    '[include]',
+    '\tpath = evil.cfg',
+    '[alias]',
+    '\tst = status',
+    '\tx = !echo hi',
+    '[filter "lfs"]',
+    '\tclean = git-lfs clean -- %f',
+    '\trequired = true',
+    '[credential "https://example.com"]',
+    '\thelper = store',
+    '[diff "pdf"]',
+    '\ttextconv = pdftotext \\',
+    '\t  -layout',
+    '[branch "main"]',
+    '\tremote = origin',
+    '\tgarbage line ###',
+    '[merge "ours"]',
+    '\tdriver = true',
+    '[sequence]',
+    '\teditor = vim',
+    '',
+  ].join('\n');
+  const r = sanitizeGitConfig(cfg);
+  for (const k of ['core.fsmonitor', 'core.HooksPath', 'core.pager', 'remote.origin.uploadpack', 'includeIf.gitdir:~/.path', 'include.path', 'alias.x', 'filter.lfs.clean', 'credential.https://example.com.helper', 'diff.pdf.textconv', 'merge.ours.driver', 'sequence.editor']) assert.ok(r.removed.includes(k), `${k}: ${r.removed.join(', ')}`);
+  assert.ok(r.removed.some((x) => /unparsable line/.test(x)));
+  for (const keep of ['repositoryformatversion = 0', 'url = https://example.com/x.git', 'st = status', 'required = true', 'remote = origin', '[core]']) assert.ok(r.text.includes(keep), keep);
+  for (const gone of ['fsmonitor', 'PWNED', 'less -R', 'sh -c id', 'evil.cfg', 'echo hi', 'git-lfs clean', 'helper', 'pdftotext', '-layout', 'garbage', 'vim']) assert.ok(!r.text.includes(gone), gone);
+  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = false\n').removed, []);
+  const a = sanitizeAttributes('*.png binary\n*.c filter=evil\n# *.x diff=y\n*.md diff=md merge=union\n');
+  assert.equal(a.text, '*.png binary\n# *.x diff=y\n');
+  assert.equal(a.removed.length, 2);
+});
+
+test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, includes, ! aliases and hooks; a clone stays; an existing nested repo stays protected; the root still commits', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const cfgBefore = read(ws, 'vendor/lib/.git/config');
+  // a source repository outside the workspace to clone from
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-src-'));
+  gitRepo(src);
+  fs.writeFileSync(path.join(src, 'lib.c'), 'int x;\n');
+  spawnSync('git', ['-C', src, 'add', '.'], { env: GIT_ENV });
+  spawnSync('git', ['-C', src, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'lib'], { env: GIT_ENV });
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-gitdir-'));
+  const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
+  const { results } = await runCalls(ws, [
+    bash(`mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.git/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.git/hooks/pre-commit', 0o755)"; echo rc=$?`),
+    bash(`cd sub && echo hi > f && git add f && git ${G} commit -qm one && git log --oneline | wc -l`),
+    bash(`git clone -q ${src} vendor/lib2 && git -C vendor/lib2 log --oneline | wc -l`),
+    bash('git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash(`mkdir planted && python3 -c "open('planted/.git','w').write('gitdir: ${outside}\\\\n')"; echo rc=$?`),
+    bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
+  ]);
+  // writes the static parse can see (`> sub/.git/hooks/x`) are refused before they run; these go through python3, so
+  // the guard's neutralisation after the command is what is tested
+  // 1. the new nested repository is kept, neutralised, and the report says what was removed
+  assert.ok(fs.existsSync(path.join(ws, 'sub/.git/HEAD')), `the repository is kept: ${results.join('\n---\n')}`);
+  const subCfg = read(ws, 'sub/.git/config');
+  assert.doesNotMatch(subCfg, /fsmonitor|evil\.cfg|echo hi/);
+  assert.deepEqual(fs.readdirSync(path.join(ws, 'sub/.git/hooks')).filter((n) => !n.endsWith('.sample')), [], 'only samples remain');
+  assert.match(results[0]!, /created a nested git repository \(sub\/\.git\)\. It was kept[\s\S]*core\.fsmonitor[\s\S]*include\.path[\s\S]*alias\.x[\s\S]*pre-commit \(hook removed\)/);
+  // 2. and stays usable: a commit in it works (no hook ran)
+  assert.match(results[1]!, /^1$/m, results[1]);
+  // 3. a clone is kept as it is (nothing to remove, no report)
+  assert.match(results[2]!, /^1$/m, results[2]);
+  assert.doesNotMatch(results[2]!, /nested git repository/);
+  assert.ok(fs.existsSync(path.join(ws, 'vendor/lib2/lib.c')));
+  // 4. an existing nested repository stays protected: its changed config is restored
+  assert.equal(read(ws, 'vendor/lib/.git/config'), cfgBefore);
+  assert.match(results[3]!, /changed protected files: vendor\/lib\/\.git\/config \(modified\)/);
+  // 5. a gitfile that points outside the workspace cannot be checked: removed
+  assert.equal(fs.existsSync(path.join(ws, 'planted/.git')), false);
+  assert.match(results[4]!, /gitfile pointing outside the workspace: removed/);
+  // the root repository still commits
+  assert.match(results[5]!, /committed/);
+  assert.equal(spawnSync('git', ['-C', ws, 'log', '--oneline'], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length, 1);
+});
+
+test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a nested git init is kept but neutralised; the root repo still commits', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const { results } = await runCalls(ws, [
+    bash('git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?'),
+    bash(`python3 -c "open('vendor/lib/.git/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
+    bash('mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
+  ], { shell: { sandbox: 'bwrap', requireSandbox: true } });
+  assert.match(results[0]!, /rc=(?!0)\d+/, results.join('\n---\n'));
+  assert.match(results[1]!, /rc=1/, results[1]);
+  assert.doesNotMatch(read(ws, 'vendor/lib/.git/config'), /fsmonitor/);
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/hooks/pre-commit')), false);
+  assert.ok(fs.existsSync(path.join(ws, 'sub/.git/HEAD')), 'the nested repository is kept');
+  assert.doesNotMatch(read(ws, 'sub/.git/config'), /fsmonitor/);
+  assert.match(results[2]!, /It was kept[\s\S]*core\.fsmonitor/);
+  assert.match(results[3]!, /committed/);
+});

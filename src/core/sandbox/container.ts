@@ -62,15 +62,15 @@ export interface ContainerSettings {
   /** Extra environment for the session (Qwen: SANDBOX_ENV). Credential-looking names are refused. User scope only. */
   env?: Record<string, string>;
   /**
-   * T320: your PreToolUse / PermissionRequest guard hooks in a container session. "refuse" (default): the session does
+   * T320: your PreToolUse / PermissionRequest / UserPromptSubmit guard hooks in a container session. "refuse" (default): the session does
    * not start while such hooks are configured (they would not run). "inside": they run inside the container, in the
    * session's image (a hook whose command is missing there fails, and a failing guard blocks the call). User scope.
    */
   guardHooks?: 'refuse' | 'inside';
 }
 
-/** T320: the hook events that guard tool calls; a container session runs them inside or refuses to start. */
-export const GUARD_HOOK_EVENTS = ['PreToolUse', 'PermissionRequest'] as const;
+/** T320: the hook events that guard tool calls and prompts (T038 counts UserPromptSubmit: exit 2 blocks the prompt); a container session runs them inside or refuses to start. PermissionDenied only notifies. */
+export const GUARD_HOOK_EVENTS = ['PreToolUse', 'PermissionRequest', 'UserPromptSubmit'] as const;
 
 function guardHooksOf(cfg: HarnessConfig): Record<string, unknown[]> {
   const out: Record<string, unknown[]> = {};

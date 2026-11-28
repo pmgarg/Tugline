@@ -394,6 +394,19 @@ test('T320 a container session with guard hooks refuses to start unless they run
   assert.notEqual((loaded as any).container?.guardHooks, 'inside');
 });
 
+test('T320 round 3: UserPromptSubmit is a guard event: it refuses a container session, and "inside" carries it; PermissionDenied does not', () => {
+  const probe = () => true;
+  const ws = tmpWorkspace({});
+  const ups = { UserPromptSubmit: [{ command: 'exit 2' }] };
+  const refused = containerSessionPlan(testConfig('http://x/v1', { hooks: ups }), ws, 'docker', probe);
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason!, /UserPromptSubmit \(1\)/);
+  const cfg = testConfig('http://x/v1', { hooks: { ...ups, PermissionDenied: [{ command: 'true' }] }, container: { guardHooks: 'inside' } });
+  assert.equal(containerSessionPlan(cfg, ws, 'docker', probe).ok, true);
+  assert.deepEqual((innerConfig(cfg, '172.17.0.1') as any).hooks, ups);
+  assert.equal(containerSessionPlan(testConfig('http://x/v1', { hooks: { PermissionDenied: [{ command: 'true' }] } }), ws, 'docker', probe).ok, true, 'a notification hook alone does not refuse');
+});
+
 test('N36 AC3: image selection: environment.Dockerfile and devcontainer need a trusted workspace; config and default otherwise (unit)', () => {
   const probe = () => true;
   const ws = tmpWorkspace({ '.tugline/environment.Dockerfile': 'FROM node:22-bookworm-slim\nRUN echo hi\n' });

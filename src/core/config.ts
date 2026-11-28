@@ -167,7 +167,9 @@ export function defaultConfig(): HarnessConfig {
     permissions: {
       allow: [],
       deny: [],
-      protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json'],
+      // T329: nested repositories too: a .git below the root (dir or gitfile), its config, hooks and attributes run code
+      // when the user's git later runs there, so they cannot be created or changed by the agent
+      protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json', ...NESTED_GIT_PROTECTED],
       additionalDirectories: [],
     },
     shell: {
@@ -199,6 +201,9 @@ export function defaultConfig(): HarnessConfig {
     homeDir: process.env.TUG_HOME ? path.resolve(process.env.TUG_HOME) : path.join(os.homedir(), '.tugline'),
   };
 }
+
+/** T329: the nested-repository paths every config protects (below the workspace root; the root .git is `.git/**`). */
+export const NESTED_GIT_PROTECTED = ['*/**/.git', '*/**/.git/config', '*/**/.git/hooks/**', '*/**/.git/info/attributes'];
 
 function readJson(file: string): any {
   try {

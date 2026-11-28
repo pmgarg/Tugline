@@ -120,6 +120,19 @@ const browserOpen: ToolDef<{ url: string; profile?: string; headed?: boolean }> 
   async run(a, ctx) {
     const s = session(ctx);
     const profile = a.profile ?? s.cfg.profile;
+    // T330: the model may pick only "isolated" or exactly the configured profile. Another persistent profile holds the
+    // user's sign-ins, so injected instructions must not choose it: the user is asked (once per profile and session),
+    // and without a user it is refused. attached/extension have their own consent below.
+    if (a.profile !== undefined && profile !== 'isolated' && profile !== s.cfg.profile && profile !== 'attached' && profile !== 'extension') {
+      let ok = s.profileConsent.get(profile);
+      if (ok === undefined) {
+        if (!ctx.askUser) return { output: `error_code: needs_human · the browser profile "${profile}" is not the configured one ("${s.cfg.profile}"); using it needs your consent, and no user is available to give it. Use profile "isolated" or leave it out.`, isError: true };
+        const ans = await ctx.askUser(`The agent wants to open ${a.url} with the browser profile "${profile}" (configured: "${s.cfg.profile}"). A persistent profile keeps its sign-ins, so the agent could act in those accounts. Allow "${profile}" for this session?`, ['Allow for this session', 'Deny']);
+        ok = /^(allow|yes|y)\b/i.test(ans.trim());
+        s.profileConsent.set(profile, ok);
+      }
+      if (!ok) return { output: `error_code: policy_denied · the user did not allow the browser profile "${profile}" in this session. Use profile "isolated" or leave it out.`, isError: true };
+    }
     if (profile === 'attached' || profile === 'extension') {
       const ext = profile === 'extension';
       if (s.attachConsent === undefined) {
