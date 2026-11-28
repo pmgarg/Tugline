@@ -7,7 +7,7 @@
  * let an agent do; it is compared dimension by dimension, so a child can be narrower
  * in any of them and is refused if it is broader in one.
  *
- * The check runs at the one place a child is created (`Agent.runSubagentNow`) and
+ * The check runs at the one place a child is created (`Agent.spawnChild`, which every subagent, teammate and workflow item goes through) and
  * fails closed: a child that would be broader is not started.
  */
 import fs from 'node:fs';

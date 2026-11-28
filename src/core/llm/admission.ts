@@ -169,7 +169,7 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
   if (!scope) return undefined;
   // v1.2 N18/N34: shared budgets (inherited run budget, workflow, team) are checked even without a C7 policy
   const pools = scope.pools ?? [];
-  if (!policy && !pools.length) return undefined;
+  if (!policy && !pools.length && !scope.run) return undefined;
   const est = estimateCall(profile, req, policy?.cost ?? (() => 0));
   const checkPools = () => {
     for (const p of pools) {
@@ -177,12 +177,7 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
       if (why) refuse(why);
     }
   };
-  if (!policy) {
-    checkPools();
-    for (const p of pools) addTo(p.reserved, est, 1);
-    return { scope, est, released: false };
-  }
-  // the enclosing run's own budget (agent.maxCostUsd / agent.maxTokens)
+  // T012: the enclosing run's own budget is checked whether or not a limits policy is registered
   if (scope.run) {
     const spent = scope.run.spent();
     const c = limitState(scope.run.maxCostUsd);
@@ -190,6 +185,11 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
     if (c === 'exhausted' || t === 'exhausted') refuse('Stopped before the model call: the run budget is exhausted (agent.maxCostUsd / agent.maxTokens is 0).');
     if (c === 'limited' && est.costUsd > 0 && spent.costUsd + est.costUsd > scope.run.maxCostUsd!) refuse(`Stopped before the model call: it could cost up to $${est.costUsd.toFixed(4)} and this run has spent $${spent.costUsd.toFixed(4)} of its $${scope.run.maxCostUsd!.toFixed(4)} budget (agent.maxCostUsd).`);
     if (t === 'limited' && spent.tokens + est.tokens > scope.run.maxTokens!) refuse(`Stopped before the model call: it could use up to ${est.tokens} tokens and this run has used ${spent.tokens} of its ${scope.run.maxTokens} (agent.maxTokens).`);
+  }
+  if (!policy) {
+    checkPools();
+    for (const p of pools) addTo(p.reserved, est, 1);
+    return { scope, est, released: false };
   }
   const home = scope.config.homeDir;
   const root = rootOf(scope.sessionId);

@@ -1,8 +1,11 @@
 import type { ChatMessage, ContentPart } from '../types.js';
 
-/** Rough token estimate (no tokenizer dependency). ~3.6 chars/token for code+English. */
+/** T075: characters per token for code + English (about 3.2; 3.6 under-counted code by ~11%). One value, used by every estimate. */
+export const CHARS_PER_TOKEN = 3.2;
+
+/** Rough token estimate (no tokenizer dependency). */
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 3.6);
+  return Math.ceil(text.length / CHARS_PER_TOKEN);
 }
 
 export function contentToText(c: string | ContentPart[] | null | undefined): string {
@@ -30,7 +33,10 @@ export function capOutput(s: string, maxChars: number): string {
   if (s.length <= maxChars) return s;
   const head = Math.floor(maxChars * 0.4);
   const tail = maxChars - head;
-  const omitted = s.length - head - tail;
+  // T131: text a tool already capped says how much it left out; a second cap adds to that count instead of reporting only its own cut
+  let before = 0;
+  for (const m of s.matchAll(/… \[(\d+) characters omitted to protect the context window\] …/g)) before += Number(m[1]);
+  const omitted = s.length - head - tail + before;
   return `${s.slice(0, head)}\n\n… [${omitted} characters omitted to protect the context window] …\n\n${s.slice(-tail)}`;
 }
 

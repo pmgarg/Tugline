@@ -19,12 +19,15 @@
  * 2. **Prevention.** The system prompt is rebuilt at the start of every run
  *    (memory or mode may have changed), but its Environment section carries
  *    volatile lines: the date and the git status, which change whenever the
- *    agent edits a file. Rebuilding it would re-process the whole conversation
- *    on every new prompt. `stabilizeSystemPrompt` keeps the previous system
- *    prompt byte-identical when only those lines differ and returns the fresh
- *    lines as an `<environment_update>` note that rides on the user's message
- *    (history is append-only, so the cache stays valid). Any other change
- *    (memory, mode, skills, overlay…) uses the fresh prompt and is reported.
+ *    agent edits a file. They never stay in the system prompt that is sent:
+ *    `stabilizeSystemPrompt` takes them out (so the prompt and the tool list
+ *    are byte-identical across runs, chats and days) and returns them as an
+ *    `<environment>` note (or, when they changed, an `<environment_update>`
+ *    note) that rides on the user's message; history is append-only, so the
+ *    cache stays valid. Any other change (memory, mode, skills, overlay…)
+ *    uses the fresh prompt and is reported.
+ *    The lines are recognised by the prefixes below, which prompt.ts builds
+ *    them from: there is one definition of their wording (T082).
  */
 import crypto from 'node:crypto';
 import type { ChatMessage, ToolSpec } from '../types.js';
@@ -33,6 +36,16 @@ import { contentToText, estimateMessagesTokens, estimateTokens } from '../util/t
 const sha = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
 
 // ------------------------------------------------------------ system prompt sections
+
+/** T082: the wording of the volatile Environment lines, shared with prompt.ts (which builds them) so the two cannot drift apart. */
+export const ENV_OS_DATE_PREFIX = '- OS: ';
+export const ENV_GIT_BRANCH = 'git branch:';
+export const ENV_NOT_GIT = 'not a git repository';
+/** The "OS …; date: YYYY-MM-DD" environment line. */
+export const envOsDateLine = (osText: string, date: string): string => `${ENV_OS_DATE_PREFIX}${osText}; date: ${date}`;
+const escRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const OS_DATE_LINE = new RegExp(`^${escRe(ENV_OS_DATE_PREFIX)}.*; date: \\d{4}-\\d{2}-\\d{2}`);
+const GIT_START_LINE = new RegExp(`^- (${escRe(ENV_GIT_BRANCH)}|${escRe(ENV_NOT_GIT)})`);
 
 const MODE_LINE = /\n\nPermission mode: [^\n]*$/;
 
@@ -47,6 +60,9 @@ const SECTION_CAUSE: [RegExp, string][] = [
   [/^# (Output style|Style)\b/i, 'output style'],
 ];
 
+/** The headings prompt.ts writes right after the project instructions (see buildSystemPrompt). */
+const AFTER_MEMORY = /^# (Untrusted project|Project rules|Available skills|Custom subagent types|Deferred tools|Output style:)/;
+
 /** The system prompt as named sections (prompt.ts joins parts with blank lines; each part after the role starts with "# "). */
 export function systemSections(system: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -58,11 +74,19 @@ export function systemSections(system: string): Map<string, string> {
   }
   const parts = body.split(/\n\n(?=# )/);
   out.set('role', parts[0] ?? '');
+  let last = '';
   for (const p of parts.slice(1)) {
     const heading = p.split('\n', 1)[0];
+    // T130: after the project-instructions section only the sections prompt.ts writes next can start a new section; any other
+    // "# Heading" (even "# Rules" or "# Environment") is a line of AGENTS.md / MEMORY.md and belongs to the memory section
+    if (last === 'memory' && !AFTER_MEMORY.test(heading)) {
+      out.set(last, `${out.get(last)}\n\n${p}`);
+      continue;
+    }
     let name = SECTION_CAUSE.find(([re]) => re.test(heading))?.[1] ?? heading.replace(/^#\s*/, '').toLowerCase().slice(0, 40);
     while (out.has(name)) name += "'";
     out.set(name, p);
+    last = name;
   }
   return out;
 }
@@ -162,8 +186,8 @@ export function volatileEnvironment(system: string): { normalized: string; volat
   const keep: string[] = [];
   let inGit = false;
   for (const l of lines) {
-    if (/^- (git branch:|not a git repository)/.test(l)) inGit = true;
-    if (inGit || /^- OS: .*; date: \d{4}-\d{2}-\d{2}/.test(l)) vol.push(l);
+    if (GIT_START_LINE.test(l)) inGit = true;
+    if (inGit || OS_DATE_LINE.test(l)) vol.push(l);
     else keep.push(l);
   }
   if (!vol.length) return undefined;

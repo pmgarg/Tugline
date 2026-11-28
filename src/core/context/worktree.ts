@@ -61,6 +61,8 @@ export interface Worktree {
   branch: string;
   base: string;
   repoRoot: string;
+  /** T039: the earlier branch this worktree was started from (a resumed child), when it existed */
+  resumedFrom?: string;
   /** v1.2 F1: the worktree's git dir in the main repository, and the `.git` file git wrote (the child must not own them) */
   gitDir?: string;
   gitFile?: string;
@@ -74,13 +76,23 @@ export async function repoRootOf(workspace: string): Promise<string> {
   }
 }
 
-export async function createWorktree(workspace: string, id: string): Promise<Worktree> {
+export async function createWorktree(workspace: string, id: string, fromBranch?: string): Promise<Worktree> {
   const repoRoot = fs.realpathSync(await repoRootOf(workspace));
   let base: string;
   try {
     base = (await git(repoRoot, ['rev-parse', 'HEAD'])).trim();
   } catch {
     throw new ToolError('isolation "worktree" needs at least one commit in the repository');
+  }
+  // T039: a resumed child continues from its earlier branch (only an oh/* branch that still exists)
+  let resumedFrom: string | undefined;
+  if (fromBranch && validBranch(fromBranch)) {
+    try {
+      base = (await git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${fromBranch}^{commit}`])).trim() || base;
+      resumedFrom = fromBranch;
+    } catch {
+      /* the branch is gone: a fresh checkout of HEAD */
+    }
   }
   const branch = `oh/${id}`;
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-wt-')));
@@ -90,7 +102,7 @@ export async function createWorktree(workspace: string, id: string): Promise<Wor
   // F1: remember the git metadata git wrote; harness git on this worktree uses it explicitly, never the child's copy
   const gitFile = fs.readFileSync(path.join(root, '.git'), 'utf8');
   const gitDir = path.resolve(root, gitFile.replace(/^gitdir:\s*/, '').trim());
-  return { id, root, path: rel ? path.join(root, rel) : root, branch, base, repoRoot, gitDir, gitFile };
+  return { id, root, path: rel ? path.join(root, rel) : root, branch, base, repoRoot, gitDir, gitFile, ...(resumedFrom ? { resumedFrom } : {}) };
 }
 
 /** F1: is the worktree's `.git` still the plain file git wrote (not a link, a directory or other content)? */

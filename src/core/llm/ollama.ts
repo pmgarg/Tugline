@@ -23,6 +23,7 @@
  * against a mock server.
  */
 import type { ModelProfile } from '../types.js';
+import { modelIds as sharedModelIds } from './client.js';
 
 export type FetchFn = typeof fetch;
 
@@ -253,8 +254,7 @@ export const LOCAL_SERVERS: LocalServer[] = [
 
 /** Parse an OpenAI `/models` (or Ollama `/api/tags`) listing. */
 export function modelIds(j: any): string[] | undefined {
-  const ids = Array.isArray(j?.data) ? j.data.map((d: any) => d?.id) : Array.isArray(j?.models) ? j.models.map((m: any) => m?.name ?? m?.model) : undefined;
-  return ids?.filter((x: unknown): x is string => typeof x === 'string').sort();
+  return Array.isArray(j?.data) || Array.isArray(j?.models) ? sharedModelIds(j) : undefined;
 }
 
 /** Which local servers answer GET <baseUrl>/models (in parallel, short timeout). Only those are offered. */

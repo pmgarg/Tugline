@@ -11,6 +11,7 @@
  *   tug rescore <outDir>         re-score saved raw runs without calling a model
  *   tug sessions                 list saved sessions for this workspace
  */
+import { toolCallLimiter } from '../core/agent/toolCallLimit.js';
 import { attachmentBlock } from '../core/util/attachments.js';
 import { isPermissionMode, invalidModeMessage, PERMISSION_MODES, YOLO_WARNING } from '../core/approver/modes.js';
 import { cliCommands, getCliCommand, getSlashCommand, slashCommands } from '../core/commands.js';
@@ -1088,11 +1089,12 @@ async function main(): Promise<void> {
     const wallTimer = wall > 0 ? setTimeout(() => agent.abort(), wall * 1000) : undefined;
     const maxCalls = Number(a['max-tool-calls'] ?? 0);
     if (maxCalls > 0) {
-      let n = 0;
       const prev = uiWithDenials.onEvent;
+      // T059: denied calls do not count (core/agent/toolCallLimit.ts)
+      const limiter = toolCallLimiter(maxCalls, () => agent.abort());
       uiWithDenials.onEvent = (e) => {
         prev(e);
-        if (e.type === 'tool_start' && ++n >= maxCalls) agent.abort();
+        limiter(e);
       };
     }
     let lastCtrlC = 0;

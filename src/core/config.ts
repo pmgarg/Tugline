@@ -114,6 +114,10 @@ export interface HarnessConfig extends HarnessConfigExtensions {
     /** If files changed but no command ran after the last edit, nudge once to verify before accepting the answer */
     requireVerification: boolean;
     parallelReadOnlyTools: boolean;
+    /** Stop a run that needs a missing secret/deployment value instead of letting it guess (agent/prereq.ts); false = off. Default on. */
+    prereqStop?: boolean;
+    /** Turns without progress after the missing-prerequisite hint before the run stops as `blocked` (agent/prereq.ts). Default 4. */
+    blockedAfterTurns?: number;
   };
   skills: { dirs: string[]; disabled: string[] };
   mcpServers: Record<string, McpServerConfig>;
@@ -146,7 +150,8 @@ export const DEFAULT_PROFILE: ModelProfile = {
 export function defaultConfig(): HarnessConfig {
   return {
     profile: 'default',
-    profiles: { default: { ...DEFAULT_PROFILE } },
+    // T076: the built-in default temperature is applied by resolveProfile, not stored here: a stored 0.2 looks like a user's choice and kept the model overlay's own default (Qwen 0.7) from ever applying
+    profiles: { default: (({ temperature: _t, ...rest }) => rest)(DEFAULT_PROFILE) },
     permissionMode: 'ask',
     permissions: {
       allow: [],

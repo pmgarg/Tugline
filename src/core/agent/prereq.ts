@@ -84,7 +84,7 @@ registerAgentExtension({
     state.set(key(a), { names: [], hintTurn: 0, idle: 0, workarounds: 0, progressThisTurn: false, lastTurn: 0, stopped: false });
   },
   afterTool(a, call) {
-    if ((a.config.agent as any).prereqStop === false) return;
+    if (a.config.agent.prereqStop === false) return;
     const s = state.get(key(a));
     if (!s) return;
     if (s.names.length) {
@@ -112,14 +112,14 @@ registerAgentExtension({
   },
   beforeTurn(a, turn) {
     const s = state.get(key(a));
-    if (!s || !s.names.length || s.stopped || (a.config.agent as any).prereqStop === false) return;
+    if (!s || !s.names.length || s.stopped || a.config.agent.prereqStop === false) return;
     if (s.lastTurn > 0 && turn > s.lastTurn) {
       // close out the previous turn
       s.idle = s.progressThisTurn ? 0 : s.idle + 1;
       s.progressThisTurn = false;
     }
     s.lastTurn = turn;
-    const limit = Number((a.config.agent as any).blockedAfterTurns ?? 4);
+    const limit = Number(a.config.agent.blockedAfterTurns ?? 4);
     if (s.workarounds >= 2 || (turn > s.hintTurn + 1 && s.idle >= limit)) {
       s.stopped = true;
       a.journal({ type: 'prerequisite_blocked', names: s.names, workarounds: s.workarounds, idleTurns: s.idle });
