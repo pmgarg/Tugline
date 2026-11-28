@@ -32,7 +32,7 @@ export interface SearchConfig {
   embeddings: EmbeddingsConfig;
   /** max files indexed; 0 = no limit */
   maxFiles: number;
-  /** glob exclusions (workspace-relative); .tuglineignore, secret files and the read policy always apply */
+  /** glob exclusions (workspace-relative), added to the built-in list; .tuglineignore, secret files and the read policy always apply */
   exclude: string[];
   /** results returned by default (k) */
   k: number;
@@ -54,7 +54,7 @@ declare module '../../config.js' {
 
 export function searchConfig(cfg: Pick<HarnessConfig, 'search'> | undefined): SearchConfig {
   const s = cfg?.search ?? {};
-  return { ...DEFAULT_SEARCH, ...s, embeddings: { ...DEFAULT_SEARCH.embeddings, ...(s.embeddings ?? {}) }, exclude: s.exclude ?? DEFAULT_SEARCH.exclude };
+  return { ...DEFAULT_SEARCH, ...s, embeddings: { ...DEFAULT_SEARCH.embeddings, ...(s.embeddings ?? {}) }, exclude: [...new Set([...DEFAULT_SEARCH.exclude, ...(s.exclude ?? [])])] };
 }
 
 export interface EmbedderSpec {

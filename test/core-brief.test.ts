@@ -8,7 +8,7 @@ import http from 'node:http';
 import { Agent } from '../src/core/agent/agent.js';
 import { assembleCompacted } from '../src/core/agent/compaction.js';
 import { Journal } from '../src/core/agent/journal.js';
-import { BRIEF_FULL_CHARS, briefFromMessages, briefToolText, renderBrief } from '../src/core/context/brief.js';
+import { BRIEF_FULL_CHARS, briefFromMessages, briefKind, briefToolText, renderBrief } from '../src/core/context/brief.js';
 import { readState, stateFileFor } from '../src/core/context/sessionState.js';
 import type { ChatMessage } from '../src/core/types.js';
 import { startMockServer, testConfig, tmpWorkspace, lastToolResult } from './helpers.js';
@@ -308,4 +308,11 @@ test('R5: the brief keeps the user\'s words only: no repo map or environment blo
   ] as any);
   const texts = b.entries.map((e: any) => e.text);
   assert.deepEqual(texts, ['Port the parser to Rust.', 'also keep the API']);
+});
+
+test('T042: "No, use pnpm" is a correction, not a follow-up', () => {
+  for (const t of ['No, use pnpm', 'No. Use pnpm instead', 'no use pnpm', 'Nope, the other file', 'Actually, use tabs'])
+    assert.equal(briefKind(t, false, false), 'correction', t);
+  assert.equal(briefKind('Now add a test', false, false), 'follow_up');
+  assert.equal(briefKind('Nothing else to add, thanks', false, false), 'follow_up');
 });

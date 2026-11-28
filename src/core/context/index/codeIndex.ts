@@ -192,9 +192,10 @@ export class CodeIndex {
       }
       if (!st.isFile() || st.size > MAX_BYTES) continue;
       const prev = this.meta.files[rel];
-      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && oldByFile.has(rel)) {
+      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+        // a file with no chunks (empty, whitespace) is unchanged too: it is in meta.files but has no stored rows
         files[rel] = prev;
-        next.push(...oldByFile.get(rel)!);
+        next.push(...(oldByFile.get(rel) ?? []));
         continue;
       }
       let buf: Buffer;
@@ -207,8 +208,8 @@ export class CodeIndex {
       const text = buf.toString('utf8');
       const hash = crypto.createHash('sha1').update(buf).digest('hex');
       files[rel] = { hash, size: st.size, mtimeMs: st.mtimeMs };
-      if (prev && prev.hash === hash && oldByFile.has(rel)) {
-        next.push(...oldByFile.get(rel)!);
+      if (prev && prev.hash === hash) {
+        next.push(...(oldByFile.get(rel) ?? []));
         continue;
       }
       changedFiles++;

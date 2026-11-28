@@ -836,3 +836,23 @@ test('T038: a child that selects hooks still inherits the parent\'s PreToolUse g
     await srv.close();
   }
 });
+
+test('T056: a retried item is told why the previous attempt failed', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x\n' });
+  const seen: string[] = [];
+  const srv = await startMockServer((b) => {
+    const u = firstUser(b);
+    seen.push(u);
+    return { content: seen.length === 1 ? 'no json here' : 'ok\n{"answer": "1"}' };
+  });
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
+  try {
+    const r = await runWorkflow(a, parseWorkflowSpec({ name: 'why', items: ['x'], task: { prompt: 'ITEM {{item}}', output: { required: ['answer'] } } }));
+    assert.equal(r.items[0]!.status, 'ok');
+    assert.equal(seen.length, 2);
+    assert.ok(!/\[retry\]/.test(seen[0]!), 'the first attempt has no retry note');
+    assert.match(seen[1]!, /\[retry\] Your previous attempt on this item failed: .*not a JSON object/);
+  } finally {
+    await srv.close();
+  }
+});

@@ -242,7 +242,9 @@ export async function runWorkflow(agent: Agent, spec: WorkflowSpec, o: WorkflowO
         signal?.addEventListener('abort', onAbort, { once: true });
         let r: RunResult;
         try {
-          r = await c.run(renderTemplate(spec.task.prompt, item, index) + (spec.task.output ? `\n\nEnd your final answer with a JSON object with the keys ${spec.task.output.required.join(', ')}.` : ''));
+          // a retry starts a fresh child: tell it why the last attempt failed (a missing JSON key, a failed check …)
+          const retryNote = attempt > 1 && last.reason ? `\n\n[retry] Your previous attempt on this item failed: ${truncateLine(last.reason, 300)}. Fix that this time.` : '';
+          r = await c.run(renderTemplate(spec.task.prompt, item, index) + retryNote + (spec.task.output ? `\n\nEnd your final answer with a JSON object with the keys ${spec.task.output.required.join(', ')}.` : ''));
         } finally {
           signal?.removeEventListener('abort', onAbort);
         }

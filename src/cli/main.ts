@@ -35,6 +35,7 @@ import { LLMClient } from '../core/llm/client.js';
 import { probeEndpoint } from '../core/llm/probe.js';
 import { cachedProbe } from '../core/llm/overlays.js';
 import { expandMentions } from '../core/context/mentions.js';
+import { expandCodebaseMention } from '../core/context/index/tool.js';
 import { rescore, runEval } from '../core/eval/runner.js';
 import { summarizeScores } from '../core/eval/scorer.js';
 import type { AgentEvent, PermissionAnswer, PermissionMode, PermissionRequest } from '../core/types.js';
@@ -827,7 +828,7 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
       }
     }
     try {
-      await agent.run(attachMentions(line, workspace, agent));
+      await agent.run(await attachMentions(line, workspace, agent));
       await agent.idle(); // prompts queued/steered during the run
     } catch (e) {
       stdout.write(c.red(`  error: ${(e as Error).message}\n`));
@@ -836,8 +837,11 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
 }
 
 /** Expand @file / @folder mentions (SPEC D13); reads go through the permission engine. */
-function attachMentions(line: string, workspace: string, agent: Agent): string {
+async function attachMentions(line: string, workspace: string, agent: Agent): Promise<string> {
   const r = expandMentions(line, workspace, { policy: agent.policy });
+  const cb = await expandCodebaseMention(agent.config, workspace, r.text, agent.policy as never).catch((e) => ({ text: r.text, note: `@codebase: ${(e as Error).message}` }));
+  if (cb.note) process.stderr.write(c.yellow(`  [${cb.note}]\n`));
+  r.text = cb.text;
   for (const a of r.attached) process.stderr.write(c.dim(`  [attached ${a.source}${a.kind === 'file' ? ` (${a.lines} lines)` : ` (${a.entries} entries)`}]\n`));
   for (const x of r.skipped) process.stderr.write(c.yellow(`  [not attached ${x.source}: ${x.reason}]\n`));
   return r.text;
@@ -1128,7 +1132,7 @@ async function main(): Promise<void> {
     }
     let res: Awaited<ReturnType<Agent['run']>> | undefined;
     for (const p of prompts) {
-      res = await agent.run(attachMentions(p, workspace, agent));
+      res = await agent.run(await attachMentions(p, workspace, agent));
       if (res.stopReason !== 'end_turn') break;
     }
     if (wallTimer) clearTimeout(wallTimer);

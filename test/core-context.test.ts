@@ -11,8 +11,10 @@ import { resolveProfile } from '../src/core/config.js';
 import type { ProbeReport } from '../src/core/llm/probe.js';
 import { addMemory, activeMemoryText, deriveKey, parseMemoryLine } from '../src/core/memory/memory.js';
 import { rememberTool } from '../src/core/memory/tools.js';
-import { buildRepoMap, clearRepoMapCache, codeOnly, extractDefsRegex, setDefExtractorLoader, visibleNames } from '../src/core/context/repomap.js';
+import { buildRepoMap, fuzzyFocusNames, clearRepoMapCache, codeOnly, extractDefsRegex, setDefExtractorLoader, visibleNames } from '../src/core/context/repomap.js';
 import { parseGoalArgs, runGoal } from '../src/core/context/goal.js';
+import { lastGoalFromJournal } from '../src/core/context/commands.js';
+import { invocations } from '../src/core/context/harnessCheck.js';
 import { editNotebook, renderNotebook, parseNotebook, serializeNotebook } from '../src/core/tools/notebook.js';
 import type { AgentEvent, PermissionRequest } from '../src/core/types.js';
 import { startMockServer, testConfig, tmpWorkspace, lastToolResult, trackTmp } from './helpers.js';
@@ -593,4 +595,56 @@ test('D2: harness git calls never run the user\'s hooks and never see credential
     delete process.env.MY_SERVICE_TOKEN;
   }
   assert.ok(envs.length && envs.every((e) => !('MY_SERVICE_TOKEN' in e)));
+});
+
+test('T044: a non-budget error inside /goal detaches the goal budget pool before it is rethrown', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer(() => ({ content: 'x' }));
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, NO_MAP), mcp: false });
+  const before = (agent.opts.budgetPools ?? []).length;
+  (agent as any).run = async () => {
+    throw new Error('boom');
+  };
+  await assert.rejects(runGoal(agent, 'g', { check: 'true', maxTurns: 2, maxTokens: 1000 }), /boom/);
+  await srv.close();
+  assert.equal((agent.opts.budgetPools ?? []).length, before);
+});
+
+test('T045: a cleared goal is not resumed from the journal after a restart; a stopped one is', () => {
+  const f = path.join(tmpWorkspace({}), 'j.jsonl');
+  const line = (o: object) => JSON.stringify({ type: 'goal', ...o });
+  fs.writeFileSync(f, [line({ phase: 'start', condition: 'a', check: 'true' }), line({ phase: 'end', condition: 'a', status: 'cleared' })].join('\n'));
+  assert.equal(lastGoalFromJournal(f), undefined);
+  fs.writeFileSync(f, [line({ phase: 'start', condition: 'a', check: 'true' }), line({ phase: 'end', condition: 'a', status: 'max_turns' })].join('\n'));
+  assert.equal(lastGoalFromJournal(f)?.condition, 'a');
+});
+
+test('T047: wrapper option values are dropped from the program the check runs', () => {
+  const ws = tmpWorkspace({});
+  const progs = (c: string) => invocations(ws, c).map((i) => i.prog);
+  assert.deepEqual(progs('timeout -s KILL 60 pytest -q'), ['pytest']);
+  assert.deepEqual(progs('timeout --kill-after 5 60 pytest'), ['pytest']);
+  assert.deepEqual(progs('nice -n 10 pytest'), ['pytest']);
+  assert.deepEqual(progs('env -u FOO BAR=1 pytest'), ['pytest']);
+  assert.deepEqual(progs('timeout 60 pytest'), ['pytest']);
+});
+
+test('T118: a method called as obj.sendReceiptEmail() ranks its class even where the file never names the class', async () => {
+  const ws = tmpWorkspace({
+    'src/billing.ts': 'export class Billing {\n  sendReceiptEmail(id: string): void {}\n  other(): void {}\n}\n',
+    'src/a.ts': 'export function a(b: any) { b.sendReceiptEmail(1); b.sendReceiptEmail(2); }\n',
+    'src/b.ts': 'export function b(x: any) { x.sendReceiptEmail(3); }\n',
+    'src/lonely.ts': 'export class Lonely {\n  unusedMethodName(): void {}\n}\n',
+  });
+  const m = await buildRepoMap(ws, { tokens: 60 });
+  assert.ok(m.files.indexOf('src/billing.ts') < m.files.indexOf('src/lonely.ts') || !m.files.includes('src/lonely.ts'), m.text);
+  assert.match(m.text, /sendReceiptEmail/);
+});
+
+test('T119: "receipt email" in the prompt lifts send_receipt and sendReceiptEmail (word-stem matching)', () => {
+  const names = ['send_receipt', 'sendReceiptEmail', 'parse_invoice', 'render', 'user_email_address', 'Receipts'];
+  const hit = fuzzyFocusNames('the receipt email is not sent', names);
+  assert.ok(hit.has('send_receipt') && hit.has('sendReceiptEmail'), [...hit].join());
+  assert.ok(!hit.has('parse_invoice') && !hit.has('render'));
+  assert.equal(fuzzyFocusNames('', names).size, 0);
 });

@@ -27,7 +27,7 @@
  * (`containedPath`): ids are sanitised, `..` is refused and symlinks are
  * resolved before every create and every recursive delete (N48 SAC2).
  */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -180,6 +180,12 @@ export function repoDriverOverrides(cwd: string): string[] {
 
 /** Attributes files outside the repository's own tree are not read by harness git calls (review F6). */
 export const NO_ATTR_FILES = ['-c', `core.attributesFile=${os.devNull}`];
+
+/** `git ls-files -co --exclude-standard` with the hardened overrides (no fsmonitor, no repo-configured drivers or pager): shared by the repo map and the code index. Throws when git fails. */
+export function lsFilesHardened(workspace: string, timeoutMs: number): string[] {
+  const out = execFileSync('git', ['-c', 'core.fsmonitor=', ...NO_ATTR_FILES, ...repoDriverOverrides(workspace), 'ls-files', '-co', '--exclude-standard'], { cwd: workspace, timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString();
+  return out.split('\n').filter(Boolean);
+}
 
 export async function safeGit(cwd: string, args: string[], o: GitOptions = {}): Promise<string> {
   let spec = { file: 'git', args: [...gitPrefix(o.hooks), ...NO_ATTR_FILES, ...(fs.existsSync(cwd) ? repoDriverOverrides(cwd) : []), ...args], cwd, env: { ...scrubbedEnv(o.scrub ?? []), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ATTR_NOSYSTEM: '1', ...(o.env ?? {}) } as NodeJS.ProcessEnv };

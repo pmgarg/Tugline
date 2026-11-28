@@ -8,15 +8,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { codebaseMention, codeSearchTool, updateIndex } from '../src/core/context/index/tool.js';
+import { codebaseMention, codeSearchTool, expandCodebaseMention, updateIndex } from '../src/core/context/index/tool.js';
 import { toolsForAgentType } from '../src/core/tools/index.js';
 import { codeIndexFor, forgetIndexes, indexDir } from '../src/core/context/index/codeIndex.js';
 import { chunkFile } from '../src/core/context/index/chunker.js';
-import { embedderSpec, searchEnabled } from '../src/core/context/index/config.js';
+import { embedderSpec, searchConfig, searchEnabled } from '../src/core/context/index/config.js';
 import { formatEvalReport, runLocalisationEval } from '../src/core/context/index/evalLocalisation.js';
 import { providerTools } from '../src/core/tools/registry.js';
 import '../src/core/tools/providers.js';
 import { getCliCommand } from '../src/core/commands.js';
+import { listFiles } from '../src/core/context/index/files.js';
 import { PermissionPolicy } from '../src/core/permissions/policy.js';
 import { Agent } from '../src/core/agent/agent.js';
 import { defaultConfig, deepMerge } from '../src/core/config.js';
@@ -222,4 +223,47 @@ test('N2 AC4 (suite validity): evals/find-the-code has tasks that fail unfixed, 
     assert.notEqual(r.status, 0, `${t} must fail before the fix:\n${r.stdout}`);
     assert.ok(!spec.prompt.includes(file) && !spec.prompt.includes(file.replace(/\.py$/, '').replace('/', '.')) && !/[a-z]+_[a-z_]+\(|\.py\b/.test(spec.prompt), `${t}: the prompt must not name ${file} or a function`);
   }
+});
+
+test('T043: an empty file is not "changed" on every update', async () => {
+  const ws = tmpWorkspace({ 'empty.py': '', 'a.py': 'def alpha():\n    return 1\n' });
+  const cfg = deepMerge(defaultConfig(), { homeDir: home(), search: { mode: 'bm25' } });
+  const first = await updateIndex(cfg, ws, policy(ws));
+  assert.equal(first.changedFiles, 2);
+  const second = await updateIndex(cfg, ws, policy(ws));
+  assert.equal(second.changedFiles, 0, JSON.stringify(second));
+  fs.utimesSync(path.join(ws, 'empty.py'), new Date(), new Date(Date.now() + 5000));
+  assert.equal((await updateIndex(cfg, ws, policy(ws))).changedFiles, 0, 'touched but still empty');
+});
+
+test('T048: search.exclude adds to the default excludes instead of replacing them', () => {
+  const c = searchConfig({ search: { exclude: ['vendor/**'] } } as any);
+  assert.ok(c.exclude.includes('vendor/**'));
+  assert.ok(c.exclude.includes('**/*.lock') && c.exclude.includes('docs/evidence/**'));
+  assert.deepEqual(searchConfig(undefined).exclude, searchConfig({ search: {} } as any).exclude);
+});
+
+test('T050: @codebase in a prompt line is expanded into a codebase block (and reports when search is off)', async () => {
+  const ws = tmpWorkspace({ 'billing/invoice.py': 'def total_with_vat(items, rate):\n    return sum(items) * (1 + rate)\n' });
+  const cfg = deepMerge(defaultConfig(), { homeDir: home(), search: { mode: 'bm25' } });
+  const r = await expandCodebaseMention(cfg, ws, 'where is @codebase total_with_vat defined?', policy(ws));
+  assert.match(r.text, /^where is @codebase total_with_vat defined\?\n\n<codebase query="where is total_with_vat defined\?"[\s\S]*billing\/invoice\.py/);
+  assert.deepEqual(await expandCodebaseMention(cfg, ws, 'no mention here'), { text: 'no mention here' });
+  const off = await expandCodebaseMention(deepMerge(defaultConfig(), { homeDir: home(), search: { mode: 'off' } }), ws, '@codebase vat');
+  assert.equal(off.text, '@codebase vat');
+  assert.match(off.note!, /not enabled/);
+});
+
+test('T051: listing files runs git without the repository\'s fsmonitor hook', () => {
+  const ws = tmpWorkspace({ 'a.py': 'x = 1\n' });
+  const marker = path.join(ws, '..', `fsmonitor-ran-${path.basename(ws)}`);
+  const hook = path.join(ws, '..', `hook-${path.basename(ws)}.sh`);
+  fs.writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  const g = (...a: string[]) => spawnSync('git', a, { cwd: ws, encoding: 'utf8' });
+  g('init', '-q');
+  g('config', 'core.fsmonitor', hook);
+  g('add', 'a.py');
+  fs.rmSync(marker, { force: true });
+  assert.deepEqual(listFiles(ws), ['a.py']);
+  assert.equal(fs.existsSync(marker), false, 'the repository-configured fsmonitor program must not run');
 });

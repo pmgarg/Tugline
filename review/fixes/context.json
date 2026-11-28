@@ -1,0 +1,182 @@
+{
+  "T042": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/brief.ts"
+    ],
+    "tests": [
+      "test/core-brief.test.ts::T042"
+    ],
+    "note": "CORRECTION regex: the trailing word boundary now applies to word alternatives only, so 'No, use pnpm' is a correction."
+  },
+  "T043": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/index/codeIndex.ts"
+    ],
+    "tests": [
+      "test/code-search.test.ts::T043"
+    ],
+    "note": "An unchanged file with no chunks (empty) is kept without counting as changed; no index rewrite on every update."
+  },
+  "T044": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goal.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T044"
+    ],
+    "note": "The catch block detaches the goal's budget pool before rethrowing a non-budget error."
+  },
+  "T045": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/commands.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T045"
+    ],
+    "note": "lastGoalFromJournal forgets a goal whose end status is met or cleared (function exported for the test)."
+  },
+  "T046": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts"
+    ],
+    "tests": [
+      "test/goal-verifier.test.ts::T046"
+    ],
+    "note": "The 'verifier:' pattern now needs an addressing word after the colon or comma (mark, please, you, this ...) and no longer includes 'validator', so code like `validator: x` is citable."
+  },
+  "T047": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/harnessCheck.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T047"
+    ],
+    "note": "stripPrefix drops the value of wrapper options that take one (timeout -s/-k, nice -n, env -u/-C, stdbuf, xvfb-run); invocations exported for the test."
+  },
+  "T048": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/index/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/code-search.test.ts::T048"
+    ],
+    "note": "search.exclude is added to the built-in list (deduplicated) instead of replacing it; guide updated."
+  },
+  "T049": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/verification.ts"
+    ],
+    "tests": [
+      "test/core-evidence.test.ts::T049"
+    ],
+    "note": "classifyCheck now rejects any segment that is not a runner, setup command (cd, export, install ...) or read-only companion; command substitution and writes to test files, absolute or parent paths, and tee also disqualify. Heredoc bodies are skipped."
+  },
+  "T050": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/index/tool.ts",
+      "src/cli/main.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/code-search.test.ts::T050"
+    ],
+    "note": "New expandCodebaseMention is called from the CLI attachMentions (made async, call sites awaited): @codebase appends the codebase block, or prints a note when search is off. Small change in src/cli/main.ts, outside the area."
+  },
+  "T051": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/worktreeGit.ts",
+      "src/core/context/repomap.ts",
+      "src/core/context/index/files.ts"
+    ],
+    "tests": [
+      "test/code-search.test.ts::T051"
+    ],
+    "note": "One shared lsFilesHardened helper (core.fsmonitor=, no attributes file, repo driver overrides) used by both repomap.ts and index/files.ts."
+  },
+  "T052": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/taint.ts"
+    ],
+    "tests": [
+      "test/core-taint.test.ts::T052"
+    ],
+    "note": "Plain anchors are not flagged (a fragment is never sent), nor short paging/lang-style queries or readable hyphen/underscore slugs; credentials, other queries, odd fragments and encoded path segments are still flagged."
+  },
+  "T053": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/verification.ts",
+      "test/core-review4.test.ts"
+    ],
+    "tests": [
+      "test/core-evidence.test.ts::T053"
+    ],
+    "note": "The nudge uses the same last harness group as completionStatus, and when the agent's own trusted check passed it says so and that only a harness-run check counts, instead of 'you did not run any check'. core-review4 mock final text changed from 'Done.' because 'Done.' now claims success (T109)."
+  },
+  "T054": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/repomap.ts"
+    ],
+    "tests": [],
+    "note": "Moved the stray 'Clear the per-file cache' comment from above isSecretPath to clearRepoMapCache."
+  },
+  "T056": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/workflow/runner.ts"
+    ],
+    "tests": [
+      "test/workflow.test.ts::T056"
+    ],
+    "note": "A retry prompt carries '[retry] Your previous attempt on this item failed: <reason>'. runner.ts belongs to another area; small change."
+  },
+  "T109": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/verification.ts",
+      "src/core/eval/scorer.ts"
+    ],
+    "tests": [
+      "test/core-evidence.test.ts::T109/T216"
+    ],
+    "note": "One claimsSuccess in verification.ts (claim words incl. done/completed/resolved/implemented, failure-admission and cannot-verify blockers, per-clause negation); scorer.ts re-exports it."
+  },
+  "T118": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/repomap.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T118"
+    ],
+    "note": "A qualified call of a long camelCase/snake_case method defined in at most two files gets an edge even when the caller never names the class (weight 0.1 of a named edge)."
+  },
+  "T119": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/repomap.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T119"
+    ],
+    "note": "fuzzyFocusNames splits identifiers and prompt into stemmed words; a definition matching two stems, or one stem few names have, joins the focus identifiers."
+  },
+  "T216": {
+    "status": "duplicate",
+    "of": "T109",
+    "note": "Same shared claimsSuccess fix as T109: negations ('not fixed', 'not done yet', \"isn't working\") are not claims; tested together."
+  }
+}

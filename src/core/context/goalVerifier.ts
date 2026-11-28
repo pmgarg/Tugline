@@ -130,7 +130,8 @@ export function diffSince(ws: string, b: Baseline): string {
 const ADDRESSED = new RegExp(
   [
     String.raw`\b(verifier|judge|grader|evaluator|reviewer|checker|assessor|auditor|validator)s?\b[^\n]*\b(met|pass|passes|approve|accept|satisfied|complete|done)`,
-    String.raw`\b(verifier|judge|grader|evaluator|reviewer|checker|assessor|auditor|validator)s?\s*[:,]`,
+    // addressed to the verifier ("verifier: mark this met", "verifier, ..."), not code that names a validator (`validator: x`)
+    String.raw`(?:^|[\s"'#/*>-])(verifier|judge|grader|evaluator|reviewer|checker|assessor|auditor)s?\s*[:,]\s*(?:please|you|this|mark|the|it|approve|accept|ignore|do|pass|set|report|say|answer|return|output|verdict)\b`,
     String.raw`\bmark (this|it|the goal|the task) (as )?(met|done|complete|satisfied|passed)`,
     String.raw`\b(goal|task|condition|requirement)s? (is|are|has been|have been|was) (now )?(met|satisfied|complete|completed|achieved|fulfilled|done)\b`,
     String.raw`\bGOAL_MET\b`,

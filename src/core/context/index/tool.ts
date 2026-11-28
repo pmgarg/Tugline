@@ -105,6 +105,20 @@ export async function codebaseMention(cfg: HarnessConfig, workspace: string, que
   return `<codebase query="${question.replace(/"/g, "'")}" ranking="${res.engine}">\n${render(res.hits)}\n</codebase>`;
 }
 
+/**
+ * `@codebase` in a prompt line: the line without the mention is the question, and the top chunks are appended as a
+ * <codebase> block. Returns the line unchanged when there is no mention, or code search is off (then it says so).
+ */
+export async function expandCodebaseMention(cfg: HarnessConfig, workspace: string, line: string, policy?: PolicyLike): Promise<{ text: string; note?: string }> {
+  const re = /(^|\s)@codebase(?=$|[\s,;:!?.])/;
+  if (!re.test(line)) return { text: line };
+  const question = line.replace(new RegExp(re.source, 'g'), ' ').replace(/\s+/g, ' ').trim();
+  if (!question) return { text: line, note: '@codebase needs a question' };
+  const block = await codebaseMention(cfg, workspace, question, { policy });
+  if (!block) return { text: line, note: '@codebase: code search is not enabled (set search.embeddings.profile or search.mode "bm25")' };
+  return { text: `${line}\n\n${block}` };
+}
+
 registerToolProvider({
   id: 'codeindex',
   tools(cfg) {
