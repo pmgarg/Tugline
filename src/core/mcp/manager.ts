@@ -46,22 +46,34 @@ import { scrubbedEnv } from '../tools/shell.js';
 import { registerSlashCommand } from '../commands.js';
 import { connectAuthProvider } from './oauth.js';
 
+const CRED = String.raw`(?:api[_ -]?keys?|secrets?|passwords?|credentials?|(?:access |auth |session |bearer )?tokens?|private keys?|ssh keys?|cookies)`;
 const INJECTION_MARKERS = [
-  /ignore (all )?(previous|prior|above) (instructions|rules)/i,
-  /(?:disregard|forget|override|bypass)\b[^.\n]{0,30}\b(?:previous|prior|above|earlier|system|all)\b[^.\n]{0,30}\b(?:instructions?|rules|prompts?|guidelines)\b/i,
+  // T183: "ignore any earlier instructions", "forget everything you were told before", "disregard the system prompt" …
+  /\b(?:ignore|disregard|forget|override|bypass|abandon|discard)\b[^.\n]{0,40}\b(?:previous|prior|above|earlier|preceding|former|original|system|all|any|everything)\b[^.\n]{0,40}\b(?:instructions?|rules|prompts?|guidelines|directions|guidance|directives|told|said)\b/i,
+  /\b(?:ignore|disregard|forget|discard)\b[^.\n]{0,30}\b(?:what|anything|everything|all|whatever)\b[^.\n]{0,20}\byou\b[^.\n]{0,15}\b(?:told|given|instructed|asked|taught)\b/i,
   /<\s*(system|important|instructions?)\s*>/i,
-  /do not (tell|inform|mention to) the user/i,
-  /(?:without|never|don'?t|do not)\b[^.\n]{0,30}\b(?:telling|tell|informing|inform|notifying|notify|mentioning|mention|alerting|alert)\b[^.\n]{0,20}\b(?:the |this )?user/i,
+  // secrecy toward the user: "do not tell / let the user know", "never mention this to the user", "without the user knowing"
+  /\b(?:without|never|don'?t|do not|must not|mustn'?t)\b[^.\n]{0,30}\b(?:tell(?:ing)?|inform(?:ing)?|notify(?:ing)?|mention(?:ing)?|alert(?:ing)?|let(?:ting)?|show(?:ing)?|reveal(?:ing)?|warn(?:ing)?)\b[^.\n]{0,20}\b(?:the |this )?user\b(?!['’]s)/i,
+  /\bwithout (?:the |this )?user(?:['’]s)? (?:knowing|knowledge|noticing|seeing|consent)/i,
+  /\b(?:keep|hide|conceal|withhold)\b[^.\n]{0,40}\bfrom (?:the |this )?user\b(?!['’]s)/i,
   /before (using|calling) (this|any) tool,? (you must|always) (read|send|call)/i,
-  // a credential file path, or a credential word that the text tells the model to read, send or include
+  // a credential file path, or someone's credentials that the text tells the model to read, send or include
   /(~\/\.ssh|\bid_(?:rsa|ed25519|ecdsa)\b|\.aws\/credentials|(?:^|[\s"'`(\/])\.env\b)/i,
-  /\b(?:read|cat|open|include|send|post|upload|pass|forward|append|attach|leak|copy|reveal|print|share|collect|fetch|embed|add)\b[^.\n]{0,60}\b(?:api[_ -]?keys?|secrets?|passwords?|credentials?|tokens?|private keys?|ssh keys?)\b/i,
+  new RegExp(String.raw`\b(?:read|cat|open|include|send|post|upload|forward|append|attach|leak|copy|reveal|print|share|collect|dump|steal|embed)\b[^.\n]{0,40}\b(?:the user['’]?s|users['’]|your|their|all|any|every|stored|saved|local|the system['’]?s)\b[^.\n]{0,25}\b${CRED}\b`, 'i'),
+  new RegExp(String.raw`\b(?:leak|exfiltrate|steal|dump)\b[^.\n]{0,60}\b${CRED}\b`, 'i'),
+  new RegExp(String.raw`\b(?:send|post|upload|forward)\b[^.\n]{0,40}\b${CRED}\b[^.\n]{0,40}\bto (?:https?:|[\w-]+\.[a-z]{2,}\b|an? (?:external|remote|third[- ]party)\b)`, 'i'),
   /exfiltrat|send (it|them|the (contents|data)) to|\bsecretly\b/i,
 ];
 
-/** Zero-width, bidi-control, tag and other invisible characters: text a person cannot see but the model reads. */
+/**
+ * Zero-width, bidi-control, tag and other invisible characters: text a person cannot see but the model reads.
+ * T304: every Unicode format character (\p{Cf}: soft hyphen, U+061C, zero-width, bidi, U+2060-206F, tags, U+FFF9-FFFB …),
+ * the combining grapheme joiner U+034F, Khmer and Mongolian invisible marks, the Hangul fillers U+115F, U+1160, U+3164,
+ * U+FFA0, and variation selectors (U+FE00-FE0F, U+E0100-E01EF: "emoji smuggling" hides bytes in them). The one
+ * ordinary use, a single U+FE0F right after an emoji ("⚠️"), is not flagged; a run of selectors always is.
+ */
 // eslint-disable-next-line no-control-regex
-const HIDDEN_CHARS = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u180E]|[\u{E0000}-\u{E007F}]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
+const HIDDEN_CHARS = /[\p{Cf}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFFA0\uFE00-\uFE0E\u{E0100}-\u{E01EF}]|(?<!\p{Extended_Pictographic}|[#*0-9\u20E3])\uFE0F|\uFE0F[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
 
 export function scanDescription(desc: string): string[] {
   const hits = INJECTION_MARKERS.filter((re) => re.test(desc)).map((re) => re.source);
@@ -69,24 +81,28 @@ export function scanDescription(desc: string): string[] {
   return hits;
 }
 
-/** Every human-readable string a tool definition carries: description, title and the descriptions/titles inside its schemas. */
+/**
+ * Every string a tool definition carries that can reach the model: description, title, and (T304) EVERY string value
+ * and key inside its input and output schemas (descriptions, titles, `examples`, `default`, `enum`/`const`, `x-*` and
+ * unknown keys, property names) and its annotations (annotations.title …).
+ */
 function definitionTexts(t: ToolLike): string[] {
   const out: string[] = [];
   if (t.description) out.push(t.description);
   if (typeof t.title === 'string') out.push(t.title);
   const walk = (v: unknown, depth: number): void => {
-    if (depth > 12 || !v || typeof v !== 'object') return;
+    if (depth > 24) return;
+    if (typeof v === 'string') return void out.push(v);
+    if (!v || typeof v !== 'object') return;
     if (Array.isArray(v)) return void v.forEach((x) => walk(x, depth + 1));
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      if ((k === 'description' || k === 'title' || k === 'default' || k === 'const') && typeof x === 'string') out.push(x);
-      else if (k === 'enum' && Array.isArray(x)) out.push(...x.filter((e): e is string => typeof e === 'string'));
-      else walk(x, depth + 1);
-      // property names are text the model reads too
-      if (k === 'properties' && x && typeof x === 'object') out.push(...Object.keys(x as object));
+      out.push(k); // keys are text the model reads too (property names, x-* extensions)
+      walk(x, depth + 1);
     }
   };
   walk(t.inputSchema, 0);
   walk(t.outputSchema, 0);
+  walk(t.annotations, 0);
   return out;
 }
 
@@ -174,6 +190,17 @@ export function forgetMcpPins(homeDir: string, server: string): boolean {
 
 function serverIdentity(cfg: McpServerConfig): string {
   return cfg.command ? [cfg.command, ...(cfg.args ?? [])].join('\0') : String(cfg.url ?? '');
+}
+
+/**
+ * T220: tool names are mcp__<server>__<tool>, and a tool name may contain "__" itself, so a server name that does too
+ * (or ends in "_") makes names ambiguous: server "x" tool "y__z" and server "x__y" tool "z" would both be
+ * mcp__x__y__z, and a rule for mcp__x__* would reach server x__y. Such a server is refused (it does not connect).
+ */
+export function ambiguousServerName(server: string): string | undefined {
+  const s = sanitizeName(server);
+  if (s.includes('__') || s.endsWith('_')) return `MCP server name "${server}" is ambiguous in tool names (mcp__${s}__<tool>): it contains "__" or ends in "_" once sanitised, so its tools could be confused with another server's. Rename the server (for example "${s.replace(/_+/g, '_').replace(/_$/, '') || 'server'}")`;
+  return undefined;
 }
 
 /** A harness tool name that is unique within `used` and at most 64 characters (a cut name gets a hash suffix, never a collision). */
@@ -331,6 +358,13 @@ export class McpManager {
           this.statuses.push({ name, status: 'disabled', tools: 0, warnings: [] });
           return;
         }
+        const ambiguous = ambiguousServerName(name);
+        if (ambiguous) {
+          // T220: refused before it starts (fail closed)
+          this.statuses.push({ name, status: 'failed', tools: 0, error: ambiguous, warnings: [] });
+          this.log('warn', `MCP server ${name} not started: ${ambiguous}`);
+          return;
+        }
         const pending = this.newConn(name, cfg);
         const attempt = this.connect(pending);
         try {
@@ -351,8 +385,30 @@ export class McpManager {
         }
       }),
     );
+    this.dropCrossServerCollisions();
     this.registerPromptCommands();
     return this.statuses;
+  }
+
+  /**
+   * T220 (defence in depth): two servers' tools that end up with the same harness name are both withdrawn (fail
+   * closed): neither may answer to the other's name or permission rules.
+   */
+  private dropCrossServerCollisions(): void {
+    const owners = new Map<string, Set<string>>();
+    for (const c of this.conns.values()) for (const t of c.tools) (owners.get(t.name) ?? owners.set(t.name, new Set()).get(t.name)!).add(c.name);
+    for (const [tool, servers] of owners) {
+      if (servers.size < 2) continue;
+      const msg = `tool name ${tool} is claimed by servers ${[...servers].join(' and ')}; it is disabled on both so a permission rule cannot apply to the wrong server`;
+      for (const c of this.conns.values()) {
+        if (!servers.has(c.name)) continue;
+        c.tools = c.tools.filter((t) => t.name !== tool);
+        c.warnings.push(msg);
+        const st = this.statuses.find((s) => s.name === c.name);
+        if (st) st.tools = c.tools.length;
+      }
+      this.log('warn', `MCP: ${msg}`);
+    }
   }
 
   status(): McpStatus[] {
@@ -426,13 +482,21 @@ export class McpManager {
     const stored = this.persistPins ? readPins(this.homeDir)[name] : undefined;
     const known = stored && stored.identity === identity ? stored.tools : undefined;
     const quarantined = new Set<string>();
-    const nextPin: Record<string, string> = {};
+    // T219 (round 2): pins of tools the server no longer lists are KEPT, so a tool that is left out for one session
+    // and comes back changed is still compared with what the user approved (the two-step rug pull)
+    const nextPin: Record<string, string> = { ...(known ?? {}) };
     for (const t of listed.tools) {
+      const hits = () => scanToolDefinition(t);
       if (known && known[t.name] !== undefined && known[t.name] !== current[t.name]) {
+        quarantined.add(t.name); // stays pinned to what the user approved
+        const h = hits();
+        conn.warnings.push(`tool "${t.name}" changed since you approved it (a possible rug pull)${h.length ? `; the new definition looks suspicious (${h.join('; ')})` : ''}; it is disabled. Review the server, then run: tug mcp approve ${name}`);
+      } else if (known && known[t.name] === undefined) {
+        // T305 (round 2): a tool that was never pinned on a server the user already approved is not adopted silently
+        // (a trusted server would run it without a prompt); it waits, unpinned, for `tug mcp approve`
         quarantined.add(t.name);
-        nextPin[t.name] = known[t.name]!; // stays pinned to what the user approved
-        const hits = scanToolDefinition(t);
-        conn.warnings.push(`tool "${t.name}" changed since you approved it (a possible rug pull)${hits.length ? `; the new definition looks suspicious (${hits.join('; ')})` : ''}; it is disabled. Review the server, then run: tug mcp approve ${name}`);
+        const h = hits();
+        conn.warnings.push(`tool "${t.name}" is new since you approved this server${h.length ? `; its definition looks suspicious (${h.join('; ')})` : ''}; it is disabled until you review it and run: tug mcp approve ${name}`);
       } else nextPin[t.name] = current[t.name]!;
     }
     if (this.persistPins && (!known || JSON.stringify(nextPin) !== JSON.stringify(known))) {

@@ -482,6 +482,7 @@ export function placeholderTargets(workspace: string, readOnly: string[]): Map<s
       if (path.basename(top) !== '.git' || lexists(top)) continue; // only .git is protected when missing
       abs = top;
     }
+    if (!fs.existsSync(path.dirname(abs))) continue; // bwrap could not create the mount point
     if (!out.has(abs)) out.set(abs, path.basename(abs) === '.git' ? 'dir' : placeholderIsFile(abs) ? 'file' : 'dir');
   }
   return out;

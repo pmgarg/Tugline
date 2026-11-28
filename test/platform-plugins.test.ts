@@ -269,6 +269,27 @@ test('T179: a marketplace named ".." or "." is refused and nothing outside its o
   assert.ok(fs.existsSync(path.join(outside, 'f')));
 });
 
+test('T179 round 2: the store\'s own root names (installed.json …) are refused as plugin and marketplace names; removal never touches the state', async () => {
+  const home = freshHome();
+  const good = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-good-'));
+  fs.writeFileSync(path.join(good, 'tugline-plugin.json'), JSON.stringify({ name: 'good', version: '1.0.0' }));
+  await installPlugin(home, good, { trust: true });
+  const state = path.join(home, 'plugins', 'installed.json');
+  const before = fs.readFileSync(state, 'utf8');
+  for (const bad of ['installed.json', 'Installed.JSON', 'installed.json.123.tmp']) {
+    const plug = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-res-'));
+    fs.writeFileSync(path.join(plug, 'tugline-plugin.json'), JSON.stringify({ name: bad, version: '1.0.0' }));
+    await assert.rejects(installPlugin(home, plug, { trust: true }), /invalid plugin name/, bad);
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-mkt-')), 'marketplace.json');
+    fs.writeFileSync(f, JSON.stringify({ name: bad, plugins: [] }));
+    await assert.rejects(addMarketplace(home, f), /invalid marketplace name/, bad);
+    assert.equal(removePlugin(home, bad), false, bad);
+    assert.ok(fs.statSync(state).isFile(), `the state file is still a file after "${bad}"`);
+  }
+  assert.equal(fs.readFileSync(state, 'utf8'), before, 'state unchanged');
+  assert.ok(readState(home).plugins.good, 'the other plugin keeps its record');
+});
+
 test('T184: an MCP server added by a plugin that collides with another server once sanitised is refused at config load', async () => {
   const home = freshHome();
   const plug = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-collide-'));
