@@ -323,3 +323,4 @@ T316 | S | policy | V1-review | with the working directory inside ~/.ssh, `ls | 
 T317 | S | classifier | V1-review | the auto-mode classifier is never shown the command's working directory (describeCall)
 T318 | S | policy | V1-review | policyForConfig omits credentialPaths and autoClassifyAllShell, which the agent passes
 T319 | S | policy | V1-review | the git -C <dir> allowlist check is textual: a symlink pointing outside the workspace is accepted
+T320 | S | hooks | V2-review | container sessions set hooks: {} in the inner config, so the user's PreToolUse guard hooks never run inside a container session (undocumented)
