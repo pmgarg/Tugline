@@ -257,3 +257,15 @@ test('scorer v2: a failing run interrupted by the LLM endpoint is not_evaluable'
   const r: any = { runId: 'x', manifest: { task: 't', arm: 'a', repeat: 1 }, stopReason: 'error', finalText: 'LLM error: cannot reach http://127.0.0.1:8080', stats: { turns: 8, llmCalls: 8, successfulLlmCalls: 7, unparseableReplies: 0, toolCalls: 7, toolErrors: 0, refusals: 0, promptTokens: 1, completionTokens: 1, costUsd: 0, durationMs: 1, filesChanged: [], commandsRun: [] }, events: [], protectedBefore: {}, protectedAfter: {}, acceptance: [{ command: 'pytest', exitCode: 1, output: '' }], verificationCommands: ['pytest'] };
   assert.equal(scoreRun(r).outcome, 'not_evaluable');
 });
+
+test('allowlist runner allows git -C <inside dir> and harmless -o/-C, still refuses -c and escapes (T105)', () => {
+  const allow = ['git'];
+  assert.deepEqual(checkAllowlisted('git -C sub/dir status', allow), ['git', '-C', 'sub/dir', 'status']);
+  assert.deepEqual(checkAllowlisted('git ls-files -o', allow), ['git', 'ls-files', '-o']);
+  assert.deepEqual(checkAllowlisted('git grep -o foo', allow), ['git', 'grep', '-o', 'foo']);
+  assert.deepEqual(checkAllowlisted('git blame -C file.ts', allow), ['git', 'blame', '-C', 'file.ts']);
+  assert.deepEqual(checkAllowlisted('git commit -C HEAD', allow), ['git', 'commit', '-C', 'HEAD']);
+  for (const bad of ['git -c core.pager=sh log', 'git -C /etc status', 'git -C ../other status', 'git -C ~ status', 'git -C $X status', 'git -C', 'git diff --output=/tmp/x', 'git log -c core.pager=sh', 'git --git-dir=/x status', 'git -C sub -c core.pager=sh log', 'git status -o x']) {
+    assert.throws(() => checkAllowlisted(bad, allow), /refused|can execute|reach outside/, bad);
+  }
+});

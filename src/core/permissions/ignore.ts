@@ -222,7 +222,8 @@ export class IgnoreIndex {
 
   private relOf(absOrRel: string): string | null {
     const rel = path.isAbsolute(absOrRel) ? path.relative(this.root, absOrRel) : absOrRel;
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    // `..secret` is a file name inside the workspace; only `..` and `../…` leave it
+    if (rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../') || path.isAbsolute(rel)) return null;
     return rel.split(path.sep).join('/');
   }
 

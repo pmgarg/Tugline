@@ -67,6 +67,29 @@ export function splitArgs(cmd: string): string[] {
 const GIT_FORBIDDEN_OPT = /^(-c|-C|-O|--config-env|--exec-path|--git-dir|--work-tree|--namespace|--super-prefix|--upload-pack|--receive-pack|--exec|--output|--open-files-in-pager|--ext-diff|--textconv|--template|--separate-git-dir|-o)(=|$)|^-c.|^-O./;
 
 /**
+ * Subcommands where a short `-C` / `-o` is an ordinary option of that command, not the global "run in another
+ * directory" / "write the output here": `commit -C <commit>`, `blame -C`, `log|diff|show -C` (detect copies),
+ * `branch|switch -C` (reset a branch), `grep -o` (only matching), `ls-files -o` (others), `commit -o` (only).
+ * Everywhere else they stay refused (`format-patch -o dir`, `archive -o file` write where they are told).
+ */
+const GIT_SAFE_SHORT: Record<string, string[]> = {
+  commit: ['-C', '-o'],
+  blame: ['-C'],
+  log: ['-C'],
+  diff: ['-C'],
+  show: ['-C'],
+  branch: ['-C'],
+  switch: ['-C'],
+  grep: ['-o'],
+  'ls-files': ['-o'],
+};
+
+/** `git -C <dir>` is fine when <dir> stays below the working directory (relative, no `..`, no `~`, no variables). */
+function gitDirInside(dir: string | undefined): boolean {
+  return !!dir && !path.isAbsolute(dir) && !/^[~-]/.test(dir) && !dir.split(/[\\/]/).includes('..') && !/[$`]/.test(dir);
+}
+
+/**
  * S17 allowlist checks. Throws ToolError with a teaching message on refusal.
  * This bounds accidents and shell injection; it is not a sandbox against an
  * adversarial model (an allowlisted interpreter can run a script the agent
@@ -97,9 +120,22 @@ export function checkAllowlisted(command: string, allowlist: string[]): string[]
   }
   if (['npx', 'pnpx', 'bunx', 'uvx'].includes(program) && args.some((a) => /^(-c|--call)(=|$)/.test(a))) throw new ToolError(`${program} -c is refused: it runs an arbitrary shell command.`);
   if (program === 'git') {
-    const bad = args.find((a) => GIT_FORBIDDEN_OPT.test(a));
+    // global options come before the subcommand: `-C <dir>` is allowed for a directory inside the working directory;
+    // `-c` (which can run code), `--git-dir`, `--work-tree` … stay refused wherever they appear
+    let k = 0;
+    while (k < args.length && args[k]!.startsWith('-')) {
+      if (args[k] === '-C') {
+        if (!gitDirInside(args[k + 1])) throw new ToolError(`git option '-C ${args[k + 1] ?? ''}' can reach outside the workspace; only a relative directory inside it is allowed. Refused`);
+        k += 2;
+        continue;
+      }
+      if (GIT_FORBIDDEN_OPT.test(args[k]!)) throw new ToolError(`git option '${args[k]}' can execute programs or reach outside the workspace; refused`);
+      k++;
+    }
+    const sub = args[k] ?? '';
+    const safeShort = GIT_SAFE_SHORT[sub] ?? [];
+    const bad = args.slice(k + 1).find((a) => GIT_FORBIDDEN_OPT.test(a) && !safeShort.includes(a));
     if (bad) throw new ToolError(`git option '${bad}' can execute programs or reach outside the workspace; refused`);
-    const sub = args.find((a) => !a.startsWith('-')) ?? '';
     if (!GIT_SUBCOMMANDS.includes(sub)) throw new ToolError(`git ${sub || '(none)'} is refused in allowlist mode. Allowed: ${GIT_SUBCOMMANDS.join(', ')}. (The agent may change the repository; it may not publish it.)`);
   }
   return argv;

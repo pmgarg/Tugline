@@ -450,3 +450,28 @@ test('N23: audit export --since uses local calendar days (UTC+4 just after midni
     else process.env.TZ = prevTz;
   }
 });
+
+test('N22 (T127): an answer for an earlier day does not satisfy usage.failClosed', async () => {
+  const { orgQuotaCheck } = await import('../src/core/policy/orgUsage.js');
+  const http = await import('node:http');
+  resetOrgUsage();
+  const server = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ date: '2001-01-01', user: 'alice', used: { tokens: 5, costUsd: 0 }, quota: { tokensPerDay: 1_000_000 } }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/usage`;
+  try {
+    for (const failClosed of [false, true]) {
+      resetOrgUsage();
+      const cfg = govern(testConfig('http://unused'), managedFile({ usage: { url, intervalSeconds: 3600, failClosed, user: 'alice' } }));
+      await syncOrgUsage(cfg); // a good answer, but dated 2001-01-01: it says nothing about today's quota
+      const stop = orgQuotaCheck(cfg, { tokens: 1, costUsd: 0 });
+      if (failClosed) assert.match(stop ?? '', /usage server .* could not be reached .*last answer is for 2001-01-01.*usage\.failClosed/);
+      else assert.equal(stop, undefined);
+    }
+  } finally {
+    server.close();
+    resetOrgUsage();
+  }
+});

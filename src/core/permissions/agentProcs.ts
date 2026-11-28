@@ -31,6 +31,16 @@ export function newCommandId(): string {
   return `${PROCESS_TOKEN}-${++seq}`;
 }
 
+/**
+ * The value of the TUG_GUARD_ID variable in a `/proc/<pid>/environ` text (NUL-separated `NAME=value`). The name must
+ * start the text or follow a NUL: a substring search was fooled by `XTUG_GUARD_ID=<id>` (a process hiding from the
+ * guard under another variable's name) or by a value that contains the text.
+ */
+export function guardIdIn(environ: string): string | undefined {
+  for (const entry of environ.split('\0')) if (entry.startsWith(`${GUARD_ENV}=`)) return entry.slice(GUARD_ENV.length + 1);
+  return undefined;
+}
+
 /** pids of live processes whose environment has TUG_GUARD_ID equal to `id` (or starting with `prefix`). */
 export function processesWithGuardId(match: { id?: string; prefix?: string; /** ids to leave out (commands still running) */ except?: ReadonlySet<string> }, platform: NodeJS.Platform = process.platform): number[] {
   const ok = (v: string) => !match.except?.has(v) && (match.id !== undefined ? v === match.id : match.prefix !== undefined && v.startsWith(match.prefix));
@@ -50,10 +60,9 @@ export function processesWithGuardId(match: { id?: string; prefix?: string; /** 
       } catch {
         continue;
       }
-      const i = env.indexOf(`${GUARD_ENV}=`);
-      if (i < 0) continue;
-      const end = env.indexOf('\0', i);
-      if (ok(env.slice(i + GUARD_ENV.length + 1, end < 0 ? undefined : end))) {
+      const id = guardIdIn(env);
+      if (id === undefined) continue;
+      if (ok(id)) {
         // zombies have exited already
         try {
           if (/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${p}/stat`, 'latin1'))) continue;

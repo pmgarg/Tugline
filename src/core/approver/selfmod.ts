@@ -3,24 +3,9 @@
  * build files that run code, rc files). In `auto` mode a write to one is on the deterministic floor; in `acceptEdits`
  * it asks (review finding 8). No imports from the permission engine, so policy.ts can use it without a cycle.
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
-
-function physicalPath(p: string): string {
-  const abs = path.resolve(p);
-  const tail: string[] = [];
-  for (let head = abs; ; ) {
-    try {
-      return path.join(fs.realpathSync.native(head), ...tail.reverse());
-    } catch {
-      const parent = path.dirname(head);
-      if (parent === head) return abs;
-      tail.push(path.basename(head));
-      head = parent;
-    }
-  }
-}
+import { physicalPath } from '../util/physicalPath.js';
 
 /**
  * Files whose change runs code later or changes the agent itself. Written in auto mode they always go to the human
@@ -78,6 +63,5 @@ function globCanName(pattern: string, anySegment: boolean): boolean {
 }
 
 
-/** File names the floor protects, for globs that match nothing yet (`> Makefil?`, `> .githu?/workflows/x`). */
 /** The file and directory names the patterns above protect (for matching globs against them). */
-const NAMES = ['.git', '.husky', '.tugline', '.claude', '.agents', '.cursor', '.vscode', '.qwen', 'AGENTS.md', 'CLAUDE.md', 'QWEN.md', 'GEMINI.md', '.mcp.json', '.github', '.gitlab-ci.yml', '.circleci', '.gitmodules', '.gitattributes', '.gitconfig', '.envrc', '.pre-commit-config.yaml', 'package.json', '.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', 'setup.py', 'setup.cfg', 'conftest.py', 'sitecustomize.py', 'usercustomize.py', 'Makefile', 'GNUmakefile', 'justfile', '.justfile', 'Taskfile.yml', 'Taskfile.yaml', '.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.inputrc', '.ssh', 'azure-pipelines.yml', 'bitbucket-pipelines.yml', '.travis.yml', 'appveyor.yml', 'Jenkinsfile'];
+const NAMES = ['.git', '.husky', '.tugline', '.claude', '.agents', '.cursor', '.vscode', '.qwen', 'AGENTS.md', 'CLAUDE.md', 'QWEN.md', 'GEMINI.md', '.mcp.json', '.github', '.gitlab-ci.yml', '.circleci', '.gitmodules', '.gitattributes', '.gitconfig', '.envrc', '.pre-commit-config.yaml', 'package.json', '.npmrc', '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', 'setup.py', 'setup.cfg', 'conftest.py', 'sitecustomize.py', 'usercustomize.py', 'Makefile', 'GNUmakefile', 'justfile', '.justfile', 'Taskfile.yml', 'Taskfile.yaml', '.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.inputrc', '.ssh', '.config/fish', '.config/autostart', '.config/systemd', 'azure-pipelines.yml', 'bitbucket-pipelines.yml', '.travis.yml', 'appveyor.yml', 'Jenkinsfile'];

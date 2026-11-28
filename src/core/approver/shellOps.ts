@@ -8,6 +8,7 @@
  * Static analysis has limits (variables, interpreters, `xargs`); those spellings are what the
  * prefilter's obfuscation rules, the sandbox and the classifier are for.
  */
+import os from 'node:os';
 import path from 'node:path';
 import { normalizeCommand } from './normalize.js';
 import { shellWriteTargets } from '../permissions/shellWrites.js';
@@ -22,9 +23,15 @@ export interface ShellOps {
 const READERS = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'tac', 'strings', 'xxd', 'od', 'hexdump', 'base64', 'jq', 'yq', 'wc', 'sort', 'uniq', 'cut', 'diff', 'cmp', 'md5sum', 'sha256sum', 'sha1sum', 'file', 'stat', 'source', '.', 'zcat', 'gunzip', 'openssl', 'iconv', 'awk', 'gawk', 'sed', 'cp', 'scp', 'rsync', 'tar', 'zip', 'gpg', 'sqlite3', 'python', 'python3', 'node', 'ruby', 'perl']);
 const GREPS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
 const FETCHERS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'aria2c', 'httpie']);
-/** Flags whose next argument is a value, not a file. */
-const VALUE_FLAGS = new Set(['-e', '-f', '-m', '-n', '-A', '-B', '-C', '-o', '-O', '-H', '-X', '-d', '-u', '-t', '-T', '-c', '-i', '-I', '-k']);
-const GREP_VALUE_FLAGS = new Set(['-e', '-f', '-m', '-A', '-B', '-C', '-g', '--glob', '-t', '--type', '-T', '--max-count']);
+/**
+ * Flags whose next argument is a value, not a file, for the grep-likes only. Every other reader treats ALL its
+ * non-flag words as files: a flag list shared by all programs made `cat -n secrets/k`, `cat -A .env` and `tail -f log`
+ * swallow the file as a flag value, so a deny rule on that file never fired. A value mistaken for a file costs nothing
+ * (a path that is not under the rule), a file mistaken for a value is a missed read, so this errs on the first.
+ */
+const GREP_VALUE_FLAGS = new Set(['-e', '-m', '-A', '-B', '-C', '-g', '--glob', '-t', '--type', '-T', '--max-count']);
+/** Flags whose value is a file the program reads (`grep -f patterns`, `rg --file=…`). */
+const GREP_FILE_FLAGS = new Set(['-f', '--file']);
 
 function hostOf(arg: string): string | undefined {
   const m = arg.match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/@\s]*@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)/i);
@@ -44,11 +51,15 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     const [prog, ...args] = c.argv;
     if (!prog) continue;
     if (prog === 'cd' && args.length <= 1) {
-      if (args[0] && !/^[$~-]/.test(args[0])) dir = path.resolve(dir, args[0]);
+      if (!args[0] || args[0] === '~') dir = os.homedir();
+      else if (args[0].startsWith('~/')) dir = path.resolve(os.homedir(), args[0].slice(2));
+      else if (!/^[$~-]/.test(args[0])) dir = path.resolve(dir, args[0]);
       continue;
     }
     for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) out.reads.push(path.resolve(dir, r.target));
-    const valueFlags = GREPS.has(prog) ? GREP_VALUE_FLAGS : VALUE_FLAGS;
+    const grepLike = GREPS.has(prog);
+    // cp/mv/scp/rsync: `-t DIR` / `--target-directory DIR` is the destination, every other word is a source
+    const targetDir = ['cp', 'scp', 'rsync'].includes(prog) ? args.findIndex((a) => a === '-t' || a === '--target-directory') : -1;
     const pos: string[] = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
@@ -57,7 +68,11 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
         break;
       }
       if (a.startsWith('-')) {
-        if (valueFlags.has(a)) i++;
+        if (grepLike && GREP_FILE_FLAGS.has(a) && args[i + 1]) out.reads.push(path.resolve(dir, args[i + 1]!));
+        else if (grepLike && /^--file=/.test(a)) out.reads.push(path.resolve(dir, a.slice(7)));
+        if (grepLike && GREP_VALUE_FLAGS.has(a)) i++;
+        else if (grepLike && GREP_FILE_FLAGS.has(a)) i++;
+        else if (i === targetDir) i++;
         continue;
       }
       pos.push(a);
@@ -76,7 +91,8 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     }
     if (READERS.has(prog)) {
       // `sed 's/a/b/' f` / `awk '{…}' f`: the first positional is the script
-      const files = prog === 'sed' || prog === 'awk' || prog === 'gawk' ? pos.slice(1) : prog === 'cp' || prog === 'scp' || prog === 'rsync' ? pos.slice(0, -1) : pos;
+      // sed/awk: the script word is counted too (a harmless extra candidate), because with `-e`/`-f` it is not the first word
+      const files = prog === 'cp' || prog === 'scp' || prog === 'rsync' ? (targetDir >= 0 ? pos : pos.slice(0, -1)) : pos;
       for (const p of files) if (!/^[a-z]+:\/\//i.test(p) && !/^[\w.-]+@[\w.-]+:/.test(p)) out.reads.push(path.resolve(dir, p));
     }
   }

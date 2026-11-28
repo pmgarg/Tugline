@@ -14,6 +14,7 @@
  * layer 3 (the OS sandbox) mounts it read-only.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { normalizeCommand, type SimpleCommand } from '../approver/normalize.js';
 
@@ -176,17 +177,44 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   return out;
 }
 
+/**
+ * Stands in for a working directory that is only known at run time (`cd $X`, `cd -`, a computed target): a relative
+ * target written after it resolves under this name, which is outside every workspace, so the policy asks
+ * ("the command writes outside the workspace") instead of trusting the directory the command started in.
+ */
+export const UNKNOWN_CWD = '/__tug_unknown_cwd__';
+
+/** Where `cd ARGS` goes, or null when that is only known at run time. `cd` alone and `cd ~` go home. */
+function cdTarget(dir: string, args: string[]): string | null {
+  const a = args.filter((x) => !/^-[LPe@]+$/.test(x));
+  if (a.length === 0) return os.homedir();
+  if (a.length > 1) return null;
+  const t = a[0]!;
+  if (t === '~' || t.startsWith('~/')) return path.resolve(os.homedir(), t.slice(2));
+  if (t === '-' || /[$`~*?[{]/.test(t)) return null;
+  return path.resolve(dir, t);
+}
+
 /** Every file a command line writes or removes that can be known without running it. */
 export function shellWriteTargets(command: string, cwd: string, depth = 0): ShellWrite[] {
   const n = normalizeCommand(command);
   const out: ShellWrite[] = [];
   let dir = cwd;
+  let unknown = false;
   for (const c of n.commands) {
-    if (c.argv[0] === 'cd' && c.argv.length <= 2) {
-      if (c.argv[1] && !/^[$~-]/.test(c.argv[1])) dir = path.resolve(dir, c.argv[1]);
+    if (c.argv[0] === 'cd') {
+      const to = cdTarget(dir, c.argv.slice(1));
+      if (to === null) unknown = true;
+      else {
+        dir = to;
+        // an absolute cd re-anchors a directory that was unknown; a relative one after an unknown stays unknown
+        if (c.argv.slice(1).some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || c.argv.length === 1) unknown = false;
+      }
       continue;
     }
     out.push(...targetsOf(c, dir));
+    // after a `cd` we cannot follow the relative targets also land under an unknown directory: policy asks for those
+    if (unknown) out.push(...targetsOf(c, UNKNOWN_CWD).filter((w) => w.path.startsWith(UNKNOWN_CWD)));
   }
   if (depth < 4) for (const inner of [...n.shell, ...n.subst]) out.push(...shellWriteTargets(inner, dir, depth + 1));
   return out;

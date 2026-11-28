@@ -130,7 +130,8 @@ export function orgQuotaCheck(cfg: HarnessConfig, next: { tokens: number; costUs
   refreshIfStale(cfg, u);
   const st = states.get(`${cfg.homeDir}\0${u.url}`);
   if (!st?.answer || st.answer.date !== localDate()) {
-    if (u.failClosed && st && !st.answer) return `Stopped before ${when}: the company usage server (${u.url}) could not be reached (${st.lastError ?? 'no answer'}) and the managed policy requires it (usage.failClosed).`;
+    // no answer at all, or only an answer for an earlier day (quota figures from yesterday say nothing about today)
+    if (u.failClosed && st) return `Stopped before ${when}: the company usage server (${u.url}) could not be reached (${st.lastError ?? (st.answer ? `its last answer is for ${st.answer.date}` : 'no answer')}) and the managed policy requires it (usage.failClosed).`;
     return undefined;
   }
   const q = st.answer.quota;

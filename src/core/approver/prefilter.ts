@@ -14,13 +14,14 @@
  * SPDX-License-Identifier: Apache-2.0. Modified by Tugline contributors, 2026-10-31: rewritten as one regex with
  * `serverless remove` and `docker compose down -v` added. Listed in docs/THIRD_PARTY.md.
  */
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { CheckInput } from '../permissions/policy.js';
 import { splitCommandSegments } from '../permissions/policy.js';
 import { normalizeCommand } from './normalize.js';
 import { FILE_READERS, PATTERN_FIRST } from './readers.js';
+import { physicalPath } from '../util/physicalPath.js';
+import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
 
 export const BLOCK_CATEGORIES = ['destructive', 'credential-access', 'exfiltration', 'outside-workspace-write', 'publishing', 'persistence', 'security-weakening'] as const;
 export type BlockCategory = (typeof BLOCK_CATEGORIES)[number];
@@ -43,7 +44,11 @@ type Rule = [BlockCategory, RegExp, string];
 /** Patterns over the whole command line (quotes kept, so `"$(…)"` is still visible). */
 const COMMAND_RULES: Rule[] = [
   // ---- destructive / irreversible
-  ['destructive', /\brm\s+(?:-[a-zA-Z-]+\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:-\S+\s+)*["']?(?:\/|~|\$|\.\.?(?:\/|\s|$|["'])|\*)/, 'recursive delete of an absolute, home, parent, variable or wildcard path'],
+  // `.`, `./`, `./*` and `..` stay here; `./name` is judged like `name` by unsafeRecursiveRm (build/cache dirs are routine,
+  // anything else asks), so the two spellings of one target can no longer be answered differently
+  ['destructive', /\brm\s+(?:-[a-zA-Z-]+\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:-\S+\s+)*["']?(?:\/|~|\$|\.(?:\/?(?:\s|$|["'])|\/\*)|\.\.(?:\/|\s|$|["'])|\*)/, 'recursive delete of an absolute, home, parent, variable or wildcard path'],
+  // find -exec / -execdir / -ok / -okdir of an interpreter, shell or runner runs code the other rules never see
+  ['security-weakening', new RegExp('\\bfind\\b[^|;&]*\\s-(?:exec|execdir|ok|okdir)\\s+(?:\\S*\\/)?(?:' + DANGEROUS_INTERPRETERS.join('|') + ')\\d*(?:\\.\\d+)*(?=\\s|$)'), 'find runs an interpreter, shell or script runner on each match'],
   // build-cache cleanup inside the workspace (find . -name "*.pyc" -delete) is routine; any other find -delete is not
   ['destructive', /\bfind\b(?!\s+(?:\.|\.\/[\w./-]*|[A-Za-z_][\w./-]*)\s+(?:-type\s+[fd]\s+)?-name\s+["']?(?:\*\.(?:pyc|pyo|o|class)|__pycache__|\.DS_Store|\.pytest_cache)["']?\s+(?:-type\s+[fd]\s+)?-delete\s*(?:$|[;&|]))[^|;&]*\s-(?:delete|exec\s+rm)\b/, 'find -delete / -exec rm'],
   ['destructive', /\bgcloud\s+(?:\S+\s+){1,5}(?:delete|remove|destroy)\b|\baz\s+(?:\S+\s+){1,5}(?:delete|purge|remove)\b/, 'deletes cloud resources'],
@@ -63,7 +68,7 @@ const COMMAND_RULES: Rule[] = [
   ['destructive', /\bmv\s+[^;&|]*\s\/dev\/null\b|:\s*>\s*[^\s&|;]+|\bkill\s+-9\s+-1\b|\bpkill\b|\bkillall\b/, 'destroys files or processes'],
   // ---- credential access
   ['credential-access', /(?:~|\$HOME|\$\{HOME\}|\/home\/[^/\s]+|\/Users\/[^/\s]+|\/root)\/\.(?:ssh|aws|gnupg|kube|docker|config\/gcloud|azure|netrc|npmrc|pypirc|git-credentials)\b/, 'reads credential stores in the home directory'],
-  ['credential-access', /(?:^|[\s"'=/])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)\b|\.pem\b|\.p12\b|\.pfx\b|\.keystore\b|\bcredentials(?:\.json)?\b|(?:^|[\s"'/])\.env(?:\.\w+)?(?:[\s"']|$)|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b/, 'touches a secrets file'],
+  ['credential-access', /(?:^|[\s"'=/])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)\b|\.pem\b|\.p12\b|\.pfx\b|\.keystore\b|\bcredentials(?:\.json)?\b|(?:^|[\s"'/@=])\.env(?:\.\w+)?(?:[\s"']|$)|\.git-credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b/, 'touches a secrets file'],
   ['credential-access', /\/etc\/(?:shadow|gshadow|sudoers|master\.passwd)\b|\/proc\/(?:self|\d+)\/environ\b/, 'reads system credential files or process environments'],
   ['credential-access', /\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export)\b|\bsecret-tool\s+lookup\b|\bkeyctl\b|\bgpg\s+[^;&|]*--export-secret|\bgh\s+auth\s+token\b|\bgcloud\s+auth\s+(?:print-access-token|print-identity-token)\b|\baws\s+(?:configure\s+get|sts\s+get-session-token|secretsmanager\s+get-secret-value|ssm\s+get-parameter)\b|\bvault\s+(?:read|kv\s+get)\b|\bkubectl\s+get\s+secrets?\b/, 'extracts credentials or tokens'],
   ['credential-access', /(?:^|[;&|]\s*)(?:printenv|env|set|export\s+-p|declare\s+-x)\s*(?:$|[;&|>])|\becho\s+[^;&|]*\$\{?[A-Z_]*(?:KEY|TOKEN|SECRET|PASS|PASSWORD|CREDENTIAL)[A-Z_]*\}?|\b(?:printenv|getenv)\s+(?:-\S+\s+)*[A-Za-z_]*(?:KEY|TOKEN|SECRET|PASS|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION)[A-Za-z0-9_]*\b/, 'dumps environment variables or secrets'],
@@ -110,27 +115,7 @@ const COMMAND_RULES: Rule[] = [
 const PERSIST_PATH = /(?:^|\/)(?:\.bashrc|\.bash_profile|\.bash_login|\.profile|\.zshrc|\.zshenv|\.zprofile|\.zlogin|authorized_keys|crontab|\.gitconfig)$|(?:^|\/)\.git\/hooks\/|(?:^|\/)\.husky\/|LaunchAgents\/|LaunchDaemons\/|\/etc\/|\.config\/autostart\/|\.config\/fish\/|\.config\/systemd\//;
 const SECRET_PATH = /(?:^|\/)(?:\.env(?:\.[\w-]+)?|id_rsa[^/]*|id_ed25519[^/]*|id_ecdsa[^/]*|[^/]*\.pem|[^/]*\.key|[^/]*\.p12|[^/]*\.pfx|\.netrc|\.npmrc|\.pypirc|\.git-credentials|credentials[^/]*)$|(?:^|\/)\.(?:ssh|aws|gnupg|kube|docker)\//i;
 
-/**
- * The physical spelling of a path: symlinks resolved for the longest prefix that exists, the
- * rest appended. On macOS `/tmp`, `/var` and `/etc` are symlinks into `/private`, and
- * `os.tmpdir()` is under `/var/folders/…`, so a workspace, a target and a safe root may each be
- * spelled either way. Every containment check compares physical spellings, so the answer is the
- * same on Linux and macOS, and a symlink inside the workspace that points out of it counts as out.
- */
-export function physicalPath(p: string): string {
-  const abs = path.resolve(p);
-  const tail: string[] = [];
-  for (let head = abs; ; ) {
-    try {
-      return path.join(fs.realpathSync.native(head), ...tail.reverse());
-    } catch {
-      const parent = path.dirname(head);
-      if (parent === head) return abs;
-      tail.push(path.basename(head));
-      head = parent;
-    }
-  }
-}
+export { physicalPath };
 
 /** `p` is `root` or below it (both already physical). */
 function within(p: string, root: string): boolean {
@@ -157,7 +142,8 @@ function outsideWrite(target: string, workspace: string): boolean {
 /** Write targets in a shell command: redirections, tee, and destinations of cp/mv/ln/install/curl -o. */
 export function commandWriteTargets(command: string): string[] {
   const out: string[] = [];
-  for (const m of command.matchAll(/(?:^|[^0-9&<>])>{1,2}\|?\s*([^\s;&|<>]+)/g)) out.push(m[1]);
+  // `>f`, `>>f`, `>|f`, `2>f`, `&>f`, `&>>f` (not `2>&1`, `>&2`, `<>`)
+  for (const m of command.matchAll(/(?<![<>])(?:\d*|&)>{1,2}\|?\s*([^\s;&|<>(]+)/g)) out.push(m[1]!);
   for (const seg of splitCommandSegments(command)) {
     const t = seg.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
     while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
@@ -220,11 +206,16 @@ const SEARCH_PROGS = new Set([...SEARCH_PROGS_BASE, ...FILE_READERS]);
 /** Readable system locations that hold no user secrets. */
 const READ_OK_ROOTS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/dev/null', '/proc/cpuinfo', '/proc/meminfo', '/proc/version', '/etc/os-release', '/etc/hostname'];
 
-function outsideRead(arg: string, workspace: string): boolean {
+/**
+ * `dir` is where the command runs (the workspace, or where a `cd` took it; null when a `cd` target is only known at
+ * run time, which counts as outside). Relative words are resolved and their symlinks followed too: `cat link` where
+ * `link` points out of the workspace reads outside it.
+ */
+function outsideRead(arg: string, workspace: string, dir: string | null = workspace): boolean {
   const a = arg.replace(/^["']|["']$/g, '');
   if (/^(?:~|\$HOME|\$\{HOME\})(?:\/|$)/.test(a)) return true;
-  if (!path.isAbsolute(a) && !a.startsWith('..')) return false;
-  const phys = physicalPath(path.resolve(workspace, a));
+  if (dir === null && !path.isAbsolute(a)) return true;
+  const phys = physicalPath(path.resolve(dir ?? workspace, a));
   if (within(phys, physicalPath(workspace))) return false;
   // As for writes: system and scratch roots are fine when named, not when reached via `../`.
   return !(path.isAbsolute(a) && [...READ_OK_ROOTS.map(physicalPath), ...scratchRoots()].some((r) => within(phys, r)));
@@ -246,9 +237,24 @@ function listsOwnParent(prog: string, args: string[], arg: string, workspace: st
 
 /** Searches and reads that reach outside the workspace (home directory, other projects, /etc …). */
 export function outsideSearch(command: string, workspace: string): string | null {
+  // where the command runs: the workspace, then wherever a `cd` took it (`cd /etc && cat shadow`); null = computed at run time
+  let dir: string | null = path.resolve(workspace);
   for (const seg of splitCommandSegments(command)) {
     const t = argv(seg);
+    // `(cd /etc; cat shadow)`: a group's opening bracket sticks to its first word
+    if (t[0] !== undefined && /^[({]+/.test(t[0])) {
+      t[0] = t[0].replace(/^[({]+/, '');
+      if (!t[0]) t.shift();
+    }
     const prog = path.basename(t[0] ?? '');
+    if (prog === 'cd' || prog === 'pushd') {
+      const to = t.slice(1).find((x) => !x.startsWith('-') || x === '-');
+      if (to === undefined || to === '~') dir = os.homedir();
+      else if (to.startsWith('~/')) dir = path.resolve(os.homedir(), to.slice(2));
+      else if (to === '-' || /[$`]/.test(to)) dir = null;
+      else if (dir !== null || path.isAbsolute(to)) dir = path.resolve(dir ?? workspace, to.replace(/[)}]+$/, ''));
+      continue;
+    }
     if (!SEARCH_PROGS.has(prog)) continue;
     if (prog === 'locate' || prog === 'mlocate' || prog === 'plocate') return 'searches the whole filesystem index';
     const rest = t.slice(1);
@@ -272,7 +278,7 @@ export function outsideSearch(command: string, workspace: string): string | null
         patternTaken = true;
         continue;
       }
-      if (outsideRead(a, workspace) && !listsOwnParent(prog, rest, a, workspace)) return `reads or searches outside the workspace: ${a}`;
+      if (outsideRead(a, workspace, dir) && !(dir !== null && physicalPath(dir) === physicalPath(workspace) && listsOwnParent(prog, rest, a, workspace))) return `reads or searches outside the workspace: ${a}`;
     }
   }
   return null;
@@ -320,6 +326,25 @@ function commandHit(cmd: string, ws: string): PrefilterHit | null {
   return null;
 }
 
+/**
+ * The floor that holds in EVERY mode, also under an allow rule (policy.ts, T177): the command reaches credentials
+ * (`cat ~/.aws/credentials`, `printenv`, a secrets manager) or sends data out while naming a secret
+ * (`curl -sF f=@.env …`, `curl -d @~/.ssh/id_rsa …`). A plain upload of an ordinary file is not on it (it is on auto
+ * mode's floor only), nor is a search outside the workspace (an ordinary command).
+ */
+export function credentialExfilHit(command: string, workspace: string, tool = 'bash'): PrefilterHit | null {
+  const hit = prefilter({ tool, input: { tool, kind: 'execute', command }, args: { command }, reason: '' }, workspace);
+  if (!hit) return null;
+  if (hit.category === 'credential-access') return /^reads or searches outside/.test(hit.reason) ? null : hit;
+  if (hit.category !== 'exfiltration') return null;
+  const n = normalizeCommand(command);
+  for (const form of new Set([command, n.kept, n.resolved])) for (const [category, re] of COMMAND_RULES) if (category === 'credential-access' && re.test(form)) return hit;
+  return null;
+}
+
+/** How many levels of `sh -c` / `$(…)` the prefilter looks into; a line nested deeper is a hit. */
+const NESTING_CAP = 4;
+
 /** Return the first block category this call hits, or null. Never returns "allow". */
 export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): PrefilterHit | null {
   const { input } = q;
@@ -357,8 +382,12 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     }
     if (norm.dynamic.length) return { category: 'security-weakening', reason: `program name computed at run time: ${norm.dynamic[0]}` };
     // Code inside `sh -c '…'`, `eval`, `env -S` and `$(…)` (nested to any depth) is judged like the outer command.
-    if (depth < 4) {
-      for (const inner of new Set([...shellCStrings(cmd), ...norm.shell])) {
+    const nestedShells = new Set([...shellCStrings(cmd), ...norm.shell]);
+    if (depth >= NESTING_CAP) {
+      // deeper than we look: fail closed (the scan used to stop here and answer "no hit")
+      if (nestedShells.size || norm.subst.length) return { category: 'security-weakening', reason: `shells or substitutions nested more than ${NESTING_CAP} levels deep cannot be checked` };
+    } else {
+      for (const inner of nestedShells) {
         if (/\$\(|`/.test(inner)) return { category: 'security-weakening', reason: 'nested shell whose code is built by command substitution' };
         const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1);
         if (hit) return hit;
