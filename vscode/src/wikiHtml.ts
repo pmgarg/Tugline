@@ -17,7 +17,7 @@ export function wikiWebviewHtml(ws: string, dir: string, page: string, nonce: st
     },
   });
   const script = `<script nonce="${nonce}">const vs=acquireVsCodeApi();document.addEventListener('click',(e)=>{const a=e.target.closest('a');if(!a)return;const h=a.getAttribute('href')||'';if(h.startsWith('#wiki:')||h.startsWith('#src:')){e.preventDefault();vs.postMessage({type:h.startsWith('#wiki:')?'wiki':'src',target:h.replace(/^#(wiki|src):/,'')});}});</script>`;
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';">`;
   return htmlPage(/^#\s+(.*)$/m.exec(md)?.[1] ?? page, body, readNav(dir), { href: (p) => `#wiki:${p}`, extraHead: csp }).replace('</body>', `${script}</body>`);
 }
 

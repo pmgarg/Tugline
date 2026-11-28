@@ -11,6 +11,7 @@
 import * as vscode from 'vscode';
 import fs from 'node:fs';
 import { getJob } from '../../src/core/jobs/manager.js';
+import { createJobLogPump } from './jobLog.js';
 import { stripAnsi, VisibleTerminalRunner, type TermApi } from './terminalRunner.js';
 
 export function vscodeTermApi(): TermApi {
@@ -33,34 +34,21 @@ export function openJobTerminal(jobId: string, command: string): vscode.Terminal
   if (!job) return undefined;
   const write = new vscode.EventEmitter<string>();
   const close = new vscode.EventEmitter<number | void>();
-  let pos = 0;
   let timer: NodeJS.Timeout | undefined;
-  const pump = () => {
-    try {
-      const st = fs.statSync(job.logFile);
-      if (st.size > pos) {
-        const fd = fs.openSync(job.logFile, 'r');
-        const buf = Buffer.alloc(Math.min(st.size - pos, 256 * 1024));
-        fs.readSync(fd, buf, 0, buf.length, pos);
-        fs.closeSync(fd);
-        pos += buf.length;
-        write.fire(buf.toString('utf8').replace(/\r?\n/g, '\r\n'));
-      }
-    } catch {
-      /* log not there yet */
-    }
-    if (job.status !== 'running') {
-      write.fire(`\r\n[job ${job.id} ${job.status}${job.exitCode !== undefined ? `, exit code ${job.exitCode}` : ''}]\r\n`);
-      clearInterval(timer);
-    }
-  };
+  const follower = createJobLogPump({
+    logFile: job.logFile,
+    state: () => ({ status: job.status, id: job.id, exitCode: job.exitCode }),
+    write: (t) => write.fire(t),
+    finished: () => clearInterval(timer),
+  });
+  const pump = () => follower.pump();
   const pty: vscode.Pseudoterminal = {
     onDidWrite: write.event,
     onDidClose: close.event,
     open: () => {
       write.fire(`\x1b[2m$ ${command}  (Tugline background job ${job.id}; output is logged to ${job.logFile})\x1b[0m\r\n`);
       pump();
-      timer = setInterval(pump, 500);
+      if (!follower.done) timer = setInterval(pump, 500);
     },
     close: () => {
       clearInterval(timer);

@@ -11,7 +11,7 @@ import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { detectLocalServers, detectOllama, isEmbeddingModel, LOCAL_SERVERS, ollamaShow, sameModel, type LocalServer } from '../../src/core/llm/ollama.js';
 import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { ModelProfile } from '../../src/core/types.js';
-import { checkInput, ConnectionStore, friendly, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
+import { checkInput, connTestMessage, ConnectionStore, DraftTests, friendly, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
 import { clientProfile, lockedFields, sameOrigin } from './settingsConfig.js';
 
 /** The active connection's custom headers (values are secrets), read when the agent's config is built. */
@@ -39,6 +39,7 @@ const coderish = (id: string) => /coder|code|devstral|codestral|swe|deepseek-v|q
 export class ConnectionsController {
   /** local servers to look for (tests point these at mock servers) */
   candidates: LocalServer[] = LOCAL_SERVERS;
+  private readonly draftTests = new DraftTests();
 
   constructor(private readonly d: ConnectionsDeps) {}
 
@@ -267,8 +268,8 @@ export class ConnectionsController {
    */
   async test(m: { reqId: number; draft: Draft }): Promise<void> {
     const dr = m.draft;
-    const step = (name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: object = {}) => this.d.post({ type: 'connTest', reqId: m.reqId, step, name, state, detail, ...extra });
-    const done = (ok: boolean, extra: object = {}) => this.d.post({ type: 'connTest', reqId: m.reqId, name: 'done', state: ok ? 'ok' : 'fail', ...extra });
+    const step = (name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: Record<string, unknown> = {}) => this.d.post(connTestMessage(m.reqId, name, state, detail, extra));
+    const done = (ok: boolean, extra: Record<string, unknown> = {}) => this.d.post(connTestMessage(m.reqId, 'done', ok ? 'ok' : 'fail', undefined, extra));
     if (!validUrl(String(dr?.baseUrl ?? ''))) {
       step('server', 'fail', 'Enter the base URL, starting with http:// or https://.');
       return done(false);
@@ -307,6 +308,7 @@ export class ConnectionsController {
     const tools = r.nativeTools ? 'native' : r.textTools ? 'text' : 'none';
     step('tools', tools === 'native' ? 'ok' : tools === 'text' ? 'warn' : 'fail', tools === 'native' ? 'Native tool calls work' : tools === 'text' ? 'No native tool calls; the text protocol works' : 'The model did not call a tool, so it cannot edit files or run commands');
     const result = { ok: tools !== 'none', at: Date.now(), latencyMs: r.latencyMs, tools: tools as 'native' | 'text' | 'none', error: tools === 'none' ? 'no tool calls' : undefined };
+    this.draftTests.remember(p.baseUrl, p.model, result);
     const saved = this.d.store.get(dr.id);
     if (saved && saved.baseUrl === p.baseUrl.replace(/\/+$/, '') && saved.model === p.model) {
       await this.serial(async () => {
@@ -324,7 +326,13 @@ export class ConnectionsController {
     const problem = checkInput(dr ?? ({} as Draft)) ?? (await this.lockProblem(dr.baseUrl).catch((e) => (e as Error).message));
     if (problem) return reply({ ok: false, error: problem });
     try {
-      const { connection, dropped } = await this.d.store.save(dr);
+      let { connection, dropped } = await this.d.store.save(dr);
+      // T290: a test run on this form (before it was saved) counts as the connection's last test
+      const tested = connection.lastTest ? undefined : this.draftTests.recall(connection.baseUrl, connection.model);
+      if (tested) {
+        await this.d.store.setLastTest(connection.id, tested);
+        connection = { ...connection, lastTest: tested };
+      }
       if (m.use || connection.id === this.d.store.activeId()) await this.activateNow(connection.id, true);
       reply({ ok: true, id: connection.id, dropped, used: !!m.use });
     } catch (e) {

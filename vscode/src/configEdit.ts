@@ -4,7 +4,7 @@
  *
  * Files: user = ~/.tugline/config.json, project =
  * <workspace>/.tugline/config.json. Writes keep every other key, and use a
- * temp file + rename so a crash never leaves half a file. Project config only
+ * temp file + rename so a crash never leaves half a file. Comments are read (JSONC) but a write drops them, keeping the commented original as `<file>.bak`. Project config only
  * takes effect in full when the workspace is trusted; the UI shows that caveat.
  */
 import fs from 'node:fs';
@@ -19,21 +19,81 @@ export function configFile(scope: ConfigScope, homeDir: string, workspace?: stri
   return path.join(workspace, '.tugline', 'config.json');
 }
 
-/** Parse a config file the way loadConfig does (whole-line // comments allowed). Missing → {}. */
+/**
+ * Strip line and block comments (whole-line or trailing) and trailing commas from JSONC text, leaving strings alone.
+ * `comments` says whether any comment was found (a write then keeps a backup, see writeConfigFile).
+ */
+export function stripJsonc(raw: string): { text: string; comments: boolean } {
+  let out = '';
+  let comments = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < raw.length && raw[j] !== '"') j += raw[j] === '\\' ? 2 : 1;
+      out += raw.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && raw[i + 1] === '/') {
+      comments = true;
+      while (i < raw.length && raw[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && raw[i + 1] === '*') {
+      comments = true;
+      const end = raw.indexOf('*/', i + 2);
+      i = end < 0 ? raw.length : end + 1;
+      out += ' ';
+    } else out += c;
+  }
+  // trailing commas before a closing brace or bracket (strings are copied whole, as above)
+  let text = '';
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < out.length && out[j] !== '"') j += out[j] === '\\' ? 2 : 1;
+      text += out.slice(i, j + 1);
+      i = j;
+    } else if (c === ',' && /^\s*[}\]]/.test(out.slice(i + 1))) continue;
+    else text += c;
+  }
+  return { text, comments };
+}
+
+/** Parse a config file (JSONC: comments anywhere, trailing commas). Missing gives {}. An unparseable file throws; nothing is ever written over it. */
 export function readConfigFile(file: string): Record<string, any> {
   if (!fs.existsSync(file)) return {};
   const raw = fs.readFileSync(file, 'utf8');
   if (!raw.trim()) return {};
-  const j = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+  let j: any;
+  try {
+    j = JSON.parse(stripJsonc(raw).text);
+  } catch (e) {
+    throw new Error(`${file}: cannot be parsed (${(e as Error).message}); fix it by hand, Tugline will not overwrite it`);
+  }
   if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${file}: not a JSON object`);
   return j;
 }
 
+/**
+ * Write the config atomically (temp file in the same folder, then rename) with mode 0600. Comments cannot be kept by
+ * a JSON writer: when the file being replaced has any, its text is first saved next to it as `<file>.bak`.
+ */
 export function writeConfigFile(file: string, data: Record<string, any>): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  try {
+    const old = fs.readFileSync(file, 'utf8');
+    if (stripJsonc(old).comments) fs.writeFileSync(`${file}.bak`, old, { mode: 0o600 });
+  } catch {
+    /* no file yet */
+  }
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** Read-modify-write one config file. */

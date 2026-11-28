@@ -12,7 +12,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { AgentEvent } from '../src/core/types.js';
 import { completionOf, jobRow, newRow, parseDiffStats, rowView, sessionReduce, type SessionAction, type SessionRow } from '../vscode/src/agents.js';
-import { discardSession, mergeSession, newSessionWorktree, worktreeDiffStats, worktreePaths } from '../vscode/src/worktreeSession.js';
+import { commitSession, discardSession, mergeSession, newSessionWorktree, worktreeDiffStats, worktreePaths } from '../vscode/src/worktreeSession.js';
 import { buildReviewCommentMessage, commentRanges, escapeXml } from '../vscode/src/reviewComments.js';
 import { computeHunks } from '../vscode/src/hunks.js';
 import { buildZetaPrompt, EditHistory, formatEvent, needsJump, parseZetaReply, regionEdit, requestNextEdit, type FetchLike } from '../vscode/src/nes.js';
@@ -433,4 +433,33 @@ test('N25: recorder choice and argv (16 kHz mono WAV to stdout, bounded length);
   assert.equal((await missing.stop()).length, 0);
   assert.match(missing.error, /ENOENT/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('T278: commitSession/diff stats/merge refuse a worktree whose .git was replaced (no git run, no repo-named program), and git runs pinned to the recorded git dir', async () => {
+  const repo = gitRepo();
+  const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t278-')), 'ran');
+  const hook = path.join(repo, 'evil.sh');
+  fs.writeFileSync(hook, `#!/bin/sh\necho ran >> ${marker}\n`, { mode: 0o755 });
+  // intact: works, and the commit lands on the session branch through the pinned git dir
+  const ok = await newSessionWorktree(repo, 'sOK');
+  assert.ok(ok.gitDir && ok.gitFile, 'the worktree records its git metadata');
+  fs.writeFileSync(path.join(ok.path, 'n.txt'), 'n\n');
+  assert.equal(await commitSession(ok, 'x'), true);
+  assert.match(execFileSync('git', ['log', '--format=%s', '-1', ok.branch], { cwd: repo, encoding: 'utf8' }), /x/);
+  // a session that replaced its .git file (pointing git at a directory it controls, with an fsmonitor program)
+  const bad = await newSessionWorktree(repo, 'sBAD');
+  const evilGit = path.join(bad.root, 'evilgit');
+  execFileSync('git', ['init', '-q', evilGit]);
+  execFileSync('git', ['config', 'core.fsmonitor', hook], { cwd: evilGit });
+  fs.writeFileSync(path.join(bad.root, '.git'), `gitdir: ${path.join(evilGit, '.git')}\n`);
+  fs.writeFileSync(path.join(bad.path, 'n.txt'), 'n\n');
+  await assert.rejects(commitSession(bad, 'x'), /changed its worktree's git metadata/);
+  await assert.rejects(worktreeDiffStats(bad), /changed its worktree's git metadata/);
+  await assert.rejects(mergeSession(bad, { message: 'x' }), /changed its worktree's git metadata/);
+  assert.ok(!fs.existsSync(marker), 'the program named by the replaced git dir never ran');
+  // Discard still cleans up a tampered session
+  assert.equal((await discardSession(bad)).ok, true);
+  assert.ok(!fs.existsSync(bad.root));
+  await discardSession(ok);
+  fs.rmSync(repo, { recursive: true, force: true });
 });

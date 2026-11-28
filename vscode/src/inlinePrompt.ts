@@ -115,11 +115,15 @@ function stripFences(t: string): string {
 }
 
 /** Drop chatter lines at the start and end ("Here is the updated code:", "This renames x to y."). */
-function filterEnglish(ls: string[]): string[] {
+function filterEnglish(ls: string[], o: { chatter?: boolean; original?: string } = {}): string[] {
+  // T296: a line the selection itself had ("note: x", "changes:" in YAML or a docstring) is code, not chatter; and
+  // inside <replacement> tags the model has already marked what the code is, so only blank edges go
+  const mine = new Set((o.original ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  const chatter = (l: string) => o.chatter !== false && ENGLISH.test(l.trim()) && !mine.has(l.trim());
   let s = 0;
   let e = ls.length;
-  while (s < e && (ENGLISH.test(ls[s].trim()) || (!ls[s].trim() && s === 0))) s++;
-  while (e > s && (ENGLISH.test(ls[e - 1].trim()) || !ls[e - 1].trim())) e--;
+  while (s < e && (chatter(ls[s]) || (!ls[s].trim() && s === 0))) s++;
+  while (e > s && (chatter(ls[e - 1]) || !ls[e - 1].trim())) e--;
   return ls.slice(s, e);
 }
 
@@ -128,7 +132,7 @@ function filterEnglish(ls: string[]): string[] {
  * fenced block → the whole reply; then chatter lines at either end are dropped.
  * Returns undefined when nothing usable is left.
  */
-export function parseReplacement(reply: string): string | undefined {
+export function parseReplacement(reply: string, original?: string): string | undefined {
   let t = reply.replace(/<think>[\s\S]*?<\/think>/g, '');
   const tag = t.match(/<replacement>\n?([\s\S]*?)\n?<\/replacement>/);
   if (tag) t = tag[1];
@@ -138,7 +142,7 @@ export function parseReplacement(reply: string): string | undefined {
     t = stripFences(t);
   }
   if (tag && /```/.test(t)) t = stripFences(t);
-  const ls = filterEnglish(t.replace(/\r\n/g, '\n').split('\n')).map((l) => l.replace(/[ \t]+$/, ''));
+  const ls = filterEnglish(t.replace(/\r\n/g, '\n').split('\n'), { chatter: !tag, original }).map((l) => l.replace(/[ \t]+$/, ''));
   if (!ls.length) return tag ? '' : undefined;
   return ls.join('\n');
 }
@@ -148,7 +152,7 @@ export function parseReplacement(reply: string): string | undefined {
  * selection's line ending style and trailing newline.
  */
 export function buildReplacement(reply: string, selection: string): string | undefined {
-  const parsed = parseReplacement(reply);
+  const parsed = parseReplacement(reply, selection);
   if (parsed === undefined) return undefined;
   const { indent } = dedent(selection);
   const nl = lineBreak(selection);

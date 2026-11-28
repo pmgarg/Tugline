@@ -145,7 +145,8 @@
         });
         t = esc(t);
         t = t.replace(/^### (.*)$/gm, '<h4>$1</h4>').replace(/^## (.*)$/gm, '<h3>$1</h3>').replace(/^# (.*)$/gm, '<h3>$1</h3>');
-        t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+        // T273: '**a *b* c**' nests; a lone * between word characters ('2*3*4') is not emphasis
+        t = t.replace(/\*\*(?=\S)((?:[^*\n]|\*(?!\*))+?)(?<=\S)\*\*/g, '<b>$1</b>').replace(/(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])/g, '$1<i>$2</i>');
         t = t.replace(/\[([^\]\u0000]+)\]\((https?:\/\/[^)\s"'<>\u0000]+)\)/g, '<a href="$2">$1</a>');
         // GFM tables (models answer with them often): a header row, a |---| separator, then body rows
         t = t.replace(/(^|\n)(\|[^\n]*\|)[ \t]*\n\|[ \t:|-]*-[ \t:|-]*\|[ \t]*(?:\n|$)((?:\|[^\n]*\|[ \t]*(?:\n|$))*)/g, (m, pre, head, body) => {
@@ -368,8 +369,9 @@
     menu.filter = '';
     menu.items = menuItems(kind);
     menu.sel = Math.max(0, menu.items.findIndex((i) => i.on));
-    renderMenu();
+    // T272: show the menu before rendering it, so the search box's focus() lands on a visible element
     menu.el.classList.remove('hidden');
+    renderMenu();
     anchor.setAttribute('aria-expanded', 'true');
     // above the composer, aligned with the chip (clamped to the panel)
     const r = anchor.getBoundingClientRect();
@@ -821,8 +823,14 @@
 
   // ------------------------------------------------------------ MCP & skills (B11)
 
+  // T274: the registry search box and its results survive the re-render that any server toggle or search triggers
+  const regState = { q: '', results: undefined };
   function renderManage(m) {
     const el = $('manage');
+    const live = el.querySelector('#regq');
+    if (live) regState.q = live.value;
+    if (m.registry) regState.results = m.registry;
+    else m = { ...m, registry: regState.results };
     const servers = m.servers
       .map((s) => `<div class="card" data-name="${esc(s.name)}"><div class="row"><b>${esc(s.name)}</b><span class="badge ${esc(s.status)}">${esc(s.status)}${s.status === 'connected' ? ` · ${s.tools} tools` : ''}</span><span class="hint">${esc(s.source)} · ${esc(s.transport)}</span><span class="spacer"></span>
         <label class="chk"><input type="checkbox" data-a="toggleServer" ${s.disabled ? '' : 'checked'}> enabled</label>
@@ -837,11 +845,14 @@
       .map((s) => `<div class="card" data-skill="${esc(s.name)}" data-file="${esc(s.file)}"><div class="row"><b>${esc(s.name)}</b><span class="hint">${esc(s.source)}</span><span class="spacer"></span><label class="chk"><input type="checkbox" data-a="toggleSkill" ${s.enabled ? 'checked' : ''}> enabled</label><a href="#" data-a="openSkill">Open</a></div><div class="hint">${esc(s.description)}</div></div>`)
       .join('');
     el.innerHTML = `<h3>MCP servers</h3>${m.trusted ? '' : '<p class="hint">This workspace is not trusted: project servers (.mcp.json, .tugline/config.json) do not start.</p>'}${servers}
-      <div class="row"><input id="regq" placeholder="search the MCP registry"><button class="secondary" id="regsearch">Search</button></div><div id="reg">${reg}</div>
+      <div class="row"><input id="regq" placeholder="search the MCP registry" value="${esc(regState.q)}"><button class="secondary" id="regsearch">Search</button></div><div id="reg">${reg}</div>
       <details><summary>Add a server by hand</summary><div class="row"><input id="addname" placeholder="name"><input id="addcmd" placeholder="command (stdio) or https:// URL" class="grow"><button id="addsrv">Add</button></div></details>
       <h3>Skills</h3>${skills}<div class="row"><button class="secondary" id="newskill">${ic('add')}New skill</button></div>
       <div class="newskill hidden" id="newskillBox"><label for="newskillText">What should the skill teach the agent?</label><textarea id="newskillText" rows="2" placeholder="For example: how we write database migrations in this project"></textarea><div class="row"><button id="newskillGo">Create the skill</button><button class="secondary" id="newskillCancel">Cancel</button></div></div>`;
-    el.querySelector('#regsearch').onclick = () => vscode.postMessage({ type: 'manage', action: 'searchRegistry', query: el.querySelector('#regq').value });
+    el.querySelector('#regsearch').onclick = () => {
+      regState.q = el.querySelector('#regq').value;
+      vscode.postMessage({ type: 'manage', action: 'searchRegistry', query: regState.q });
+    };
     el.querySelector('#addsrv').onclick = () => {
       const name = el.querySelector('#addname').value.trim();
       const cmd = el.querySelector('#addcmd').value.trim();
@@ -1085,8 +1096,8 @@
       apiKey: d.apiKey || undefined,
       clearKey: d.clearKey || undefined,
       model: d.model.trim(),
-      contextWindow: ctx,
-      maxOutputTokens: out,
+      contextWindow: ctx ?? null,
+      maxOutputTokens: out ?? null,
       toolMode: d.toolMode,
       vision: d.vision,
       headers: d.headers.filter((h) => h.name.trim()).map((h) => (h.value === undefined || (h.saved && h.value === '') ? { name: h.name.trim() } : { name: h.name.trim(), value: h.value })),

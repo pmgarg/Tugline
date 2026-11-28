@@ -11,6 +11,7 @@ import type { HarnessConfig } from '../../src/core/config.js';
 import { buildWiki, wikiDir } from '../../src/core/docs/wiki.js';
 import { readablePath } from '../../src/core/docs/inventory.js';
 import { wikiWebviewHtml } from './wikiHtml.js';
+import { makeNonce } from './webviewHtml.js';
 
 export async function openWiki(ws: string, config: () => Promise<HarnessConfig>, log: (m: string) => void): Promise<vscode.WebviewPanel | undefined> {
   const cfg = await config();
@@ -28,7 +29,7 @@ export async function openWiki(ws: string, config: () => Promise<HarnessConfig>,
     }
   }
   const panel = vscode.window.createWebviewPanel('tugline.wiki', 'Tugline Wiki', vscode.ViewColumn.Active, { enableScripts: true, localResourceRoots: [] });
-  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const nonce = makeNonce();
   let current = 'index.md';
   const show = (page: string) => {
     current = page.split('#')[0] || current;

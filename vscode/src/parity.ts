@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import '../../src/cli/slash.js';
 import { checkpointsFor } from '../../src/core/checkpoint/index.js';
-import { configFile, readConfigFile } from './configEdit.js';
+import { configFile, readConfigFile, writeConfigFile } from './configEdit.js';
 import { applyAutoApprove, AUTO_APPROVE, MCP_SERVER_NAME, readAutoApprove, readAutoApproveServers } from './autoApprove.js';
 import { ArenaPanel } from './arenaView.js';
 import { KanbanPanel } from './kanbanView.js';
@@ -92,8 +92,7 @@ export function registerParity(d: ParityDeps): ParityApi {
       const { home, ws } = await homeAndWs();
       const file = configFile('user', home, ws);
       const next = applyAutoApprove(readConfigFile(file), ids, { mcpServers });
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(next, null, 2));
+      writeConfigFile(file, next);
       // an explicit VS Code permissionMode setting would override the config file: keep them in step
       const insp = s().inspect<string>('permissionMode');
       if (insp?.globalValue !== undefined) await s().update('permissionMode', next.permissionMode, vscode.ConfigurationTarget.Global);

@@ -124,8 +124,9 @@ export interface ConnectionInput {
   provider?: string;
   baseUrl: string;
   model: string;
-  contextWindow?: number;
-  maxOutputTokens?: number;
+  /** omitted keeps the saved value; null clears it (auto) */
+  contextWindow?: number | null;
+  maxOutputTokens?: number | null;
   toolMode?: string;
   vision?: boolean;
   /** typed: replaces the saved key */
@@ -179,6 +180,30 @@ export function checkInput(i: ConnectionInput): string | undefined {
     if (h.value !== undefined && /[\r\n]/.test(h.value)) return `The value of ${h.name} must be one line.`;
   }
   return undefined;
+}
+
+/** The panel message for one step of a draft's test. Plain data only: a function in a posted message cannot be cloned (T262). */
+export function connTestMessage(reqId: number, name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { type: 'connTest', reqId, name, state, detail, ...extra };
+}
+
+/**
+ * Results of tests run on a form before it was saved (T290): 'Add and use' after a passing test keeps that result
+ * instead of showing 'Not tested yet'. Keyed by server and model, as a saved connection's own last test is.
+ */
+export class DraftTests {
+  private readonly m = new Map<string, LastTest>();
+  private key(baseUrl: string, model: string): string {
+    return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}\n${model.trim()}`;
+  }
+  remember(baseUrl: string, model: string, t: LastTest): void {
+    this.m.delete(this.key(baseUrl, model));
+    this.m.set(this.key(baseUrl, model), t);
+    while (this.m.size > 20) this.m.delete(this.m.keys().next().value as string);
+  }
+  recall(baseUrl: string, model: string): LastTest | undefined {
+    return this.m.get(this.key(baseUrl, model));
+  }
 }
 
 export class ConnectionStore {
@@ -254,7 +279,8 @@ export class ConnectionStore {
     const id = old?.id ?? crypto.randomBytes(6).toString('hex');
     const moved = !!old && !sameOrigin(old.baseUrl, baseUrl);
     const provider = i.provider && i.provider !== 'custom' ? i.provider : providerFor(baseUrl);
-    const toolMode: ToolMode = i.toolMode === 'native' || i.toolMode === 'text' ? i.toolMode : 'auto';
+    // T259: a field the caller leaves out keeps its saved value (null clears the numbers)
+    const toolMode: ToolMode = i.toolMode === undefined && old ? old.toolMode : i.toolMode === 'native' || i.toolMode === 'text' ? i.toolMode : 'auto';
     let dropped = false;
     // the key
     if (typeof i.apiKey === 'string' && i.apiKey.trim()) await this.secrets.store(keyName(id), i.apiKey.trim());
@@ -289,10 +315,10 @@ export class ConnectionStore {
       provider,
       baseUrl,
       model: i.model.trim(),
-      contextWindow: posInt(i.contextWindow),
-      maxOutputTokens: posInt(i.maxOutputTokens),
+      contextWindow: i.contextWindow === undefined && old ? old.contextWindow : posInt(i.contextWindow ?? undefined),
+      maxOutputTokens: i.maxOutputTokens === undefined && old ? old.maxOutputTokens : posInt(i.maxOutputTokens ?? undefined),
       toolMode,
-      vision: i.vision === true ? true : undefined,
+      vision: i.vision === undefined && old ? old.vision : i.vision === true ? true : undefined,
       headerNames: headerNames?.length ? headerNames : undefined,
       // a changed server or model has not been tested yet
       lastTest: old && !moved && old.model === i.model.trim() ? old.lastTest : undefined,

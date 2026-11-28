@@ -1175,7 +1175,7 @@ On by default but worth knowing: checkpoints (`checkpoints.enabled`), post-edit 
 
 ## Configuration reference
 
-Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<ws>/.tugline/config.json` → `<ws>/.tugline/config.local.json` → `<ws>/.mcp.json` → environment → CLI flags / VS Code settings → plugins → managed policy. JSON files may contain `//` comment lines. Untrusted project config keeps only `permissions.deny`, `permissions.protectedPaths` and `skills.disabled`.
+Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<ws>/.tugline/config.json` → `<ws>/.tugline/config.local.json` → `<ws>/.mcp.json` → environment → CLI flags / VS Code settings → plugins → managed policy. JSON files may contain `//` comment lines. When the VS Code settings screens or a command write a config file, comments cannot be kept: the commented original is first saved next to it as `config.json.bak`, and a file that cannot be parsed is never overwritten. Untrusted project config keeps only `permissions.deny`, `permissions.protectedPaths` and `skills.disabled`.
 
 ### Top level
 | Key | Default | Meaning |

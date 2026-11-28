@@ -192,7 +192,6 @@ body.vscode-high-contrast .msg.user, body.vscode-high-contrast-light .msg.user {
 .msg.perm .ptitle::before { content: ''; position: absolute; left: calc(var(--rail-x) - 32px - 3px); top: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--tint); box-shadow: 0 0 0 3px var(--bg); }
 .msg.perm.answered { --tint: var(--line-strong); }
 .msg.perm.answered::before { background: transparent; border-left-width: 1px; }
-.msg.perm .rnode { display: none; }
 .msg.perm .psub { font-size: 12px; color: var(--muted); margin-top: 1px; }
 .msg.perm .acts { margin-top: 10px; }
 .msg.perm .acts button { min-height: 26px; padding: 2px 12px; }
