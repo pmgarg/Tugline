@@ -246,6 +246,8 @@ export interface SpawnSpec {
   ptyInner?: { file: string; args: string[] };
   /** N36 review finding 9: the per-command container this spawn starts, killed on timeout or abort */
   container?: { engine: string; name: string };
+  /** Called once when the process has ended (the bwrap wrapper removes the empty mount points it left in the workspace). */
+  onExit?: () => void;
 }
 export type CommandWrap = (spec: SpawnSpec) => SpawnSpec;
 /** Factories return a wrapper for this config, or undefined to leave commands unchanged (SPEC S0.7). */
@@ -518,12 +520,14 @@ export function execCommand(opts: {
     });
     child.on('error', (e) => {
       clearTimeout(timer);
+      built.onExit?.();
       resolve({ exitCode: 127, output: `failed to start: ${e.message}`, timedOut: false, durationMs: Date.now() - started });
     });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
       if (built.container) liveContainers.delete(built.container.name);
       opts.signal?.removeEventListener('abort', onAbort);
+      built.onExit?.();
       resolve({ exitCode: code ?? (sig ? 128 : null), output: out, timedOut, durationMs: Date.now() - started });
     });
   });

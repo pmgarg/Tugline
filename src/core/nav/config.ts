@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HarnessConfig } from '../config.js';
 import { isTrusted, pluginDir, readState } from '../plugins/store.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface LspServerSpec {
   /** argv, or a command line split on whitespace (quotes respected) */
@@ -128,7 +129,7 @@ export function splitCommand(s: string): string[] {
 
 function readJson(f: string): any {
   try {
-    return JSON.parse(fs.readFileSync(f, 'utf8'));
+    return parseJsonc(fs.readFileSync(f, 'utf8'));
   } catch {
     return undefined;
   }

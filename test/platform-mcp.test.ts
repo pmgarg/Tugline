@@ -27,7 +27,9 @@ test('G3 AC1: a resource is read through mcp_resource and the prompt is listed (
     if (i === 1) return { toolCalls: [{ name: 'mcp_resource', arguments: { server: 'notes', uri: 'notes://readme' } }] };
     return { content: 'read it' };
   });
-  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', mcpServers: notesServer(true) }) });
+  // T075 (3.2 chars/token) and longer tool descriptions put the built-in schemas above 15% of this profile's 32k window, so tool
+  // search deferred every MCP tool; this test is about the resource tool being offered, not about deferral (covered by the D3 tests)
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', agent: { toolSearch: 'off' }, mcpServers: notesServer(true) }) });
   try {
     await agent.run('what do the notes say?');
     assert.match(lastToolResult(srv.requests[1]), /notes:\/\/readme — readme: The team notes file/);

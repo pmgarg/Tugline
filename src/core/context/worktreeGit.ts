@@ -35,6 +35,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { HarnessConfig } from '../config.js';
 import { scrubbedEnv, type CommandWrap } from '../tools/shell.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 const pexec = promisify(execFile);
 
@@ -68,7 +69,7 @@ declare module '../config.js' {
 
 function readUserConfig(homeDir: string): any {
   try {
-    return JSON.parse(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
+    return parseJsonc(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
   } catch {
     return {};
   }

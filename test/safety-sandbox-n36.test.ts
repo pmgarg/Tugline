@@ -891,7 +891,11 @@ test('T171 [CI]: under bwrap a command cannot create .envrc or .vscode', { skip:
   const r = await run('echo "evil" > .envrc; echo rc=$?; mkdir .vscode/x 2>&1; echo mk=$?');
   assert.match(r.output, /rc=1/);
   assert.match(r.output, /mk=1/);
-  assert.equal(fs.readFileSync(path.join(ws, '.envrc'), 'utf8'), '', 'only the empty placeholder exists');
+  // the empty mount point bwrap leaves is removed when the process ends (protect.ts reapSandboxPlaceholders: it would otherwise
+  // be committed by the arena / worktree collectors and read by the guard as a created protected file); the command's text never lands
+  const left = fs.existsSync(path.join(ws, '.envrc')) ? fs.readFileSync(path.join(ws, '.envrc'), 'utf8') : '';
+  assert.equal(left, '', 'nothing was written: at most the empty placeholder exists');
+  assert.ok(!fs.existsSync(path.join(ws, '.vscode', 'x')));
 });
 
 test('T172 trust-project keeps a config with comments and refuses one it cannot parse', async () => {

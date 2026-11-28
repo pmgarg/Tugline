@@ -37,7 +37,7 @@ export function openJobTerminal(jobId: string, command: string): vscode.Terminal
   let timer: NodeJS.Timeout | undefined;
   const follower = createJobLogPump({
     logFile: job.logFile,
-    state: () => ({ status: job.status, id: job.id, exitCode: job.exitCode }),
+    state: () => ({ status: job.status, id: job.id, exitCode: job.exitCode ?? undefined }), // a job still running (or killed by a signal) has null
     write: (t) => write.fire(t),
     finished: () => clearInterval(timer),
   });
