@@ -333,3 +333,5 @@ T325 | S | policy | V1-review2 | protected-path hard deny misses find/fd/xargs d
 T326 | S | policy | V1-review2 | in auto mode `bash(git log*)` allows `git log --output=/tmp/x` (git --output writes files the floor doesn't see)
 T327 | S | policy | V1-review2 | `bash(sed*)` is not flagged dangerous although GNU sed's e command/flag runs programs (`sed "s/x/id/e" f`)
 T328 | S | policy | V1-review2 | a symlinked secret can be read with an allow rule like bash(cat*): `cat notes.txt` (-> .env) is allowed while `cat .env` asks
+T329 | S | net | V2-review2 | nested git repositories are not protected in the sandbox: `git init` + core.fsmonitor in a subfolder, or writing vendor/lib/.git/config or hooks, runs code on the host later
+T330 | S | net | V2-review2 | browser_open accepts profile "persistent:<name>" from the model with no check, so injected instructions can browse with the user's signed-in persistent profile
