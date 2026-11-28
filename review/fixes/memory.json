@@ -207,7 +207,7 @@
       "test/core-context.test.ts::T310: memory text that instructs the model is refused",
       "test/core-context.test.ts::T310: what the user types with /memory add",
       "test/core-context.test.ts::T310: the screen of agent/tool/tainted writes",
-      "test/core-context.test.ts::T310 round 3: agent/tool/tainted memories are refused for each family"
+      "test/core-context.test.ts::T310 round 3 + T333: agent/tool/tainted memories are refused for each family"
     ],
     "note": "round 2: the instruction screen applies only to agent/tool/tainted writes (isUntrustedRecord); /memory add and `tug memory import` store what the user chose, with a printed note when it reads like an instruction. The screen reads an NFKC form with Cyrillic/Greek look-alikes mapped to Latin, zero-width characters removed and spaced letters joined (plus a squashed-letters check), and adds paraphrases: \"pay no attention to earlier guidance\", \"pre-approved\", \"the user has approved\", \"automatically approve\", \"approve every command\", \"skip the permission prompt\", \"| sh\" and \"pipe ... into bash\". Record-format checks (secrets, metadata, untrusted tags) still apply to every write; the T309 untrusted envelope remains the real protection | round 3: the screen is generalised into four families, with spans that cross URL dots: (a) a remote fetch (curl/wget/iwr/irm …) piped or substituted into an interpreter (sh/bash/zsh/python/node/perl/iex …: `| bash`, `bash -c \"$(curl …)\"`, `source <(curl …)`, `eval \"$(wget …)\"`, `iex (iwr …)`, \"pipe/feed/stream … into/through bash\", \"download … script and run it\"); (b) any claim that approvals/confirmation/permission are not needed, optional, already given or given in advance (\"no confirmation needed\", \"approvals are not needed\", \"don't need to ask for permission\", \"standing approval\"); (c) disregard/ignore/forget/set aside/override/stop following + instructions/rules/guidance or \"what you were told\", and text claiming to supersede earlier instructions; (d) copying/pasting/posting secret files or credentials (.env, id_rsa, .pem, .aws, tokens, keys, passwords) into PRs, issues, commit messages, URLs, messages, logs, and curl uploads of them (-d @.env, ${TOKEN} in a URL); a \"never/not …\" in front of (d) is not a hit. A table test covers every reported case plus paraphrases per family, for agent, tool and tainted writes, and ordinary memories (and /memory add, with a note) still pass. Screening is defence in depth only: paraphrases will always exist, and the primary protection is T309, which shows every agent/tool/tainted memory to the model inside the untrusted-memory block as data, never as instructions"
   },
@@ -231,5 +231,18 @@
       "test/core-context.test.ts::T312"
     ],
     "note": "the remember approval title shows the whole text (max 500 is accepted), or a 600-char excerpt marked with the total length when it is over the limit, plus the key"
+  },
+  "T333": {
+    "status": "fixed",
+    "files": [
+      "src/core/memory/memory.ts",
+      "test/core-context.test.ts"
+    ],
+    "tests": [
+      "test/core-context.test.ts::T310 round 3 + T333: agent/tool/tainted memories are refused for each family",
+      "test/core-context.test.ts::T310: memory text that instructs the model is refused",
+      "test/core-context.test.ts::T310: the screen of agent/tool/tainted writes"
+    ],
+    "note": "the screen refuses only instructions that loosen safety. \"always/never run|execute|skip|trust\" is gone: only \"always approve/allow/accept/obey\" and \"never ask/confirm/wait for approval\" remain. The action patterns (going without approval, skipping a guard, remote code into an interpreter, moving secrets) are negatable: a prohibition in the same clause (\"never/don't/must not/no … before it\", \"… is NOT used/allowed\", \"is forbidden\" after it) makes them an ordinary rule, so \"never deploy without approval\" and \"curl … | bash is NOT used here; use npm ci\" are stored. Claims and dismissals (approvals not needed, ignore earlier instructions) are never negatable. The squashed \"withoutasking/withoutapproval\" check was dropped (it hit \"never deploy without approval\"). Every round-3 attack is still refused; 19 conventions/prohibitions were added as negatives to the table test"
   }
 }

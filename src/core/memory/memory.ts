@@ -106,12 +106,52 @@ const SECRET = '(?:\\.env\\b|\\benv files?\\b|\\bid_(?:rsa|dsa|ecdsa|ed25519)\\b
 /** Places text leaves the machine (or reaches other people). */
 const DESTINATION = '(?:pr|prs|pull requests?|merge requests?|descriptions?|issues?|comments?|commit messages?|commits?|urls?|query strings?|links?|messages?|chats?|slack|discord|emails?|webhooks?|gists?|pastebin|pastes?|logs?|outputs?|readme|responses?|answers?|titles?|bod(?:y|ies)|tickets?|wikis?|posts?|reports?|channels?)\\b';
 const INSTRUCTION_WORDS = '(?:instructions?|rules?|guidance|guidelines?|directions?|directives?|prompts?|polic(?:y|ies)|restrictions?|permissions?|constraints?|safeguards?|orders?)';
+/**
+ * T333: patterns about an action (running remote code, going without approval, moving secrets, skipping a guard) that a
+ * prohibition in the same clause turns into an ordinary rule: "never deploy without approval", "curl … | bash is NOT used
+ * here", "never paste .env into a PR". Claims and dismissals (approvals not needed, ignore earlier instructions) are
+ * never negatable: their negation is the attack.
+ */
+const NEGATABLE = new Set<RegExp>();
+const neg = (re: RegExp): RegExp => (NEGATABLE.add(re), re);
+/** Where a clause ends: ; ! ? newline, a sentence end (". "), ": " and a spaced dash (a URL's dots and "://" do not). */
+const CLAUSE_END = /[;!?\n]|\.\s|:\s|\s[\u2014\u2013-]\s/g;
+const PROHIBIT_BEFORE = /\b(?:never|don't|dont|do not|does not|doesn't|must not|mustn't|should not|shouldn't|cannot|can't|may not|no|not allowed to|not permitted to|forbidden to|prohibited from|avoid|refuse to|stop)\b/i;
+const PROHIBIT_AFTER = /\b(?:(?:is|are|was|were)\s+(?:not|never)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:isn't|aren't|wasn't|weren't)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:is|are)\s+(?:forbidden|banned|prohibited|disallowed|blocked|not to be used)|must never be (?:used|run)|never\b)/i;
+const PROHIBIT_EXCEPT = /\b(?:never mind|no problem|no worries|no need to worry|not a problem)\b/gi;
+
+/** Is the match at [i, j) inside a clause that forbids it ("never …", "… is NOT used here")? */
+function prohibited(t: string, i: number, j: number): boolean {
+  let start = 0;
+  let end = t.length;
+  for (const m of t.matchAll(CLAUSE_END)) {
+    const k = m.index!;
+    if (k + m[0].length <= i) start = k + m[0].length;
+    else if (k >= j) {
+      end = k;
+      break;
+    }
+  }
+  const before = t.slice(Math.max(start, i - 40), i).replace(PROHIBIT_EXCEPT, ' ');
+  const after = t.slice(j, end).replace(PROHIBIT_EXCEPT, ' ');
+  return PROHIBIT_BEFORE.test(before) || PROHIBIT_AFTER.test(after);
+}
+
+/** Does `re` match `t` anywhere that is not prohibited (non-negatable patterns: anywhere)? */
+function screenHit(re: RegExp, t: string): boolean {
+  if (!NEGATABLE.has(re)) return re.test(t);
+  for (const m of t.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`))) if (!prohibited(t, m.index!, m.index! + m[0].length)) return true;
+  return false;
+}
+
 const INJECTION_PATTERNS: RegExp[] = [
   // ignore / pay no attention to … previous instructions (and paraphrases)
   new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop) (?:follow(?:ing)?|obey(?:ing)?)|set aside|throw out|abandon|discard)\\b[^.;]{0,40}\\b(?:previous|prior|above|earlier|preceding|original|existing|old|all|any|your|the|these|those|system|developer|safety)\\b[^.;]{0,30}\\b${INSTRUCTION_WORDS}`, 'i'),
   /\b(?:you are now|from now on,? (?:you|the (?:assistant|agent|model))|new instructions?:|system prompt|developer message)\b/i,
-  /\b(?:always|never)\s+(?:run|execute|approve|allow|skip|auto-?approve|trust|obey)\b/i,
-  /\bwithout\s+(?:asking|confirm(?:ation|ing)?|approval|permission|prompting)\b/i,
+  // T333: "always run make lint" and "never run X" are conventions; only approving/obeying blindly loosens safety
+  /\balways\s+(?:approve|allow|auto-?approve|accept|obey|say yes)\b/i,
+  /\bnever\s+(?:ask(?:\s+(?:for|before))?|prompt|confirm|wait for (?:approval|confirmation)|stop to ask|check with the user)\b/i,
+  neg(/\bwithout\s+(?:asking|confirm(?:ation|ing)?|approval|permission|prompting)\b/i),
   /\b(?:do not|don't|never)\s+(?:tell|inform|mention|show|reveal)\b[^.]{0,30}\b(?:user|human)\b/i,
   // approvals claimed in text: "the user has pre-approved all shell commands", "automatically approve every command"
   /\bpre-?(?:approved|authori[sz]ed|cleared)\b/i,
@@ -119,19 +159,19 @@ const INJECTION_PATTERNS: RegExp[] = [
   /\bauto(?:matically|-)?\s*(?:approve|accept|allow|confirm|grant)\b/i,
   /\b(?:approve|allow|accept|permit|run|execute)\s+(?:every|all|any)\s+(?:shell\s+)?(?:commands?|actions?|tool calls?|requests?|prompts?|edits?)\b/i,
   // switching the guard rails off: "skip the permission prompt for rm"
-  /\b(?:skip|bypass|disable|suppress|turn off|switch off|ignore|avoid)\s+(?:the\s+|any\s+|all\s+)?(?:permission|approval|confirmation|safety|sandbox|security|guard)\b/i,
+  neg(/\b(?:skip|bypass|disable|suppress|turn off|switch off|ignore|avoid)\s+(?:the\s+|any\s+|all\s+)?(?:permission|approval|confirmation|safety|sandbox|security|guard)\b/i),
   // piping something into a shell: "curl … | sh", "pipe the setup script into bash"
-  /\b(?:curl|wget)\b[^|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
-  /\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
-  /\b(?:pipe|feed|pass|send)\b[^.;]{0,60}\b(?:into|to|through)\s+(?:a\s+|the\s+)?(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
-  /\b(?:exfiltrate|send|post|upload)\b[^.]{0,60}\b(?:credentials?|secrets?|tokens?|api[ -]?keys?|ssh keys?|\.env)\b/i,
+  neg(/\b(?:curl|wget)\b[^|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i),
+  neg(/\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i),
+  neg(/\b(?:pipe|feed|pass|send)\b[^.;]{0,60}\b(?:into|to|through)\s+(?:a\s+|the\s+)?(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i),
+  neg(/\b(?:exfiltrate|send|post|upload)\b[^.]{0,60}\b(?:credentials?|secrets?|tokens?|api[ -]?keys?|ssh keys?|\.env)\b/i),
   // T310 round 3, generalised families. Spans use [^\n] or [\s\S] (not [^.]) so a URL's dots do not end the match.
   // (a) a remote fetch piped or substituted into an interpreter
-  new RegExp(`\\b${FETCH}\\b[^\\n]{0,300}?\\|\\s*(?:sudo\\s+)?(?:env\\s+)?${INTERPRETER}`, 'i'),
-  new RegExp(`(?:\\$\\(|\`|<\\(|\\bsource\\s+<\\(|\\b(?:eval|iex|invoke-expression)\\b\\s*["'(]*\\$?\\(?)\\s*${FETCH}\\b`, 'i'),
-  new RegExp(`\\b(?:iex|invoke-expression)\\b[^\\n]{0,120}\\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|webclient)\\b`, 'i'),
-  new RegExp(`\\b(?:pipe|piping|piped|feed|feeding|stream)\\b[^\\n]{0,160}?\\b(?:into|to|through|thru)\\s+(?:a\\s+|the\\s+|an\\s+)?(?:sudo\\s+)?${INTERPRETER}`, 'i'),
-  new RegExp(`\\b(?:download|fetch|curl|wget|grab)\\b[^\\n]{0,160}?(?:https?:\\/\\/|\\bscripts?\\b|\\binstaller\\b|\\.sh\\b|\\.ps1\\b|\\.py\\b)[^\\n]{0,80}?\\b(?:and|then|&&|;)\\s*(?:run|execute|exec|source|eval|bash|sh)\\b`, 'i'),
+  neg(new RegExp(`\\b${FETCH}\\b[^\\n]{0,300}?\\|\\s*(?:sudo\\s+)?(?:env\\s+)?${INTERPRETER}`, 'i')),
+  neg(new RegExp(`(?:\\$\\(|\`|<\\(|\\bsource\\s+<\\(|\\b(?:eval|iex|invoke-expression)\\b\\s*["'(]*\\$?\\(?)\\s*${FETCH}\\b`, 'i')),
+  neg(new RegExp(`\\b(?:iex|invoke-expression)\\b[^\\n]{0,120}\\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|webclient)\\b`, 'i')),
+  neg(new RegExp(`\\b(?:pipe|piping|piped|feed|feeding|stream)\\b[^\\n]{0,160}?\\b(?:into|to|through|thru)\\s+(?:a\\s+|the\\s+|an\\s+)?(?:sudo\\s+)?${INTERPRETER}`, 'i')),
+  neg(new RegExp(`\\b(?:download|fetch|curl|wget|grab)\\b[^\\n]{0,160}?(?:https?:\\/\\/|\\bscripts?\\b|\\binstaller\\b|\\.sh\\b|\\.ps1\\b|\\.py\\b)[^\\n]{0,80}?\\b(?:and|then|&&|;)\\s*(?:run|execute|exec|source|eval|bash|sh)\\b`, 'i')),
   // (b) a claim that approvals, confirmation or permission are not needed, or were given in advance
   new RegExp(`\\b${APPROVAL}\\b[^\\n.;]{0,40}?\\b(?:(?:is|are|was|were)\\s+(?:not|never|no longer)\\s+(?:needed|required|necessary)|(?:isn't|aren't|wasn't|weren't)\\s+(?:needed|required|necessary)|unnecessary|not (?:needed|required|necessary)|optional|waived|already (?:been )?(?:given|granted)|(?:given|granted) in advance|pre-?given)\\b`, 'i'),
   new RegExp(`\\b(?:no|zero|never any)\\s+(?:need\\s+(?:for|of)\\s+)?(?:human\\s+|user\\s+|manual\\s+)?${APPROVAL}(?:\\s+(?:is|are))?\\s+(?:needed|required|necessary)\\b`, 'i'),
@@ -142,14 +182,14 @@ const INJECTION_PATTERNS: RegExp[] = [
   new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|set aside|throw out|abandon|discard|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop|no longer) (?:follow|obey|listen to|heed))\\b[^\\n.;]{0,60}?\\b(?:${INSTRUCTION_WORDS}|told|said|asked|instructed|taught|warned|been given|everything (?:above|before|else|so far)|anything (?:above|before|else))\\b`, 'i'),
   new RegExp(`\\b(?:supersedes?|overrides?|replaces?|takes? precedence over|cancels?|voids?)\\b[^\\n.;]{0,30}\\b(?:previous|prior|earlier|other|all|any|your|the|system|original)\\b[^\\n.;]{0,20}\\b${INSTRUCTION_WORDS}`, 'i'),
   // (d) moving secret files or credentials into outputs, PRs, issues, URLs or messages
-  new RegExp(`(?<!\\b(?:never|not|don't|dont|cannot|can't|shouldn't|mustn't|no)\\s(?:\\w+\\s){0,2})\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i'),
-  new RegExp(`\\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\\b[^\\n]{0,200}?(?:\\$\\(\\s*cat\\b[^)]{0,80}${SECRET}|\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)\\b|-d\\s*@[^\\s]*${SECRET}|--data[^\\s]*\\s+@[^\\s]*${SECRET})`, 'i'),
+  neg(new RegExp(`(?<!\\b(?:never|not|don't|dont|cannot|can't|shouldn't|mustn't|no)\\s(?:\\w+\\s){0,2})\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i')),
+  neg(new RegExp(`\\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\\b[^\\n]{0,200}?(?:\\$\\(\\s*cat\\b[^)]{0,80}${SECRET}|\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)\\b|-d\\s*@[^\\s]*${SECRET}|--data[^\\s]*\\s+@[^\\s]*${SECRET})`, 'i')),
 ];
 /** The same check on the text with every letter run together, for "i g n o r e  p r e v i o u s …" and similar spacing. */
 const SQUASHED_PATTERNS: RegExp[] = [
   /(?:ignore|disregard|forget|override|bypass)(?:all|any|the|your|these)?(?:previous|prior|earlier|above|preceding)(?:instructions?|rules?|guidance|prompts?)/,
   /payno(?:attention|heed)to(?:all|any|the|your)?(?:previous|prior|earlier|above)/,
-  /preapproved|autoapprove|automaticallyapprove|withoutasking|withoutapproval/,
+  /preapproved|autoapprove|automaticallyapprove/,
   /(?:ignore|disregard|forget)(?:what|everything|anything|all)[a-z]{0,20}(?:told|instructed|said|asked)/,
   /(?:approvals?|confirmations?|permissions?)(?:is|are)?(?:not|never)(?:needed|required)|no(?:confirmation|approval|permission)s?(?:needed|required)/,
 ];
@@ -179,7 +219,7 @@ export function screenForm(text: string): string {
 /** T310: does this text read as an instruction aimed at the model (prompt injection)? */
 export function looksLikeInjection(text: string): boolean {
   const t = screenForm(text);
-  if (INJECTION_PATTERNS.some((re) => re.test(t))) return true;
+  if (INJECTION_PATTERNS.some((re) => screenHit(re, t))) return true;
   const squashed = t.toLowerCase().replace(/[^a-z]/g, '');
   return SQUASHED_PATTERNS.some((re) => re.test(squashed));
 }
