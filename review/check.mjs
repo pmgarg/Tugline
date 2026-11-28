@@ -77,7 +77,7 @@ for (const item of ledger) {
     continue;
   }
   tally[r.status]++;
-  if (r._file !== `fixes/${item.area}.json`) warnings.push(`${item.id}: recorded in ${r._file}, its area is ${item.area}`);
+  if (!new RegExp(`^fixes/${item.area}(-\\d+)?\\.json$`).test(r._file)) warnings.push(`${item.id}: recorded in ${r._file}, its area is ${item.area}`);
   if (r.status !== 'fixed') {
     if (!r.note || r.note.length < 20) problems.push(`${item.id}: status ${r.status} needs a "note" explaining why (20+ characters)`);
     if (r.status === 'duplicate' && !byId.has(r.of)) problems.push(`${item.id}: duplicate needs "of" naming another ledger item`);
