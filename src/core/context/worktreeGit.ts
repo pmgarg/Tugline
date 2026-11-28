@@ -27,7 +27,7 @@
  * (`containedPath`): ids are sanitised, `..` is refused and symlinks are
  * resolved before every create and every recursive delete (N48 SAC2).
  */
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync, type ExecFileSyncOptions } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -184,8 +184,27 @@ export const NO_ATTR_FILES = ['-c', `core.attributesFile=${os.devNull}`];
 
 /** `git ls-files -co --exclude-standard` with the hardened overrides (no fsmonitor, no repo-configured drivers or pager): shared by the repo map and the code index. Throws when git fails. */
 export function lsFilesHardened(workspace: string, timeoutMs: number): string[] {
-  const out = execFileSync('git', ['-c', 'core.fsmonitor=', ...NO_ATTR_FILES, ...repoDriverOverrides(workspace), 'ls-files', '-co', '--exclude-standard'], { cwd: workspace, timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString();
+  const out = hardenedGitSync(workspace, ['ls-files', '-co', '--exclude-standard'], { timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
   return out.split('\n').filter(Boolean);
+}
+
+/**
+ * The `-c` prefix for any git call that reads or writes the working tree (T051/T331): no hooks, no fsmonitor, no
+ * external diff, no attribute file outside the repository, and the repository's OWN filter/diff/merge drivers
+ * (clean/smudge/textconv/command) switched off, so a hostile checkout runs nothing.
+ */
+export function hardenedGitArgs(cwd: string): string[] {
+  return [...NO_HOOKS, ...NO_EXEC_CONFIG, '-c', 'core.pager=cat', ...NO_ATTR_FILES, ...(fs.existsSync(cwd) ? repoDriverOverrides(cwd) : [])];
+}
+
+/** Environment for those calls: no pager, no prompts, no system attributes. */
+export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...base, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_ATTR_NOSYSTEM: '1', GIT_EXTERNAL_DIFF: '' };
+}
+
+/** `execFileSync('git', …)` with the hardened prefix and environment. */
+export function hardenedGitSync(cwd: string, args: string[], o: ExecFileSyncOptions = {}): string {
+  return execFileSync('git', [...hardenedGitArgs(cwd), ...args], { ...o, cwd, env: hardenedGitEnv({ ...(o.env ?? process.env) }) }).toString();
 }
 
 export async function safeGit(cwd: string, args: string[], o: GitOptions = {}): Promise<string> {

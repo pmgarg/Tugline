@@ -9,6 +9,7 @@
  * read_file for .ipynb files.
  */
 import path from 'node:path';
+import { recordRead } from '../edit/state.js';
 import { registerToolProvider } from './registry.js';
 import { ToolError, type ToolDef } from './types.js';
 import { confineAtWrite, requireFreshRead, requireFreshReadSync, resolvePath } from './fs.js';
@@ -204,8 +205,8 @@ export const notebookEditTool: ToolDef<Args> = {
     requireFreshRead(ctx, abs, String(a.path), cur.version);
     const after = editNotebook(cur.text, a);
     confineAtWrite(ctx, abs, 'notebook_edit');
-    await ctx.host.writeText(abs, after, { label: `notebook_edit ${a.op}` });
-    ctx.ledger.forget(abs);
+    const written = await ctx.host.writeText(abs, after, { label: `notebook_edit ${a.op}` });
+    recordRead(ctx.ledger, abs, written.version); // T103: the new version counts as read (like edit_file), so a second edit in a row works
     const cells = parseNotebook(after).cells.length;
     return { output: `${a.op === 'delete' ? 'Deleted' : a.op === 'insert' ? 'Inserted' : 'Replaced'} cell ${a.cell_id ?? a.cell_index} in ${a.path} (now ${cells} cell(s)).`, meta: { changedFile: abs, before: cur.text, after } };
   },

@@ -44,6 +44,13 @@ if [ "${1:-}" = "--rerun" ]; then
       out.push(word);
     }
     if (out[0] !== "tug" || out[1] !== "bench") fail("it must start with `tug bench`");
+    // Only `tug bench`s own options are allowed: global flags (--mcp-config, --hooks-dir, --yolo, --base-url, --mode, --home,
+    // --profile, --no-sandbox ...) change what code runs or how the agent is trusted, and options that name a program to
+    // run (--harbor-bin, --agent-args, --pro-harness, --scripts-dir) are refused too: re-run those by hand.
+    const BENCH = new Set(["arm", "baseline", "compare", "concurrent", "condition", "data", "dataset", "fetch", "harbor", "help-fetch", "image", "isolation", "load", "load-prompt-tokens", "network", "out", "pilot", "repeats", "subset", "task", "tasks", "gpu-share", "agent-version", "dockerhub-user"]);
+    for (const a of out.slice(2)) {
+      if (a.length > 1 && a[0] === "-" && !(a.startsWith("--") && BENCH.has(a.slice(2).split("=")[0]))) fail("option " + JSON.stringify(a.split("=")[0]) + " is not one of the options of `tug bench` that a re-run accepts");
+    }
     process.stdout.write(out.slice(1).join("\n") + "\n");
   ') || exit 1
   mapfile -t args <<< "$parsed"

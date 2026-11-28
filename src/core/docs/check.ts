@@ -20,6 +20,7 @@ import picomatch from 'picomatch';
 import type { HarnessConfig } from '../config.js';
 import { docsConfig } from './config.js';
 import { buildInventory, type Inventory } from './inventory.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export type FindingKind = 'link' | 'anchor' | 'code-ref' | 'symbol' | 'cli-flag' | 'cli-command' | 'snippet';
 
@@ -290,7 +291,7 @@ export async function snippetError(lang: string, code: string): Promise<{ messag
 /** Every tracked or untracked (not ignored) path, for reference checks. */
 function listAll(ws: string): string[] {
   try {
-    return execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd: ws, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, timeout: 10_000 }).toString().split('\n').filter(Boolean);
+    return hardenedGitSync(ws, ['ls-files', '-co', '--exclude-standard'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, timeout: 10_000 }).split('\n').filter(Boolean);
   } catch {
     return [];
   }

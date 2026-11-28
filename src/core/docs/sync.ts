@@ -26,6 +26,7 @@ import { docsCheck, type DocFinding } from './check.js';
 import { docsConfig } from './config.js';
 import { langOf } from './inventory.js';
 import { docsProfileName } from './llm.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export interface SyncCandidate extends DocFinding {
   /** what in the code changed */
@@ -77,7 +78,7 @@ export function defaultForge(): DocsForge | undefined {
 }
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).toString();
+  return hardenedGitSync(cwd, args, { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 function validRef(r: string): boolean {
@@ -114,7 +115,7 @@ export async function syncCandidates(config: HarnessConfig, ws: string, base: st
   if (!validRef(base)) throw new Error(`invalid base ref "${base}"`);
   if (!validRef(head)) throw new Error(`invalid head ref "${head}"`);
   const changed = git(ws, ['diff', '--name-only', `${base}...${head}`]).split('\n').filter(Boolean);
-  const diff = git(ws, ['diff', '--no-color', '--no-ext-diff', `${base}...${head}`]);
+  const diff = git(ws, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', `${base}...${head}`]);
   // T207: new path -> old path of renamed files
   const renames = new Map<string, string>();
   for (const l of git(ws, ['diff', '--name-status', '-M', `${base}...${head}`]).split('\n')) {
@@ -219,7 +220,7 @@ export async function docsSync(o: DocsSyncOptions): Promise<DocsSyncResult> {
     const nonDoc = status.filter((f) => !isDoc(f));
     if (nonDoc.length) throw new Error(`doc-sync aborted: non-documentation files changed (${nonDoc.join(', ')})`);
     git(wt.root, ['add', '-A']);
-    const patch = git(wt.root, ['diff', '--cached', '--no-color']);
+    const patch = git(wt.root, ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv']);
     const edited = git(wt.root, ['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
     const out: DocsSyncResult = { candidates, edited, patch, summary, refusals };
     if (o.patchFile && patch) fs.writeFileSync(path.resolve(ws, o.patchFile), patch);

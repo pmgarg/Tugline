@@ -115,7 +115,28 @@ test('T103 notebook_edit needs a fresh read and refuses a write that left the wo
   assert.equal(fs.readFileSync(target, 'utf8'), NB);
 });
 
+test('T103 two notebook_edit calls in a row work: the written version counts as read', async () => {
+  const ws = tmpWorkspace({ 'nb.ipynb': NB });
+  const ctx = editCtx(ws, { host: diskHost, policy: new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] } as any) });
+  await readFileTool.run({ path: 'nb.ipynb' }, ctx);
+  await notebookEditTool.run({ path: 'nb.ipynb', op: 'replace', cell_index: 0, source: 'x = 2' }, ctx);
+  notebookEditTool.validate!({ path: 'nb.ipynb', op: 'replace', cell_index: 0, source: 'x = 3' }, ctx);
+  await notebookEditTool.run({ path: 'nb.ipynb', op: 'replace', cell_index: 0, source: 'x = 3' }, ctx);
+  assert.match(fs.readFileSync(path.join(ws, 'nb.ipynb'), 'utf8'), /x = 3/);
+});
+
 // ------------------------------------------------------------ T108 / T107 / T120 file tools
+
+test('T108 apply_patch on the disk host writes through an in-workspace symlink (link.txt -> real.txt)', async () => {
+  const ws = tmpWorkspace({ 'real.txt': 'one\ntwo\n' });
+  fs.symlinkSync('real.txt', path.join(ws, 'link.txt'));
+  const ctx = editCtx(ws, { host: diskHost, policy: new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] } as any) });
+  await readFileTool.run({ path: 'link.txt' }, ctx);
+  await applyPatchTool.run({ input: '*** Begin Patch\n*** Update File: link.txt\n@@\n-one\n+ONE\n*** End Patch' }, ctx);
+  assert.ok(fs.lstatSync(path.join(ws, 'link.txt')).isSymbolicLink(), 'the link is still a link');
+  assert.equal(fs.readFileSync(path.join(ws, 'real.txt'), 'utf8'), 'ONE\ntwo\n');
+  assert.deepEqual(fs.readdirSync(ws).sort(), ['link.txt', 'real.txt']);
+});
 
 test('T108 apply_patch writes all files or none', async () => {
   // staging fails (a parent of the new file is a regular file): nothing is written, no temp files remain

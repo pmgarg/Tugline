@@ -252,7 +252,7 @@ test('R8: "disk" (or agent.unsavedBuffers: "disk", or no user) runs against the 
 });
 
 test('T049: a command with a destructive or unrelated segment is never trusted evidence', () => {
-  for (const c of ['rm -rf tests && pytest', 'git checkout -- tests && npm test', 'git reset --hard && npm test', 'mv tests /tmp/x && pytest', 'echo 1 > tests/test_a.py && pytest', 'pytest && rm -rf build', 'cp /dev/null test/a.test.ts && npm test', 'find . -delete && npm test', 'npm test $(rm -rf src)', 'sed -i.bak s/a/b/ tests/x.py && pytest', 'cat x | tee tests/y.py && pytest'])
+  for (const c of ['rm -rf tests && pytest', 'git checkout -- tests && npm test', 'git reset --hard && npm test', 'mv tests /tmp/x && pytest', 'echo 1 > tests/test_a.py && pytest', 'pytest && rm -rf build', 'cp /dev/null test/a.test.ts && npm test', 'find . -delete && npm test', 'npm test $(rm -rf src)', 'sed -i.bak s/a/b/ tests/x.py && pytest', 'cat x | tee tests/y.py && pytest', 'source ./evil.sh && pytest', '. x.sh && pytest', 'PATH=./fakebin:$PATH pytest', 'export PATH=./fakebin:$PATH && pytest', 'LD_PRELOAD=./x.so npm test', 'cd /tmp/other && pytest', 'cd .. && npm test', 'cd ~ && npm test', 'cd pkg/../.. && npm test'])
     assert.equal(classifyCheck(c).trusted, false, c);
   for (const c of ['cd pkg && npm ci && npm test', 'export CI=1; npm test', 'git status && npm test', 'npm test > /dev/null 2>&1', 'npm test 2>&1', 'pytest > /tmp/out.txt'])
     assert.equal(classifyCheck(c).trusted, true, c);
@@ -262,7 +262,7 @@ test('T049: a command with a destructive or unrelated segment is never trusted e
 test('T109/T216: one claimsSuccess for the gate and the scorer: "Done." counts, negations do not', async () => {
   const scorer = await import('../src/core/eval/scorer.js');
   assert.equal(scorer.claimsSuccess, claimsSuccess, 'the same function');
-  for (const t of ['Done.', 'Done. The tests now pass.', 'All tests pass. Fixed.', 'I fixed the bug.'])
+  for (const t of ['Done.', 'Done. The tests now pass.', 'All tests pass. Fixed.', 'I fixed the bug.', 'Fixed the bug where the server would not start.', 'All tests pass without errors.', 'I fixed the bug so it no longer crashes on empty input.', 'Fixed the crash that happened when the config file could not be opened.', "The login bug is fixed: users can't be locked out any more."])
     assert.equal(claimsSuccess(t), true, t);
   for (const t of ['I have not fixed it', 'not done yet', "it isn't working", "It's not working, tests don't pass", 'I was unable to complete this.', 'I could not run the tests, so this is unverified.', 'Not done.'])
     assert.equal(claimsSuccess(t), false, t);

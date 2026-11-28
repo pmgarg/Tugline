@@ -2,14 +2,15 @@
   "T003": {
     "status": "fixed",
     "files": [
+      "src/core/agent/agent.ts",
       "src/core/tools/shell.ts",
-      "src/core/tools/types.ts",
-      "src/core/agent/agent.ts"
+      "src/core/tools/types.ts"
     ],
     "tests": [
-      "test/tools-review.test.ts::T003 a non-zero exit"
+      "test/tools-review.test.ts::T003 a non-zero exit",
+      "test/agent.test.ts::T003: 12 different failing bash"
     ],
-    "note": "bash sets a new ToolOutput.failed flag on a non-zero exit or timeout (isError stays false so the text is unchanged); agent.ts (core area, one line) counts isError || failed in toolErrorStreak"
+    "note": "bash sets a new ToolOutput.failed flag on a non-zero exit or timeout (isError stays false so the text is unchanged); agent.ts (core area, one line) counts isError || failed in toolErrorStreak | round 2: the 8-in-a-row ceiling is now checked through checkErrorCeiling() on the non-throw path too (failed bash via out.failed); agent-level test with 12 different failing bash commands stops at 8."
   },
   "T055": {
     "status": "fixed",
@@ -120,13 +121,14 @@
   "T103": {
     "status": "fixed",
     "files": [
-      "src/core/tools/notebook.ts",
-      "src/core/tools/fs.ts"
+      "src/core/tools/fs.ts",
+      "src/core/tools/notebook.ts"
     ],
     "tests": [
-      "test/tools-review.test.ts::T103 notebook_edit needs a fresh read"
+      "test/tools-review.test.ts::T103 notebook_edit needs a fresh read",
+      "test/tools-review.test.ts::T103 two notebook_edit calls in a row"
     ],
-    "note": "notebook_edit validate() and run() call requireFreshRead(Sync) and run() calls confineAtWrite before writing; those three helpers are now exported from fs.ts"
+    "note": "notebook_edit validate() and run() call requireFreshRead(Sync) and run() calls confineAtWrite before writing; those three helpers are now exported from fs.ts | round 2: after writing, notebook_edit records the new version with recordRead (like edit_file's commit) instead of ledger.forget, so a second edit in a row works."
   },
   "T104": {
     "status": "fixed",
@@ -162,13 +164,14 @@
   "T108": {
     "status": "fixed",
     "files": [
-      "src/core/tools/fs.ts",
-      "docs/DESIGN.md"
+      "docs/DESIGN.md",
+      "src/core/tools/fs.ts"
     ],
     "tests": [
-      "test/tools-review.test.ts::T108 apply_patch writes"
+      "test/tools-review.test.ts::T108 apply_patch writes",
+      "test/tools-review.test.ts::T108 apply_patch on the disk host writes through"
     ],
-    "note": "apply_patch checks every target (confineAtWrite) first, stages new contents as temp files beside the targets on the disk host, renames them in order, and on any failure restores files already written (other hosts: same rollback via host writes)"
+    "note": "apply_patch checks every target (confineAtWrite) first, stages new contents as temp files beside the targets on the disk host, renames them in order, and on any failure restores files already written (other hosts: same rollback via host writes) | round 2: on the disk host apply_patch resolves an in-workspace symlink after the confinement checks, stages next to the real target and renames onto it, so the link stays a link and the real file is updated."
   },
   "T112": {
     "status": "fixed",
