@@ -176,15 +176,24 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     disableAutoMode: a.disableAutoMode || b.disableAutoMode || undefined,
     disableYoloMode: a.disableYoloMode || b.disableYoloMode || undefined,
     maxCostUsdPerDay: min(a.maxCostUsdPerDay, b.maxCostUsdPerDay),
-    forceSandbox: a.forceSandbox || b.forceSandbox || undefined,
+    forceSandbox: strictestSandbox(a.forceSandbox, b.forceSandbox),
     // the stricter range of the two
     minVersion: [a.minVersion, b.minVersion].filter((x): x is string => !!x).sort(compareVersions).at(-1),
     maxVersion: [a.maxVersion, b.maxVersion].filter((x): x is string => !!x).sort(compareVersions)[0],
     allowedVersions: inter(a.allowedVersions, b.allowedVersions),
-    remote: a.remote ?? b.remote,
-    usage: a.usage ?? b.usage,
+    // one of each can be fetched, so the first source (the system file) names the server; the flags and limits of both
+    // are combined restrictively (a second source can only tighten: fail closed, shorter refresh, shorter stale window)
+    remote: a.remote && b.remote ? { ...a.remote, failClosed: a.remote.failClosed || b.remote.failClosed || undefined, refreshSeconds: min(a.remote.refreshSeconds, b.remote.refreshSeconds), maxStaleSeconds: min(a.remote.maxStaleSeconds, b.remote.maxStaleSeconds) } : (a.remote ?? b.remote),
+    usage: a.usage && b.usage ? { ...a.usage, failClosed: a.usage.failClosed || b.usage.failClosed || undefined, intervalSeconds: min(a.usage.intervalSeconds, b.usage.intervalSeconds) } : (a.usage ?? b.usage),
     audit: a.audit || b.audit ? { sink: a.audit?.sink ?? b.audit?.sink } : undefined,
   };
+}
+
+/** How strict a `forceSandbox` value is: a named runner (docker) beats a platform runner beats "some sandbox" beats none. */
+const SANDBOX_RANK = (v: ManagedPolicy['forceSandbox']): number => (v === 'docker' ? 3 : v === 'bwrap' || v === 'seatbelt' ? 2 : v === true || v === 'auto' ? 1 : 0);
+function strictestSandbox(x: ManagedPolicy['forceSandbox'], y: ManagedPolicy['forceSandbox']): ManagedPolicy['forceSandbox'] {
+  const pick = SANDBOX_RANK(y) > SANDBOX_RANK(x) ? y : x;
+  return SANDBOX_RANK(pick) > 0 ? pick : undefined;
 }
 
 /** Load the managed policy (system file first, then TUG_MANAGED_POLICY). Throws on an unreadable/invalid file. */

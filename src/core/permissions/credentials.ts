@@ -16,6 +16,7 @@
  * never when the workspace contains a store (workspace = the home directory: review finding 5).
  * It stays best-effort (a command can build a path at run time); the OS sandbox is the control that holds.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
@@ -115,6 +116,8 @@ function words(seg: string, vars: Map<string, string>, home: string): Word[] {
       const name = /^~([^/]+)/.exec(s)![1]!;
       s = (name === path.basename(home) ? home : path.join(path.dirname(home), name)) + s.slice(name.length + 1);
     }
+    // `X=~` / `PATH=~/a:~/b`: the shell expands a tilde after `=` and `:` in an assignment word too
+    else if (atWordStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(s)) s = s.replace(/([=:])~(?=\/|:|$)/g, (_m, sep: string) => sep + home);
     if (/[*?[]/.test(s)) glob = true;
     cur += expandVars(s);
     i = j - 1;
@@ -200,19 +203,29 @@ export function credentialReference(o: CredentialQuery, home = os.homedir()): st
     return list.find((c) => isInside(c, r) && !(wsInsideStore && isInside(c, ws)));
   };
   const globHit = (p: string): string | undefined => list.find((c) => globReaches(p, c));
+  /** a relative word names something inside a store (used when the directory the command runs in is not known) */
+  const relUnderStore = (rel: string): string | undefined =>
+    list.find((c) => {
+      try {
+        return /[*?[]/.test(rel) ? globReaches(path.join(c, rel), c) : fs.existsSync(path.join(c, rel));
+      } catch {
+        return false;
+      }
+    });
 
   for (const p of o.paths ?? []) {
     const c = hit(p);
     if (c) return `reads a credential store (${show(c)})`;
   }
   if (typeof o.command !== 'string' || !o.command) return null;
-  return commandReference(o.command, o.cwd, home, { hit, containsStore, globHit, show }, 0);
+  return commandReference(o.command, o.cwd, home, { hit, containsStore, globHit, relUnderStore, show }, 0);
 }
 
 interface Matchers {
   hit: (p: string) => string | undefined;
   containsStore: (p: string) => string | undefined;
   globHit: (p: string) => string | undefined;
+  relUnderStore: (rel: string) => string | undefined;
   show: (c: string) => string;
 }
 
@@ -237,6 +250,8 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
   }
   const vars = new Map<string, string>();
   let cwd = startCwd;
+  // `cd $X`, `cd -`: where the command runs next is not known, so a bare relative word is checked against every store
+  let cwdKnown = true;
   let listedStore: string | undefined; // a listing of a directory that contains a store, piped on (`du -a ~ | xargs cat`)
   for (const seg of splitCommandSegments(cmd)) {
     const w = words(seg, vars, home);
@@ -258,8 +273,12 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
     const prog = path.basename(w[i]?.text ?? '');
     const args = w.slice(i + 1);
     if (prog === 'cd' || prog === 'pushd') {
-      const to = args.find((x) => !x.text.startsWith('-'));
-      cwd = !to ? home : path.resolve(cwd, to.text);
+      const to = args.find((x) => !x.text.startsWith('-') || x.text === '-');
+      if (to && (to.text === '-' || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) cwdKnown = false;
+      else {
+        cwd = !to ? home : path.resolve(cwd, to.text);
+        if (!to || path.isAbsolute(to.text)) cwdKnown = true;
+      }
       continue;
     }
     if (DAEMON_CLIENT.test(prog) && !readOnlyDaemonCommand(prog, args.map((x) => x.text))) return `the command runs ${prog}, a client of a container or VM daemon, which controls the host`;
@@ -290,7 +309,11 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
       if (!t || t === '-' || /^-[^/]*$/.test(t) && !t.includes('=')) continue;
       const value = /^-[^=]+=/.test(t) || /^[A-Za-z_]+=/.test(t) ? t.slice(t.indexOf('=') + 1) : t;
       if (!value || value === '__OH_SUBST__') continue;
-      if (!(value.includes('/') || value.startsWith('.') || value === home)) continue;
+      // every word counts, not only those with a slash: `cd ~/.ssh && cat id_rsa` names the key by a bare word
+      if (!cwdKnown && !path.isAbsolute(value)) {
+        const u = m.relUnderStore(value);
+        if (u) return `the command reads a credential store (${m.show(u)})`;
+      }
       const c = x.glob ? m.globHit(resolve(value)) : m.hit(resolve(value));
       if (c) return `the command reads a credential store (${m.show(c)})`;
     }

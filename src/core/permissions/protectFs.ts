@@ -435,6 +435,11 @@ export function restorePristine(source: string, workspace: string, patterns: str
  * walk that hits the entry cap answers `relDir` itself (fail closed).
  */
 export const TOO_MANY = Symbol('too many entries to check');
+let walkCap = 100_000;
+/** Tests only: shrink (or restore, with undefined) the entry cap of `firstGuardedUnder`'s walk. */
+export function setWalkCapForTests(n: number | undefined): void {
+  walkCap = n ?? 100_000;
+}
 export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: string): string | null | typeof TOO_MANY {
   const dir = relDir.replace(/^\.\/?/, '').replace(/\/$/, '');
   // Only bases that overlap the directory can match under it.
@@ -446,7 +451,7 @@ export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: 
     if (b === '' || set.wild?.has(b)) wild.add(nb);
     return nb;
   });
-  const { fp, truncated } = fingerprintProtected(workspace, { ...set, bases: [...new Set(sub)], wild }, 100_000);
+  const { fp, truncated } = fingerprintProtected(workspace, { ...set, bases: [...new Set(sub)], wild }, walkCap);
   for (const rel of fp.keys()) if (dir === '' || rel === dir || rel.startsWith(dir + '/')) return rel;
   return truncated ? TOO_MANY : null;
 }

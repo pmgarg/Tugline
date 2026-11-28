@@ -338,7 +338,7 @@ Authority stays in code, layered as follows:
 
 ### 6.1 Permission engine (`src/core/permissions/policy.ts`)
 
-Decision order: **hard denies → user deny rules → always-ask checks (dangerous commands, agent-control files, secret files, ignored files) → user allow rules (config + session "always") → mode default**. Then, only for `ask`: approve extensions (approver, auto-approved desktop apps) → PermissionRequest hooks → the surface's UI → headless deny.
+Decision order, as `check` runs it: **hard denies** (protected paths, workspace jail and shell write targets, the shell gate, plan mode) **→ user deny rules → user ask rules → ignored files → credential stores → always-ask checks** (dangerous commands, shell writes outside the workspace, agent-control files, `forceAsk`) **→ secret files → user allow rules** (config + session "always"; then the credential/exfiltration floor in every mode and the whole prefilter floor in auto) **→ mode default**. Deny and ask rules match when ANY segment of a compound or redirected command matches, or when the command cannot be analysed (fail closed); allow rules need EVERY segment to match, and a rule that lifts a sensitivity prompt (secret file, credential store, agent-control file, write outside the workspace) must name the target without wildcards. An `ask` carries `noAlways` when no allow rule can lift it, so the prompt offers no "Always". Then, only for `ask`: approve extensions (approver, auto-approved desktop apps) → PermissionRequest hooks → the surface's UI → headless deny.
 
 | Mode | read | edit | execute | network | MCP |
 |---|---|---|---|---|---|

@@ -718,3 +718,39 @@ test('N30: a visible notice says the sandbox state at run start', async () => {
   await srv.close();
   assert.ok(notices.some((n) => /^sandbox: /.test(n)), notices.join('\n'));
 });
+
+test('R1 (T126): after a cd whose target is only known at run time, relative write targets are not trusted', () => {
+  const t = (c: string) => shellWriteTargets(c, '/w').map((x) => x.path);
+  assert.deepEqual(t('cd $X && echo hi > notes.txt'), ['/w/notes.txt', '/__tug_unknown_cwd__/notes.txt'], 'both the old directory and the unknown one');
+  assert.deepEqual(t('cd - && rm a'), ['/w/a', '/__tug_unknown_cwd__/a']);
+  assert.deepEqual(t('cd $X && cd /w/sub && echo hi > notes.txt'), ['/w/sub/notes.txt'], 'an absolute cd re-anchors it');
+  assert.deepEqual(t('cd sub && echo hi > notes.txt'), ['/w/sub/notes.txt'], 'a known cd is followed as before');
+  assert.deepEqual(t('cd $X && echo hi > /abs/notes.txt'), ['/abs/notes.txt'], 'absolute targets do not depend on it');
+  const ws = tmpWorkspace({});
+  const p = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });
+  const d = p.check({ tool: 'bash', kind: 'execute', command: 'cd $DIR && echo hi > notes.txt' });
+  assert.equal(d.decision, 'ask');
+  assert.match(d.reason, /writes outside the workspace: <directory computed at run time>\/notes\.txt/);
+  assert.equal(p.check({ tool: 'bash', kind: 'execute', command: 'cd sub && echo hi > notes.txt' }).decision, 'allow');
+});
+
+test('R1 (T144): a process hiding under XTUG_GUARD_ID is not mistaken for a guarded one, and the real id is still found', async () => {
+  const { guardIdIn, processesWithGuardId } = await import('../src/core/permissions/agentProcs.js');
+  assert.equal(guardIdIn('A=1\0XTUG_GUARD_ID=fake\0TUG_GUARD_ID=real\0B=2'), 'real');
+  assert.equal(guardIdIn('XTUG_GUARD_ID=fake\0A=TUG_GUARD_ID=also-fake'), undefined);
+  assert.equal(guardIdIn('TUG_GUARD_ID=first\0TUG_GUARD_ID=second'), 'first');
+  if (process.platform !== 'linux') return;
+  const { spawn } = await import('node:child_process');
+  const id = `t144-${process.pid}-${Date.now()}`;
+  const decoy = spawn('sleep', ['30'], { env: { ...process.env, XTUG_GUARD_ID: id }, stdio: 'ignore' });
+  const real = spawn('sleep', ['30'], { env: { ...process.env, TUG_GUARD_ID: id }, stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 200));
+    const found = processesWithGuardId({ id });
+    assert.ok(found.includes(real.pid!), 'the real one is found');
+    assert.ok(!found.includes(decoy.pid!), 'a variable that merely ends in the name is not');
+  } finally {
+    decoy.kill('SIGKILL');
+    real.kill('SIGKILL');
+  }
+});

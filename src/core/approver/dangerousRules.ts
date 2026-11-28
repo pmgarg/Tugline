@@ -32,6 +32,19 @@ export const DANGEROUS_INTERPRETERS: readonly string[] = Object.freeze([
   'ssh', 'sudo', 'doas', 'eval', 'exec', 'source', 'env', 'xargs', 'nohup', 'timeout', 'watch',
 ]);
 
+/**
+ * Programs that are not interpreters but whose BARE wildcard rule (`bash(git:*)`, `bash(find*)`, `bash(curl *)`,
+ * `bash(docker:*)`) still lets arbitrary code run or data leave: `find -exec`, `git -c core.sshCommand=…` or an alias,
+ * `curl -d @file`, `docker run -v /:/h`. Narrow rules (`bash(git status*)`, `bash(find . -name*)`) are not flagged.
+ */
+export const BROAD_WILDCARD_PROGRAMS: readonly string[] = Object.freeze(['find', 'git', 'curl', 'wget', 'docker', 'podman', 'kubectl', 'helm', 'gh', 'scp', 'sftp', 'ftp', 'rsync', 'tar', 'nc', 'ncat', 'socat', 'telnet']);
+
+/** A program a suggested "always" rule must not cover with a bare wildcard (interpreters and the broad programs above). */
+export function isBroadProgram(prog: string): boolean {
+  const t = prog.toLowerCase();
+  return BROAD_WILDCARD_PROGRAMS.includes(t) || DANGEROUS_INTERPRETERS.includes(t) || DANGEROUS_INTERPRETERS.includes(t.replace(/\d+(?:\.\d+)*$/, ''));
+}
+
 /** Tool parts of a rule that cover shell commands (our tool names, kind aliases, wildcards). */
 function shellLikeTool(tool: string): boolean {
   if (tool.includes('*')) return true; // `*(…)` or `b*(…)` can match bash
@@ -67,6 +80,9 @@ export function isDangerousAllowRule(rule: string): boolean {
   const first = content.split(/\s/)[0] ?? '';
   // a leading wildcard (`*test*`) can match any program
   if (first.startsWith('*')) return true;
+  // `git:*`, `find*`, `curl *`: the broad programs with nothing but a wildcard after them
+  const bare = content.match(/^([^\s:*]+)(.*)$/s);
+  if (bare && BROAD_WILDCARD_PROGRAMS.includes((bare[1] ?? '').split(/[\\/]/).pop() ?? '') && /^:?\s*\*+$/.test(bare[2]!.trim())) return true;
   if (!isInterpreterToken(first)) return false;
   // a bare interpreter, any wildcard with it, or the empty colon form runs everything
   if (first === content && !content.includes(':')) return true;

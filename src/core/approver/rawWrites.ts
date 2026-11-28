@@ -15,6 +15,7 @@
  * for more programs; and a hit is a FLOOR (the human decides), where Qwen only
  * forces its classifier to review the call.
  */
+import os from 'node:os';
 import path from 'node:path';
 
 const RAW_WRITE_PROGRAMS = /\b(?:cp|mv|install|ln|rsync|patch|perl|sed|tee|dd|sort|awk|gawk|node|nodejs|deno|bun|python3?|ruby|php|curl|wget|tar|unzip|cpio|truncate|touch)\b/;
@@ -76,13 +77,19 @@ export interface RawWriteHit {
 export function rawSelfModWrite(command: string, cwd: string, isSelfMod: (absPath: string) => boolean): RawWriteHit | null {
   // `cd` tracking across `&&`, `;`, newlines and `{ … }` / `( … )` groups (a simple, conservative walk)
   let dir: string | null = cwd;
-  const pieces = command.split(/(?:&&|\|\||;|\n|\|(?!\|))/);
+  // (`>|` is the clobber redirection, not a pipe: the target after it must stay in the same piece)
+  const pieces = command.split(/(?:&&|\|\||;|\n|(?<!>)\|(?!\|))/);
   for (const raw of pieces) {
     const piece = raw.replace(/^[\s({]+|[\s)}]+$/g, '');
+    if (/^(?:builtin\s+)?(?:cd|pushd)$/.test(piece)) {
+      dir = process.env.HOME ?? os.homedir(); // a bare `cd` goes home
+      continue;
+    }
     const cd = piece.match(/^(?:builtin\s+)?(?:cd|pushd)\s+(.+)$/);
     if (cd) {
       const t = stripRawRedirectTargetToken(cd[1]!.trim());
-      dir = /[$`*?]/.test(t) || !t ? null : dir === null ? null : path.resolve(dir, t.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
+      // `cd -` goes to the previous directory, which we do not track: unknown, not a folder called "-"
+      dir = /[$`*?]/.test(t) || !t || t === '-' ? null : dir === null ? null : path.resolve(dir, t.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
       continue;
     }
     const resolve = (t: string): string | null => {
@@ -112,6 +119,7 @@ export function rawSelfModWrite(command: string, cwd: string, isSelfMod: (absPat
       while (i < piece.length && !/[\s;&|<>]/.test(piece[i]!)) tok += piece[i++];
       const hit = check(tok, bidir ? 'read-write redirection' : 'redirection');
       if (hit) return hit;
+      i--; // the character that ended the target may itself start the next redirection (`a>x>Makefile`)
     }
     if (!RAW_WRITE_PROGRAMS.test(piece)) continue;
     // sed/perl write only in place

@@ -1879,7 +1879,8 @@ export class Agent {
         detail: input.command ?? (tool.kind === 'mcp' ? JSON.stringify(args, null, 2) : undefined),
         reason: decision.reason,
         // no "always allow" for taint asks: each outbound action after untrusted input is judged on its own
-        suggestedRule: taintAsk ? undefined : PermissionPolicy.suggestRule(input, this.workspace),
+        // (nor for an ask that no allow rule can lift: ask rules, dangerous commands, floors; T137)
+        suggestedRule: taintAsk || decision.noAlways ? undefined : PermissionPolicy.suggestRule(input, this.workspace),
       };
       if (tool.preview) {
         try {

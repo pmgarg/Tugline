@@ -218,3 +218,26 @@ test('C4×R4 review 3: a non-number user limit (null, a string, an object) canno
   }
   assert.throws(() => validateLimits({ limits: { maxTokensPerDay: '1000' } } as any), /limits\.maxTokensPerDay must be a number/);
 });
+
+test('combinePolicies takes the strictest forceSandbox, remote and usage settings of the two sources (T124)', () => {
+  const remote = (o: object) => ({ url: 'https://p.example/policy', publicKey: 'k', ...o });
+  // forceSandbox: the strictest wins whatever the order
+  for (const [x, y, want] of [['auto', 'docker', 'docker'], ['docker', 'auto', 'docker'], [true, 'bwrap', 'bwrap'], ['seatbelt', true, 'seatbelt'], [false, 'auto', 'auto'], ['auto', false, 'auto'], [false, false, undefined], [undefined, undefined, undefined]] as const) {
+    assert.equal(combinePolicies({ forceSandbox: x }, { forceSandbox: y }).forceSandbox, want, `${String(x)} + ${String(y)}`);
+  }
+  // remote: the first source names the server; failClosed and the windows only tighten
+  const r = combinePolicies({ remote: remote({ refreshSeconds: 3600, maxStaleSeconds: 86_400 }) }, { remote: remote({ url: 'https://other.example/p', failClosed: true, refreshSeconds: 60 }) }).remote!;
+  assert.equal(r.url, 'https://p.example/policy');
+  assert.equal(r.failClosed, true);
+  assert.equal(r.refreshSeconds, 60);
+  assert.equal(r.maxStaleSeconds, 86_400);
+  assert.equal(combinePolicies({ remote: remote({ failClosed: true }) }, { remote: remote({}) }).remote!.failClosed, true);
+  // usage: failClosed and the shorter interval win
+  const u = combinePolicies({ usage: { url: 'https://u.example/a', intervalSeconds: 300 } }, { usage: { url: 'https://u.example/b', failClosed: true, intervalSeconds: 30 } }).usage!;
+  assert.equal(u.url, 'https://u.example/a');
+  assert.equal(u.failClosed, true);
+  assert.equal(u.intervalSeconds, 30);
+  // one source alone is passed through, and audit keeps the first sink
+  assert.deepEqual(combinePolicies({}, { usage: { url: 'https://u.example/b' } }).usage, { url: 'https://u.example/b' });
+  assert.equal(combinePolicies({ audit: { sink: '/a' } }, { audit: { sink: '/b' } }).audit?.sink, '/a');
+});

@@ -1,0 +1,322 @@
+{
+  "T094": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "ruleMatches(rule, input, ws, any=true) is used for deny and ask: it tries the whole line, every segment, every simple command (wrappers and redirections removed by normalizeCommand) and the code of sh -c / $() / backticks recursively; an unanalysable line (computed program name, nesting past 6, lexer failure) counts as a match. Allow rules keep the every-segment rule.",
+    "tests": [
+      "test/security.test.ts::deny rule matches any segment of a compound or redirected command",
+      "test/security.test.ts::deny rule fires on a command it cannot analyse",
+      "test/security.test.ts::allow rules still need every segment to match"
+    ]
+  },
+  "T105": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/shell.ts"
+    ],
+    "note": "git -C <dir> is allowed when dir is relative and inside (no .., ~, $); -o and -C are allowed only as options of the subcommands where they are harmless (commit, blame, log/diff/show, branch/switch, grep -o, ls-files -o); -c, --git-dir, --work-tree, --output and the rest stay refused.",
+    "tests": [
+      "test/units.test.ts::allowlist runner allows git -C"
+    ]
+  },
+  "T124": {
+    "status": "fixed",
+    "files": [
+      "src/core/policy/managed.ts"
+    ],
+    "note": "forceSandbox takes the stricter of the two (docker > bwrap/seatbelt > true/auto > none); remote and usage keep the first source's url (only one can be fetched) but OR the failClosed flags and take the shorter refresh/interval/stale windows; audit keeps the first sink.",
+    "tests": [
+      "test/safety-managed.test.ts::combinePolicies takes the strictest forceSandbox"
+    ]
+  },
+  "T125": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/permissions/protectFs.ts"
+    ],
+    "note": "A TOO_MANY answer from firstGuardedUnder is now a hard deny with an explanation instead of continue (fail open). protectFs gets setWalkCapForTests so the cap can be exercised.",
+    "tests": [
+      "test/security.test.ts::removing a directory too big to check"
+    ]
+  },
+  "T126": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts",
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "cd with a target computed at run time ($X, cd -, globs, several args) marks the directory unknown; later relative targets are also emitted under a synthetic outside-workspace directory so the policy asks (the old-directory targets are kept, so protected paths still hard-deny). cd and cd ~ now go home.",
+    "tests": [
+      "test/safety-protect.test.ts::R1 (T126)"
+    ]
+  },
+  "T127": {
+    "status": "fixed",
+    "files": [
+      "src/core/policy/orgUsage.ts"
+    ],
+    "note": "With usage.failClosed an answer dated for an earlier day now stops admission like no answer at all (message names the stale date).",
+    "tests": [
+      "test/safety-governance.test.ts::N22 (T127)"
+    ]
+  },
+  "T134": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "Ask rules use the same any-part, fail-closed match as deny rules (T094); tested in yolo, auto, ask and acceptEdits, with compound, redirected, subshell, substitution and multi-line commands.",
+    "tests": [
+      "test/security.test.ts::ask rule fires on any segment of a compound or redirected command"
+    ]
+  },
+  "T135": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "New isSpecificRule(): only a rule whose spec has no glob characters can lift the secret-file prompt (also used for ignore files, credential stores, agent-control files, shell writes outside the workspace, acceptEdits self-modification), so read_file(**) no longer allows .env.",
+    "tests": [
+      "test/security.test.ts::secret-file prompt is lifted only by a rule that names the path"
+    ]
+  },
+  "T136": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/approver/dangerousRules.ts"
+    ],
+    "note": "suggestRule: interpreters and script runners get the exact command, except python -m <pytest|unittest|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox> which gets bash(python -m pytest*); a program followed by a flag (git -c, find -exec, curl -d) gets the exact command (isBroadProgram); npm/pnpm/yarn/bun run keeps the script name.",
+    "tests": [
+      "test/security.test.ts::suggestRule never offers a rule that allows interpreters"
+    ]
+  },
+  "T137": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/agent/agent.ts"
+    ],
+    "note": "Decision gets noAlways, set on ask-rule asks, dangerous commands, credential-store asks for shell commands, writes outside the workspace and the floors; agent.ts (core area, one line) passes no suggestedRule when it is set, so the prompt does not offer \"Always\".",
+    "tests": [
+      "test/security.test.ts::asks that no allow rule can lift carry noAlways",
+      "test/security.test.ts::ask rule fires on any segment"
+    ]
+  },
+  "T138": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "commandSpecRegex: a spec that is one bare command word followed by * (ls*, ls:*) matches the word and what follows after a blank, never a longer name (lsof). Multi-word and path prefixes keep plain prefix matching. Applies to allow, deny and ask rules alike.",
+    "tests": [
+      "test/security.test.ts::a prefix rule matches whole command words"
+    ]
+  },
+  "T139": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/fromConfig.ts"
+    ],
+    "note": "policyForConfig passes cfg.permissions.ask, so the board, arena and tree check ask like the agent does.",
+    "tests": [
+      "test/security.test.ts::policyForConfig builds the policy with the ask rules too"
+    ]
+  },
+  "T140": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "docs/DESIGN.md",
+      "docs/USER_GUIDE.md"
+    ],
+    "note": "The policy.ts header and DESIGN.md 6.1 now list the order check() really runs, and both describe the any-part deny/ask matching, specific-rule lifting and the every-mode credential floor."
+  },
+  "T141": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/credentials.ts"
+    ],
+    "note": "Every argument word is checked against the stores, not only words with a slash or a leading dot, so cd ~/.ssh && cat id_rsa and cd ~/.ssh; cat * are caught; a cd whose target is unknown (cd $X, cd -) checks bare words against every store.",
+    "tests": [
+      "test/safety-sandbox-n36-review.test.ts::credentials: a bare word after cd"
+    ]
+  },
+  "T142": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/credentials.ts"
+    ],
+    "note": "A ~ after = or : in an assignment word (X=~, D=~/.ssh) is expanded like the shell does, so X=~; cat $X/.ssh/id_rsa is a store read.",
+    "tests": [
+      "test/safety-sandbox-n36-review.test.ts::credentials: a bare word after cd"
+    ]
+  },
+  "T143": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/ignore.ts",
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "relOf (ignore.ts) and isInside (policy.ts) treat only \"..\" and \"../...\" as outside; a file named ..secret is inside and can be hidden.",
+    "tests": [
+      "test/security.test.ts::a file named ..secret is inside the workspace"
+    ]
+  },
+  "T144": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/agentProcs.ts"
+    ],
+    "note": "The Linux scan now splits environ on NUL and requires the entry to start with TUG_GUARD_ID=, so XTUG_GUARD_ID=... (or a value containing the text) no longer counts. The macOS ps eww scan is still text based (a variable value containing \" TUG_GUARD_ID=x\" can fool it; the OS sandbox is the control there).",
+    "tests": [
+      "test/safety-protect.test.ts::R1 (T144)"
+    ]
+  },
+  "T160": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/rawWrites.ts"
+    ],
+    "note": "The pipe split no longer cuts at >|, the redirection loop no longer skips the character that ended the target (a>x>Makefile), cd - makes the directory unknown instead of a folder called \"-\", and a bare cd goes home.",
+    "tests": [
+      "test/automode.test.ts::rawSelfModWrite follows"
+    ]
+  },
+  "T161": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/shellOps.ts"
+    ],
+    "note": "Only the grep-likes keep a value-flag list now (and their -f/--file value is itself a read); every other reader counts all its non-flag words as files, so cat -n, cat -A, tail -f, head -c, sed -e, cp -t no longer swallow the file. cd ~ and bare cd are followed.",
+    "tests": [
+      "test/security.test.ts::a shell spelling of a file read is denied by a file-tool deny rule"
+    ]
+  },
+  "T163": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/shellSafetyRules.ts",
+      "src/core/approver/selfmod.ts"
+    ],
+    "note": "Removed the dead hasShellBraceExpansion and hasShellPatternExpansion; selfmod NAMES now include .config/fish, .config/autostart and .config/systemd (the paths its regexes protect)."
+  },
+  "T177": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "note": "New credentialExfilHit (prefilter.ts): in every mode a matched allow rule no longer lifts a command that reaches credentials or sends data out while naming a secret (curl -sF f=@.env ...) - it asks, with noAlways. An exact (wildcard-free) rule for the very command still applies. Plain uploads of ordinary files stay on auto mode's floor only. yolo with no matching rule is unchanged. Documented in USER_GUIDE and DESIGN 6.1. The .env rule now also matches after @ and =.",
+    "tests": [
+      "test/security.test.ts::credential-exfiltration floor"
+    ]
+  },
+  "T178": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/physicalPath.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/selfmod.ts"
+    ],
+    "note": "One physicalPath in src/core/util; prefilter.ts re-exports it and selfmod.ts imports it (only two copies existed in 1.6.1 code, not three)."
+  },
+  "T185": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "note": "At the nesting cap (4) a command that still holds sh -c / $() code is now a security-weakening hit (\"nested more than 4 levels\") instead of silently returning null.",
+    "tests": [
+      "test/automode.test.ts::floor: nested shells deeper than the scan depth"
+    ]
+  },
+  "T186": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "note": "The first rm rule no longer matches any ./name; it keeps ., ./, ./* and .. . ./name now goes through unsafeRecursiveRm like name, so both spellings are routine for build/cache dirs and both ask for anything else (rm -rf ./src hits). This removes the spelling-dependent answer; it does not loosen any target that was a hit under the other spelling.",
+    "tests": [
+      "test/automode.test.ts::floor: rm -rf build and rm -rf ./build are judged the same"
+    ]
+  },
+  "T187": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/dangerousRules.ts",
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "New floor rule for find -exec/-execdir/-ok/-okdir of an interpreter, shell or runner; bare wildcard allow rules for find, git, curl, wget, docker, podman, kubectl, helm, gh, scp, rsync, tar, nc ... are dangerous (ignored in auto); suspendedAllowRules now calls findDangerousAllowRules. Existing test automode.test.ts SAC1 changed its rule from bash(curl*) to bash(curl -d*) for that reason.",
+    "tests": [
+      "test/automode.test.ts::floor: find -exec of an interpreter",
+      "test/automode.test.ts::broad wildcard allow rules for find, git, curl, docker"
+    ]
+  },
+  "T188": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "note": "outsideSearch tracks cd (unknown target counts as outside) and outsideRead resolves relative words and follows symlinks, so cd /etc && cat shadow and cat <symlink out of the workspace> are hits.",
+    "tests": [
+      "test/automode.test.ts::floor: a cd to another directory and a symlink"
+    ]
+  },
+  "T189": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "note": "commandWriteTargets matches 2>f, &>f, &>>f, >|f and chained a>x>f (lookbehind instead of excluding a digit before >).",
+    "tests": [
+      "test/automode.test.ts::floor: 2>file, &>file and a>x>file are write targets"
+    ]
+  },
+  "T190": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "note": "lex reads here-document bodies (<<, <<-, several per line) and attaches them to the redirection; they are no longer lexed as commands. Fail closed: a shell reading its script from the body (bash <<EOF) analyses it, and $(...) / backticks in a body are analysed; the raw-line pattern rules still see the whole text.",
+    "tests": [
+      "test/automode.test.ts::heredoc bodies are data, not commands"
+    ]
+  },
+  "T191": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/permissionsCommand.ts"
+    ],
+    "note": "Before rewriting a config that has // comment lines, the original is saved as config.json.bak and the reply says so (a plain-JSON rewrite cannot keep comments).",
+    "tests": [
+      "test/automode.test.ts::/permissions add keeps the original"
+    ]
+  },
+  "T307": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "suggestRule returns undefined for an MCP call (a rule cannot see arguments); no \"Always\" is offered. Trust a whole server with trusted: true instead.",
+    "tests": [
+      "test/security.test.ts::suggestRule offers no rule for an MCP tool call"
+    ]
+  },
+  "T314": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "note": "New tests cover deny and ask rules against compound, redirected, substituted and multi-line commands in yolo, auto, ask and acceptEdits, plus multi-path file calls and the unchanged allow-rule behaviour.",
+    "tests": [
+      "test/security.test.ts::deny rule matches any segment of a compound or redirected command",
+      "test/security.test.ts::ask rule fires on any segment of a compound or redirected command",
+      "test/security.test.ts::a deny/ask rule on a file path fires when ANY of several paths matches"
+    ]
+  }
+}

@@ -183,13 +183,25 @@ export function changePermission(ctx: Pick<SlashContext, 'config' | 'workspace' 
   }
   j.permissions[kind] = list;
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  // The file is rewritten as plain JSON, which cannot hold `//` comment lines: keep the original next to it first,
+  // so a commented config is never silently lost (T191).
+  let backup = '';
+  try {
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (/^\s*\/\//m.test(before)) {
+      fs.writeFileSync(`${file}.bak`, before, { mode: 0o600 });
+      backup = ` The file had // comments, which a rewrite cannot keep: the original is saved as ${file}.bak.`;
+    }
+  } catch {
+    /* no backup possible: the rewrite below still works */
+  }
   fs.writeFileSync(file, JSON.stringify(j, null, 2) + '\n', { mode: 0o600 });
   if (base) rebuildLive(ctx, base);
   record({ ...ctx, surface }, op, kind, rule, scope, file, 'applied');
   const still = op === 'remove' && [...s.managed[kind], ...(project ? s.user[kind] : s.project[kind]), ...(base?.[kind] ?? [])].includes(rule) ? ' It is still in force from another source (see /permissions).' : '';
   const warn = op === 'add' && kind === 'allow' && isDangerousAllowRule(rule) ? ' Note: auto mode ignores this rule (it would let code run unchecked).' : '';
   const live = !project || ctx.config.trust?.workspaceTrusted !== false;
-  return `  ${op === 'add' ? 'added' : 'removed'} ${kind} ${rule} (${file})${live ? '' : ' [applies once the workspace is trusted]'}.${still}${warn}`;
+  return `  ${op === 'add' ? 'added' : 'removed'} ${kind} ${rule} (${file})${live ? '' : ' [applies once the workspace is trusted]'}.${still}${warn}${backup}`;
 }
 
 registerSlashCommand({

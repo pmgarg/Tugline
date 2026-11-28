@@ -317,25 +317,3 @@ export function classifyAwkCommandSafety(args: string[]): AwkScriptSafety {
     ? 'read-only'
     : 'unknown';
 }
-
-export function hasShellBraceExpansion(text: string): boolean {
-  let braceDepth = 0;
-  let previousDot = false;
-  for (const char of text) {
-    if (char === '{') {
-      braceDepth++;
-      previousDot = false;
-    } else if (char === '}') {
-      braceDepth = Math.max(0, braceDepth - 1);
-      previousDot = false;
-    } else if (braceDepth > 0) {
-      if (char === ',' || (char === '.' && previousDot)) return true;
-      previousDot = char === '.';
-    }
-  }
-  return false;
-}
-
-export function hasShellPatternExpansion(text: string): boolean {
-  return /[[*?]/.test(text) || hasShellBraceExpansion(text);
-}
