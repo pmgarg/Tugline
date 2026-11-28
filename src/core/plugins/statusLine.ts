@@ -19,6 +19,7 @@ import { approveHookHashes, hookHash, isHookApproved } from '../agent/hooks.js';
 import { estimateMessagesTokens } from '../util/text.js';
 import { registerSlashCommand } from '../commands.js';
 import { cacheSummary, cacheTallyFor } from '../cache/meter.js'; // WS10 N10
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface StatusLineConfig {
   command: string;
@@ -74,7 +75,7 @@ function projectStatusCommands(workspace: string): string[] {
   const out: string[] = [];
   for (const f of ['config.json', 'config.local.json']) {
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(workspace, '.tugline', f), 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+      const j = parseJsonc(fs.readFileSync(path.join(workspace, '.tugline', f), 'utf8'));
       if (typeof j?.statusLine?.command === 'string') out.push(j.statusLine.command);
     } catch {
       /* none */
@@ -85,7 +86,7 @@ function projectStatusCommands(workspace: string): string[] {
 
 function userStatusCommand(homeDir: string): string | undefined {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+    const j = parseJsonc(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
     return typeof j?.statusLine?.command === 'string' ? j.statusLine.command : undefined;
   } catch {
     return undefined;

@@ -32,6 +32,7 @@ import { docsConfig } from './config.js';
 import { buildInventory, numbered, type Inventory, type SourceFile } from './inventory.js';
 import { chunkChars, docsModel, type DocsModel } from './llm.js';
 import { mermaidId, mermaidLabel, stripInvalidMermaid } from './mermaid.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface WikiSteering {
   pages?: { title: string; paths: string[]; notes?: string }[];
@@ -107,7 +108,7 @@ const sha1 = (s: string) => crypto.createHash('sha1').update(s).digest('hex');
 
 export function readSteering(ws: string): WikiSteering {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(ws, '.tugline', 'wiki.json'), 'utf8'));
+    const j = parseJsonc(fs.readFileSync(path.join(ws, '.tugline', 'wiki.json'), 'utf8'));
     return j && typeof j === 'object' ? j : {};
   } catch {
     return {};

@@ -44,7 +44,7 @@ import { registerCommandWrapper, setContainerReadOnlyHook, setExpectedRunnerHook
 import { registerAgentExtension } from '../agent/extensions.js';
 import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
-import { guardedGlobs, setGitConfigSandboxedHook } from '../permissions/protect.js';
+import { guardedGlobs, noteSandboxPlaceholder, setGitConfigSandboxedHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
@@ -471,6 +471,7 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
       exists = false;
     }
     if (!exists && within(abs, opts.workspace) && abs !== opts.workspace && fs.existsSync(path.dirname(abs))) {
+      noteSandboxPlaceholder(abs); // the guard removes the empty mount point bwrap leaves, so it is not read as a change
       if (placeholderIsFile(abs)) a.push('--ro-bind', '/dev/null', abs);
       else a.push('--tmpfs', abs, '--remount-ro', abs);
     } else a.push('--ro-bind-try', abs, abs);

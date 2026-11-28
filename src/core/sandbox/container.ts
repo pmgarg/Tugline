@@ -44,6 +44,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { projectKey } from '../agent/journal.js';
 import { denyReadPaths, expandTilde, within } from './settings.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface ContainerSettings {
   /** auto = docker if it runs, else podman */
@@ -91,30 +92,7 @@ function settingsOf(cfg: HarnessConfig): ContainerSettings {
   return { ...((cfg.sandbox as { container?: ContainerSettings } | undefined)?.container ?? {}), ...(cfg.container ?? {}) };
 }
 
-/** Parse JSON with line and block comments and trailing commas (devcontainer.json, the user config), without touching strings. */
-export function parseJsonc(text: string): any {
-  let out = '';
-  let inStr = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (inStr) {
-      out += ch;
-      if (ch === '\\') out += text[++i] ?? '';
-      else if (ch === '"') inStr = false;
-    } else if (ch === '"') {
-      inStr = true;
-      out += ch;
-    } else if (ch === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++;
-      out += '\n';
-    } else if (ch === '/' && text[i + 1] === '*') {
-      i = text.indexOf('*/', i + 2);
-      if (i < 0) break;
-      i++;
-    } else out += ch;
-  }
-  return JSON.parse(out.replace(/,\s*([}\]])/g, '$1'));
-}
+export { parseJsonc }; // moved to util/jsonc.ts so every config reader shares it
 
 /** Which engine and image a container session would use, or why it cannot start. */
 export function containerSessionPlan(cfg: HarnessConfig, workspace: string, engineArg?: string, probe: (bin: string) => boolean = runs): SessionPlan {

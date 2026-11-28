@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HookConfig, McpServerConfig } from '../../src/core/config.js';
+import { stripJsonc } from '../../src/core/util/jsonc.js';
 
 export type ConfigScope = 'user' | 'project';
 
@@ -19,45 +20,7 @@ export function configFile(scope: ConfigScope, homeDir: string, workspace?: stri
   return path.join(workspace, '.tugline', 'config.json');
 }
 
-/**
- * Strip line and block comments (whole-line or trailing) and trailing commas from JSONC text, leaving strings alone.
- * `comments` says whether any comment was found (a write then keeps a backup, see writeConfigFile).
- */
-export function stripJsonc(raw: string): { text: string; comments: boolean } {
-  let out = '';
-  let comments = false;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < raw.length && raw[j] !== '"') j += raw[j] === '\\' ? 2 : 1;
-      out += raw.slice(i, j + 1);
-      i = j;
-    } else if (c === '/' && raw[i + 1] === '/') {
-      comments = true;
-      while (i < raw.length && raw[i] !== '\n') i++;
-      out += '\n';
-    } else if (c === '/' && raw[i + 1] === '*') {
-      comments = true;
-      const end = raw.indexOf('*/', i + 2);
-      i = end < 0 ? raw.length : end + 1;
-      out += ' ';
-    } else out += c;
-  }
-  // trailing commas before a closing brace or bracket (strings are copied whole, as above)
-  let text = '';
-  for (let i = 0; i < out.length; i++) {
-    const c = out[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < out.length && out[j] !== '"') j += out[j] === '\\' ? 2 : 1;
-      text += out.slice(i, j + 1);
-      i = j;
-    } else if (c === ',' && /^\s*[}\]]/.test(out.slice(i + 1))) continue;
-    else text += c;
-  }
-  return { text, comments };
-}
+export { stripJsonc }; // shared with the core config readers (src/core/util/jsonc.ts)
 
 /** Parse a config file (JSONC: comments anywhere, trailing commas). Missing gives {}. An unparseable file throws; nothing is ever written over it. */
 export function readConfigFile(file: string): Record<string, any> {

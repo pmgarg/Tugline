@@ -19,7 +19,8 @@ import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import type { HarnessConfig } from '../config.js';
 import { commandWrapperFor, containerSandboxFor, execCommand, scrubbedEnv } from '../tools/shell.js';
 import { closeSandboxProxies, sandboxConfig, sandboxStatus } from './index.js';
-import { containerSessionPlan, parseJsonc } from './container.js';
+import { containerSessionPlan } from './container.js';
+import { parseJsonc } from '../util/jsonc.js';
 import { denyReadPaths, LANDLOCK_LIMITS } from './settings.js';
 
 export function statusReport(cfg: HarnessConfig, workspace: string): { text: string; json: Record<string, unknown> } {

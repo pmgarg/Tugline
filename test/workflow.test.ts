@@ -106,16 +106,24 @@ test('N18 AC2: the workflow stops when its total budget is hit: no request is se
   const srv = await startMockServer(() => ({ content: 'item done' }));
   const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
   try {
-    // each call reserves ~its prompt + maxOutputTokens (1024): a 6000-token total admits only a few
-    const spec = parseWorkflowSpec({ name: 'capped', items: Array.from({ length: 20 }, (_, i) => i), task: { prompt: 'ITEM {{item}}' }, concurrency: 2, budget: { total: { maxTokens: 6000 } }, retry: 1 });
+    // each call reserves ~its prompt + maxOutputTokens (1024). The prompt includes every tool schema, which the review fixes
+    // (T075's 3.2 chars/token and longer tool descriptions) grew from ~2000 to ~5000 tokens, so a fixed 6000 no longer admits
+    // even one call. Ask the admission module what one call reserves (a 1-token budget refuses it and says so), then size the
+    // total so two concurrent reservations fit but the settled usage of a few items does not leave room for 20.
+    const probe = await runWorkflow(a, parseWorkflowSpec({ name: 'probe', items: [0], task: { prompt: 'ITEM {{item}}' }, concurrency: 1, budget: { total: { maxTokens: 1 } }, retry: 1 }));
+    const est = Number(/up to (\d+) tokens/.exec(probe.items[0]?.text ?? '')?.[1]);
+    assert.ok(est > 1024, `the probe reports what one call reserves (${probe.items[0]?.text})`);
+    const total = 2 * est + 600;
+    const spec = parseWorkflowSpec({ name: 'capped', items: Array.from({ length: 20 }, (_, i) => i), task: { prompt: 'ITEM {{item}}' }, concurrency: 2, budget: { total: { maxTokens: total } }, retry: 1 });
+    const requestsBefore = srv.requests.length;
     const r = await runWorkflow(a, spec);
     assert.equal(r.status, 'stopped');
     assert.match(r.stoppedBy ?? '', /budget/);
     const ok = r.items.filter((i) => i.status === 'ok').length;
     assert.ok(ok >= 1 && ok < 20, `${ok} items ran`);
     assert.ok(r.items.some((i) => i.status === 'skipped'), 'the rest is skipped');
-    assert.ok(r.tokens <= 6000, `spent ${r.tokens} of 6000`);
-    assert.equal(srv.requests.length, ok, 'no model request was sent once the budget refused');
+    assert.ok(r.tokens <= total, `spent ${r.tokens} of ${total}`);
+    assert.equal(srv.requests.length - requestsBefore, ok, 'no model request was sent once the budget refused');
   } finally {
     await a.dispose();
     await srv.close();

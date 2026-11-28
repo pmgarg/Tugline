@@ -52,6 +52,7 @@ import { defaultSkillDirs, parseFrontmatter } from '../skills/manager.js';
 import { compareVersions, loadRemotePolicy, versionRefusal, type RemotePolicyConfig } from './remote.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { projectAllowProblem } from '../approver/ruleScope.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface ManagedPolicy {
   lockedProfile?: Partial<ModelProfile>;
@@ -221,7 +222,7 @@ export function loadManagedPolicy(env: NodeJS.ProcessEnv = process.env, systemPa
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+      parsed = parseJsonc(fs.readFileSync(f, 'utf8'));
     } catch (e) {
       throw new Error(`managed policy ${f} is not valid JSON (${(e as Error).message}); fix it or remove it`);
     }
@@ -380,7 +381,7 @@ function gateProjectAllowRules(cfg: HarnessConfig, workspace: string, noUserConf
   let userAllow: unknown[] = [];
   if (!noUserConfig) {
     try {
-      const u = JSON.parse(fs.readFileSync(path.join(cfg.homeDir, 'config.json'), 'utf8'));
+      const u = parseJsonc(fs.readFileSync(path.join(cfg.homeDir, 'config.json'), 'utf8'));
       if (Array.isArray(u?.permissions?.allow)) userAllow = u.permissions.allow;
     } catch {
       /* no user config */
