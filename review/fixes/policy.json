@@ -5,7 +5,9 @@
       "src/core/permissions/policy.ts",
       "src/core/approver/normalize.ts",
       "src/core/permissions/shellWrites.ts",
-      "src/core/approver/shellOps.ts"
+      "src/core/approver/shellOps.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
     ],
     "note": "ruleMatches(rule, input, ws, any=true) is used for deny and ask: it tries the whole line, every segment, every simple command (wrappers and redirections removed by normalizeCommand) and the code of sh -c / $() / backticks recursively; an unanalysable line (computed program name, nesting past 6, lexer failure) counts as a match. Allow rules keep the every-segment rule. Round 2: normalizeCommand now also returns `execs`, the commands find/gfind/bfs -exec/-execdir/-ok/-okdir and fd -x/--exec/-X/--exec-batch run, and puts watch's command into `shell` (watch runs it with sh -c); commandViews, shellWriteTargets and shellOps analyse them, so deny bash(rm *) stops `find . -exec rm -rf {} +`, `fd -x rm` and `watch rm -rf build`. Tested also through xargs, env, nice, nohup, timeout, sudo, command, exec and time (resolveProgram already strips them).",
     "tests": [
@@ -54,7 +56,8 @@
       "src/core/permissions/credentials.ts",
       "src/core/approver/rawWrites.ts",
       "src/core/approver/shellOps.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "cd with a target computed at run time ($X, cd -, globs, several args) marks the directory unknown; later relative targets are also emitted under a synthetic outside-workspace directory so the policy asks (the old-directory targets are kept, so protected paths still hard-deny). cd and cd ~ now go home. Round 2: pushd/popd are tracked with a directory stack in shellWriteTargets (pushd DIR moves like cd; bare pushd, pushd +N/-N and a popd with an empty stack make the directory unknown, so later relative writes ask), and cd ~- / ~+ are unknown (cdTarget, now exported). The credential check (credentials.ts), the raw self-modification check (rawWrites.ts), shellOps and the floor's outsideSearch follow the same pushd/popd/cd ~- rules. `pushd /etc && echo x > hosts` asks in yolo.",
     "tests": [
@@ -69,7 +72,8 @@
       "src/core/policy/orgUsage.ts",
       "src/core/llm/admission.ts",
       "src/core/llm/client.ts",
-      "src/core/permissions/limits.ts"
+      "src/core/permissions/limits.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "With usage.failClosed an answer dated for an earlier day now stops admission like no answer at all (message names the stale date). Round 2: the first call after local midnight is no longer refused while the server is up. AdmissionPolicy gets an optional async prepare() that LLMClient.complete awaits before the synchronous admitCall (llm area, two small additions); limits.ts wires it to the new prepareOrgQuota, which under usage.failClosed, when the last answer is for an earlier day or missing, awaits the refresh in flight (or starts one), bounded by 5 s. A server that does not answer still fails closed.",
     "tests": [
@@ -81,7 +85,8 @@
     "status": "fixed",
     "files": [
       "src/core/permissions/policy.ts",
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "Ask rules use the same any-part, fail-closed match as deny rules (T094); tested in yolo, auto, ask and acceptEdits, with compound, redirected, subshell, substitution and multi-line commands. Round 2: commandViews adds, for every git command, a view without its global options (gitSubcommandIndex in normalize.ts skips -C, -c, --git-dir, --work-tree, --namespace, --config-env, --exec-path ... and their values, and flag-only ones such as --no-pager), so ask bash(git commit*) fires on `git -C . commit`, `git -c user.name=x commit` and `git --no-pager -C . commit`; `find . -exec git commit -m x \\;` and `watch git commit` are covered through the T094 execs.",
     "tests": [
@@ -103,7 +108,8 @@
     "status": "fixed",
     "files": [
       "src/core/permissions/policy.ts",
-      "src/core/approver/dangerousRules.ts"
+      "src/core/approver/dangerousRules.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "suggestRule: interpreters and script runners get the exact command, except python -m <pytest|unittest|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox> which gets bash(python -m pytest*); a program followed by a flag (git -c, find -exec, curl -d) gets the exact command (isBroadProgram); npm/pnpm/yarn/bun run keeps the script name. Round 2: a leading assignment or wrapper (timeout, env, nice, nohup, sudo, xargs, watch ...) gives the exact command; programs whose arguments can run code or send data (find, gfind, fd, sed, awk, ssh, scp, rsync, curl, wget, tar, nc, docker, podman, kubectl) are exact only; runners (uv/poetry/pipenv/pdm/hatch/rye/pixi/conda/pipx run, bundle/npm/pnpm/yarn exec, go/cargo run) get `bash(uv run pytest*)` only for pytest/mypy/ruff/black/flake8/pylint/isort/pyright/coverage/tox/nox/rspec/rubocop, else exact; install-like subcommands (npm install/i/ci/add, pip install -r, uv pip install, yarn add ...) are exact; git gets a prefix only for everyday subcommands (status, log, diff, add, commit ...), `git config` is exact.",
     "tests": [
@@ -120,7 +126,9 @@
       "vscode/media/main.js",
       "vscode/src/chat.ts",
       "vscode/src/agents.ts",
-      "vscode/src/agentsView.ts"
+      "vscode/src/agentsView.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
     ],
     "note": "Decision gets noAlways, set on ask-rule asks, dangerous commands, credential-store asks for shell commands, writes outside the workspace and the floors; agent.ts (core area, one line) passes no suggestedRule when it is set, so the prompt does not offer \"Always\". Round 2: PermissionRequest carries noAlways; agent.ts sets it (and drops suggestedRule) for the tool-call prompt and the harness-check prompt (harnessMayRun, which ignored d.noAlways). VS Code: the webview hides \"Always allow\" when noAlways or no suggestedRule, chat.ts passes noAlways into the Agents view row (agents.ts) and never answers always for such a request, and the Agents view quick pick offers only allow/deny for it. suggestRule offers a rule that can lift the ask: an edit of a self-modification file (Makefile, package.json ...) gets the exact path rule (the selfmod ask only yields to a specific rule), and a command the credential floor stops (cat .env) gets the exact command instead of bash(cat .env*). vscode/ (other area) changed in the smallest way; the extension typecheck could not run here (no @types/vscode installed).",
     "tests": [
@@ -133,7 +141,9 @@
   "T138": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/policy.ts"
+      "src/core/permissions/policy.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
     ],
     "note": "commandSpecRegex: a spec that is one bare command word followed by * (ls*, ls:*) matches the word and what follows after a blank, never a longer name (lsof). Multi-word and path prefixes keep plain prefix matching. Applies to allow, deny and ask rules alike. Round 2: every prefix spec (`prefix:*`, or `prefix*` whose prefix ends in a letter, digit or _ and has no other *) matches whole words, one word or several: bash(npm run lint*) no longer allows npm run lint-and-publish / npm run linter, bash(git status*) not git statusx, bash(make build*) not make build-and-deploy, bash(npm test*) not npm testx. A prefix ending in a separator (build-*) keeps the plain prefix. Deny and ask rules match the plain glob too (a superset, so they only match more). The round-1 assertion that bash(npm run build*) allows npm run build:prod was flipped to ask (another script).",
     "tests": [
@@ -236,7 +246,8 @@
     "status": "fixed",
     "files": [
       "src/core/permissions/policy.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "New credentialExfilHit (prefilter.ts): in every mode a matched allow rule no longer lifts a command that reaches credentials or sends data out while naming a secret (curl -sF f=@.env ...) - it asks, with noAlways. An exact (wildcard-free) rule for the very command still applies. Plain uploads of ordinary files stay on auto mode's floor only. yolo with no matching rule is unchanged. Documented in USER_GUIDE and DESIGN 6.1. The .env rule now also matches after @ and =. Round 2: credentialExfilHit also resolves every operand of the sending command line (`-F f=@x`, `-d @x`, `-T x`, `--data-binary @./x`, plain scp/rsync sources, `<` redirections, nested sh -c / $(...)) against the workspace with symlinks followed (realResolve) and tests the literal and the resolved path against the case-insensitive secret-file pattern, so `curl -F f=@notes.txt` (a symlink to .env) and `curl -F f=@.ENV` ask with noAlways under bash(curl*).",
     "tests": [
@@ -279,7 +290,8 @@
       "src/core/approver/prefilter.ts",
       "src/core/approver/dangerousRules.ts",
       "src/core/permissions/policy.ts",
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "New floor rule for find -exec/-execdir/-ok/-okdir of an interpreter, shell or runner; bare wildcard allow rules for find, git, curl, wget, docker, podman, kubectl, helm, gh, scp, rsync, tar, nc ... are dangerous (ignored in auto); suspendedAllowRules now calls findDangerousAllowRules. Existing test automode.test.ts SAC1 changed its rule from bash(curl*) to bash(curl -d*) for that reason. Round 2: the floor now hits find/gfind/bfs -exec/-execdir/-ok/-okdir and fd -x/--exec/-X/--exec-batch of anything but a bare read-only program (grep, wc, cat, head, stat, md5sum ...): ./run.sh, /tmp/evil, make, sed, an interpreter all ask (the exact routine __pycache__ clean-up keeps its pass); gfind/bfs are no longer split as short-flag groups. isDangerousAllowRule flags every wildcard rule for the find family (find, gfind, bfs, fd, fdfind: bash(find .*), bash(find . *), bash(find . -name*), bash(fd*)) and a broad program with a location and a wildcard (bash(git -C .*)); the round-1 assertion that bash(find . -name*) is narrow was moved to the dangerous list.",
     "tests": [
@@ -291,7 +303,8 @@
   "T188": {
     "status": "fixed",
     "files": [
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "docs/USER_GUIDE.md"
     ],
     "note": "outsideSearch tracks cd (unknown target counts as outside) and outsideRead resolves relative words and follows symlinks, so cd /etc && cat shadow and cat <symlink out of the workspace> are hits. Round 2: outsideSearch checks, for every program (not just readers), whether a word resolved against the tracked directory (cd, pushd, popd) is a system credential file (/etc/shadow, gshadow, sudoers(.d), master.passwd, opasswd; `if=`/`--x=` values too; for an unknown directory, by name), or, for recursive readers (tar, zip, rsync, cp -r/-a, grep -r ...), a directory that contains one: `cd /etc && cp shadow /tmp/x`, `tar cf - shadow`, `rsync shadow ...`, `dd if=shadow`, `tar cf - .` are hits. The reason (\"reads system credential files\") is also on the every-mode credential floor.",
     "tests": [
@@ -318,7 +331,7 @@
       "src/core/permissions/policy.ts",
       "src/core/permissions/shellWrites.ts"
     ],
-    "note": "lex reads here-document bodies (<<, <<-, several per line) and attaches them to the redirection; they are no longer lexed as commands. Fail closed: a shell reading its script from the body (bash <<EOF) analyses it, and $(...) / backticks in a body are analysed; the raw-line pattern rules still see the whole text. Round 2 (verdict wrong): lex no longer starts a here-document inside an arithmetic command ((( ... )), for ((...)), tracked by paren depth), and reads $[ ... ] and an array subscript a[...] as part of the word, so their << is a shift; $((...)) was already one word. Fail closed: a here-document whose delimiter line never comes is analysed as commands as well (normalizeCommand puts its body in `shell`), which also covers any << the lexer misreads. `(( x = 1 << 2 ))\\necho pwned > tests/a.test.ts\\nEOF` and the rm -rf tests variant are hard-denied again in yolo, and the auto floor sees the write.",
+    "note": "lex reads here-document bodies (<<, <<-, several per line) and attaches them to the redirection; they are no longer lexed as commands. Fail closed: a shell reading its script from the body (bash <<EOF) analyses it, and $(...) / backticks in a body are analysed; the raw-line pattern rules still see the whole text. Round 2 (verdict wrong): lex no longer starts a here-document inside an arithmetic command ((( ... )), for ((...)), tracked by paren depth), and reads $[ ... ] and an array subscript a[...] as part of the word, so their << is a shift; $((...)) was already one word; a $(...) or backtick inside a subscript or $[...] is still analysed. Fail closed: a here-document whose delimiter line never comes is analysed as commands as well (normalizeCommand puts its body in `shell`), which also covers any << the lexer misreads. `(( x = 1 << 2 ))\\necho pwned > tests/a.test.ts\\nEOF` and the rm -rf tests variant are hard-denied again in yolo, and the auto floor sees the write.",
     "tests": [
       "test/automode.test.ts::heredoc bodies are data, not commands",
       "test/security.test.ts::T190 round 2"
@@ -359,7 +372,8 @@
   "T316": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/credentials.ts"
+      "src/core/permissions/credentials.ts",
+      "docs/USER_GUIDE.md"
     ],
     "tests": [
       "test/security.test.ts::T316"

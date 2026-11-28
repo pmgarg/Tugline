@@ -417,6 +417,8 @@ test('T190 round 2: an arithmetic << is a shift, not a here-document; the next l
       assert.equal(d.hard, true);
     }
   }
+  // a command substitution inside a subscript or $[…] still runs, so it is still analysed
+  for (const c of ['a[$(rm -rf tests)]=1', 'echo $[ $(rm -rf tests) ]', 'a[`rm -rf tests`]=1']) assert.equal(p.check(bash(c)).decision, 'deny', c);
   // a here-document whose delimiter never comes is analysed as commands too (a << the lexer misread fails closed)
   assert.equal(p.check(bash('cat <<ZZ\necho pwned > tests/a.test.ts')).decision, 'deny');
   // a real, terminated here-document is still data

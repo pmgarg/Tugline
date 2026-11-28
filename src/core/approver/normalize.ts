@@ -50,15 +50,29 @@ export interface Normalized {
 const CONTROL = ['&&', '||', '|&', ';;', '|', ';', '&', '(', ')', '\n'];
 const REDIR = /^(?:\d*(?:>>|>\||>&|<<<|<<-|<<|<&|<>|>|<)|&>>|&>)/;
 
-/** Read a balanced `open…close` span starting at `i` (pointing at `open`), stopping at a newline; returns the end index. */
-function readBracket(s: string, i: number, open: string, close: string): number {
+/**
+ * Read a balanced `[…]` span starting at `i` (pointing at `[`), stopping at a newline; returns the end index. Command
+ * substitutions inside it run (`a[$(cmd)]=1`, `$[ $(cmd) ]`): their bodies are added to `nested`.
+ */
+function readBracket(s: string, i: number, nested: string[]): number {
   let depth = 0;
   for (let j = i; j < s.length; j++) {
     const c = s[j]!;
     if (c === '\\') j++;
     else if (c === '\n') return j - 1;
-    else if (c === open) depth++;
-    else if (c === close && --depth === 0) return j;
+    else if (c === "'") {
+      const e = s.indexOf("'", j + 1);
+      j = e < 0 ? s.length : e;
+    } else if (c === '$' && s[j + 1] === '(') {
+      const [, body, end] = readSubst(s, j);
+      nested.push(body);
+      j = end;
+    } else if (c === '`') {
+      const [, body, end] = readBacktick(s, j);
+      nested.push(body);
+      j = end;
+    } else if (c === '[') depth++;
+    else if (c === ']' && --depth === 0) return j;
   }
   return s.length - 1;
 }
@@ -211,12 +225,12 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         i = end + 1;
       } else if (ch === '$' && s[i + 1] === '[') {
         // `$[1<<2]`: old-style arithmetic, one word (its `<<` is a shift)
-        const end = readBracket(s, i + 1, '[', ']');
+        const end = readBracket(s, i + 1, nested);
         w += s.slice(i, end + 1);
         i = end + 1;
       } else if (ch === '[' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w)) {
         // `a[1<<2]=x`: an array subscript is arithmetic too
-        const end = readBracket(s, i, '[', ']');
+        const end = readBracket(s, i, nested);
         w += s.slice(i, end + 1);
         i = end + 1;
       } else if (ch === '$' && s[i + 1] === '{') {
