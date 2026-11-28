@@ -48,6 +48,8 @@ export interface SessionState {
   /** R2 evidence across runs (newest last, capped) */
   evidence: VerificationEvidence[];
   completions: RunCompletion[];
+  /** T306: where untrusted content entered the session; sticky across compaction, truncation and resume */
+  taint?: string;
 }
 
 export function emptyState(sessionId: string, workspace: string): SessionState {
@@ -96,6 +98,7 @@ export function stateFromJournal(journalFile: string, sessionId: string, workspa
       else if (r.type === 'evidence' && r.evidence) s.evidence.push(r.evidence);
       else if (r.type === 'event' && r.event?.type === 'todos') s.tasks = r.event.todos ?? [];
       else if (r.type === 'event' && r.event?.type === 'run_end' && r.event.completion) s.completions.push({ runId: r.event.runId ?? '', ts: r.ts, state: r.event.completion.state, summary: r.event.completion.summary });
+      else if (r.type === 'taint' && !r.isolated && typeof r.source === 'string') s.taint ??= r.source;
       else if (r.type === 'state_resumed' && typeof r.from === 'string') s.resumedFrom.push(r.from);
     } catch {
       /* skip a corrupt line */

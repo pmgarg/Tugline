@@ -81,13 +81,40 @@ function clip(s: string, n: number): string {
   return r.length > n ? `${r.slice(0, n)}…[${r.length - n} more chars]` : r;
 }
 
-function clipDeep(v: unknown, n: number, depth = 0): unknown {
+/** T162: how many values clipDeep copies at most (a bound on size, never on depth). */
+const CLIP_MAX_NODES = 4000;
+
+/**
+ * Clip every string and redact every secret at every depth. There is no depth limit (an object nested deeper than a few
+ * levels used to skip clipping and redaction, so a secret or a huge string could be hidden there); only the size is
+ * capped: 20 array items, 30 keys per object, and CLIP_MAX_NODES values in all. Iterative, so a very deep value cannot
+ * overflow the stack.
+ */
+function clipDeep(v: unknown, n: number): unknown {
   if (typeof v === 'string') return clip(v, n);
-  if (depth > 4 || v === null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return v.slice(0, 20).map((x) => clipDeep(x, n, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(v as Record<string, unknown>).slice(0, 30)) out[k] = clipDeep(x, n, depth + 1);
-  return out;
+  if (v === null || typeof v !== 'object') return v;
+  const make = (x: object) => (Array.isArray(x) ? [] : {});
+  const root = make(v);
+  const stack: [object, any][] = [[v, root]];
+  let budget = CLIP_MAX_NODES;
+  const put = (dst: any, k: string | number, val: unknown) => Object.defineProperty(dst, k, { value: val, enumerable: true, writable: true, configurable: true });
+  while (stack.length) {
+    const [src, dst] = stack.pop()!;
+    const entries: [string | number, unknown][] = Array.isArray(src) ? src.slice(0, 20).map((x, i) => [i, x]) : Object.entries(src as Record<string, unknown>).slice(0, 30);
+    for (const [k, x] of entries) {
+      if (--budget < 0) {
+        put(dst, k, '[…omitted: too large]');
+        continue;
+      }
+      if (typeof x === 'string') put(dst, k, clip(x, n));
+      else if (x !== null && typeof x === 'object') {
+        const child = make(x);
+        put(dst, k, child);
+        stack.push([x, child]);
+      } else put(dst, k, x);
+    }
+  }
+  return root;
 }
 
 /** What of a tool call's arguments the classifier needs: commands and paths in full, bodies shortened. */

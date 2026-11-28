@@ -50,11 +50,11 @@ export interface Usage {
 
 export type ToolMode = 'native' | 'text' | 'auto';
 
-/** A model endpoint profile: everything needed to reach one LLM. */
 /** Extra profile keys added by workstreams (editFormat, reasoning, capabilities …), SPEC S0.4. */
 // eslint-disable-next-line @typescript-eslint/no-empty-interface
 export interface ModelProfileExtensions {}
 
+/** A model endpoint profile: everything needed to reach one LLM. */
 export interface ModelProfile extends ModelProfileExtensions {
   /** Display name for the profile, e.g. "company-llm" */
   name: string;
@@ -72,13 +72,17 @@ export interface ModelProfile extends ModelProfileExtensions {
   vision: boolean;
   temperature?: number;
   /** USD per 1M tokens, for metering. */
-  pricing?: { inputPerM: number; outputPerM: number };
+  pricing?: { inputPerM: number; outputPerM: number; /** USD per 1M prompt tokens served from the cache (default: the input price) */ cachedInputPerM?: number };
+  /** Send the model's earlier reasoning back in the tool loop (interleaved-thinking models); default from the model overlay. */
+  passReasoningBack?: boolean;
   /** Extra headers (e.g. company gateway auth). */
   headers?: Record<string, string>;
   /** Extra body params merged into each request (e.g. {"top_k":20}). */
   extraBody?: Record<string, unknown>;
-  /** Request timeout ms. */
+  /** Request timeout ms (the whole call). */
   timeoutMs?: number;
+  /** T111: a stream that sends no bytes for this long (after its first bytes) is cut and retried; default 90000, 0 = off. */
+  streamIdleMs?: number;
 }
 
 /**

@@ -232,7 +232,7 @@ test('D8 AC1: at the threshold the background-precomputed summary is swapped in 
     if (n++ < 7 && tools < 7) return { toolCalls: [{ name: 'blob', arguments: { i: n } }] };
     return { content: 'finished' };
   });
-  const blob: ToolDef = { name: 'blob', kind: 'read', readOnly: true, description: 'blob', parameters: { type: 'object', properties: { i: { type: 'integer' } } }, title: () => 'blob', run: async (a: any) => ({ output: `blob ${a.i}\n` + `data-${a.i} `.repeat(1000) }) };
+  const blob: ToolDef = { name: 'blob', kind: 'read', readOnly: true, description: 'blob', parameters: { type: 'object', properties: { i: { type: 'integer' } } }, title: () => 'blob', run: async (a: any) => ({ output: `blob ${a.i}\n` + `data-${a.i} `.repeat(890) }) };
   const cfg = testConfig(main.url, { permissionMode: 'yolo', profiles: { default: { contextWindow: 16000, maxOutputTokens: 1000 }, sum: { baseUrl: sumSrv.url, model: 's', apiKey: 'sk-test-1234567890abcdef', toolMode: 'native' } }, routing: { summarizer: 'sum' }, agent: { repoMapTokens: 0, promptStyle: 'compact' } });
   const events: AgentEvent[] = [];
   const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false, extraTools: [blob], ui: { onEvent: (e) => events.push(e) } });

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ModelProfile } from '../types.js';
 
-type Price = { inputPerM: number; outputPerM: number };
+type Price = { inputPerM: number; outputPerM: number; cachedInputPerM?: number };
 const known = new Map<string, Price>();
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -36,7 +36,10 @@ export function parseOpenRouterModels(json: unknown): Map<string, Price> {
     const pr = (m as any)?.pricing;
     const i = Number(pr?.prompt);
     const o = Number(pr?.completion);
-    if (typeof id === 'string' && Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) out.set(id, { inputPerM: i * 1e6, outputPerM: o * 1e6 });
+    if (typeof id === 'string' && Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) {
+      const c = pr?.input_cache_read === undefined || pr?.input_cache_read === null ? NaN : Number(pr.input_cache_read);
+      out.set(id, { inputPerM: i * 1e6, outputPerM: o * 1e6, ...(Number.isFinite(c) && c >= 0 ? { cachedInputPerM: c * 1e6 } : {}) });
+    }
   }
   return out;
 }

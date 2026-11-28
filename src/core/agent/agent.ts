@@ -36,7 +36,7 @@ import { McpManager } from '../mcp/manager.js';
 import { builtinTools, toolsForAgentType } from '../tools/index.js';
 import { ReadLedger, ToolError, type SubagentRequest, type ToolContext, type ToolDef, type ToolOutput } from '../tools/types.js';
 import { buildSystemPrompt, EXPLORE_ROLE, GENERAL_ROLE, VALIDATOR_ROLE } from './prompt.js';
-import { compact, findCut, assembleCompacted, mechanicalSummary, safeCut, spanFingerprint, summarize } from './compaction.js';
+import { compact, findCut, assembleCompacted, firstCompactable, mechanicalSummary, safeCut, spanFingerprint, summarize } from './compaction.js';
 import { Journal, JournalChainError } from './journal.js';
 import { runHooks } from './hooks.js';
 import { capOutput, contentToText, estimateMessagesTokens, estimateTokens, shortId, truncateLine } from '../util/text.js';
@@ -49,6 +49,7 @@ import { applyOverlayDefaults, profileWithCapabilities, selectOverlay } from '..
 import { killJob, killSessionJobs, listJobs } from '../jobs/manager.js';
 import { createWorktree, finishWorktree, removeWorktree, type Worktree } from '../context/worktree.js';
 import { buildRepoMap, readableBy, repoMapCacheDir } from '../context/repomap.js';
+import { wrapUntrusted } from '../util/untrusted.js';
 import { taintCategory, taintContainment, untrustedEnvelope, withoutHarnessRelay, untrustedResult, type TaintContainment } from '../context/taint.js';
 import { limitState, newBudgetPool, withAdmissionScope, withScopeOverride, type AdmissionScope, type BudgetPool } from '../llm/admission.js';
 import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workflow/clamp.js'; // WS17 N18
@@ -150,6 +151,8 @@ export interface ChildSpec extends ChildRequest {
   label?: string;
   /** a teammate is not a sub-task of the parent's conversation: taint reaches it only through what it is sent */
   member?: boolean;
+  /** T039: a resumed isolated child: start the worktree from this earlier branch (oh/…) when it still exists */
+  fromBranch?: string;
   /** start from a copy of the parent's conversation (forked subagent) */
   fork?: boolean;
   /** extra per-agent extensions (team inbox, ...) */
@@ -275,11 +278,11 @@ export function coerceArgs(args: Record<string, unknown>, schema: Record<string,
     if (v === undefined || v === null) continue;
     const t = spec?.type;
     if ((t === 'integer' || t === 'number') && typeof v === 'string' && v.trim() !== '' && !isNaN(Number(v))) out[k] = Number(v);
-    else if (t === 'boolean' && typeof v === 'string') out[k] = v === 'true' || v === '1';
+    else if (t === 'boolean' && typeof v === 'string') out[k] = /^\s*(true|1|yes|y|on)\s*$/i.test(v);
     else if ((t === 'array' || t === 'object') && typeof v === 'string') {
       const p = parseJsonLenient(v);
       if (p.ok) out[k] = p.value;
-    } else if (t === 'string' && typeof v !== 'string') out[k] = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    } else if (t === 'string' && typeof v !== 'string') out[k] = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v);
   }
   const missing = ((schema?.required ?? []) as string[]).filter((r) => out[r] === undefined || out[r] === null);
   if (missing.length) return { args: out, error: `missing required argument(s): ${missing.join(', ')}` };
@@ -351,7 +354,7 @@ export class Agent {
   private runQueue: (string | ContentPart[])[] = [];
   private queueRunner?: Promise<void>;
   // D8 background compaction
-  private bgSummary?: { cut: number; fingerprint: string; promise: Promise<string | undefined> };
+  private bgSummary?: { cut: number; fingerprint: string; promise: Promise<string | undefined>; ctl: AbortController };
   /**
    * N10: bumped whenever the history is replaced (clear, truncateTo, loadHistory). A compaction
    * swaps its result in only if the generation and the array it started from are unchanged.
@@ -500,11 +503,12 @@ export class Agent {
     // not offered to the model at all, so a small model does not spend turns on calls that can only be refused.
     const deniedOutright = new Set(cfg.permissions.deny.map((r) => r.trim().replace(/\(\*?\)$/, '')).filter((r) => /^[\w.-]+$/.test(r)));
     if (deniedOutright.size) base = base.filter((t) => !deniedOutright.has(t.name));
+    // v1.2 N49 (WS24): `tug --allowed-tools / --exclude-tools` narrow the tool set (never widen it).
+    // T004: applied before baseToolNames is saved, so authority(), availableTools() and subagent narrowing never see an excluded tool.
+    if (this.opts.toolFilter) base = base.filter(this.opts.toolFilter);
     this.baseToolNames = base.map((t) => t.name);
     // D5: with background jobs on, bash gains run_in_background (same run(), same permission input, same wrappers).
     if (coreSettings(cfg).backgroundJobs) base = base.map((t) => (t === bashTool ? bashBackgroundTool : t));
-    // v1.2 N49 (WS24): `tug --allowed-tools / --exclude-tools` narrow the tool set (never widen it)
-    if (this.opts.toolFilter) base = base.filter(this.opts.toolFilter);
     this.setTools(base);
     if (this.opts.initialTaint) this.taint = { source: `${this.opts.initialTaint} (inherited from the parent agent)`, index: 0 };
     if (this.opts.taintedBy) this.taint = { source: this.opts.taintedBy, index: 0 };
@@ -626,7 +630,7 @@ export class Agent {
     const s = coreSettings(this.config);
     const all = [...base];
     if (this.depth === 0 && all.some((t) => t.name === 'task')) {
-      this.taskResult ??= makeTaskResultTool((h) => this.backgroundTasks.get(h), () => [...this.backgroundTasks.values()]);
+      this.taskResult ??= makeTaskResultTool((h) => this.backgroundTasks.get(h) ?? this.savedTask(h), () => [...this.backgroundTasks.values()]);
       all.push(this.taskResult);
     }
     // R5: the full task brief, activated when a compaction had to shorten it
@@ -802,7 +806,7 @@ export class Agent {
 
   /** The session's durable state: requests and constraints, tasks, evidence across runs, completions. */
   sessionState(): SessionState {
-    return { ...emptyState(this.sessionId, this.workspace), resumedFrom: [...this.resumedFrom], requests: [...this.brief.entries], tasks: [...this.todos], evidence: [...this.sessionEvidence], completions: [...this.completions] };
+    return { ...emptyState(this.sessionId, this.workspace), resumedFrom: [...this.resumedFrom], requests: [...this.brief.entries], tasks: [...this.todos], evidence: [...this.sessionEvidence], completions: [...this.completions], ...(this.taint ? { taint: this.taint.source } : {}) };
   }
 
   private adoptState(s: SessionState | undefined): void {
@@ -812,6 +816,8 @@ export class Agent {
     this.sessionEvidence = [...s.evidence];
     this.completions = [...s.completions];
     this.resumedFrom = [...s.resumedFrom];
+    // T306: the taint is part of the durable state, so a resume after compaction (the untrusted message summarised away) stays tainted
+    if (s.taint && !this.taint) this.taint = { source: s.taint, index: 0 };
   }
 
   /** Persist the state (atomic write); never breaks a run. Agents without a journal keep it in memory. */
@@ -844,6 +850,7 @@ export class Agent {
     if (this.taint) return;
     this.taint = { source, index: this.messages.length };
     this.journal?.write({ type: 'taint', source });
+    this.saveState();
     // A subagent reports to its parent, which shows the notice once for the whole run.
     if (this.opts.onTaint) this.opts.onTaint(source);
     else if (coreSettings(this.config).taint !== 'off') this.emit({ type: 'notice', level: 'warn', message: `untrusted content read (${source}); outbound actions now need approval; ${this.taintContainment().coverage}` });
@@ -880,9 +887,12 @@ export class Agent {
     return this.containment;
   }
 
-  /** Re-derive the taint from the messages (after resume or truncation): any untrusted envelope that is still in context. */
+  /**
+   * After a resume or a truncation: find untrusted content still in context. T306: this can only RAISE the taint.
+   * Once the session is tainted it stays tainted, even when compaction or truncation removed the only message that carried it.
+   */
   private recomputeTaint(): void {
-    this.taint = undefined;
+    if (this.taint) return;
     this.messages.forEach((m, i) => {
       if (this.taint || m.role === 'system' || m.role === 'assistant') return;
       const env = untrustedEnvelope(contentToText(m.content));
@@ -949,11 +959,18 @@ export class Agent {
    */
   private cancelPendingCompaction(): void {
     this.historyGen++;
+    this.dropBgSummary();
     const p = this.pendingCompaction;
     if (p) {
       p.ctl.abort();
       this.journal?.write({ type: 'compaction_cancelled', reason: 'history replaced' });
     }
+  }
+
+  /** T072: discard the background summary and cancel its model call (it was started for a history that is gone). */
+  private dropBgSummary(): void {
+    this.bgSummary?.ctl.abort();
+    this.bgSummary = undefined;
   }
 
   private async compactNowAdmitted(force: boolean, instructions?: string, cancel?: AbortSignal): Promise<void> {
@@ -964,9 +981,9 @@ export class Agent {
     let precomputed: { cut: number; summary: string } | undefined;
     const bg = this.bgSummary;
     this.bgSummary = undefined;
-    if (bg && !instructions && bg.cut < this.messages.length && spanFingerprint(this.messages.slice(1, bg.cut)) === bg.fingerprint) {
+    if (bg && !instructions && bg.cut < this.messages.length && spanFingerprint(this.messages.slice(firstCompactable(this.messages), bg.cut)) === bg.fingerprint) {
       const summary = await bg.promise;
-      if (summary && spanFingerprint(this.messages.slice(1, bg.cut)) === bg.fingerprint) precomputed = { cut: bg.cut, summary };
+      if (summary && spanFingerprint(this.messages.slice(firstCompactable(this.messages), bg.cut)) === bg.fingerprint) precomputed = { cut: bg.cut, summary };
     }
     // N10: compact shallow copies, so clearing old tool output in place never touches a history that replaces this one
     const snapshot = base.map((m) => ({ ...m }));
@@ -981,7 +998,10 @@ export class Agent {
       // keep messages appended meanwhile, and the live system prompt (a run start may have rebuilt it in place)
       const next = [...r.messages, ...base.slice(snapshot.length)];
       if (base[0]?.role === 'system' && next[0]?.role === 'system') next[0] = base[0];
+      const hadMap = this.hasRepoMap();
       this.messages = next;
+      // T074: the repo map rode on the first prompt; when compaction summarised that prompt away the next prompt carries it again
+      if (hadMap && !this.hasRepoMap()) this.repoMapDeferred = true;
       this.journal?.write({ type: 'compacted', messages: this.messages });
       this.emit({ type: 'compaction', beforeTokens: r.before, afterTokens: r.after, strategy: r.strategy });
     }
@@ -994,14 +1014,15 @@ export class Agent {
   private maybeStartBackgroundSummary(tokens: number, budget: number): void {
     if (this.bgSummary || !coreSettings(this.config).backgroundCompaction || tokens <= 0.6 * budget) return;
     const cut = findCut(this.messages, Math.floor(budget * 0.15));
-    if (cut <= 2) return;
-    const span = this.messages.slice(1, cut);
+    if (cut <= firstCompactable(this.messages) + 1) return;
+    const span = this.messages.slice(firstCompactable(this.messages), cut);
     const fingerprint = spanFingerprint(span);
     const llm = this.llmFor('summarizer');
     const todos = [...this.todos];
+    const ctl = new AbortController();
     // R4: the background summary is admitted too (it inherits the run's scope, tagged summarizer)
-    const promise = withScopeOverride({ role: 'summarizer' }, () => summarize(llm, span, todos, { onUsage: this.usageSink('summarizer') })).catch(() => undefined);
-    this.bgSummary = { cut, fingerprint, promise };
+    const promise = withScopeOverride({ role: 'summarizer' }, () => summarize(llm, span, todos, { onUsage: this.usageSink('summarizer'), signal: ctl.signal })).catch(() => undefined);
+    this.bgSummary = { cut, fingerprint, promise, ctl };
     this.journal?.write({ type: 'background_summary_started', cut });
   }
 
@@ -1016,8 +1037,8 @@ export class Agent {
   private async summarizeUpToAdmitted(messageIndex: number, instructions?: string): Promise<{ summarized: number; strategy: string }> {
     if (this.running) throw new Error('cannot summarise while a run is in progress');
     const cut = safeCut(this.messages, messageIndex);
-    if (cut <= 1) return { summarized: 0, strategy: 'none' };
-    const head = this.messages.slice(1, cut);
+    if (cut <= firstCompactable(this.messages)) return { summarized: 0, strategy: 'none' };
+    const head = this.messages.slice(firstCompactable(this.messages), cut);
     const gen = this.historyGen;
     const base = this.messages;
     let summary: string;
@@ -1031,8 +1052,10 @@ export class Agent {
     // N10: the history was replaced (clear, rewind, resume) while summarising: do not swap over it
     if (this.historyGen !== gen || this.messages !== base) return { summarized: 0, strategy: 'discarded' };
     const before = estimateMessagesTokens(this.messages);
+    const hadMap = this.hasRepoMap();
     this.messages = assembleCompacted(this.messages, cut, summary, this.renderedBrief());
-    this.bgSummary = undefined;
+    if (hadMap && !this.hasRepoMap()) this.repoMapDeferred = true;
+    this.dropBgSummary();
     this.journal?.write({ type: 'compacted', messages: this.messages });
     this.emit({ type: 'compaction', beforeTokens: before, afterTokens: estimateMessagesTokens(this.messages), strategy: `summarize-up-to-${cut}` });
     return { summarized: head.length, strategy };
@@ -1161,10 +1184,14 @@ export class Agent {
    * when the sender had read untrusted content (inter-agent messages carry taint).
    * An idle agent keeps it for its next run.
    */
-  deliver(text: string, o: { taint?: string } = {}): void {
-    const t = String(text ?? '').trim();
+  deliver(text: string, o: { taint?: string; from?: string } = {}): void {
+    let t = String(text ?? '').trim();
     if (!t) return;
     if (o.taint) this.markTainted(o.taint);
+    // T313: a peer's message enters the conversation as a user-role message, so it is always inside an untrusted block that names it
+    // as a peer's (data, never the user's words): the model and the classifier transcript read it as such. Already-wrapped team messages
+    // keep their own envelope; "[user] …" is the human speaking through the team (steer), written by the harness, never by a peer.
+    if (!/^<untrusted_([a-z_]+)\b[\s\S]*<\/untrusted_\1>$/.test(t) && !t.startsWith('[user] ')) t = wrapUntrusted('peer_message', { from: o.from ?? 'another agent' }, t);
     this.inbound.push(t);
   }
 
@@ -1217,7 +1244,7 @@ export class Agent {
     // R5: a removed prompt (edit-and-resubmit) is no longer part of the brief
     this.brief = briefFromMessages(keep);
     this.steerQueue = [];
-    this.bgSummary = undefined;
+    this.dropBgSummary();
     this.pendingImages = [];
     this.journal?.write({ type: 'compacted', reason: 'truncate', messages: this.messages });
     this.emit({ type: 'notice', level: 'info', message: `conversation truncated to ${keep.length} message(s) (${removed.length} removed)` });
@@ -1300,6 +1327,9 @@ export class Agent {
     this.failStreak.clear();
     this.thrashReason = '';
     this.toolErrorStreak = 0;
+    // T001: the identical-call counter belongs to one run
+    this.sameCallCount = 0;
+    this.lastCallSig = '';
     const runId = shortId('run_');
     this.currentRunId = runId;
     const started = Date.now();
@@ -1435,7 +1465,7 @@ export class Agent {
           content: res.text || null,
           tool_calls: calls.length ? calls.map((c) => ({ id: c.id, type: 'function' as const, function: { name: c.name, arguments: c.args ? JSON.stringify(c.args) : c.argsRaw } })) : undefined,
           // Interleaved-thinking models need their earlier reasoning back in the tool loop (overlay passReasoningBack).
-          ...(res.reasoning && ((this.llm.profile as any).passReasoningBack ?? selectOverlay(this.llm.profile.model)?.passReasoningBack) ? { reasoning_content: res.reasoning } : {}),
+          ...(res.reasoning && (this.llm.profile.passReasoningBack ?? selectOverlay(this.llm.profile.model)?.passReasoningBack) ? { reasoning_content: res.reasoning } : {}),
         });
         this.emit({ type: 'assistant_message', text: res.text, toolCalls: calls.map((c) => ({ id: c.id, name: c.name, args: c.args ?? c.argsRaw })) });
 
@@ -1577,6 +1607,9 @@ export class Agent {
     }
   }
   private repoMapDeferred = false;
+  private hasRepoMap(): boolean {
+    return this.messages.some((m) => m.role === 'user' && contentToText(m.content).includes('<repo_map'));
+  }
 
   private async finish(runId: string, stopReason: StopReason, finalText: string, started: number): Promise<RunResult> {
     this.stats.durationMs = Date.now() - started;
@@ -1806,6 +1839,46 @@ export class Agent {
     return d;
   }
 
+  /**
+   * Ask the user (the host's requestPermission). T287: the wait ends, as a denial, when the run's abort signal fires.
+   * T270: a handler that throws or rejects is a denial too; the exception never escapes the run.
+   */
+  private async askUser(request: PermissionRequest): Promise<PermissionAnswer> {
+    const sig = this.abortCtl?.signal;
+    if (sig?.aborted) return { decision: 'deny', feedback: 'cancelled: the run was aborted' };
+    let onAbort: (() => void) | undefined;
+    const cancelled = new Promise<PermissionAnswer>((resolve) => {
+      onAbort = () => resolve({ decision: 'deny', feedback: 'cancelled: the run was aborted before this was answered' });
+      sig?.addEventListener('abort', onAbort, { once: true });
+    });
+    const asked = (async () => this.opts.ui!.requestPermission!(request))();
+    asked.catch(() => undefined); // an answer that arrives after the abort, or a late failure, must not become an unhandled rejection
+    try {
+      const a = await Promise.race([asked, cancelled]);
+      return a && (a.decision === 'allow' || a.decision === 'deny') ? a : { decision: 'deny', feedback: 'the permission handler returned no valid answer; treated as a denial' };
+    } catch (e) {
+      this.log('warn', `permission handler failed (${(e as Error).message}); the action was denied`);
+      return { decision: 'deny', feedback: `the permission handler failed (${(e as Error).message}); treated as a denial` };
+    } finally {
+      if (onAbort) sig?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
+   * The agent's own cap on a tool result. T132/T131: a tool with its own, larger limit (shell.maxOutputChars for commands,
+   * web.fetchMaxChars or the call's max_chars for web_fetch) is not cut again at the general limit: that made the larger
+   * setting unreachable (the model never saw a 40k fetch) and stacked two cuts on one result.
+   */
+  private outputCapFor(tool: ToolDef, args: Record<string, unknown>, input: CheckInput): number {
+    const general = this.config.agent.maxToolOutputChars;
+    if (tool.name === 'web_fetch') {
+      const asked = typeof args.max_chars === 'number' && args.max_chars > 0 ? args.max_chars : this.config.web.fetchMaxChars;
+      return Math.max(general, Math.min(asked, 200_000));
+    }
+    if (typeof input.command === 'string' && tool.kind === 'execute') return Math.max(general, this.config.shell.maxOutputChars);
+    return general;
+  }
+
   private async executeOne(call: CompletionToolCall, ctx: ToolContext): Promise<{ out: ToolOutput; name: string }> {
     this.stats.toolCalls++;
     const tool = this.resolveTool(call.name);
@@ -1908,13 +1981,16 @@ export class Agent {
         this.emit({ type: 'permission', request: { ...request, reason: `${decision.reason}; auto-approved by ${extDecision.by ?? 'extension'}${extDecision.reason ? `: ${extDecision.reason}` : ''}` }, answer, auto: true });
       } else if (extDecision?.decision === 'deny') {
         answer = { decision: 'deny', feedback: `blocked by ${extDecision.by ?? 'extension'}${extDecision.reason ? `: ${extDecision.reason}` : ''}` };
-      } else if (this.opts.ui?.requestPermission) answer = await this.opts.ui.requestPermission(request);
+      } else if (this.opts.ui?.requestPermission) answer = await this.askUser(request);
       else answer = { decision: 'deny', feedback: `no user is available to approve this (${decision.reason}); permission mode is "${this.policy.mode}"` };
       if (extDecision?.decision !== 'allow') this.emit({ type: 'permission', request, answer, auto: false });
       if (answer.decision === 'deny') {
         this.stats.refusals++;
         this.emit({ type: 'refusal', tool: tool.name, reason: answer.feedback ?? 'denied by user', args });
-        return fail(`The user denied this action${answer.feedback ? `: ${answer.feedback}` : ''}. Do not retry the same call; adjust your approach or ask the user.`, tool.name);
+        // T287: a pending approval ended by an abort is a cancellation, not the user's no
+        if (this.abortCtl?.signal.aborted) return fail('Cancelled by the user.', tool.name);
+        // T158: same advice as a classifier block (approver/denial.ts DENIAL_GUIDANCE): not another way round, not the same call again
+        return fail(`The user denied this action${answer.feedback ? `: ${answer.feedback}` : ''}. Do not try the denied action another way (another tool, a script, an alias or an equivalent command) and do not repeat the same call; continue with unrelated safe work, choose a genuinely safer approach, or ask the user in words.`, tool.name);
       }
       if (answer.always && request.suggestedRule) this.policy.addSessionRule(request.suggestedRule);
       if (this.abortCtl?.signal.aborted) return fail('Cancelled by the user.', tool.name);
@@ -1952,8 +2028,9 @@ export class Agent {
       return fail(msg, tool.name);
     }
     this.toolErrorStreak = out.isError ? this.toolErrorStreak + 1 : 0;
-    out.output = capOutput(out.output, this.config.agent.maxToolOutputChars);
+    out.output = capOutput(out.output, this.outputCapFor(tool, args, input));
     if (flush.note) out.output += `\n\n${flush.note}`;
+    const sigBase = out.output;
     const untrusted = untrustedResult(tool, out);
     if (untrusted) this.markTainted(untrusted);
 
@@ -1995,7 +2072,9 @@ export class Agent {
         else if (max > 1 && n === max - 1) out.output += `\n\n[harness] This command has now failed ${n} times in a row. If the next attempt fails too, the run stops. Re-read the error carefully and change your approach rather than repeating it.`;
       }
     }
-    const sig = `${tool.name}:${JSON.stringify(args)}:${out.output.length}:${out.output.slice(-200)}`;
+    // T002: the "[exit code 0, 1.2s]" tail of a shell result carries the duration, which differs on every run: it is left out of the signature
+    const sigOut = sigBase.replace(/, \d+(?:\.\d+)?s\](\s*)$/, ']$1');
+    const sig = `${tool.name}:${JSON.stringify(args)}:${sigOut.length}:${sigOut.slice(-200)}`;
     if (sig === this.lastCallSig) {
       this.sameCallCount++;
       if (this.sameCallCount >= 5) this.thrashReason = `the same ${tool.name} call returned the same result ${this.sameCallCount + 1} times in a row.`;
@@ -2239,10 +2318,6 @@ export class Agent {
     return this.journal ? path.join(path.dirname(this.journal.file), `${this.sessionId}.children`) : undefined;
   }
 
-  /**
-   * Persist a background child (its narrowed caps, its conversation, how it ended). The file's hash goes into the
-   * hash-chained journal, so a resume can tell that neither the journal nor the state was edited.
-   */
   /** F5: the per-install key that authenticates saved child state (kept in the secrets vault, never in the session dir). */
   private async resumeKey(): Promise<string> {
     const { SecretVault } = await import('../secrets/vault.js');
@@ -2257,13 +2332,17 @@ export class Agent {
     }
   }
 
-  private async saveBackgroundState(handle: string, req: SubagentRequest, granted: SpawnedChild['granted'], child: Agent, stopReason: string): Promise<void> {
+  /**
+   * Persist a background child (its narrowed caps, its conversation, how it ended). The file's hash goes into the
+   * hash-chained journal, so a resume can tell that neither the journal nor the state was edited.
+   */
+  private async saveBackgroundState(handle: string, req: SubagentRequest, granted: SpawnedChild['granted'], child: Agent, stopReason: string, branch?: string): Promise<void> {
     const dir = this.childStateDir();
     if (!dir) return;
     try {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const status = stopReason === 'end_turn' ? 'done' : stopReason === 'aborted' ? 'interrupted' : 'stopped';
-      const body = JSON.stringify({ handle, agentType: req.agentType, description: req.description, prompt: req.prompt, isolation: req.isolation, granted, status, stopReason, messages: child.messages.filter((m) => m.role !== 'system'), savedAt: new Date().toISOString() });
+      const body = JSON.stringify({ handle, agentType: req.agentType, description: req.description, prompt: req.prompt, isolation: req.isolation, branch, granted, status, stopReason, messages: child.messages.filter((m) => m.role !== 'system'), savedAt: new Date().toISOString() });
       const file = path.join(dir, `${handle.replace(/[^\w-]/g, '_')}.json`);
       fs.writeFileSync(file, body, { mode: 0o600 });
       // F5: the record is authenticated with a key that is not in the session directory (an unkeyed chain can be re-forged)
@@ -2308,11 +2387,11 @@ export class Agent {
    * The saved caps are a REQUEST: they are clamped again against this agent's current authority, so a parent
    * that shrank since (fewer tools, a stricter mode, less budget) resumes a child that is narrower too.
    */
-  async resumeBackground(handle: string): Promise<string> {
-    const refuse = (why: string): never => {
-      this.journal?.write({ type: 'refusal', tool: 'task_resume', code: 'resume_refused', handle, reason: why });
-      throw new ChildRefusal('resume_refused', why);
-    };
+  /**
+   * The verified saved state of a background child: the journal's hash chain, the journal's record of the state's hash,
+   * and the installation's key must all agree (fails through `refuse`, which never returns).
+   */
+  private async readSavedChild(handle: string, refuse: (why: string) => never, o: { allowDone?: boolean } = {}): Promise<{ rec: { stateSha: string; status: string; mac?: string }; body: string }> {
     const jf = this.journal?.file;
     if (!jf || !fs.existsSync(jf)) refuse('this session has no journal, so nothing can be resumed');
     const broken = Journal.verify(jf!);
@@ -2328,8 +2407,7 @@ export class Agent {
       }
     }
     if (!rec) refuse(`no saved background subagent ${handle} in this session`);
-    if (rec!.status === 'done') refuse(`background subagent ${handle} finished; collect its report with task_result instead`);
-    if (this.backgroundTasks.get(handle)?.status === 'running') refuse(`background subagent ${handle} is running`);
+    if (rec!.status === 'done' && !o.allowDone) refuse(`background subagent ${handle} finished; collect its report with task_result instead`);
     const file = path.join(this.childStateDir()!, `${handle.replace(/[^\w-]/g, '_')}.json`);
     let body = '';
     try {
@@ -2340,16 +2418,50 @@ export class Agent {
     if (crypto.createHash('sha256').update(body).digest('hex') !== rec!.stateSha) refuse(`the saved state of ${handle} differs from what the journal recorded (tampered); it is not resumed`);
     const mac = crypto.createHmac('sha256', await this.resumeKey()).update(`${this.sessionId}\n${handle}\n${body}`).digest('hex');
     if (typeof rec!.mac !== 'string' || rec!.mac.length !== mac.length || !crypto.timingSafeEqual(Buffer.from(rec!.mac), Buffer.from(mac))) refuse(`the saved state of ${handle} is not authenticated by this installation's key (forged or from elsewhere); it is not resumed`);
-    const st = JSON.parse(body) as { agentType: string; description: string; prompt: string; isolation?: 'worktree'; granted: SpawnedChild['granted']; messages: ChatMessage[] };
+    return { rec: rec!, body };
+  }
+
+  /**
+   * T036: after a restart, task_result can still return the report of a background child saved by an earlier run of this
+   * session (the same verification as a resume; anything that does not verify is simply "unknown").
+   */
+  private async savedTask(handle: string): Promise<BackgroundTask | undefined> {
+    try {
+      const { rec, body } = await this.readSavedChild(
+        handle,
+        (why) => {
+          throw new Error(why);
+        },
+        { allowDone: true },
+      );
+      const st = JSON.parse(body) as { agentType: string; description: string; messages: ChatMessage[] };
+      const last = [...st.messages].reverse().find((m) => m.role === 'assistant' && contentToText(m.content).trim());
+      const text = stripScratchpad(last ? contentToText(last.content) : '') || '(the subagent had no report)';
+      return { handle, description: st.description, agentType: st.agentType, status: 'done', promise: Promise.resolve(text), result: rec.status === 'done' ? text : `[saved state: the subagent ${rec.status} before it finished; this is what it had. task_resume can continue it]\n${text}`, startedAt: Date.now() };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async resumeBackground(handle: string): Promise<string> {
+    const refuse = (why: string): never => {
+      this.journal?.write({ type: 'refusal', tool: 'task_resume', code: 'resume_refused', handle, reason: why });
+      throw new ChildRefusal('resume_refused', why);
+    };
+    if (this.backgroundTasks.get(handle)?.status === 'running') refuse(`background subagent ${handle} is running`);
+    const { body } = await this.readSavedChild(handle, refuse);
+    const st = JSON.parse(body) as { agentType: string; description: string; prompt: string; isolation?: 'worktree'; branch?: string; granted: SpawnedChild['granted']; messages: ChatMessage[] };
     const g = st.granted;
     // the saved caps are clamped again against what this agent may do NOW
-    const spawned = await this.spawnChild({ agentType: st.agentType, description: st.description, label: `${st.agentType} (resumed ${handle})`, tools: g.tools, mode: g.mode, roots: g.roots, domains: g.domains, profile: g.profile, budget: g.budget, mcpServers: g.mcpServers, sandbox: g.sandbox, isolation: st.isolation });
+    const spawned = await this.spawnChild({ agentType: st.agentType, description: st.description, label: `${st.agentType} (resumed ${handle})`, tools: g.tools, mode: g.mode, roots: g.roots, domains: g.domains, profile: g.profile, budget: g.budget, mcpServers: g.mcpServers, sandbox: g.sandbox, isolation: st.isolation, fromBranch: st.isolation === 'worktree' ? st.branch : undefined });
     spawned.agent.loadHistory(st.messages);
     // F5: a history read back from disk is data the session did not see being written: the resumed child starts tainted
     spawned.agent.markTainted(`resumed background state ${handle} (read from disk)`);
     this.journal?.write({ type: 'background_child', phase: 'resumed', handle, clamps: spawned.clamps.map((c) => ({ field: c.field, reason: c.reason })), granted: spawned.granted });
     const req: SubagentRequest = { agentType: st.agentType, description: st.description, prompt: st.prompt, isolation: st.isolation, background: true };
-    return this.startBackground(handle, req, { spawned, prompt: `[resumed after a restart] Continue the task where you stopped. The task was:\n${st.prompt}` });
+    // T039: an isolated child continues from its own branch; when that branch is gone it says so instead of silently starting over
+    const wtNote = st.isolation === 'worktree' ? (spawned.worktree?.resumedFrom ? `\nYour worktree continues from your earlier branch ${spawned.worktree.resumedFrom}: your earlier changes are in it.` : `\nNote: your earlier worktree${st.branch ? ` (branch ${st.branch})` : ''} could not be found, so this is a fresh checkout without your earlier file changes; check what is already done before you continue.`) : '';
+    return this.startBackground(handle, req, { spawned, prompt: `[resumed after a restart] Continue the task where you stopped. The task was:\n${st.prompt}${wtNote}` });
   }
 
   /** v1.2 N18: how to stop each running background subagent (task_stop). */
@@ -2372,7 +2484,7 @@ export class Agent {
     try {
       result = await child.run(bg?.resumed?.prompt ?? req.prompt);
       // N18: a background child's state is saved however it ended (done, interrupted, stopped), for a resume
-      if (bg) await this.saveBackgroundState(bg.handle, req, spawned.granted, child, result.stopReason);
+      if (bg) await this.saveBackgroundState(bg.handle, req, spawned.granted, child, result.stopReason, wt?.branch);
     } catch (e) {
       if (wt) {
         await removeWorktree(wt).catch(() => undefined);
@@ -2435,6 +2547,8 @@ export class Agent {
     }
     // N34: a child running in plan mode can hand its plan to the human (exit_plan_mode; never to another agent)
     const planMode = (spec.mode ?? def?.meta?.permissionMode) === 'plan' || this.policy.mode === 'plan';
+    // T037: the plan goes to the human through the parent's UI (approvePlan, forwarded below for every child, not only teammates);
+    // with no UI that can answer (headless) the answer is "not approved", as for the main agent.
     if (!spec.toolDefs && planMode && this.baseToolNames.includes('exit_plan_mode')) {
       const ep = this.shared.allTools.find((t) => t.name === 'exit_plan_mode');
       if (ep && !base.includes(ep)) base = [...base, ep];
@@ -2489,7 +2603,7 @@ export class Agent {
     const n = ++this.subSeq;
     let wt: Worktree | undefined;
     if (spec.isolation === 'worktree') {
-      wt = await createWorktree(this.workspace, `${this.sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}-${n}-${shortId()}`);
+      wt = await createWorktree(this.workspace, `${this.sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}-${n}-${shortId()}`, spec.fromBranch);
       this.worktrees.add(wt);
     }
     const workspace = wt?.path ?? this.workspace;
@@ -2602,12 +2716,13 @@ export class Agent {
           spec.onEvent?.(e);
           if (e.type === 'tool_start') parentUi?.onEvent?.({ ...e, title: `[${label}] ${e.title}` });
           else if (e.type === 'tool_end' || e.type === 'refusal' || e.type === 'permission' || e.type === 'notice' || e.type === 'usage' || e.type === 'job') parentUi?.onEvent?.(e);
-          this.journal?.write({ type: 'subagent_event', agentType: spec.agentType, child: label, event: e.type === 'text_delta' || e.type === 'reasoning_delta' ? undefined : e });
+          // T035: streamed fragments are not journaled (they were written as records with no event)
+          if (e.type !== 'text_delta' && e.type !== 'reasoning_delta') this.journal?.write({ type: 'subagent_event', agentType: spec.agentType, child: label, event: e });
         },
         // approvals still come only from the human (S4); a teammate's request carries its name
         requestPermission: parentUi?.requestPermission && badge ? (r) => parentUi.requestPermission!({ ...r, title: `[${badge}] ${r.title}` }) : parentUi?.requestPermission,
         askUser: badge && parentUi?.askUser ? (q, o) => parentUi.askUser!(`[${badge}] ${q}`, o) : undefined,
-        approvePlan: badge && parentUi?.approvePlan ? (p) => parentUi.approvePlan!(`[${badge}]\n${p}`) : undefined,
+        approvePlan: parentUi?.approvePlan ? (p) => parentUi.approvePlan!(`[${badge ?? label}]\n${p}`) : undefined,
       },
     });
     if (!spec.member) this.activeChildren.add(child);
@@ -2680,6 +2795,13 @@ export class Agent {
       }
       s.commandsRun.push(...result.stats.commandsRun);
       (s.evidence ??= []).push(...(result.stats.evidence ?? []));
+      // T040: the child's edits are this tree's edits: /undo reverts them too (in the order they happened)
+      const known = new Set(this.editHistory);
+      const fresh = child.editHistory.filter((e) => !known.has(e));
+      if (fresh.length) {
+        this.editHistory.push(...fresh);
+        this.editHistory.sort((a, b) => a.ts - b.ts);
+      }
     }
   }
 
@@ -2705,11 +2827,14 @@ export class Agent {
   undo(count = 1): { restored: string[]; skipped: string[] } {
     const restored: string[] = [];
     const skipped: string[] = [];
+    // T040: an edit that could not be undone (the file changed since) stays in the history, so it can be undone after the file is put back
+    const kept: typeof this.editHistory = [];
     for (let i = 0; i < count && this.editHistory.length; i++) {
       const e = this.editHistory.pop()!;
       const current = fs.existsSync(e.path) ? fs.readFileSync(e.path, 'utf8') : null;
       if (current !== e.after) {
         skipped.push(`${path.relative(this.workspace, e.path)} (changed since the agent's edit)`);
+        kept.unshift(e);
         continue;
       }
       if (e.before === null) fs.rmSync(e.path, { force: true });
@@ -2717,6 +2842,7 @@ export class Agent {
       this.ledger.forget(e.path);
       restored.push(path.relative(this.workspace, e.path));
     }
+    this.editHistory.push(...kept);
     if (restored.length) this.emit({ type: 'notice', level: 'info', message: `undid agent edits: ${restored.join(', ')}` });
     return { restored, skipped };
   }
@@ -2724,6 +2850,7 @@ export class Agent {
   async dispose(): Promise<void> {
     if (this.depth === 0) await this.admitted(() => this.autoMemory(), 'summarizer').catch((e) => this.log('warn', `auto-memory failed: ${(e as Error).message}`));
     if (this.sessionStarted) await this.runExt('onSessionEnd', (e) => e.onSessionEnd!(this.api()));
+    this.dropBgSummary();
     for (const c of this.activeChildren) c.abort();
     // N18: interrupted background children save their state before the session closes (bounded wait)
     const running = [...this.backgroundTasks.values()].filter((t) => t.status === 'running').map((t) => t.promise);
