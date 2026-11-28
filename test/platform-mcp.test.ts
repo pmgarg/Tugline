@@ -466,7 +466,7 @@ test('T220 round 2: if two servers still claim one harness name, the tool is wit
     t.name = 'mcp__one__ping'; // simulate a collision the naming rules missed
     (m as any).dropCrossServerCollisions();
     assert.ok(!m.tools().some((x) => x.name === 'mcp__one__ping'));
-    assert.match(m.status().find((s) => s.name === 'one')!.warnings.join('\n'), /claimed by servers one and two/);
+    for (const s of ['one', 'two']) assert.match(m.status().find((x) => x.name === s)!.warnings.join('\n'), /claimed by servers one and two/, `${s}: names are sorted, whatever the connect order`);
   } finally {
     await m.close();
   }

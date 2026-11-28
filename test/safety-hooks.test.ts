@@ -184,6 +184,42 @@ test('T122 round 2: copied Claude Code guard hooks fire: matchers see Claude Cod
   assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).tool_input.timeout, 5000);
 });
 
+test('T122 round 3: apply_patch paths come from the real parser (indented or tabbed headers), and an unparsable patch still reaches the guard', async () => {
+  const ws = tmpWorkspace({});
+  const guard = ccGuard(ws);
+  const hooks = [{ matcher: 'Write', command: guard }];
+  for (const patch of [
+    '*** Begin Patch\n  *** Add File: .env\n+SECRET=1\n*** End Patch',
+    '*** Begin Patch\n*** Add File: ok.txt\n+x\n\t*** Add File: .env\n+SECRET=1\n*** End Patch',
+    "<<'EOF'\n*** Begin Patch\n*** Update File: a.txt\n*** Move to: .env\n@@\n-a\n+b\n*** End Patch\nEOF",
+  ]) {
+    const r = await runHooks(hooks, 'PreToolUse', { tool: 'apply_patch', args: { input: patch } }, ws);
+    assert.equal(r.block, true, JSON.stringify(patch));
+  }
+  const out = path.join(ws, 'p.json');
+  await runHooks([{ matcher: 'Edit', command: `cat > ${out}` }], 'PreToolUse', { tool: 'apply_patch', args: { input: 'not a patch at all' } }, ws);
+  const j = JSON.parse(fs.readFileSync(out, 'utf8')).tool_input;
+  assert.equal(j.patch_unparsed, true, 'the guard runs and is told the paths are unknown');
+  assert.equal(j.input, 'not a patch at all');
+});
+
+test('T122 round 3: in a session with editFormat apply_patch, an indented .env header is blocked by a Write guard', async () => {
+  const ws = tmpWorkspace({});
+  const patch = '*** Begin Patch\n  *** Add File: .env\n+SECRET=1\n*** End Patch';
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'apply_patch', arguments: { input: patch } }] } : { content: 'ok' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', edit: { editFormat: 'apply_patch' }, hooks: { PreToolUse: [{ matcher: 'Write', command: ccGuard(ws) }] } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  try {
+    await agent.run('go');
+    assert.ok(srv.requests[0].tools.some((t: any) => t.function.name === 'apply_patch'), 'apply_patch is offered');
+    assert.match(lastToolResult(srv.requests[1]), /protected: .*\.env/);
+    assert.equal(fs.existsSync(path.join(ws, '.env')), false, '.env was not written');
+  } finally {
+    await agent.dispose();
+    await srv.close();
+  }
+});
+
 test('T122 round 2: in a session, a copied "Bash" PreToolUse hook blocks the call', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'touch should-not-exist' } }] } : { content: 'ok' }));

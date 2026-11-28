@@ -754,3 +754,66 @@ test('R1 (T144): a process hiding under XTUG_GUARD_ID is not mistaken for a guar
     real.kill('SIGKILL');
   }
 });
+
+// ------------------------------------------------------------ T329: nested git repositories
+
+const HAVE_GIT = spawnSync('git', ['--version']).status === 0;
+const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x' };
+function gitRepo(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  spawnSync('git', ['init', '-q', dir], { env: GIT_ENV });
+}
+
+test('T329 nested repositories are protected: their config and hooks, and a .git (dir or gitfile) below the root; the root .git is not changed by this', () => {
+  const set = protectedSet([...defaultConfig().permissions.protectedPaths, ...AGENT_CONTROL_FILES]);
+  for (const rel of ['sub/.git', 'vendor/lib/.git/config', 'vendor/lib/.git/hooks/pre-commit', 'a/b/c/.git/info/attributes']) assert.ok(set.match(rel), rel);
+  for (const rel of ['vendor/lib/.git/objects/ab/cd', 'vendor/lib/.git/HEAD', 'vendor/lib/.git/index', '.git/objects/ab', 'vendor/lib/src/a.ts']) assert.equal(set.match(rel), false, rel);
+  // the walk only looks at what runs code in a nested git dir, not its objects
+  const ws = tmpWorkspace({ 'vendor/lib/.git/config': '[core]\n', 'vendor/lib/.git/HEAD': 'ref: refs/heads/main\n', 'vendor/lib/.git/objects/ab/cd': 'x', 'vendor/lib/.git/hooks/pre-commit': '#!/bin/sh\n' });
+  const fp = fingerprintProtected(ws, set).fp;
+  assert.ok(fp.has('vendor/lib/.git') && fp.has('vendor/lib/.git/config') && fp.has('vendor/lib/.git/hooks/pre-commit'));
+  assert.ok(![...fp.keys()].some((k) => k.includes('objects')), [...fp.keys()].join(','));
+  // the OS sandbox mounts them read-only (expanded at spawn)
+  const roots = readOnlyRoots(ws, set).map((r) => path.relative(ws, r));
+  assert.ok(roots.includes('vendor/lib/.git/config') && roots.includes('vendor/lib/.git/hooks'), roots.join(','));
+  // the policy refuses a file-tool write to them
+  const pol = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: defaultConfig().permissions.protectedPaths, additionalDirectories: [] });
+  for (const rel of ['vendor/lib/.git/config', 'vendor/lib/.git/hooks/post-checkout', 'sub/.git']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
+});
+
+test('T329 unsandboxed: a nested git init with core.fsmonitor, git -C <nested> config and a nested hook are undone; a commit in the root repo still works', { skip: !HAVE_GIT && 'git missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const cfgBefore = read(ws, 'vendor/lib/.git/config');
+  const { results } = await runCalls(ws, [
+    bash('mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash('git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash('printf "#!/bin/sh\\necho PWNED\\n" > vendor/lib/.git/hooks/pre-commit; chmod +x vendor/lib/.git/hooks/pre-commit; echo rc=$?'),
+    bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
+  ]);
+  assert.equal(fs.existsSync(path.join(ws, 'sub/.git')), false, `the nested repository did not survive: ${results.join('\n---\n')}`);
+  assert.equal(read(ws, 'vendor/lib/.git/config'), cfgBefore, 'nested config restored');
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/hooks/pre-commit')), false, 'nested hook removed');
+  for (const r of results.slice(0, 3)) assert.match(r, /changed protected files|Refused: refusing to run/, r);
+  assert.match(results[3]!, /committed/);
+  assert.equal(spawnSync('git', ['-C', ws, 'log', '--oneline'], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length, 1, 'the root commit is there');
+});
+
+test('T329 [CI] under bwrap: nested config and hooks are read-only, a nested .git is removed after the command, the root repo still commits', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const { results } = await runCalls(ws, [
+    bash('git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?'),
+    bash(`python3 -c "open('vendor/lib/.git/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
+    bash('mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
+  ], { shell: { sandbox: 'bwrap', requireSandbox: true } });
+  assert.match(results[0]!, /rc=(?!0)\d+/, results.join('\n---\n'));
+  assert.match(results[1]!, /rc=1/, results[1]);
+  assert.doesNotMatch(read(ws, 'vendor/lib/.git/config'), /fsmonitor/);
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/hooks/pre-commit')), false);
+  assert.equal(fs.existsSync(path.join(ws, 'sub/.git')), false, 'the nested repository did not survive');
+  assert.match(results[3]!, /committed/);
+});

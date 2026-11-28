@@ -18,6 +18,9 @@
  * Git's own state under `.git/` (objects, refs, index, logs, HEAD …) is changed
  * by every `git commit` and is not guarded here; `.git/hooks/**` and
  * `.git/config` (code that runs later) are. File tools still refuse all of `.git/**`.
+ * T329: the same holds for nested repositories (`vendor/lib/.git`): their config, hooks and info/attributes are
+ * guarded, and a `.git` (directory or gitfile) that appears below the root is a created protected path, so it is
+ * removed again (a nested `git init` / `git clone` by the agent does not survive).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -129,6 +132,11 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
       // only code that runs later is guarded inside .git (objects, refs, index … are git's own state):
       // config, hooks, info/attributes (filters), and the same for every submodule under .git/modules
       for (const r of ['.git/config', '.git/hooks', '.git/info/attributes', '.git/modules']) visit(r, false);
+      return;
+    }
+    if (rel !== '.git' && path.basename(rel) === '.git') {
+      // T329: a nested repository's git dir: like the root one, only what runs code later (not objects, refs …)
+      for (const r of ['config', 'hooks', 'info/attributes']) visit(`${rel}/${r}`, false);
       return;
     }
     if (rel.startsWith('.git/modules/') && !/\/hooks(?:\/|$)/.test(rel)) {

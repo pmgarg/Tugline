@@ -318,8 +318,9 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
   // A newly created real directory (not a symlink) is accepted: it holds no content of its own, and every protected
   // file inside it is judged (and restored) as its own change. Restoring it would delete its whole subtree, including
   // accepted files (the first `.tugline/MEMORY.md`) and harness-owned data the set exempts (`.tugline/runs`).
+  // T329: except a nested repository's git dir (`sub/.git`): it is code the user's git runs later, so it is removed whole.
   for (const c of changes) {
-    if (c.kind === 'created' && now.get(c.rel)?.type === 'dir') adopt.add(c.rel);
+    if (c.kind === 'created' && now.get(c.rel)?.type === 'dir' && !(c.rel !== '.git' && path.basename(c.rel) === '.git')) adopt.add(c.rel);
   }
   if (adopt.size) {
     try {

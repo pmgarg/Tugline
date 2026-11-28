@@ -117,11 +117,18 @@ const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform ==
 const SECRET_FILE = picomatch(['**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/.npmrc', '**/.pypirc', '**/.netrc', '**/credentials*', '**/.aws/**', '**/.ssh/**', '**/.gnupg/**', '**/.docker/config.json', '**/.kube/config'], { dot: true, nocase: true });
 
 /**
+ * T329: nested repositories (below the workspace root): the .git entry itself (a directory, or a gitfile that could
+ * point at a planted git dir), its config, hooks and info/attributes run code when the user's git later runs there.
+ * Also in the default protectedPaths (config.ts NESTED_GIT_PROTECTED), so file tools hard-deny them.
+ */
+export const NESTED_GIT_CONTROL = ['*/**/.git', '*/**/.git/config', '*/**/.git/hooks/**', '*/**/.git/info/attributes'];
+
+/**
  * Files that control the agent itself (its config, MCP servers, hooks, memory,
  * editor settings) or the CI. Writing them can plant persistent code execution
  * or loosen policy for the next session, so they ALWAYS ask — even in auto mode.
  */
-export const AGENT_CONTROL_FILES = ['.mcp.json', '.vscode/**', '.tugline/**', '.claude/**', '.agents/**', '.cursor/**', 'AGENTS.md', 'CLAUDE.md', '**/AGENTS.md', '**/CLAUDE.md', '.github/**', '.gitlab-ci.yml', '.git/**', '.gitmodules', '.envrc', '.npmrc', '.pre-commit-config.yaml', '.husky/**'];
+export const AGENT_CONTROL_FILES = ['.mcp.json', '.vscode/**', '.tugline/**', '.claude/**', '.agents/**', '.cursor/**', 'AGENTS.md', 'CLAUDE.md', '**/AGENTS.md', '**/CLAUDE.md', '.github/**', '.gitlab-ci.yml', '.git/**', '.gitmodules', '.envrc', '.npmrc', '.pre-commit-config.yaml', '.husky/**', ...NESTED_GIT_CONTROL];
 const AGENT_CONTROL = picomatch(AGENT_CONTROL_FILES, { dot: true, nocase: true });
 
 // ------------------------------------------------------------ shell analysis

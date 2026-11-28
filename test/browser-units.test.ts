@@ -448,6 +448,51 @@ test('T230 a project config cannot loosen the browser settings', async () => {
   assert.equal(same.browser.profile, 'attached');
 });
 
+test('T330 browser_open: the model may pick only "isolated" or the configured profile; another profile asks, and is refused with no user', async () => {
+  const { BROWSER_TOOLS } = await import('../src/core/automation/browser/tools.js');
+  const { getBrowserSession, closeBrowserSession } = (await import('../src/core/automation/browser/session.js')) as any;
+  const open = BROWSER_TOOLS.find((t) => t.name === 'browser_open')!;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t330-'));
+  const config: any = { homeDir: home, browser: { enabled: true, profile: 'isolated' }, web: { allowHosts: [] }, agent: {}, permissions: { protectedPaths: [] } };
+  const mk = (id: string, askUser?: (q: string, o?: string[]) => Promise<string>) => ({ sessionId: id, workspace: home, config, emit: () => {}, askUser, signal: new AbortController().signal }) as any;
+  const opened: string[] = [];
+  const stub = (id: string) => {
+    const s = getBrowserSession({ sessionId: id, workspace: home, config, emit: () => {} });
+    s.driver.open = async (_u: string, o: { profile: string }) => (opened.push(`${id}:${o.profile}`), { blocked: 'stub: no browser in this test' });
+    return s;
+  };
+  try {
+    stub('t330-a');
+    const none = await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, mk('t330-a'));
+    assert.equal(none.isError, true);
+    assert.match(none.output, /needs_human.*persistent:work/);
+    assert.deepEqual(opened, [], 'nothing was opened');
+    // with a user: asked once per profile and session; a denial refuses, an allow is remembered
+    const asks: string[] = [];
+    stub('t330-b');
+    const deny = await open.run({ url: 'https://example.com/', profile: 'persistent:bank' }, mk('t330-b', async (q) => (asks.push(q), 'Deny')));
+    assert.match(deny.output, /policy_denied/);
+    stub('t330-c');
+    const allowCtx = mk('t330-c', async (q) => (asks.push(q), 'Allow for this session'));
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, allowCtx);
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, allowCtx);
+    assert.equal(asks.length, 2, 'one ask for the denied profile, one for the allowed one');
+    assert.match(asks[0]!, /persistent:bank.*sign-ins/);
+    assert.deepEqual(opened, ['t330-c:persistent:work', 't330-c:persistent:work']);
+    // isolated, or no profile (the configured one): no question
+    await open.run({ url: 'https://example.com/', profile: 'isolated' }, mk('t330-a'));
+    await open.run({ url: 'https://example.com/' }, mk('t330-a'));
+    assert.deepEqual(opened.slice(2), ['t330-a:isolated', 't330-a:isolated']);
+    // exactly the configured persistent profile: no question
+    config.browser.profile = 'persistent:work';
+    stub('t330-d');
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, mk('t330-d'));
+    assert.deepEqual(opened.slice(4), ['t330-d:persistent:work']);
+  } finally {
+    for (const id of ['t330-a', 't330-b', 't330-c', 't330-d']) await closeBrowserSession?.(id)?.catch?.(() => {});
+  }
+});
+
 test('T231 persistent profile names cannot leave the profiles folder', async () => {
   const { profileDir } = await import('../src/core/automation/browser/launch.js');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-prof-'));
