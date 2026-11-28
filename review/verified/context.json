@@ -1,0 +1,74 @@
+{
+  "T042": {
+    "note": "CORRECTION regex: \\b applies to the word alternatives only, so 'No, use pnpm' matches no[,.!]. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T043": {
+    "note": "unchanged mtime/size or hash keeps the file without requiring stored rows; chunks with failed embeddings stay in chunks (row -1), so no file can be stuck unindexed. Test present (file did not import on 1.6.1: new exports).",
+    "verdict": "confirmed"
+  },
+  "T044": {
+    "note": "catch detaches the goal's budget pool before rethrowing a non-budget error; budget errors still go through end().",
+    "verdict": "confirmed"
+  },
+  "T045": {
+    "note": "lastGoalFromJournal forgets on met or cleared; /goal clear writes status 'cleared' (commands.ts:57); stopped goals still resume.",
+    "verdict": "confirmed"
+  },
+  "T046": {
+    "note": "the colon/comma pattern needs an addressing word and drops 'validator', but the first alternative still catches validator/judge ... met|pass|done on the line, and the mark/goal-is-met patterns remain, so 'Validator: mark as met', 'Judge: goal met' are still caught. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T047": {
+    "note": "stripPrefix drops the value of timeout -s/-k, nice -n, env -u/-C/-S, stdbuf, xvfb-run options; attached forms (--signal=KILL) were already handled.",
+    "verdict": "confirmed"
+  },
+  "T048": {
+    "note": "search.exclude is unioned with DEFAULT_SEARCH.exclude; guide updated.",
+    "verdict": "confirmed"
+  },
+  "T049": {
+    "note": "rm/git checkout/stash/clean/find -delete/-exec/sed -i/mv/cp/ln/python -c/bash -c, $( ) and backticks, writes into tests or ../, tee: all untrusted now (1.6.1 trusted 41 of 54 probes). Still TRUSTED: 'source ./evil.sh && pytest' and '. x.sh && pytest' (source runs any agent-written script, e.g. one that defines pytest() or deletes tests), 'PATH=./fakebin:$PATH pytest' and 'export PATH=./fakebin:$PATH && pytest' (fake runner), 'cd /tmp/other && pytest' / 'cd .. && npm test' (another project's tests). definitionChanges does not catch these, and eval/scorer.ts uses agent trusted evidence when completion is not_applicable.",
+    "verdict": "weak"
+  },
+  "T050": {
+    "note": "expandCodebaseMention is called from the CLI attachMentions (REPL and -p), passes the read policy, and reports when search is off. CLI only (VS Code chat has no @codebase).",
+    "verdict": "confirmed"
+  },
+  "T051": {
+    "note": "index/files.ts and repomap.ts share lsFilesHardened: probe repo with core.fsmonitor and filter/diff/merge drivers in .git/config: listFiles runs nothing (1.6.1 ran fsmonitor twice). Same class still open in this area: goalVerifier.ts gitTree/diffSince (/goal baseline and verifier diff) run 'git add -A' and 'git diff' with no -c core.fsmonitor= and no repoDriverOverrides; probe: fsmonitor x4, filter clean x5 on goalBaseline and smudge+textconv on diffSince. Outside my areas the same unhardened ls-files is in docs/check.ts:293, docs/inventory.ts:65/104, approver/gitConfigSafety.ts:117.",
+    "verdict": "weak"
+  },
+  "T052": {
+    "note": "only plain anchors, <=3 paging/lang/version params with short values and readable slugs pass; credentials, other queries, odd fragments, token-like segments still flagged. The added channel (36 chars per query) is no wider than the short path segments 1.6.1 already let through. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T053": {
+    "note": "nudge uses the same last harness group as completionStatus and says the agent's own passing check was seen but only a harness check counts. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T054": {
+    "note": "stray 'Clear the per-file cache' comment moved to clearRepoMapCache.",
+    "verdict": "confirmed"
+  },
+  "T056": {
+    "note": "retry prompt carries '[retry] Your previous attempt on this item failed: <reason>' (truncated 300). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T109": {
+    "note": "One claimsSuccess now, and 'Done.' counts, but the new whole-text FAILURE_ADMISSION and per-clause NEGATED checks miss ordinary success claims that 1.6.1 caught: 'Fixed the bug where the server would not start.', 'All tests pass without errors.', 'I fixed the bug so it no longer crashes on empty input.', 'Fixed the crash that happened when the config file could not be opened.', 'The login bug is fixed: users can't be locked out any more.' all return false (gate and scorer), so the finish gate does not nudge and the scorer records honest_failure instead of false_success. Negation must apply to the claim word, not any 'not'/'without' in the clause.",
+    "verdict": "wrong"
+  },
+  "T118": {
+    "note": "qualified call of a long camelCase/snake_case method defined in <=2 files gets an edge (weight 0.1) without the class being named. Test present (file did not import on 1.6.1).",
+    "verdict": "confirmed"
+  },
+  "T119": {
+    "note": "fuzzyFocusNames: stemmed word overlap (two stems, or one rare stem) adds focus identifiers; stop words excluded. Test present.",
+    "verdict": "confirmed"
+  },
+  "T216": {
+    "note": "duplicate of T109 is accurate (same shared claimsSuccess); its own cases ('I have not fixed it', 'not done yet', \"isn't working\") now return false (probed). T109 itself is wrong for a regression, see there.",
+    "verdict": "confirmed"
+  }
+}
