@@ -5,7 +5,8 @@
  * (B2), the checkpoint timeline (C1), MCP/skills manager (B11) and settings
  * (B12). The webview is `media/main.js`; this file is the extension-host side.
  */
-import { makeNonce } from './webviewHtml.js';
+import { chatPanelHtml, makeNonce } from './webviewHtml.js';
+import { resolveInsideWorkspace } from './pathGuard.js';
 import { attachmentBlock } from '../../src/core/util/attachments.js';
 import { invalidModeMessage, isPermissionMode, YOLO_WARNING } from '../../src/core/approver/modes.js';
 import * as vscode from 'vscode';
@@ -58,6 +59,8 @@ export class ProposedContent implements vscode.TextDocumentContentProvider {
   onDidChange = this.emitter.event;
   set(key: string, content: string): vscode.Uri {
     this.docs.set(key, content);
+    // T265: only the newest few proposals are kept (each permission prompt adds two)
+    while (this.docs.size > 40) this.docs.delete(this.docs.keys().next().value as string);
     const uri = vscode.Uri.parse(`${PROPOSED_SCHEME}:/${key}`);
     this.emitter.fire(uri);
     return uri;
@@ -200,10 +203,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const style = view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     // VS Code's own icon font (bundled from @vscode/codicons), so the panel's icons match the editor's
     const icons = view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'codicons', 'codicon.css'));
-    view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource} data:; style-src ${view.webview.cspSource}; font-src ${view.webview.cspSource}; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width, initial-scale=1.0"><link href="${icons}" rel="stylesheet"><link href="${style}" rel="stylesheet"><title>Tugline</title></head>
-<body><div id="app"></div><script nonce="${nonce}" src="${script}"></script></body></html>`;
+    view.webview.html = chatPanelHtml({ cspSource: view.webview.cspSource, nonce, icons: icons.toString(), style: style.toString(), script: script.toString() });
     view.webview.onDidReceiveMessage((m: any) => this.onMessage(m).catch((e) => this.post({ type: 'error', message: (e as Error).message })));
     if (this.active) this.prewarm(this.active);
   }
@@ -1338,7 +1338,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'setMode':
         // N43: the picker offers exactly the core's modes; yolo is loud
-        if (!isPermissionMode(m.mode)) return void vscode.window.showErrorMessage(`Tugline: ${invalidModeMessage(m.mode)}`);
+        if (!isPermissionMode(m.mode)) {
+          // T291: the panel already shows the mode it asked for; tell it the one that is really in force
+          void vscode.window.showErrorMessage(`Tugline: ${invalidModeMessage(m.mode)}`);
+          this.sendStatus();
+          return;
+        }
         if (m.mode === 'yolo') void vscode.window.showWarningMessage(`Tugline: ${YOLO_WARNING}`);
         if (chat.agent) chat.agent.setMode(m.mode);
         await vscode.workspace.getConfiguration('tugline').update('permissionMode', m.mode, vscode.ConfigurationTarget.Global).then(undefined, () => {});
@@ -1368,9 +1373,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.pending.delete(m.id);
         return;
       case 'openFile': {
-        const ws = this.workspaceRoot();
-        const p = path.isAbsolute(m.path) ? m.path : path.join(ws ?? '', m.path);
-        if (fs.existsSync(p)) await vscode.window.showTextDocument(vscode.Uri.file(p), { preview: true });
+        // T264: only files inside a workspace folder (or this chat's own worktree), by real path: no `..`, no escaping symlinks
+        const roots = [chat.worktree?.path, this.workspaceRoot(), ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)].filter((r): r is string => !!r);
+        const p = resolveInsideWorkspace(m.path, roots);
+        if (p && fs.statSync(p).isFile()) await vscode.window.showTextDocument(vscode.Uri.file(p), { preview: true });
+        else this.post({ type: 'notice', chatId: this.activeId, level: 'warn', message: 'Tugline opens only files inside the workspace.' });
         return;
       }
       case 'onboard':

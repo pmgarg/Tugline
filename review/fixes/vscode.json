@@ -1,0 +1,246 @@
+{
+  "T259": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/connections.ts",
+      "vscode/media/main.js"
+    ],
+    "tests": [
+      "test/connections.test.ts::T259"
+    ],
+    "note": "save keeps saved contextWindow/maxOutputTokens/toolMode/vision when the caller omits them; the form sends null to clear (auto)."
+  },
+  "T260": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/webviewHtml.ts"
+    ],
+    "tests": [
+      "test/vscode-parity.test.ts::T260/T261/T289"
+    ],
+    "note": "auditWebviewHtml now parses tags (quoted, single-quoted, unquoted attributes), catches onX= handlers in any form, base/iframe tags, protocol-relative src, and ignores text, comments and script bodies."
+  },
+  "T261": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/webviewHtml.ts",
+      "vscode/src/chat.ts"
+    ],
+    "tests": [
+      "test/vscode-parity.test.ts::T260/T261/T289",
+      "test/vscode-parity.test.ts::T279/T261"
+    ],
+    "note": "the main chat panel is built by chatPanelHtml, which uses the same webviewCsp as webviewShell (default-src none, nonce scripts, form-action none, base-uri none, connect/frame none)."
+  },
+  "T262": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/connections.ts",
+      "vscode/src/connectionsHost.ts"
+    ],
+    "tests": [
+      "test/connections.test.ts::T262"
+    ],
+    "note": "the test step message shorthand posted the step arrow function itself; messages are now built by connTestMessage as plain data."
+  },
+  "T264": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/pathGuard.ts",
+      "vscode/src/chat.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T264"
+    ],
+    "note": "openFile resolves the real path and opens it only if it is a file inside a workspace folder or the chat's own worktree (.., absolute, escaping symlinks refused; a notice says so)."
+  },
+  "T265": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/extension.ts",
+      "vscode/src/chat.ts"
+    ],
+    "note": "removed the never-read apiKey and its secrets listener, unused imports (resolveProfile, killAutomation, resetKillSwitch, SECRET_KEY); ProposedContent keeps only the newest 40 documents."
+  },
+  "T272": {
+    "status": "fixed",
+    "files": [
+      "vscode/media/main.js"
+    ],
+    "tests": [
+      "test/webview-ui.test.ts::T272"
+    ],
+    "note": "openMenu removes 'hidden' before renderMenu, so the search box focus() works."
+  },
+  "T273": {
+    "status": "fixed",
+    "files": [
+      "vscode/media/main.js"
+    ],
+    "tests": [
+      "test/webview-ui.test.ts::T272"
+    ],
+    "note": "bold allows single * inside, italics need a non-word character before and after the markers ('2*3*4' stays text)."
+  },
+  "T274": {
+    "status": "fixed",
+    "files": [
+      "vscode/media/main.js"
+    ],
+    "tests": [
+      "test/webview-ui.test.ts::T272"
+    ],
+    "note": "the registry query and results are kept in regState and restored on every re-render of the MCP view."
+  },
+  "T275": {
+    "status": "fixed",
+    "files": [
+      "vscode/media/main.css"
+    ],
+    "note": "removed the dead .msg.perm .rnode rule (no element uses rnode)."
+  },
+  "T278": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/worktreeSession.ts"
+    ],
+    "tests": [
+      "test/vscode-v11.test.ts::T278"
+    ],
+    "note": "commitSession, worktreeDiffStats (and so mergeSession) check worktreeMetadataIntact and pin --git-dir/--work-tree like core finishWorktree; git runs through the core safeGit."
+  },
+  "T279": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/wikiView.ts",
+      "vscode/src/previewPanel.ts",
+      "vscode/src/wikiHtml.ts"
+    ],
+    "tests": [
+      "test/vscode-parity.test.ts::T279/T261"
+    ],
+    "note": "wiki and preview nonces come from makeNonce (crypto); their CSPs also carry connect-src/frame-src none, form-action none, base-uri none."
+  },
+  "T280": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/terminalRunner.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T280"
+    ],
+    "note": "the cd prefix is skipped only when the shell reports it is already in the directory (shellIntegration.cwd) or the terminal is brand new; otherwise every line carries its own cd."
+  },
+  "T288": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/extension.ts",
+      "vscode/src/onboarding.ts"
+    ],
+    "note": "comments no longer describe the removed keyboard setup wizard."
+  },
+  "T289": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/webviewHtml.ts",
+      "vscode/src/chat.ts"
+    ],
+    "tests": [
+      "test/vscode-parity.test.ts::T260/T261/T289"
+    ],
+    "note": "form-action 'none' and base-uri 'none' on every panel; the audit requires both and now runs on the chat panel and the wiki page in tests (arena/board already audited by the E2E suite)."
+  },
+  "T290": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/connections.ts",
+      "vscode/src/connectionsHost.ts"
+    ],
+    "tests": [
+      "test/connections.test.ts::T290"
+    ],
+    "note": "the host remembers the result of a draft test (DraftTests, keyed by server and model) and records it as the last test when that draft is saved."
+  },
+  "T291": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/chat.ts"
+    ],
+    "tests": [
+      "test/webview-ui.test.ts::T272"
+    ],
+    "note": "a rejected setMode now sends sendStatus(), so the panel (which shows the choice at once) goes back to the mode in force."
+  },
+  "T293": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/autoApprove.ts"
+    ],
+    "tests": [
+      "test/vscode-parity.test.ts::T293"
+    ],
+    "note": "legacy wildcard rules are removed only when ide.autoApprove records the category that earlier versions wrote them for."
+  },
+  "T294": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/parity.ts",
+      "vscode/src/configEdit.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T295/T294"
+    ],
+    "note": "setAutoApprove writes through writeConfigFile (temp file + rename, mode 0600, O_EXCL temp name)."
+  },
+  "T295": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/configEdit.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T295/T294"
+    ],
+    "note": "readConfigFile parses JSONC (trailing and block comments, trailing commas); a write that would drop comments saves the original as <file>.bak first (no jsonc-parser dependency); an unparseable file is never overwritten."
+  },
+  "T296": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/inlinePrompt.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T296"
+    ],
+    "note": "chatter lines are dropped only for untagged replies and never when the line also appears in the selection; contents of <replacement> are not filtered."
+  },
+  "T298": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/previewMap.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T298"
+    ],
+    "note": "every page-supplied field in elementContext goes through oneLine (control characters, U+0085, U+2028/9 become a space)."
+  },
+  "T299": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/jobLog.ts",
+      "vscode/src/terminal.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T299"
+    ],
+    "note": "new createJobLogPump reads the log in chunks until caught up, decodes UTF-8 across chunk edges, writes the end line once after the whole log, and the interval is not started for a finished job."
+  },
+  "T300": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/mentions.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T300"
+    ],
+    "note": "fuzzyScore's length penalty is bounded below 1 so long paths are never pushed under the no-match line."
+  }
+}

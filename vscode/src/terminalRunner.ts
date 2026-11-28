@@ -24,6 +24,8 @@ export interface ExecutionLike {
 
 export interface ShellIntegrationLike {
   executeCommand(commandLine: string): ExecutionLike;
+  /** where the shell says it is now (follows the user's own `cd`); absent when the shell does not report it */
+  readonly cwd?: { fsPath: string };
 }
 
 export interface TermLike {
@@ -296,7 +298,8 @@ export interface RunnerOptions {
 export class VisibleTerminalRunner {
   private term?: TermLike;
   private key = '';
-  private cwd?: string;
+  /** the directory a terminal this runner just created starts in, until its first command (nothing else could have moved it) */
+  private fresh?: string;
   private noIntegration = new WeakSet<TermLike>();
   /** the terminal once accepted a command and never started it: commands run hidden from then on (CI found it) */
   private unreliable = false;
@@ -346,7 +349,7 @@ export class VisibleTerminalRunner {
       for (const [k, v] of Object.entries(cmd.env)) if (v !== undefined) env[k] = v;
       this.term = this.api.createTerminal({ name: this.o.name, cwd: cmd.cwd, env, strictEnv: true });
       this.key = key;
-      this.cwd = cmd.cwd;
+      this.fresh = cmd.cwd;
     }
     return this.term;
   }
@@ -383,7 +386,10 @@ export class VisibleTerminalRunner {
     const si = await this.waitIntegration(t);
     if (!si) return undefined; // fallback: nothing was sent to the terminal
     const started = Date.now();
-    const line = commandLineForShell(kind, cmd, { terminalCwd: this.cwd, shellPath })!;
+    // T280: the directory the shell reports now, not the one the runner last set (the user may have cd'ed in the
+    // terminal); when the shell does not report one, the line always carries its own `cd`
+    const line = commandLineForShell(kind, cmd, { terminalCwd: si.cwd?.fsPath ?? this.fresh, shellPath })!;
+    this.fresh = undefined;
     let timedOut = false;
     let execution: ExecutionLike | undefined;
     let resolveEnd!: (code: number | undefined) => void;
@@ -440,7 +446,6 @@ export class VisibleTerminalRunner {
     // From here on the command is running: never throw (the caller would run it a second time).
     let check: ReturnType<typeof setInterval> | undefined;
     try {
-      this.cwd = cmd.cwd;
       const reading = (async () => {
         for await (const d of execution!.read()) if (raw.length < 2_000_000) raw += d;
       })().catch(() => undefined);

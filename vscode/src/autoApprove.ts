@@ -78,7 +78,10 @@ export function applyAutoApprove(cfg: any, selected: string[], opts: { mcpServer
   const prevServers = prev.some((c) => c.perServer) ? readAutoApproveServers(cfg) : [];
   const servers = sel.some((c) => c.perServer) ? (opts.mcpServers ?? readAutoApproveServers(cfg)).map((n) => (mcpServerRule(n), n)) : [];
   // rules this module wrote before (including the wildcard rules of earlier versions, which are removed)
-  const ours = new Set([...prev.flatMap((c) => c.rules ?? []), ...prevServers.map(mcpServerRule), ...LEGACY_RULES]);
+  // T293: the legacy wildcards go only where an earlier version wrote them (its category is recorded in `ide.autoApprove`);
+  // the same text in a config without that record was written by hand and stays
+  const legacy = LEGACY_RULES.filter((r) => (r.startsWith('mcp__') ? prev.some((c) => c.id === 'mcp') : prev.some((c) => c.id === 'safeCommands')));
+  const ours = new Set([...prev.flatMap((c) => c.rules ?? []), ...prevServers.map(mcpServerRule), ...legacy]);
   const allow: string[] = (next.permissions?.allow ?? []).filter((r: string) => !ours.has(r));
   for (const r of [...sel.flatMap((c) => c.rules ?? []), ...servers.map(mcpServerRule)]) if (!allow.includes(r)) allow.push(r);
   next.permissions = { ...(next.permissions ?? {}), allow };

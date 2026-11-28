@@ -8,8 +8,8 @@
  *    qwen3-coder:30b usually isn't pulled) → one button per chat model, sorted
  *    with tool-capable coder models first (Ollama /api/show capabilities), and
  *    embedding-only models left out.
- * Every action on the card is a button, so setup works with the mouse only. The
- * keyboard wizard (Tugline: Configure LLM Endpoint) stays for custom URLs.
+ * Every action on the card is a button, so setup works with the mouse only. A
+ * custom URL is added in the panel's connection form (the keyboard wizard was removed).
  */
 import { LLMClient, LLMError } from '../../src/core/llm/client.js';
 import { detectLocalServers, detectOllama, LOCAL_SERVERS, ollamaCapabilities, sortModelChoices, toChoice, type LocalServer, type ModelChoice } from '../../src/core/llm/ollama.js';

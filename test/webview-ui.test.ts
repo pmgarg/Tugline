@@ -310,3 +310,34 @@ test('webview: a run renders on the light theme too (visual check)', async () =>
   await shot(p, 'run-light');
   await p.close();
 });
+
+test('webview: T272 the model menu search box is focused when it opens; T273 emphasis nests and a lone * between digits is text; T274 the MCP search box and results survive a re-render; T291 the status message puts back the mode really in force', async () => {
+  const p = await open('dark');
+  await p.click('#modelBtn');
+  assert.equal(await p.evaluate(() => document.activeElement?.id), 'menuFilter', 'the filter has focus (the menu was visible when focus() ran)');
+  await p.keyboard.press('Escape');
+  // markdown
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: 'x' });
+  await post(p, { type: 'event', chatId: 'c1', event: { type: 'text_delta', text: 'Use **a *b* c** here, 2*3*4 stays, and *it* and **bold**; 5 * 6 * 7 too.' } });
+  await post(p, { type: 'event', chatId: 'c1', event: { type: 'assistant_message' } });
+  const html = await p.evaluate(() => [...document.querySelectorAll('.msg')].map((e) => e.innerHTML).join('\n'));
+  assert.match(html, /<b>a <i>b<\/i> c<\/b>/);
+  assert.match(html, /2\*3\*4 stays/);
+  assert.match(html, /<i>it<\/i> and <b>bold<\/b>/);
+  assert.match(html, /5 \* 6 \* 7/);
+  // the MCP view: a search, then another update of the view (a toggle) keeps the query and the results
+  await post(p, { type: 'manage', servers: [], skills: [], trusted: true, registry: [{ name: 'io.example/files', description: 'File server', config: { url: 'https://x.example/mcp' } }] });
+  await p.evaluate(() => {
+    (document.getElementById('regq') as HTMLInputElement).value = 'files';
+  });
+  await post(p, { type: 'manage', servers: [], skills: [], trusted: true });
+  assert.equal(await p.evaluate(() => (document.getElementById('regq') as HTMLInputElement).value), 'files');
+  assert.match(await p.evaluate(() => document.getElementById('reg')!.textContent || ''), /io\.example\/files/);
+  // the mode: the panel shows what it asked for, then the host's status says what is really in force
+  await p.click('#modeBtn');
+  await p.click('#menu .mi[data-value="yolo"]');
+  assert.equal(await p.textContent('#modeBtn .lbl'), 'YOLO');
+  await post(p, { type: 'status', chatId: 'c1', model: 'qwen3-coder-30b', baseUrl: 'https://ai.example.com/api', mode: 'ask', running: false, picker: [], choice: '', effort: 'default', connections: [] });
+  assert.equal(await p.textContent('#modeBtn .lbl'), 'Ask first');
+  await p.close();
+});

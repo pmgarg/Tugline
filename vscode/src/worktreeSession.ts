@@ -10,22 +10,18 @@
  * No `vscode` import (unit-tested with node). Git runs with hooks disabled and
  * the scrubbed env, like the core's own worktree calls.
  */
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { createWorktree, mergeWorktreeBranch, removeWorktree, type Worktree } from '../../src/core/context/worktree.js';
-import { scrubbedEnv, type CommandWrap } from '../../src/core/tools/shell.js';
-import { gitPrefix } from '../../src/core/context/worktreeGit.js';
+import { createWorktree, mergeWorktreeBranch, removeWorktree, worktreeMetadataIntact, type Worktree } from '../../src/core/context/worktree.js';
+import type { CommandWrap } from '../../src/core/tools/shell.js';
+import { NO_EXEC_DIFF, safeGit } from '../../src/core/context/worktreeGit.js';
 import { parseDiffStats, type DiffStats } from './agents.js';
 
-const pexec = promisify(execFile);
-const IDENT = ['-c', 'user.name=Tugline', '-c', 'user.email=tugline@localhost', '-c', 'commit.gpgsign=false'];
+const IDENT = ['-c', 'user.name=Tugline', '-c', 'user.email=tugline@localhost', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false'];
 
-async function git(cwd: string, args: string[], scrub: string[] = []): Promise<string> {
-  const { stdout } = await pexec('git', [...gitPrefix(false), ...args], { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: { ...scrubbedEnv(scrub), GIT_TERMINAL_PROMPT: '0' } });
-  return stdout.toString();
+/** The core's hardened git (no hooks, no program-valued config or attribute drivers, scrubbed env). */
+function git(cwd: string, args: string[], scrub: string[] = []): Promise<string> {
+  return safeGit(cwd, args, { scrub });
 }
 
 export type { Worktree };
@@ -49,18 +45,32 @@ function lineCount(abs: string): number {
   }
 }
 
+type Session = Pick<Worktree, 'root'> & Partial<Pick<Worktree, 'gitDir' | 'gitFile'>>;
+
+/**
+ * T278: the session's agent can write anywhere in its worktree, including `.git`. Git is only run on it while the
+ * `.git` file is still the one git wrote, and with the git dir and work tree pinned (as the core's finishWorktree
+ * does), so files the agent left are data to git, never configuration.
+ */
+function pinned(wt: Session): string[] {
+  if (!worktreeMetadataIntact(wt)) throw new Error(`The session changed its worktree's git metadata (${path.join(wt.root, '.git')}); git was not run on it. Discard the session instead.`);
+  return wt.gitDir ? [`--git-dir=${wt.gitDir}`, `--work-tree=${wt.root}`] : [];
+}
+
 /** Uncommitted and committed work of the session against its base. */
-export async function worktreeDiffStats(wt: Pick<Worktree, 'root' | 'base'>, scrub: string[] = []): Promise<DiffStats> {
-  const numstat = await git(wt.root, ['diff', '--numstat', wt.base], scrub);
-  const others = (await git(wt.root, ['ls-files', '--others', '--exclude-standard', '-z'], scrub)).split('\0').filter(Boolean);
+export async function worktreeDiffStats(wt: Session & Pick<Worktree, 'base'>, scrub: string[] = []): Promise<DiffStats> {
+  const pin = pinned(wt);
+  const numstat = await git(wt.root, [...pin, 'diff', ...NO_EXEC_DIFF, '--numstat', wt.base], scrub);
+  const others = (await git(wt.root, [...pin, 'ls-files', '--others', '--exclude-standard', '-z'], scrub)).split('\0').filter(Boolean);
   return parseDiffStats(numstat, others.map((f) => ({ lines: lineCount(path.join(wt.root, f)) })));
 }
 
 /** Commit everything the session changed on its branch. Returns whether there was anything. */
-export async function commitSession(wt: Pick<Worktree, 'root'>, message: string, scrub: string[] = []): Promise<boolean> {
-  await git(wt.root, ['add', '-A'], scrub);
-  if (!(await git(wt.root, ['diff', '--cached', '--name-only'], scrub)).trim()) return false;
-  await git(wt.root, [...IDENT, 'commit', '--no-verify', '-q', '-m', message.slice(0, 200) || 'Tugline session'], scrub);
+export async function commitSession(wt: Session, message: string, scrub: string[] = []): Promise<boolean> {
+  const pin = pinned(wt);
+  await git(wt.root, [...pin, 'add', '-A'], scrub);
+  if (!(await git(wt.root, [...pin, 'diff', '--cached', '--name-only'], scrub)).trim()) return false;
+  await git(wt.root, [...pin, ...IDENT, 'commit', '--no-verify', '-q', '-m', message.slice(0, 200) || 'Tugline session'], scrub);
   return true;
 }
 
