@@ -131,7 +131,7 @@ run(prompt):
 
 Design points, each traced to the course:
 - **The loop is a straight line** (S17 §8). A failure becomes the next attempt as new messages; nothing is rewritten in place except by compaction or an explicit `truncateTo`. Tool calls are never deduplicated, which avoids the S16 bug where `pytest -q` counted as a "duplicate".
-- **Thrash ceiling** (S17 §9). The same failing command N times in a row (default 4) stops the run, with a warning at N−1. Identical call plus identical result three times triggers a nudge, and six times stops the run. Eight consecutive tool errors also stop it.
+- **Thrash ceiling** (S17 §9). The same failing command N times in a row (default 4) stops the run, with a warning at N−1. Identical call plus identical result three times triggers a nudge, and six times stops the run. Eight consecutive tool errors also stop it; a command that exits non-zero is shown to the model as ordinary output but counts toward that streak.
 - **Errors are observations** (S3/S6). Unknown tools, invalid JSON, missing arguments, refusals and tool exceptions return to the model as tool results with corrective guidance. Model output never crashes the loop.
 - **Read-only calls run in parallel** when every call in the turn is read-only and pre-approved (S5/S8 fan-out).
 - **Budgets** (S15/S16): `maxTurns`, `maxCostUsd`, `maxTokens`, daily limits (C7), a per-call timeout. Every stop has a typed reason: `end_turn | max_turns | aborted | thrashing | budget | error | llm_unavailable`.
@@ -169,7 +169,7 @@ One client speaks OpenAI Chat Completions, which nearly every self-hosted server
 |---|---|---|
 | `read_file` | read | Line-numbered, ranged (offset/limit, 2000 lines, lines up to 20k chars), images for vision models, binary detection, near-miss filename hints |
 | `edit_file`, `multi_edit` | edit | Tiered unique-match anchors, read-before-edit, stale-read refusal, byte preservation, post-edit verification (§5.1) |
-| `apply_patch` | edit | Codex V4A port, routed to GPT-family models; ambiguity refused; all-or-nothing |
+| `apply_patch` | edit | Codex V4A port, routed to GPT-family models; ambiguity refused; all-or-nothing (new contents are staged beside the targets and renamed; a failed write restores the files already written) |
 | `write_file` | edit | Creates files; overwrite needs a prior read, is capped (400 lines), refuses placeholders |
 | `notebook_edit` | edit | Jupyter cells, byte-exact round trip |
 | `glob` / `grep` / `list_dir` | read | `.gitignore`-aware, ripgrep with a JS fallback, hide ignored paths (`policy.isHidden`) |

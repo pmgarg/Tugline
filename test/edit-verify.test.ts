@@ -79,12 +79,12 @@ test('A6 AC3 (core side): host diagnostics are diffed against the pre-edit set a
   assert.doesNotMatch(r.output, /Type 'string'/, 'pre-existing diagnostic (shifted line) not repeated');
   assert.doesNotMatch(r.output, /unused/, 'warnings are not reported');
   assert.deepEqual(host.calls, [{ waitMs: undefined }, { waitMs: 1234 }], 'snapshot before, then one bounded wait (no fixed sleep)');
-  // with host diagnostics the syntax fallback is not used
+  // T079: a host that reports nothing new for the file does not switch the syntax check off
   const ws2 = tmpWorkspace({ 'b.py': 'x = 1\n' });
   const ctx2 = editCtx(ws2, { host: new DiagHost([], []) });
   await readFileTool.run({ path: 'b.py' }, ctx2);
   const r2 = await editFileTool.run({ path: 'b.py', old_string: 'x = 1', new_string: 'x = (' }, ctx2);
-  assert.doesNotMatch(r2.output, /New problems/);
+  assert.match(r2.output, /New problems after this edit[\s\S]*never closed/, 'T079 syntax fallback when the host has no diagnostics');
 });
 
 test('A6 AC4: missing or failing tree-sitter degrades gracefully; a present one is used', async () => {

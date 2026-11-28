@@ -115,6 +115,18 @@ export interface ExecResult {
 /** Environment variable names that look like credentials. */
 export const SECRET_ENV_NAME = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH|COOKIE|SESSION|DATABASE_URL|_DSN$|CONNECTION_STRING|CONN_STR|WEBHOOK)/i;
 
+/**
+ * npm exposes its whole config as npm_config_* variables, including _auth, _authToken, //registry/:_authToken and
+ * proxy passwords. Only these harmless ones are kept (T104); everything else npm_config_* is dropped.
+ */
+const NPM_CONFIG_ALLOW = new Set(['cache', 'prefix', 'loglevel', 'user_agent', 'registry', 'node_gyp', 'local_prefix', 'globalconfig', 'userconfig', 'progress', 'fund', 'audit', 'update_notifier', 'color', 'init_module', 'engine_strict', 'legacy_peer_deps']);
+function keepNpmConfig(name: string, value: string | undefined): boolean {
+  const m = /^npm_config_(.+)$/i.exec(name);
+  if (!m) return true;
+  if (!NPM_CONFIG_ALLOW.has(m[1].toLowerCase())) return false;
+  return !(value && USERINFO.test(value)); // a registry URL with user:pass@
+}
+
 /** Secret values to strip wherever they appear (set once by the agent from its config). */
 const secretValues: string[] = [];
 /** v1.2 WS24 (review F15): the secret values known to this process, for redacting headless output like the journal. */
@@ -169,6 +181,7 @@ export function scrubGitConfigEnv(env: NodeJS.ProcessEnv): void {
 export function scrubbedEnv(scrub: string[], base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const k of scrub) delete env[k];
+  for (const k of Object.keys(env)) if (!keepNpmConfig(k, env[k])) delete env[k];
   // GIT_CONFIG_KEY_<n> holds a config key NAME (paired with GIT_CONFIG_COUNT/VALUE_<n>); removing it alone makes every git call fail.
   for (const k of Object.keys(env)) if (SECRET_ENV_NAME.test(k) && !k.startsWith('npm_config_') && !/^GIT_CONFIG_KEY_\d+$/.test(k)) delete env[k];
   const values = new Set(secretValues.filter((v) => v && v.length >= 8));
@@ -595,7 +608,8 @@ export const bashTool: ToolDef<BashArgs> = {
     const where = cwd !== realResolve(ctx.workspace) && cwd !== ctx.workspace ? ` (in ${path.relative(ctx.workspace, cwd) || '.'})` : '';
     return {
       output: `$ ${command}${where}\n${body}\n[${status}, ${(res.durationMs / 1000).toFixed(1)}s]`,
-      isError: false, // a failing command is evidence, not a tool error (S17)
+      isError: false, // a failing command is evidence, not a tool error (S17)...
+      failed: res.timedOut || res.exitCode !== 0, // ...but it still counts toward the error streak (T003)
       meta: { command, exitCode: res.timedOut ? null : res.exitCode, timedOut: res.timedOut, durationMs: res.durationMs, sandbox: ranUnder, sandboxExpected: expectedRunnerFor(ctx.config) },
     };
   },
