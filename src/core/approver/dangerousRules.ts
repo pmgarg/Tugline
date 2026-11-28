@@ -40,8 +40,11 @@ export const DANGEROUS_INTERPRETERS: readonly string[] = Object.freeze([
  */
 export const BROAD_WILDCARD_PROGRAMS: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind', 'git', 'curl', 'wget', 'docker', 'podman', 'kubectl', 'helm', 'gh', 'scp', 'sftp', 'ftp', 'rsync', 'tar', 'nc', 'ncat', 'socat', 'telnet']);
 
-/** Programs whose every argument list can end in `-exec CMD` / `-x CMD`: no wildcard rule for them is narrow (T187). */
-export const FIND_FAMILY: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind']);
+/**
+ * Programs whose every argument list can end in code to run: `-exec CMD` / `-x CMD` (find family, T187), and GNU sed's
+ * `e` command or `s///e` flag (T327, `sed "s/x/id/e"`). No wildcard rule for them is narrow.
+ */
+export const FIND_FAMILY: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind', 'sed', 'gsed']);
 
 /** A program a suggested "always" rule must not cover with a bare wildcard (interpreters and the broad programs above). */
 export function isBroadProgram(prog: string): boolean {

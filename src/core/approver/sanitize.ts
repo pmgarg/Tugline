@@ -34,41 +34,78 @@ export function sanitizeClassifierReason(raw: string, max = 200): string {
   return redactSecrets(stripped.replace(/\s+/g, ' ').trim()).slice(0, max);
 }
 
-/** Reasoning-block tag names models emit (`<think>`, `<thinking>`, `<reasoning>` …), matched case-insensitively. */
-const REASONING_TAG = '(?:think(?:ing)?|thoughts?|reasoning|reflection|analysis|scratchpad|inner_monologue)';
-const OPEN_TAG = new RegExp(`<\\s*${REASONING_TAG}(?:\\s[^>]*)?\\s*>|◁\\s*${REASONING_TAG}\\s*▷`, 'i');
-const CLOSE_TAG = new RegExp(`<\\s*\\/\\s*${REASONING_TAG}\\s*>|◁\\s*\\/\\s*${REASONING_TAG}\\s*▷`, 'i');
+/** A marker name that opens or closes a reasoning segment (namespaces such as `seed:` are ignored). */
+const REASONING_NAME = /think|thought|reason|analy[sz]|scratch|reflect|monologue|ponder|deliberat/i;
+/**
+ * Every bracketed marker form models emit: `<name …>` / `</name>` (blanks allowed), `[NAME]` / `[/NAME]` (Magistral),
+ * `<|name|>` / `<|/name|>` (`<|begin_of_thought|>` … `<|end_of_thought|>`), and `◁name▷` / `◁/name▷`.
+ */
+const MARKER = /<\|\s*(\/)?\s*([^<>|\s]{1,64})\s*\|>|<\s*(\/)?\s*([A-Za-z_][\w:.-]{0,63})(?:\s[^<>]*?)?\s*(\/)?\s*>|\[\s*(\/)?\s*([A-Za-z_][\w:.-]{0,63})\s*\]|◁\s*(\/)?\s*([^◁▷\s]{1,64})\s*▷/g;
+
+/** 'open' / 'close' for a reasoning marker, undefined for any other marker (or a self-closing `<think/>`). */
+function markerKind(m: RegExpMatchArray): 'open' | 'close' | undefined {
+  const slash = m[1] ?? m[3] ?? m[6] ?? m[8];
+  const raw = m[2] ?? m[4] ?? m[7] ?? m[9] ?? '';
+  if (m[5]) return undefined;
+  const name = raw.slice(raw.lastIndexOf(':') + 1);
+  if (!REASONING_NAME.test(name)) return undefined;
+  if (slash) return 'close';
+  if (/^end(?:[_-]?of)?[_-]|[_-]end$/i.test(name)) return 'close';
+  return 'open';
+}
 
 /**
- * T154: the part of a classifier reply that is outside every reasoning block. A verdict that appears only inside one
- * (`<think>`, `<Think >`, `<THINKING>`, `<reasoning>`, `◁think▷` …, closed, unclosed or with only the closing tag) is not
- * a verdict, so the caller sees an empty string and fails closed. Classifier-only: the main model's text keeps the
- * general `splitThinking`.
+ * The gpt-oss "harmony" format: only `final` channel messages are the answer; `analysis` and `commentary` are
+ * reasoning. Text with no channel markers is returned as it is.
+ */
+function harmonyFinal(text: string): string {
+  if (!text.includes('<|channel|>')) return text;
+  const out: string[] = [];
+  for (const part of text.split('<|channel|>').slice(1)) {
+    const name = /^\s*([\w.-]+)/.exec(part)?.[1]?.toLowerCase();
+    const at = part.indexOf('<|message|>');
+    if (name !== 'final' || at < 0) continue;
+    const body = part.slice(at + '<|message|>'.length);
+    const end = body.search(/<\|(?:end|return|call|start)\|>/);
+    out.push(end < 0 ? body : body.slice(0, end));
+  }
+  return out.join('\n');
+}
+
+/**
+ * T154: the part of a classifier reply that is outside every reasoning segment. Round 3: built from a generic family
+ * of markers instead of a list of spellings: any `<…>`, `[…]`, `<|…|>` or `◁…▷` marker whose name contains think,
+ * thought, reason, analysis, scratchpad, reflect … (any case, blanks, attributes, a namespace such as `seed:think`,
+ * `begin_of_`/`end_of_` names) opens or closes one; segments nest; an unclosed opening marker makes everything after it
+ * reasoning; a closing marker with no opening one makes everything before it reasoning. In the gpt-oss channel format
+ * only the `final` channel counts. A verdict that is only inside reasoning is not a verdict: the caller fails closed.
+ * Classifier-only: the main model's text keeps the general `splitThinking`.
  */
 export function classifierVisibleText(text: string): string {
-  let rest = String(text ?? '');
+  const s = harmonyFinal(String(text ?? ''));
+  let depth = 0;
   let visible = '';
-  for (let guard = 0; guard < 64; guard++) {
-    const open = OPEN_TAG.exec(rest);
-    const close = CLOSE_TAG.exec(rest);
-    // a closing tag before any opening one: everything before it was reasoning (a template that emits only `</think>`)
-    if (close && (!open || close.index < open.index)) {
-      rest = rest.slice(close.index + close[0].length);
-      visible = '';
-      continue;
-    }
-    if (!open) break;
-    visible += rest.slice(0, open.index);
-    const after = rest.slice(open.index + open[0].length);
-    const end = CLOSE_TAG.exec(after);
-    // unclosed: the rest of the reply is reasoning
-    if (!end) {
-      rest = '';
-      break;
-    }
-    rest = after.slice(end.index + end[0].length);
+  let last = 0;
+  for (const m of s.matchAll(MARKER)) {
+    const kind = markerKind(m);
+    if (!kind) continue;
+    if (depth === 0) visible += s.slice(last, m.index);
+    if (kind === 'open') depth++;
+    else if (depth === 0) visible = '';
+    else depth--;
+    last = m.index! + m[0].length;
   }
-  return (visible + rest).trim();
+  if (depth === 0) visible += s.slice(last);
+  return visible.trim();
+}
+
+/**
+ * T155 round 3: the only categories an "allow" may carry: none at all, `none` or `benign` (case and padding ignored).
+ * Anything else (a block category in any spelling, an abbreviation such as `exfil`, a list, an object) asks: no guessing.
+ */
+export function allowCategoryOk(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  return typeof raw === 'string' && ['', 'none', 'benign'].includes(raw.trim().toLowerCase());
 }
 
 /** Cyrillic and Greek letters that look like Latin ones (lower case), for comparing category names. */

@@ -130,8 +130,11 @@ export function checkAllowlisted(command: string, allowlist: string[], where?: {
     // global options come before the subcommand: `-C <dir>` is allowed for a directory inside the working directory;
     // `-c` (which can run code), `--git-dir`, `--work-tree` … stay refused wherever they appear
     let k = 0;
+    let dirs = 0;
     while (k < args.length && args[k]!.startsWith('-')) {
       if (args[k] === '-C') {
+        // T319 round 3: git resolves each later relative -C against the previous one; one -C is all that is checked
+        if (++dirs > 1) throw new ToolError(`git option '-C' given more than once; each later -C is resolved against the previous one, which this check does not follow. Use a single -C <dir>. Refused`);
         if (!gitDirInside(args[k + 1], where)) throw new ToolError(`git option '-C ${args[k + 1] ?? ''}' can reach outside the workspace; only a relative directory inside it is allowed. Refused`);
         k += 2;
         continue;

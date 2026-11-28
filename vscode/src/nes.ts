@@ -205,6 +205,11 @@ export interface NesOutcome {
  */
 export async function requestNextEdit(fetchFn: FetchLike, r: NesRequest, p: ZetaPrompt, signal?: AbortSignal): Promise<NesOutcome> {
   const t0 = Date.now();
+  // T127: let the admission policy fetch what it needs first (bounded), then admit synchronously
+  if (r.admit?.prepare) {
+    await r.admit.prepare();
+    if (signal?.aborted) return { reason: 'cancelled', ms: Date.now() - t0 };
+  }
   const ticket = r.admit?.(p.prompt, r.maxTokens, r.model);
   if (ticket && !ticket.ok) return { reason: 'budget', ms: 0 };
   let settled = false;

@@ -52,8 +52,13 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     const [prog, ...args] = c.argv;
     if (!prog) continue;
     // cd, and (T126) pushd/popd; a directory only known at run time leaves `dir` as it was (a deny rule cannot place it)
+    if (prog === 'pushd' && args.some((a) => /^[+-]/.test(a))) {
+      // `pushd -n DIR` / `pushd +N` are not modelled (round 3): the directory stays as it was, the stack is forgotten
+      stack.length = 0;
+      continue;
+    }
     if (prog === 'cd' || prog === 'pushd') {
-      const to = cdTarget(dir, args.filter((a) => a !== '-n'));
+      const to = cdTarget(dir, args);
       if (prog === 'pushd') stack.push(dir);
       if (to !== null && !(prog === 'pushd' && !args.length)) dir = to;
       continue;

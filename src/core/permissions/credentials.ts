@@ -275,7 +275,8 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
     if (prog === 'cd' || prog === 'pushd') {
       const to = args.find((x) => !x.text.startsWith('-') || x.text === '-');
       // T126: `cd ~-` / `cd ~+` (the previous / current directory by name), `pushd` alone (a swap) and `pushd +N` are not followed
-      if ((to && (to.text === '-' || /^~[-+]/.test(to.text) || /^[+-]\d+$/.test(to.text) || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) || (!to && prog === 'pushd')) cwdKnown = false;
+      // round 3: any pushd option (`pushd -n DIR` changes the stack, not the directory) is not modelled either
+      if ((to && (to.text === '-' || /^~[-+]/.test(to.text) || /^[+-]\d+$/.test(to.text) || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) || (!to && prog === 'pushd') || (prog === 'pushd' && args.some((x) => /^[+-]/.test(x.text)))) cwdKnown = false;
       else {
         cwd = !to ? home : path.resolve(cwd, to.text);
         if (!to || path.isAbsolute(to.text)) cwdKnown = true;

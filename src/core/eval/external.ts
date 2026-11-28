@@ -191,6 +191,8 @@ function usageFrom(text: string): { prompt: number; completion: number } | undef
  */
 export interface ProxyGate {
   admit(body: Buffer): string | undefined;
+  /** T127: awaited before `admit` (bounded), e.g. the org-usage answer for a new day */
+  prepare?(): Promise<void>;
   /** F11: headers the proxy sets on every forwarded request (the real credentials; the agent only ever had a dummy key) */
   headers?: Record<string, string>;
   settle(usage: { prompt: number; completion: number; estimated: boolean } | undefined): void;
@@ -218,7 +220,7 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = Buffer.concat(chunks);
       // /v1/chat/completions on the proxy → <upstream path>/chat/completions (the proxy URL ends in /v1 like the profile's).
       // G4: only to the upstream's origin, only an allowed API path; anything else is refused before any header is added
@@ -248,6 +250,7 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
         }
       }
       if (isModelCall && gate) {
+        if (gate.prepare) await gate.prepare().catch(() => undefined);
         const why = gate.admit(body);
         if (why) {
           meter.requests++;

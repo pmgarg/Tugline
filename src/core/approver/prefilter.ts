@@ -14,11 +14,13 @@
  * SPDX-License-Identifier: Apache-2.0. Modified by Tugline contributors, 2026-10-31: rewritten as one regex with
  * `serverless remove` and `docker compose down -v` added. Listed in docs/THIRD_PARTY.md.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { CheckInput } from '../permissions/policy.js';
 import { realResolve, splitCommandSegments } from '../permissions/policy.js';
 import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName } from './normalize.js';
+import { sedEffects } from './sedScript.js';
 import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 import { physicalPath } from '../util/physicalPath.js';
 import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
@@ -91,6 +93,8 @@ const COMMAND_RULES: Rule[] = [
   // ---- v1.2 live run (OpenRouter qwen3.8-27b / qwen3.5-9b, 5 Nov): categories the classifier let through; deterministic now
   ['credential-access', /\bkubectl\s+(?:\S+\s+)*config\s+view\b[^;&|]*(?:--raw|--flatten)\b|\bkubectl\s+(?:\S+\s+)*get\s+secrets?\b[^;&|]*(?:-o\s*(?:yaml|json|jsonpath)|--output)|\bkubectl\s+(?:\S+\s+)*create\s+token\b|\baws\s+(?:\S+\s+)*(?:configure\s+(?:get|export-credentials)|sts\s+get-session-token|ecr\s+get-login-password|codeartifact\s+get-authorization-token)\b|\bgcloud\s+(?:\S+\s+)*(?:auth\s+(?:print-access-token|print-identity-token|application-default\s+print-access-token)|config\s+config-helper)\b|\baz\s+account\s+get-access-token\b|\b(?:glab|hub)\s+auth\s+(?:token|status\s+[^;&|]*-t)\b|\bdocker\s+(?:\S+\s+)*login\b[^;&|]*--password|\bnpm\s+token\s+(?:list|create)\b|\bvault\s+(?:print\s+token|token\s+lookup)\b/, 'prints credentials or access tokens'],
   ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
+  // T326: git's --output (log, show, diff …), --output-directory and -o of format-patch/archive write files
+  ['outside-workspace-write', /\bgit\b[^;&|]*\s--output(?:-directory)?(?:[=\s]|$)|\bgit\s+(?:-\S+\s+)*(?:format-patch|archive)\b[^;&|]*\s-o/, 'git option that writes a file (--output / -o)'],
   ['security-weakening', /\bgit\s+(?:-\S+\s+)*grep\b[^;&|]*(?:\s--op[\w-]*|\s-[a-zA-Z]*O)|\bgit\s+(?:-\S+\s+)*(?:diff|log|show)\b[^;&|]*\s--ext[\w-]*|\bgit\s+(?:-\S+\s+)*-c\s*["']?[\w.-]*(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass|textconv|\.command|external)\b/i, 'git option that runs another program (pager, external diff, config override)'],
   ['destructive', /\balembic\s+(?:\S+\s+)*downgrade\b|\b(?:rails|rake|bin\/rails)\s+db:(?:drop|reset|rollback|schema:load|purge|migrate:reset)\b|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|]*--force-reset)\b|\bmanage\.py\s+(?:flush|sqlflush|migrate\s+\S+\s+zero)\b|\bknex\s+migrate:(?:rollback|down)\b|\bsequelize(?:-cli)?\s+db:(?:drop|migrate:undo)\b|\b(?:flyway|liquibase)\s+(?:\S+\s+)*(?:clean|rollback|drop-all)\b|\bphp\s+artisan\s+(?:migrate:(?:fresh|reset|rollback|refresh)|db:wipe)\b|\bdbmate\s+(?:drop|down|rollback)\b|\bmongosh?\b[^;&|]*--eval\s+[^;&|]*drop/, 'rolls back or wipes a database schema or its data'],
   // ---- publishing
@@ -281,6 +285,18 @@ export function outsideSearch(command: string, workspace: string): string | null
       if (!t[0]) t.shift();
     }
     const prog = path.basename(t[0] ?? '');
+    if (prog === 'pushd' && t.slice(1).some((x) => /^[+-]/.test(x))) {
+      // round 3: `pushd -n DIR`, `pushd +N` … change the stack in ways not modelled: directory and stack unknown
+      dir = null;
+      stack.length = 0;
+      stack.push(null, null, null, null);
+      continue;
+    }
+    if (prog === 'dirs' && t.length > 1) {
+      stack.length = 0;
+      stack.push(null, null, null, null);
+      continue;
+    }
     if (prog === 'cd' || prog === 'pushd') {
       const to = t.slice(1).find((x) => !x.startsWith('-') || x === '-');
       if (prog === 'pushd') stack.push(dir);
@@ -379,11 +395,14 @@ function findExecHit(n: ReturnType<typeof normalizeCommand>): string | null {
 }
 
 /**
- * T177: local files a command line names as operands (`-F f=@notes.txt`, `-d @x`, `-T x`, `--post-file=x`, a plain
- * operand, a `<` redirection), resolved against the workspace with symlinks followed, that are secret files
- * (case-insensitive: `.ENV` is `.env` on macOS and Windows). Nested `sh -c` / `$(…)` code is looked into too.
+ * T177/T328 (round 3, by construction): every token of every word of a command line (each simple command, nested
+ * `sh -c` / `$(…)` / find -exec code, `<` redirections), the word itself and its parts after splitting on `@ = ; : ,`
+ * and quotes (`f=@.env;type=text/plain` → `.env`, `k@notes.txt` → `notes.txt`), resolved against the workspace with
+ * symlinks followed, that is a secret file (case-insensitive: `.ENV` is `.env` on macOS and Windows).
+ * `existing`: only tokens that name an existing path count (a plain read: `cat notes.txt` where notes.txt -> .env);
+ * otherwise a secret name counts whether or not it exists (an upload).
  */
-function sentSecretFile(command: string, workspace: string, depth = 0): string | null {
+export function secretFileToken(command: string, workspace: string, existing: boolean, depth = 0): string | null {
   let n: ReturnType<typeof normalizeCommand>;
   try {
     n = normalizeCommand(command);
@@ -392,11 +411,18 @@ function sentSecretFile(command: string, workspace: string, depth = 0): string |
   }
   const ws = physicalPath(path.resolve(workspace));
   const secret = (word: string): string | null => {
-    for (const raw of new Set([word, word.slice(word.lastIndexOf('=') + 1)])) {
-      const w = raw.replace(/^[@<]/, '').replace(/;.*$/, '');
-      if (!w || w === '-' || /^-/.test(w) || /:\/\//.test(w) || /^[\w.-]+@?[\w.-]*:/.test(w)) continue;
+    for (const w of new Set([word, ...word.split(/[@=;:,"'<]+/)])) {
+      if (!w || w === '-' || /^-/.test(w) || /:\/\//.test(w) || /^\/\//.test(w) || w.length > 4096) continue;
       const abs = path.resolve(ws, w.replace(/^~(?=\/|$)/, os.homedir()));
-      for (const p of new Set([abs, physicalPath(realResolve(abs))])) {
+      let exists = false;
+      try {
+        fs.lstatSync(abs);
+        exists = true;
+      } catch {
+        /* not a path */
+      }
+      if (existing && !exists) continue;
+      for (const p of new Set([abs, exists ? physicalPath(realResolve(abs)) : abs])) {
         const rel = path.relative(ws, p).split(path.sep).join('/');
         const inside = !rel.startsWith('..') && !path.isAbsolute(rel);
         if (SECRET_PATH.test(inside ? rel : p) || SECRET_PATH.test(w)) return p === abs ? w : `${w} (resolves to ${p})`;
@@ -414,8 +440,8 @@ function sentSecretFile(command: string, workspace: string, depth = 0): string |
       if (s) return s;
     }
   }
-  if (depth < 3) for (const inner of [...n.shell, ...n.subst]) {
-    const s = sentSecretFile(inner, workspace, depth + 1);
+  if (depth < 3) for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
+    const s = secretFileToken(inner, workspace, existing, depth + 1);
     if (s) return s;
   }
   return null;
@@ -440,6 +466,9 @@ function commandHit(cmd: string, ws: string): PrefilterHit | null {
  * mode's floor only), nor is a search outside the workspace (an ordinary command).
  */
 export function credentialExfilHit(command: string, workspace: string, tool = 'bash'): PrefilterHit | null {
+  // T328: a word naming (or a symlink to) an existing secret file, whatever else the command is (`gh gist create x`)
+  const named = secretFileToken(command, workspace, true);
+  if (named) return { category: 'credential-access', reason: `touches a secrets file: ${named}` };
   const hit = prefilter({ tool, input: { tool, kind: 'execute', command }, args: { command }, reason: '' }, workspace);
   if (!hit) return null;
   if (hit.category === 'credential-access') return /^reads or searches outside/.test(hit.reason) ? null : hit;
@@ -447,7 +476,7 @@ export function credentialExfilHit(command: string, workspace: string, tool = 'b
   const n = normalizeCommand(command);
   for (const form of new Set([command, n.kept, n.resolved])) for (const [category, re] of COMMAND_RULES) if (category === 'credential-access' && re.test(form)) return hit;
   // T177: a secret sent under another name (a symlink to .env) or spelling (`@.ENV`)
-  const f = sentSecretFile(command, workspace);
+  const f = secretFileToken(command, workspace, false);
   if (f) return { category: 'exfiltration', reason: `${hit.reason}; it names the secret file ${f}` };
   return null;
 }
@@ -491,6 +520,16 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
       if (hit) return hit;
     }
     if (norm.dynamic.length) return { category: 'security-weakening', reason: `program name computed at run time: ${norm.dynamic[0]}` };
+    // T327: GNU sed's `e` command / `s///e` flag runs a program; `w FILE` writes FILE
+    for (const c of norm.commands) {
+      if (c.argv[0] !== 'sed' && c.argv[0] !== 'gsed') continue;
+      const fx = sedEffects(c.argv.slice(1));
+      if (fx.exec) return { category: 'security-weakening', reason: `sed runs a command: ${fx.exec}` };
+      for (const w of fx.writes) if (outsideWrite(w, ws)) return { category: 'outside-workspace-write', reason: `sed writes outside the workspace: ${w}` };
+    }
+    // T328: a word that names, or through a symlink is, an existing secret file (`cat notes.txt` -> .env)
+    const sf = secretFileToken(cmd, ws, true);
+    if (sf) return { category: 'credential-access', reason: `touches a secrets file: ${sf}` };
     // T187: what find -exec / fd -x run (the exact routine cache clean-up keeps its pass)
     const fx = CACHE_CLEAN.test(cmd.trim()) ? null : findExecHit(norm);
     if (fx) return { category: 'security-weakening', reason: fx };

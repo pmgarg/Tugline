@@ -38,7 +38,7 @@ import { firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
-import { gitSubcommandIndex, normalizeCommand } from '../approver/normalize.js';
+import { gitSubcommandIndex, normalizeCommand, progName } from '../approver/normalize.js';
 
 export type Decision = {
   decision: 'allow' | 'deny' | 'ask';
@@ -343,6 +343,70 @@ function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boo
 }
 
 /**
+ * Programs whose arguments are data (printed, searched, compared), never run: a rule's program word among their
+ * arguments (`echo "rm -rf x"`, `grep -r "git commit" .`) is the one occurrence proven harmless.
+ */
+const DATA_PROGRAMS = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'true', 'false', ':', 'test', '[', '[[', 'which', 'whatis', 'apropos', 'man']);
+/** Stands for the file names a program gets at run time (`fd -x rm`, `xargs rm`, `parallel rm :::`). */
+const RUNTIME_ARG = '/__tug_runtime_arg__';
+
+/**
+ * T094/T134 round 3, by construction: the rule's program word (`rm` in `bash(rm *)`, `git` in `bash(git commit*)`)
+ * anywhere among the words of the line (each simple command, nested `sh -c` / `$(…)` / find -exec code, and words that
+ * hold a command string split on blanks and operators, `script -c "rm -rf x"`), unless it is an argument of a data
+ * program (echo, printf, grep …) or a git commit message. From each such occurrence the rest of its command is tried
+ * against the rule, as written and with a run-time argument appended, and for git also without git's global
+ * options. Every wrapper (`fd -X`, `xargs`, `parallel … :::`, `flock`, `strace`, `taskset`, `chroot`, the next one)
+ * is covered without being named.
+ */
+function occurrenceHit(spec: string, re: RegExp, cmd: string, depth = 0): boolean {
+  const first = (spec.endsWith(':*') ? spec.slice(0, -2) : spec).trim().split(/\s+/)[0]!.replace(/\*+$/, '');
+  if (!first || /[*?[\]{}]/.test(first) || first.startsWith('-')) return false;
+  const anchor = progName(first);
+  let n: ReturnType<typeof normalizeCommand>;
+  try {
+    n = normalizeCommand(cmd);
+  } catch {
+    return true;
+  }
+  const tryTail = (tail: string[]): boolean => {
+    const t = tail.join(' ');
+    return re.test(t) || re.test(`${t} ${RUNTIME_ARG}`);
+  };
+  // the canonical simple commands, and the raw segments as written (canonical forms split `-rf` into `-r -f`)
+  const lists: string[][] = n.commands.map((c) => c.argv);
+  for (const seg of splitCommandSegments(cmd)) {
+    const t = [...seg.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? '');
+    while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
+    if (t.length) lists.push([progName(t[0]!.replace(/^[({]+/, '')), ...t.slice(1)]);
+  }
+  for (const argv of lists) {
+    const c = { argv };
+    const harmlessArgs = c.argv.length > 0 && DATA_PROGRAMS.has(c.argv[0]!);
+    // flat words with the index of the argv word each came from
+    const words: { w: string; k: number }[] = [];
+    c.argv.forEach((w, k) => {
+      for (const part of /[\s;&|()<>`'"]/.test(w) ? w.split(/[\s;&|()<>`'"]+/).filter(Boolean) : [w]) words.push({ w: part, k });
+    });
+    const message = new Set<number>();
+    if (c.argv[0] === 'git') c.argv.forEach((w, k) => { if (/^(?:-m|--message)$/.test(w)) message.add(k + 1); });
+    for (let j = 0; j < words.length; j++) {
+      const { w, k } = words[j]!;
+      if (progName(w.replace(/^\$\(?/, '')) !== anchor) continue;
+      if ((harmlessArgs && k > 0) || message.has(k)) continue;
+      const tail = [anchor, ...words.slice(j + 1).map((x) => x.w)];
+      if (tryTail(tail)) return true;
+      if (anchor === 'git') {
+        const g = gitSubcommandIndex(tail.slice(1));
+        if (g > 0 && tryTail(['git', ...tail.slice(1 + g)])) return true;
+      }
+    }
+  }
+  if (depth < 6) for (const inner of [...n.shell, ...n.subst, ...n.execs]) if (occurrenceHit(spec, re, inner, depth + 1)) return true;
+  return false;
+}
+
+/**
  * Does a rule match a call?
  *
  * `any` is for DENY and ASK rules, which must fire when ANY part of the call matches and when the call cannot be
@@ -368,7 +432,7 @@ export function ruleMatches(rule: string, input: CheckInput, workspace: string, 
     const cmd = input.command.trim();
     if (any) {
       const { views, opaque } = commandViews(cmd);
-      return opaque || [...views].some((v) => re.test(v));
+      return opaque || [...views].some((v) => re.test(v)) || occurrenceHit(spec, re, cmd);
     }
     if (re.test(cmd) && !UNSAFE_FOR_RULES.test(cmd) && splitCommandSegments(cmd).length <= 1) return true;
     // Compound command: EVERY segment must match the rule on its own.
@@ -473,7 +537,7 @@ const RULE_WRAPPERS = /^(?:command|builtin|exec|nohup|time|nice|ionice|env|xargs
  * awk's system(), `ssh host CMD`, `tar --to-command`, `curl -d @f`, `docker run -v /:/h`): a prefix rule on them
  * (`bash(find .*)`, `bash(sed*)`, `bash(ssh host*)`) allows exactly that, so they are only ever offered as the exact command.
  */
-const EXACT_ONLY_PROGRAMS = /^(?:find|gfind|bfs|fd|fdfind|sed|gsed|awk|gawk|mawk|nawk|ssh|scp|sftp|rsync|curl|wget|tar|gtar|bsdtar|nc|ncat|socat|telnet|ftp|docker|podman|kubectl)$/;
+const EXACT_ONLY_PROGRAMS = /^(?:find|gfind|bfs|fd|fdfind|sed|gsed|awk|gawk|mawk|nawk|ssh|scp|sftp|rsync|curl|wget|tar|gtar|bsdtar|nc|ncat|socat|telnet|ftp|docker|podman|kubectl|vim|nvim|vi|view|vimdiff|gvim|emacs|emacsclient|nano|pico|less|more|most|ed|red|ex|joe|mg|micro|kak|hx)$/;
 /** T136: `uv run X`, `poetry run X` … run any program X; a prefix rule is offered only for these test/lint tools as X. */
 const RUNNERS: Record<string, string> = { uv: 'run', poetry: 'run', pipenv: 'run', pdm: 'run', hatch: 'run', rye: 'run', pixi: 'run', conda: 'run', pipx: 'run', bundle: 'exec', npm: 'exec', pnpm: 'exec', yarn: 'exec', go: 'run', cargo: 'run' };
 const SAFE_RUN_PROGRAMS = /^(?:pytest|py\.test|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox|nox|rspec|rubocop)$/;
@@ -769,7 +833,8 @@ export class PermissionPolicy {
    *  - a program followed by a flag (`git -c …`, `find . -exec …`, `curl -d …`) gets the exact command, not `git*`;
    *  - `npm run <script>` keeps the script name in the rule.
    * T136 round 2: a wrapper (`timeout 5 …`, `env …`), a program whose arguments can run code or send data (find, sed,
-   * awk, ssh, curl, tar, docker …), an install (`npm install`, `pip install -r …`) and a runner with anything but a
+   * awk, ssh, curl, tar, docker …, round 3: editors and pagers such as vim, emacs, nano, less, ed, and any program named
+   * by a path such as `./run.sh`), an install (`npm install`, `pip install -r …`) and a runner with anything but a
    * test/lint tool (`uv run python …`) get the exact command; `uv run pytest` gets `bash(uv run pytest*)`.
    * T137 round 2: never a rule that could not lift the ask it is offered for (the credential floor, `cat .env`; a
    * self-modification edit such as Makefile needs a rule naming the file).
@@ -786,7 +851,9 @@ export class PermissionPolicy {
       // a leading assignment or wrapper (stripped by tokens()): only the line as written
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(first) || RULE_WRAPPERS.test(path.basename(first))) return exact;
       if (INTERPRETERS.test(prog)) return t[1] === '-m' && t[2] && SAFE_PY_MODULES.test(t[2]) && /^python\d*(\.\d+)?$/.test(prog) ? `${input.tool}(${t[0]} -m ${t[2]}*)` : exact;
-      if (EXACT_ONLY_PROGRAMS.test(prog) || RULE_WRAPPERS.test(prog)) return exact;
+      // round 3: editors and pagers run commands from their flags (`vim -es -c '!id'`, `less` with `!`), and a program
+      // named by a path (`./run.sh`) is the project's own code: neither gets a prefix rule
+      if (EXACT_ONLY_PROGRAMS.test(prog) || RULE_WRAPPERS.test(prog) || t[0]!.includes('/')) return exact;
       if (RUNNERS[prog] && t[1] === RUNNERS[prog]) return t[2] && SAFE_RUN_PROGRAMS.test(path.basename(t[2])) && !t[2].includes('/') ? `${input.tool}(${t.slice(0, 3).join(' ')}*)` : exact;
       // `npm install`, `pip install -r r.txt`, `uv pip install`, `python -m pip install` (the latter is caught above)
       if (prog !== 'git' && t.slice(1, 3).some((w) => INSTALL_SUBCOMMANDS.test(w))) return exact;

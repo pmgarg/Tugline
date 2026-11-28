@@ -28,7 +28,7 @@ import { contentToText } from '../util/text.js';
 import { prefilter, BLOCK_CATEGORIES, type PrefilterHit } from './prefilter.js';
 import { withScopeOverride } from '../llm/admission.js';
 import { approveAutoMode } from './automode.js';
-import { classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
+import { allowCategoryOk, classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import './permissionsCommand.js'; // N43 R5: /permissions (list, add, remove rules)
 
 export { prefilter, BLOCK_CATEGORIES } from './prefilter.js';
@@ -132,8 +132,11 @@ export function parseVerdict(text: string): Omit<Verdict, 'by'> {
         const category = typeof j.category === 'string' ? j.category : j.category === undefined || j.category === null ? undefined : JSON.stringify(j.category);
         // An "allow" that names a block category is self-contradictory: ask. T155: the name is compared in any spelling
         // (case, separators, punctuation, lists, accents, Cyrillic/Greek look-alikes), see namedBlockCategory.
-        const named = d === 'allow' ? namedBlockCategory(j.category, BLOCK_CATEGORIES) : undefined;
-        if (named) return { decision: 'ask', category: named, reason: `classifier said allow but flagged ${named}` };
+        // T155 round 3: an allow may only carry no category, `none` or `benign`; any other category asks
+        if (d === 'allow' && !allowCategoryOk(j.category)) {
+          const named = namedBlockCategory(j.category, BLOCK_CATEGORIES) ?? sanitizeClassifierReason(category ?? '', 40);
+          return { decision: 'ask', category: named, reason: `classifier said allow but flagged ${named}` };
+        }
         // the reason reaches the user, the journal and (on a deny) the main model: strip tags, control characters, cap the length
         return { decision: d, category: category === undefined ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(j.reason ?? ''), 300) };
       }
