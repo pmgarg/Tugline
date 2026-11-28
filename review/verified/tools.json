@@ -1,0 +1,110 @@
+{
+  "T003": {
+    "note": "bash now sets failed and agent.ts:2041 increments toolErrorStreak, but the >=8 thrash ceiling is only checked inside fail() (thrown errors). Probe: 12 different failing bash commands in a row (ls missing-N) ran all 12 and the run ended normally. Needs the ceiling check on the non-throw path too, and an agent-level test (the T003 test only checks the flag).",
+    "verdict": "weak"
+  },
+  "T055": {
+    "note": "18 probes: raw newline, ', ]', ',}', True/None/False, escaped quotes inside strings, fenced, prose-wrapped, single-quoted: no string content changed (1.6.1 changed 12 of them). Cut-off strings, raw NUL, backslash-newline are refused. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T077": {
+    "note": "newDiagnostics matches on message plus the offending line's text (one-to-one), so a fixed and a new error with the same message no longer cancel. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T078": {
+    "note": "A loader that threw is no longer cached (loaded reset if still the same promise); 'not available' is still remembered. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T079": {
+    "note": "afterEdit runs the syntax check whenever host diagnostics give no new error; edit-verify AC3 test updated and fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T080": {
+    "note": "unused shell option removed from verify.ts run(); no caller passed it.",
+    "verdict": "confirmed"
+  },
+  "T089": {
+    "note": "add-only hunk with an @@ anchor inserts at the anchor (lineIndex), without an anchor still at EOF. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T090": {
+    "note": "checkApplyOutput refuses out === original first. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T091": {
+    "note": "routing regex is gpt-<digit> (not gpt-2), gpt-oss, codex: gpt-neo/neox/j/gpt-2 go to replace, gpt-4o/5/4.1 to apply_patch. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T092": {
+    "note": "corrupted.ok now counts intact runs; report prints total-ok as the corrupted share. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T093": {
+    "note": "indentUnit and detectIndentUnit removed; no references left in src, vscode or test.",
+    "verdict": "confirmed"
+  },
+  "T100": {
+    "note": "safeStringify(undefined) falls back to String(v); test fails on 1.6.1 (reading 'length').",
+    "verdict": "confirmed"
+  },
+  "T103": {
+    "note": "Security part holds: no read -> refused in validate and run; stale -> refused; symlink to outside present at read time and swapped after read -> refused at write time; link to a protected path inside the workspace -> refused. Regression: run() still calls ledger.forget(abs) after writing, so a second notebook_edit in a row now fails 'cannot edit nb.ipynb before reading it' (probed). Record the new version (recordRead) like edit_file's commit().",
+    "verdict": "weak"
+  },
+  "T104": {
+    "note": "Probed npm_config_//registry/:_authToken (both cases), _auth, _password, registry with user:pass@, proxy with userinfo, otp, scoped registry: all dropped (1.6.1 kept all). cache/userconfig kept. Side effect worth knowing: npm_config_https_proxy and cafile without credentials are dropped too.",
+    "verdict": "confirmed"
+  },
+  "T106": {
+    "note": "Parent .gitignore up to the repo root, nested files on entry, ! re-includes, later rules win, dir-only rules; matches git semantics for an excluded directory (not entered). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T107": {
+    "note": "write_file uses lineCount (trailing newline not a line). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T108": {
+    "note": "All-or-none holds (staging failure leaves nothing; host failure rolls back; tests fail on 1.6.1). Regression on the disk host: the final renameSync replaces an in-workspace symlink with a regular file. Probe: link.txt -> real.txt, apply_patch Update link.txt: link became a plain file, real.txt unchanged (edit_file and 1.6.1 write through the link). Stage and rename onto the resolved target.",
+    "verdict": "weak"
+  },
+  "T112": {
+    "note": "Rust mask matches only real char literals ('a', '\\n', '\\u{..}'), so lifetimes never open a string; dead guard gone. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T113": {
+    "note": "code_rename_preview clears lineCache at the start of each run. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T114": {
+    "note": "lspDetectText applies the realpath inside-workspace test and prints 'not used' instead of enabled. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T115": {
+    "note": "imports() needs the defining module's basename on the import line. Test fails on 1.6.1. Not a regression but still unresolved: barrel imports ('./lib' -> lib/index.ts) and Python packages (pkg/__init__.py) get no boost (same as 1.6.1, probed).",
+    "verdict": "confirmed"
+  },
+  "T116": {
+    "note": "lspEdits throws on create/rename/delete documentChanges so the whole edit is refused; plain text edits still apply. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T117": {
+    "note": "nav/config.ts comment says eight more tools; nav registers 8 code_* tools.",
+    "verdict": "confirmed"
+  },
+  "T120": {
+    "note": "multi-edit refusal moved before runApplyModel; test fails on 1.6.1 (model was called).",
+    "verdict": "confirmed"
+  },
+  "T121": {
+    "note": "line tiers report 'also: unicode' when typographic normalisation was needed; tiers are unicode then indent. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T149": {
+    "note": "escapeRe escapes every metacharacter (. * + ? ^ $ { } ( ) | [ ] \\ / -) in resolvePos, code_references and nameRe; no other nav RegExp takes model text. Test with 8 metachar symbols fails on 1.6.1 (Unterminated group).",
+    "verdict": "confirmed"
+  },
+  "T150": {
+    "note": "USER_GUIDE (lines 567, 1180) and nav/config.ts say eight; 8 code_* tools exist.",
+    "verdict": "confirmed"
+  }
+}
