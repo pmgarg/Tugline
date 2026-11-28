@@ -76,8 +76,8 @@
     "verdict": "confirmed"
   },
   "T062": {
-    "note": "array allow from a trusted project (trustProjectConfig) is unioned with the user's (test fails on 1.6.1). Variant still gets through: a NON-ARRAY allow skips both the union and the governance gate and replaces the user's list. Probe: project {\"permissions\":{\"allow\":\"*\"}} or \"bash(*)\" -> cfg.permissions.allow is the string, PermissionPolicy spreads it into rules including '*', and bash 'rm -rf src' is ALLOWED in ask mode ('allowed by rule *'); the same as an array ['*'] is dropped. {\"0\":\"bash\"} makes the policy throw. Reject or drop non-array allow/deny/ask/protectedPaths in project layers.",
-    "verdict": "weak"
+    "note": "Round 2: checkLayerShape rejects non-array allow/deny/ask/protectedPaths. Probed with trustProjectConfig: project or config.local allow \"*\", \"bash(*)\", {0:\"*\"}, [1,\"*\"], [[\"*\"]] -> user's [\"grep\"] kept, bash rm -rf src still asks, a note in trust.ignored; deny/protectedPaths strings ignored; user or override allow \"*\" is a clear config error. Array allow is unioned (test fails on 1.6.1).",
+    "verdict": "confirmed"
   },
   "T063": {
     "note": "default protectedPaths are re-added after every layer and override: user [] , trusted project [], override list, string value all keep .git/**; with a trusted project allow rule edit_file(.git/**) a write to .git/config is still denied (1.6.1 dropped .git/** and only asked). Pre-existing, not from this fix: \"permissions\": null in any config file crashes loadConfig with a raw TypeError.",
@@ -92,8 +92,8 @@
     "verdict": "confirmed"
   },
   "T083": {
-    "note": "start() takes the slot synchronously, so 'board start a b c d e' honours maxParallel (test fails on 1.6.1). New bug in startReady: it calls start() (which adds the card to `starting` synchronously) and then also counts started.length, so each started card is counted twice. Probe: maxParallel 3, five ready cards -> startReady started 2 (1.6.1: 3); with maxParallel 2 it would start 1. Drop started.length from the check (starting already holds them).",
-    "verdict": "wrong"
+    "note": "Round 2: startReady no longer counts started cards twice. Probe with five ready cards: maxParallel 1/2/3 -> starts exactly 1/2/3; a second startReady starts 0; a manual start while full is refused. The `start a b c d e` test still fails on 1.6.1; the new startReady test guards the round-1 regression (it passes on 1.6.1, which had no such bug).",
+    "verdict": "confirmed"
   },
   "T084": {
     "note": "board parse splits at the first '=' and false/0/no/off booleans are false. Test fails on 1.6.1.",
@@ -105,6 +105,10 @@
   },
   "T086": {
     "note": "project verifyBeforeMerge false/0/null in config.json or config.local.json, trusted or with trustProjectConfig, is dropped (effective true); worktree: false / string / [] / wrong-case key all leave it true; user config can still turn it off. 1.6.1 let false/0/null through.",
+    "verdict": "confirmed"
+  },
+  "T332": {
+    "note": "Probed null/string/array for permissions, shell, agent, web, profiles, mcpServers, skills, and a top-level null/array/string file: project layers drop the section with a note, user file and overrides give 'config: \"permissions\" in <file> must be an object, not null'; worktree/sandbox null and .mcp.json null / mcpServers \"x\" / a null server load without a crash. No raw TypeError anywhere. Test fails on 1.6.1.",
     "verdict": "confirmed"
   }
 }
