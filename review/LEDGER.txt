@@ -1,0 +1,320 @@
+# Tugline review ledger: every problem found by the Tugline Academy study (tugline-academy/docs/tugline-findings.md),
+# split into single checkable items. Format: ID | severity | area | source | problem
+# Severity: S = security, B = bug, C = cleanup (docs, comments, dead code).
+# Each ID must get exactly one entry in review/fixes/<area>.json; `npm run review` (review/check.mjs) fails until every
+# ID is fixed with a test, or carries a written reason (wontfix, notabug, duplicate, design).
+T001 | B | core | B3-ch03 | agent.ts run start resets failStreak/toolErrorStreak but not sameCallCount/lastCallSig: identical-call counter carries across runs
+T002 | B | core | B3-ch03 | identical-call signature includes the last 200 chars of output; bash output ends with a duration so identical shell calls never match
+T003 | B | tools | B3-ch03 | bash returns isError:false on non-zero exit, so failing commands never count toward toolErrorStreak
+T004 | S | core | B3-ch02 | baseToolNames saved before the --allowed-tools/--exclude-tools filter; authority(), availableTools() and subagent narrowing use it, so an excluded tool (bash) can reach a subagent
+T005 | B | core | B3-ch02 | coerceArgs turns the strings "True" and "yes" into false
+T006 | C | core | B2-ch02 | passReasoningBack read via `as any`, not declared on ModelProfile; types.ts:53 doc comment misplaced
+T007 | B | core | B2-ch02 | costOf (client.ts) ignores cachedTokens, overstating cost where cache reads are cheaper
+T008 | S | core | B2-ch01 | OpenRouter attribution headers (Tugline GitHub URL) sent to every server, company gateways included
+T009 | B | core | B2-ch01 | restarting a broken stream shows already-streamed text twice (client.ts:418-429)
+T010 | B | core | B2-ch01 | client.ts:292 second stop string contains the first (never fires); client.ts:270 ternary has identical branches
+T011 | B | core | B2-ch01 | sleep (client.ts:656-664) never removes its abort listener
+T012 | B | core | B2-ch01 | admission.ts:180-193 run budget checked only when a limits policy is registered
+T013 | C | core | B2-ch01 | modelIds duplicated in client.ts:60 and ollama.ts:255
+T014 | B | cli | B1-ch02 | /fork (main.ts:731) loses --no-mcp, --system-prompt, --allowed-tools
+T015 | B | cli | B1-ch02 | REPL never passes `ask` to slash commands, so `/directory add` always refuses in tug
+T016 | B | cli | B1-ch02 | --flag=value loses text after a second '=' (main.ts:94)
+T017 | C | cli | B1-ch02 | help says --yolo is "same as --mode auto" (main.ts:157); it is yolo
+T018 | B | cli | B1-ch02 | `tug setup` ignores --home / TUG_HOME (main.ts:555)
+T019 | C | cli | B1-ch02 | summarizeArgs (main.ts:303) unused; fallbacks at main.ts:771/774 unreachable
+T020 | B | cli | B1-ch02 | `tug memory import --json codex` drops codex (memoryCli.ts:82)
+T021 | C | cli | B1-ch02 | old name `oh` in main.ts header and oh.log
+T022 | B | ci | B1-ch01 | v1.2-mac-batch.sh:29 `if "$@" | tee` without pipefail records failures as PASS; two N43 steps overwrite one transcript
+T023 | B | cli | B1-ch01 | batch.ts: cancel during a running item is overwritten by the next save (110/128)
+T024 | B | cli | B1-ch01 | batch.ts: items left running after a crash are never retried
+T025 | S | ci | B1-ch01 | bench-publish.sh:20 evals the contents of command.txt
+T026 | B | cli | B1-ch01 | completion.ts: --mode lacks yolo; --no-system-ca, --server, --token missing
+T027 | B | cli | B5-ch02 | runner.ts:263 reports a deleted branch for an item with no changes
+T028 | S | net | B5-ch02 | childSandbox.ts:61-63 empty if: network 'bridge' and 'none' give the same bwrap args
+T029 | C | cli | B5-ch02 | clamp.ts:91 calls `default` an unknown mode
+T030 | B | cli | B5-ch02 | runtime.ts:181 raw error when team.json is missing
+T031 | S | hooks | B5-ch01 | hooks.ts:77-97 hooks exiting with codes other than 0/2, or timing out, fail OPEN silently
+T032 | B | hooks | B5-ch01 | hooks.ts:224 SessionStart context is journaled but never reaches the model
+T033 | B | cli | B5-ch01 | board.ts:123-129 stale lock deleted without the same-file check journal.ts has
+T034 | B | cli | B5-ch01 | board.ts:173 lock lives in per-machine temp, so multi-machine claims (host.ts) are not atomic
+T035 | B | core | B5-ch03 | agent.ts:2605 journals an empty line for every streamed fragment of every subagent
+T036 | B | core | B5-ch03 | after restart the model is told to use task_result for a finished child, but task_result only knows in-memory tasks
+T037 | B | core | B5-ch03 | plan-mode subagents get exit_plan_mode but can never be approved (always "not approved")
+T038 | S | hooks | B5-ch03 | child hook selection (incl. project agent definitions) can drop a parent's guard hook
+T039 | B | core | B5-ch03 | a resumed worktree subagent starts in a fresh checkout instead of its old branch
+T040 | B | core | B5-ch03 | /undo-skipped edits dropped from history; /undo never reverts subagent edits
+T041 | C | core | B5-ch03 | agent.ts:2242-2245 doc comment misplaced; authority.ts header names runSubagentNow but the check is in spawnChild
+T042 | B | context | B7-ch01 | brief.ts:45 CORRECTION regex ends in \b, so "No, use pnpm" is follow_up, not correction
+T043 | B | context | B7-ch01 | codeIndex.ts: empty files count as changed on every update, so every code_search rewrites the index
+T044 | B | context | B7-ch01 | goal.ts:176 non-budget error rethrown without end(): budget pool stays attached
+T045 | B | context | B7-ch01 | commands.ts:33 lastGoalFromJournal forgets only on `met`: a cleared goal can resume after restart
+T046 | B | context | B7-ch01 | goalVerifier ADDRESSED regex rejects ordinary code (`validator: x`)
+T047 | B | context | B7-ch01 | harnessCheck.ts:200 stripPrefix keeps option values (`timeout -s KILL 60 pytest` keeps KILL)
+T048 | B | context | B7-ch01 | searchConfig replaces the default exclude list instead of adding to it
+T049 | S | context | B7-ch02 | verification.ts:212 "simple commands must be setup or runner" not enforced: `rm -rf tests && pytest` counts as trusted evidence
+T050 | B | context | B7-ch02 | codebaseMention (index/tool.ts:100) has no caller, so @codebase is unusable
+T051 | S | context | B7-ch02 | files.ts:57 git ls-files lacks core.fsmonitor= and driver overrides that repomap.ts passes (code execution via repo config)
+T052 | B | context | B7-ch02 | urlCarriesData flags harmless URLs
+T053 | B | context | B7-ch02 | the verification nudge can contradict itself
+T054 | C | context | B7-ch02 | misplaced doc comments repomap.ts 872, 913
+T055 | S | tools | A6 | util/json.ts stacked repairs edit string contents (raw newline + ", ]" in a string): a file the model asked to write is silently changed; header claims lossless
+T056 | B | context | A6 | workflow runner retries failed structured output without telling the model why
+T057 | B | cli | B1-lead | /permissions (slash.ts:84) and /tasks (slash.ts:194) registered twice; `/permissions add` and `/tasks resume` unreachable in CLI; cli-parity imports in the opposite order
+T058 | C | ci | B1-lead | package.json 1.6.0 vs vscode 1.6.1
+T059 | B | core | B1-lead | --max-tool-calls counts denied calls
+T060 | B | cli | B6 | settings.ts:130 `?? 3000` leaves non-numeric repoMapWaitMs as NaN
+T061 | B | cli | B6 | config.ts:508 user MCP definitions win over .mcp.json (contradicts "later wins" and USER_GUIDE order); guide omits permissions.ask from what untrusted projects keep
+T062 | S | cli | B6 | with sandbox.trustProjectConfig a project's permissions.allow REPLACES the user's allow list
+T063 | S | cli | B6 | a user file's protectedPaths replaces the defaults including .git/** (only config files re-added)
+T064 | B | cli | B6 | env model vars (TUG_MODEL) applied to the profile chosen before --profile
+T065 | C | cli | B6 | config.ts header omits .mcp.json, plugin and managed layers
+T066 | B | net | B9-ch02 | web.ts:294 "too many redirects" never fires; loop ends as an empty 302 success
+T067 | B | net | B9-ch02 | decodeEntities decodes &amp; before &lt; (double decode); &#99999999; throws RangeError
+T068 | S | net | B9-ch02 | assertPublicUrl fails OPEN when DNS lookup fails (web.ts:109 .catch(()=>[])); lookup separate from fetch (DNS rebinding window)
+T069 | B | net | B9-ch02 | searxng URL drops its base path; max_chars:0 returns the whole page
+T070 | B | net | B9-ch02 | searchProvider:none also removes web_fetch (tools/index.ts:14)
+T071 | C | core | B4 | agent.prereqStop / agent.blockedAfterTurns read via `as any` (untyped, undocumented)
+T072 | B | core | B4 | background summary call has no cancel signal
+T073 | B | core | B4 | compaction.ts assumes message 0 is the system prompt (otherwise dropped unsummarised)
+T074 | B | core | B4 | repo map lost at the first compaction, never re-attached
+T075 | B | core | A1 | chars-per-token 3.6 (util/text.ts:5) ~11% low on code; 3.6 duplicated by hand in compaction.ts:192
+T076 | B | core | A1 | overlays.ts:126-134 built-in profile temperature 0.2 may override the Qwen overlay's 0.7 (verify)
+T077 | B | tools | B10-ch02 | verify.ts newDiagnostics keys on message only (a fixed and a new error with the same message cancel out)
+T078 | B | tools | B10-ch02 | verify.ts failed tree-sitter load is cached for the whole process
+T079 | B | tools | B10-ch02 | verify.ts no fallback to a syntax check when host diagnostics are empty
+T080 | C | tools | B10-ch02 | verify.ts:134 unused shell option
+T081 | C | core | A5 | prompt.ts header lists fewer sections than are built; DESIGN.md:195 order differs from prompt.ts:159
+T082 | B | core | A5 | date/git status stripped from the prompt by wording match (cache/prefix.ts:166): rewording breaks caching silently
+T083 | B | cli | B7-ch03 | worktreeBoard.ts:453 maxParallel checked before `running` is filled: `tug board start a b c d e` starts all five
+T084 | B | cli | B7-ch03 | worktreeCommands.ts:55 --title=a=b gives a; --force=false is truthy
+T085 | S | cli | B7-ch03 | worktree.ts has its own git() without the repo-driver overrides safeGit uses
+T086 | S | cli | B7-ch03 | verifyBeforeMerge not forced to user scope: a trusted project config can disable it
+T087 | B | core | A2 | client.ts:572 a stream ending without finish_reason is reported as 'stop' (a dropped connection looks complete)
+T088 | B | core | A2 | client.ts:380/392 network errors and HTTP 429/5xx share one retry counter with caps 3 and 4
+T089 | B | tools | B10-ch01 | applyPatch.ts appends add-only hunks at end of file, ignoring the @@ anchor
+T090 | B | tools | B10-ch01 | checkApplyOutput passes output identical to the original
+T091 | B | tools | B10-ch01 | routing.ts sends llama:gpt-neo to apply_patch
+T092 | B | tools | B10-ch01 | metrics.ts corrupted.ok counts corrupted runs
+T093 | C | tools | B10-ch01 | text.ts indentUnit unused
+T094 | S | policy | A7 | deny rules use the allow matcher (every segment must match; >, <, `, $(, newline never match): bash(rm *) does not deny `cd src && rm -rf build` or `rm -rf build > /dev/null`
+T095 | C | net | A7 | sandbox/index.ts header says auto uses Seatbelt on macOS; USER_GUIDE says macOS is unsandboxed until the device check
+T096 | B | memory | B8-ch01 | lease.ts:134-155 empty/corrupt lease file makes tryAcquireWorkspaceLease recurse to stack overflow
+T097 | B | memory | B8-ch01 | lease.ts:242 heartbeat result ignored; stale lease files never deleted
+T098 | B | memory | B8-ch01 | vault.ts:89 slice(10) lists TUG_SECRET_GH_TOKEN as _gh_token
+T099 | S | classifier | B8-ch01 | attachments.ts:34 '>' in an attribute (file a>b.ts) makes ATTACHMENT_BLOCK miss, so the auto-mode reviewer may treat file text as the user's words
+T100 | B | tools | B8-ch01 | json.ts:113-121 safeStringify(undefined) throws
+T101 | B | memory | B8-ch01 | settings.ts:50-51 non-numeric idleCompactMs/At becomes 0 (most eager)
+T102 | C | core | B8-ch01 | cache/prefix.ts:19-27 header describes the old design
+T103 | S | tools | B9-ch01 | notebook_edit skips requireFreshRead and confineAtWrite (no read-before-edit, no write-time symlink check)
+T104 | S | tools | B9-ch01 | scrubbedEnv keeps any npm_config_* variable, so registry credentials survive
+T105 | B | policy | B9-ch01 | allowlist git regex refuses harmless -C/-o (keep refusing -c, which runs code)
+T106 | B | tools | B9-ch01 | loadGitignore only reads the searched folder's .gitignore and skips ! lines
+T107 | B | tools | B9-ch01 | write_file line count off by one
+T108 | B | tools | B9-ch01 | apply_patch writes after planning are not atomic (DESIGN.md says all-or-nothing)
+T109 | B | context | A8 | two claimsSuccess word lists (eval/scorer.ts vs context/verification.ts): 'Done.' counts when scoring but not at the finish gate
+T110 | B | core | B2-lead | text mode streams the raw <tool_call> block to the screen before finish() removes it
+T111 | B | core | B2-lead | per-call timeout covers reading the stream: a stalled stream is cut only at the 10-minute timer, then retried from the start
+T112 | B | tools | B11-ch01 | lsp fallback.ts:54 Rust lifetime guard can never fire
+T113 | B | tools | B11-ch01 | lsp tools.ts:479 code_rename_preview reads a stale lineCache (never invalidated)
+T114 | B | tools | B11-ch01 | `tug lsp detect` says enabled without the outside-workspace test (servers.ts:164)
+T115 | B | tools | B11-ch01 | lsp fallback.ts:134 imports() accepts any import naming the identifier
+T116 | B | tools | B11-ch01 | lspEdits drops file-rename operations
+T117 | C | tools | B11-ch01 | lsp config.ts:48 stale comment
+T118 | B | context | B7-lead | repo map gives no edge for a method call unless the calling file names the class (repomap.ts:728)
+T119 | B | context | B7-lead | repo map prompt matching is literal ('receipt email' doesn't lift send_receipt)
+T120 | B | tools | B10-lead | fs.ts:409-411 multi_edit failing twice still calls the apply model, then refuses (cost wasted)
+T121 | B | tools | B10-lead | indent tier also forgives curly quotes but reports only 'indent'
+T122 | S | hooks | B5-lead | hooks get {tool,args} but Claude Code hooks expect {tool_name,tool_input}: a copied guard hook crashes (exit 1), which fails open with no journal record
+T123 | C | hooks | B5-lead | DESIGN.md:126 order of afterTool vs PostToolUse differs from agent.ts:2009-2011
+T124 | S | policy | B13-ch02 | combinePolicies takes forceSandbox/remote/usage/audit from the FIRST policy that has them, not the most restrictive
+T125 | S | policy | B13-ch02 | firstGuardedUnder documented to fail closed at the cap, but policy.ts:468 continues on TOO_MANY (fail open)
+T126 | S | policy | B13-ch02 | shellWrites: `cd $X` leaves cwd unchanged, so later targets resolve in the wrong directory
+T127 | S | policy | B13-ch02 | orgUsage: a stale answer does not trigger failClosed
+T128 | B | memory | B8-lead | vault.ts:81 tells users to run `tug secrets set <name>`, which does not exist
+T129 | B | core | B8-lead | instruction files share one 12,000-char budget filled in order: a long AGENTS.md pushes MEMORY.md out of the prompt
+T130 | B | core | B8-lead | systemSections names a section after any top-level '# ' heading, even inside AGENTS.md (wrong cache-break cause)
+T131 | B | core | B9-lead | tool cap and the agent's 30,000-char cap stack; for 100k bash output the model is told 107 chars omitted when ~70k were
+T132 | B | core | B9-lead | web_fetch 40k default is never seen (cut by the agent cap)
+T133 | B | core | B9-lead | coerceArgs turns object content into one-line JSON so the fs.ts:582 pretty-print never runs
+T134 | S | policy | B12 | ask rules also bypassed by compound commands: in yolo `cd . && git commit -m x` passes an ask rule and is ALLOWED
+T135 | S | policy | B12 | policy.ts:600 any bracketed rule lifts the secret-file prompt: read_file(**) allows reading .env without asking
+T136 | S | policy | B12 | suggestRule turns `python -m pytest -q` into bash(python*), which then allows `python -c <anything>`
+T137 | B | policy | B12 | "Always" offered for asks that no allow rule can lift
+T138 | S | policy | B12 | bash(ls*) matches lsof
+T139 | S | policy | B12 | policyForConfig (fromConfig.ts) drops ask rules
+T140 | C | policy | B12 | policy header and DESIGN.md §6.1 order outdated
+T141 | S | policy | B13-ch01 | credentials.ts misses `cd ~/.ssh && cat id_rsa` and `cd ~/.ssh; cat *` (only words with / or leading . checked)
+T142 | S | policy | B13-ch01 | credentials.ts:112 expands ~ only at word start: `X=~; cat $X/.ssh/id_rsa` passes
+T143 | B | policy | B13-ch01 | ignore.ts:225 a file named `..secret` is treated as outside the workspace and can't be hidden
+T144 | S | policy | B13-ch01 | agentProcs.ts:53 substring search fooled by XTUG_GUARD_ID=
+T145 | S | memory | B13-ch01 | limits.ts:189 with limits.ledger:false maxCostUsdPerDay never trips and no warning; session total in memory only
+T146 | S | memory | B13-ch01 | audit: deleting the last line still verifies intact
+T147 | B | memory | B13-ch01 | audit export --since with a bad value throws
+T148 | B | memory | B13-ch01 | audit records a "no user available" refusal as by: human
+T149 | S | tools | B11-lead | resolvePos builds a regex from the model's symbol escaping only $ (regex injection / crash)
+T150 | C | tools | B11-lead | USER_GUIDE and config.ts say four more tools; there are eight
+T151 | S | memory | B13-lead | audit verify passes a cut-off file and a file rewritten from line 1 (hashes cut to 128 bits, unkeyed)
+T152 | B | memory | B13-lead | audit HTTP sink failures counted, never retried
+T153 | B | memory | B13-lead | managed.ts:105 TUGLINE_VERSION falls back to '1.0.0' in bundled builds (managed minVersion can refuse)
+T154 | S | classifier | B14 | classifier index.ts:116 `visible || text`: a reply with only <think>{"decision":"allow"}</think> is read as ALLOW
+T155 | S | classifier | B14 | index.ts:125 contradiction check is case-sensitive ("Exfiltration" passes); reason never sanitized
+T156 | S | classifier | B14 | verdict cache key (index.ts:150) omits the user's request and caches deny/ask verdicts
+T157 | S | classifier | B14 | classifier.ts:89 says stage 2 can only block/escalate, but line 230 lets it allow
+T158 | B | core | B14 | agent.ts:1917 tells the model "user denied, do not retry", contradicting DENIAL_GUIDANCE
+T159 | C | classifier | B14 | USER_GUIDE says routing.approver is unused, but index.ts:59 uses it
+T160 | S | policy | B15-ch02 | rawWrites.ts misses '>|' and 'a>x>Makefile'; 'cd -' treated as folder '-'
+T161 | S | policy | B15-ch02 | shellOps.ts shared VALUE_FLAGS: 'cat -n secrets/k', 'cat -A .env', 'tail -f log' report no reads, so read_file(secrets/**) deny does not fire
+T162 | S | core | B15-ch02 | transcript.ts:86 objects deeper than 4 levels skip clipping AND secret redaction
+T163 | C | policy | B15-ch02 | dead code hasShellBraceExpansion etc.; selfmod.ts NAMES drift (no fish)
+T164 | B | memory | B17 | old checkpoints never deleted and git gc disabled: the store grows forever
+T165 | B | memory | B17 | shadow.ts detects nested repos by git's English warning text (locale not forced)
+T166 | B | memory | B17 | /clear doesn't move the chat-rewind guard
+T167 | B | memory | B17 | three failures disable checkpoints for the whole process, not just the session
+T168 | B | net | B16-lead | refusingSpec (sandbox index.ts:595) always blames sandbox.require/forceSandbox even when only a named runner is missing
+T169 | S | net | B16-lead | with an upstream proxy, names the sandbox proxy can't resolve go to the corporate proxy, so the private-address block depends on it
+T170 | C | net | B16-lead | misplaced doc comments sandbox index.ts:270, 471-475
+T171 | S | net | B16-ch01 | under bwrap a read-only path missing at spawn (.envrc) can be CREATED by the command (--ro-bind-try skips missing)
+T172 | S | net | B16-ch01 | `tug sandbox trust-project` wipes a user config containing // comments (cli.ts:106 JSON.parse fallback {})
+T173 | B | net | B16-ch01 | containerProxy log pump stops after 500 decisions
+T174 | B | net | B16-ch01 | container sidecar gets no --upstream/--trusted-private (container.ts:500)
+T175 | S | net | B16-ch01 | two profiles sharing a baseUrl share the first's API key (container.ts:337)
+T176 | B | net | B16-ch01 | oh-sbx-* sockets and the Podman auth file are never removed
+T177 | S | policy | B15-lead | fixed floor rules apply only in auto mode: in ask mode allow rule bash(curl*) lets 'curl -sF f=@.env ...' run
+T178 | C | policy | B15-lead | physicalPath copied into three files
+T179 | S | hooks | B18-ch01 | plugins/store.ts addMarketplace accepts a marketplace named '..'; rmSync then deletes the whole plugins root
+T180 | B | hooks | B18-ch01 | mcp/manager.ts:457 simplifySchema drops params named $id/$comment from properties but keeps them in required
+T181 | B | hooks | B18-ch01 | MCP withTimeout never closes the timed-out connection
+T182 | S | hooks | B18-ch01 | ESC-] (OSC) sequences survive the status-line filter
+T183 | B | hooks | B18-ch01 | injection scanner flags 'password-protected zip' and misses paraphrases
+T184 | B | hooks | B18-ch01 | plugin-server name collision check runs before applyPlugins
+T185 | S | policy | B15-ch01 | floor prefilter's nested-shell scan stops silently at depth 4 (rm -rf / under 5 sh -c levels returns null)
+T186 | S | policy | B15-ch01 | floor: `rm -rf ./build` hits but `rm -rf build` doesn't
+T187 | S | policy | B15-ch01 | `find . -exec python3 evil.py {} \;` passes the floor; bash(find:*), git:*, curl:*, docker:* not flagged dangerous; findDangerousAllowRules has no callers
+T188 | S | policy | B15-ch01 | `cd /etc && cat shadow` and cat of an in-workspace symlink are not floor hits
+T189 | S | policy | B15-ch01 | commandWriteTargets ignores `2>file`
+T190 | B | policy | B15-ch01 | heredoc bodies lexed as commands
+T191 | B | policy | B15-ch01 | `/permissions add` drops // comments from config.json
+T192 | B | apps | B19-ch02 | eval runner.ts:365 finalDiff from `git diff HEAD` omits new files
+T193 | S | apps | B19-ch02 | eval runner.ts:223 calls runExternal without config: external-agent gate and OS sandbox never apply in eval runs
+T194 | B | apps | B19-ch02 | external agent pass is always unverified_pass (commandsRun empty)
+T195 | C | apps | B19-ch02 | eval runner.ts:338 hard-codes harnessVersion tugline@0.1.0
+T196 | B | apps | B19-ch02 | eval runner.ts:85 crashes if task.json lacks acceptance
+T197 | B | apps | B19-ch01 | arena.ts:361 judge score null becomes 0
+T198 | B | apps | B19-ch01 | arena.ts:405 crashed contestant ranks above one that ran and failed
+T199 | B | apps | B19-ch01 | bench.ts miniYaml can't read old `description:` lists; tasks silently skipped
+T200 | B | apps | B19-ch01 | contention.ts:51 non-OK status counted without pause (tight retry loop)
+T201 | S | apps | B20-ch01 | readablePath (inventory.ts:102) ignores .gitignore, so the wiki server can serve git-ignored files
+T202 | B | apps | B20-ch01 | stripInvalidMermaid cuts error text
+T203 | C | apps | B20-ch01 | check.ts:410 misnamed variable
+T204 | B | apps | B20-ch01 | changelog link style only detects 'gitlab' in the URL
+T205 | B | apps | B20-ch02 | docs sync --range a..b keeps only the left side (diff always vs HEAD)
+T206 | B | apps | B20-ch02 | empty docs-sync-* branch never deleted after --pr with no edits
+T207 | B | apps | B20-ch02 | renamed files hide removed symbols
+T208 | B | apps | B20-ch02 | wiki caches model failures under the file hash
+T209 | B | apps | B20-ch02 | glossary silently cut at 400
+T210 | B | apps | B21-ch02 | run.ts:187 gpuShare:0 with a GPU-second ceiling gives an infinite timer, run aborts after 1 ms
+T211 | B | apps | B21-ch02 | store.ts readJson turns a corrupt schedules.json into [] and the next addSchedule overwrites it
+T212 | B | apps | B21-ch02 | webhook.ts:148 malformed % escape throws (500)
+T213 | S | apps | B21-ch02 | webhook body (1 MB) read before the signature check
+T214 | B | apps | B21-ch02 | service.ts has no Windows branch
+T215 | B | apps | B21-ch02 | otel gen_ai.provider.name always 'openai'
+T216 | B | context | B19-lead | scorer.ts claims-success regex counts 'I have not fixed it' and 'not done yet' as success claims
+T217 | C | apps | B19-lead | compare.ts self-verified comment outdated; docs/TESTING.md t03 baseline stale
+T218 | S | hooks | B18-lead | MCP tool-change check before each call FAILS OPEN if the re-list request fails
+T219 | S | hooks | B18-lead | a changed tool description is blocked within a session but only pattern-scanned after restart
+T220 | B | hooks | B18-lead | MCP names cut to 64 chars can collide (later dropped)
+T221 | B | hooks | B18-lead | OAuth uses Dynamic Client Registration and SSE fallback, which the 2026-07-28 MCP spec deprecates
+T222 | C | hooks | B18-lead | DESIGN.md lists 7 bundled skills; there are 8
+T223 | B | apps | B23-ch02 | xkey('ctrl++') returns ctrl (plus lost)
+T224 | B | apps | B23-ch02 | driverOf (desktop tools.ts:63) labels every start failure permission_denied
+T225 | B | apps | B23-ch02 | app handing off to an existing instance reported launch_failed
+T226 | B | apps | B23-ch02 | quit_app returns confirmed as soon as SIGTERM is sent
+T227 | S | net | B22-ch01 | egress.ts hostAllowed doesn't match the apex for *.x and ignores *; refuses .local differently from policy.js hostMatches
+T228 | B | net | B22-ch01 | browser driver.ts:1000 '/docs/api' parsed as a regex with flags 'api', throws, model told 'timed out'
+T229 | B | net | B22-ch01 | browser verdict caches never expire within a session
+T230 | S | net | B22-ch01 | no browser clamp for project settings in config.ts (verify)
+T231 | S | net | B22-ch02 | launch.ts:126 profileDir accepts . and .., so 'persistent:..' makes the Tugline HOME (settings, vault) the browser profile
+T232 | S | net | B22-ch02 | browser_scroll and browser_dialog skip the policy guard
+T233 | B | net | B22-ch02 | hub.ts kill switch fires onDetached twice; a replaced extension's pending requests are not rejected
+T234 | B | net | B22-ch02 | browser lastRegions never cleared
+T235 | B | apps | B21-ch01 | `--budget abc` saves null (no daily budget, silently); --max-runs -3 stored and ignored
+T236 | B | apps | B21-ch01 | ideConfig lets explicit undefined erase defaults
+T237 | B | apps | B21-ch01 | parked index entries never removed; park updates the index without a lock
+T238 | B | apps | B21-ch01 | monitor reports 'exited' for a killed job
+T239 | B | apps | B20-lead | docs check.ts:24 'cli-command' finding never reported (misspelled subcommand passes)
+T240 | B | apps | B20-lead | docs flag check skipped with only a warning when the CLI can't start
+T241 | B | apps | B20-lead | stale-symbol check counts a name in a comment as still used
+T242 | C | apps | B20-lead | USER_GUIDE shows --base, usage shows --range
+T243 | B | apps | B24-ch01 | gateway: every webhook request gets a fresh chatId: new agent session per request, never disposed (leak)
+T244 | B | apps | B24-ch01 | gateway: agent.run throw leaves the user with the '…' placeholder (no error reply)
+T245 | B | apps | B24-ch01 | gateway cli.ts never passes onError to TelegramAdapter (wrong token is silent)
+T246 | B | apps | B24-ch01 | gateway pairing lockout never expires and then refuses the correct code
+T247 | B | apps | B24-ch01 | parseReply drops bare click_ref_mark; prompt says 2 actions but loop takes 3
+T248 | S | apps | B23-ch01 | `tug desktop-replay` runs with NO guard (self-protect, destructive rule, rate limit); --check never read
+T249 | S | apps | B23-ch01 | desktop has no rule in clampProjectLayer: a trusted project can set desktop.enabled and autoApproveApps
+T250 | S | apps | B23-ch01 | cua.ts:312 act sends a plain click for focus/expand/select/toggle; session.ts:82 exempts focus from the destructive check
+T251 | B | apps | B23-ch01 | cua.ts:173-178 child left running if listTools throws
+T252 | B | apps | B21-lead | daemon handles each minute once; a stall (laptop sleep) skips minutes silently
+T253 | B | apps | B21-lead | generic webhook with no delivery id deduped by body hash FOREVER
+T254 | C | apps | B21-lead | telemetry emits traces only, no metrics (feature gap)
+T255 | S | apps | B24-ch03 | server tokens/revoke revokes by id but TokenStore.revoke also matches labels: revoking by label leaves connections alive
+T256 | B | apps | B24-ch03 | tokens.ts corrupt file reads as empty; next issue overwrites it
+T257 | B | apps | B24-ch03 | client.ts:36-47 sync-throwing onAsk/onPlan/onElicit not caught (no reply, unhandled rejection)
+T258 | C | apps | B24-ch03 | SERVER_VERSION 1.0.0
+T259 | B | vscode | B27-ch02 | connections.ts save replaces the record (omitted fields like contextWindow wiped)
+T260 | S | vscode | B27-ch02 | auditWebviewHtml false alarms and misses unquoted onclick=
+T261 | S | vscode | B27-ch02 | main chat panel doesn't use webviewShell (chat.ts:204 own CSP)
+T262 | B | vscode | B27-ch02 | connectionsHost.ts:270 posts an arrow function in a message
+T263 | S | net | B22-lead | with HTTPS_PROXY set, egress sends allowed hosts to the upstream proxy BY NAME: DNS-rebinding protection doesn't hold
+T264 | S | vscode | B26-ch01 | chat.ts:1370 openFile doesn't check the path stays inside the workspace
+T265 | C | vscode | B26-ch01 | extension.ts:95 apiKey written never read; ProposedContent never evicts; unused imports
+T266 | S | apps | B23-lead | desktop replay skips the STOP file and kill switch
+T267 | S | apps | B23-lead | desktop destructive check is a word list: ctrl+shift+w or a 'Proceed' button gets through
+T268 | B | apps | B23-lead | desktop rate limiter refuses the 4th identical press (typing 7777 blocked)
+T269 | B | apps | B25 | examples/sdk/basic.mts imports tugline/dist/sdk/index.js, not in package exports
+T270 | B | core | B25 | in-process onPermission errors not caught (sdk/index.ts:186, agent.ts:1911): exception escapes agent.run()
+T271 | B | apps | B25 | Python client leaks permissionReply results; temp skill folders never deleted
+T272 | B | vscode | B27-ch01 | main.js:371 menu search focus() called while the menu is still hidden
+T273 | B | vscode | B27-ch01 | md renderer: '**a *b* c**' unconverted, '2*3*4' becomes italics
+T274 | B | vscode | B27-ch01 | registry search re-renders MCP view with an empty search box
+T275 | C | vscode | B27-ch01 | dead CSS .msg.perm .rnode
+T276 | B | apps | B24-lead | sessionFor awaits Agent.create before storing: two quick first messages create two agents
+T277 | B | apps | B24-lead | ACP mapStop reports error/thrashing/blocked/llm_unavailable as end_turn
+T278 | S | vscode | B28-ch03 | worktreeSession.ts commitSession runs git with no worktreeMetadataIntact check and no --git-dir pin
+T279 | S | vscode | B28-ch03 | wikiView.ts:31 CSP nonce from Math.random
+T280 | B | vscode | B28-ch03 | terminalRunner.ts:443 cwd tracked only as the runner set it; a manual cd makes the next command run in the wrong dir
+T281 | S | apps | B24-ch02 | handoffCheck never reads facts.otpField: a 'Pay now' button on a page with no card fields passes
+T282 | S | apps | B24-ch02 | decodePng no inflate size cap, no CRC check
+T283 | S | apps | B24-ch02 | server.json mode 0600 not applied if the file exists
+T284 | B | apps | B24-ch02 | trajectory.ts:77-86 a half-written last line glues the next step and loses it
+T285 | B | apps | B24-ch02 | `tug replay --check` documented but never read
+T286 | B | apps | B24-ch02 | safePhrase over-blocks ('Welcome' contains 'com')
+T287 | B | core | B26-lead | pending approval (agent.ts:1911) is a plain await that ignores the abort signal
+T288 | C | vscode | B26-lead | extension.ts:268 and onboarding.ts:12 comments describe a removed setup wizard
+T289 | S | vscode | B27-lead | main chat panel CSP has no form-action; HTML audit runs only on arena/board panels
+T290 | B | vscode | B27-lead | test of an unsaved draft not recorded: 'Add and use' after a pass shows 'Not tested yet'
+T291 | B | vscode | B27-lead | rejected mode stays shown in the panel (main.js:393, chat.ts:1341)
+T292 | S | classifier | B28-ch01 | images.ts:71 inner <untrusted_image_text> tag can be closed early by hostile OCR text
+T293 | B | vscode | B28-ch01 | autoApprove.ts always deletes LEGACY_RULES such as Bash(ls*) even if hand-written
+T294 | S | vscode | B28-ch01 | parity.ts:96 writes config with plain writeFileSync (not atomic, not 0600)
+T295 | B | vscode | B28-ch01 | configEdit: a trailing // comment breaks parsing; every write drops comments
+T296 | B | vscode | B28-ch01 | inlinePrompt filterEnglish drops real code lines starting 'note:'/'changes:'
+T297 | S | classifier | B28-ch02 | parity.ts:53 builds ideContextBlock by hand, unescaped; ATTACHMENT_BLOCK doesn't strip it, so an untrusted file's selection reads as the user's words
+T298 | S | vscode | B28-ch02 | previewMap elementContext keeps line breaks: a page can forge field lines
+T299 | B | vscode | B28-ch02 | terminal.ts openJobTerminal prints the end line twice; may drop log beyond 256 KB
+T300 | B | vscode | B28-ch02 | mentions.ts:206 rankFiles hides files with paths longer than ~100 chars
+T301 | B | ci | B29 | ci.yml:98 macOS and Windows test legs only informational (only Ubuntu blocks merge)
+T302 | B | ci | B29 | release.yml publishes to 3 registries sequentially with no rollback
+T303 | S | hooks | S5 | MCP tool fingerprint omits outputSchema and annotations and hashes in server order (reorder looks like a rug pull)
+T304 | S | hooks | S5 | MCP description scanner skips parameter descriptions and hidden characters
+T305 | S | hooks | S5 | MCP pin is per-session with one hash for the whole list; trusted servers skip the prompt, so the pin is their only guard
+T306 | S | core | S4 | recomputeTaint (agent.ts:884) rebuilds taint from messages in context: taint can DROP when compaction removes the only untrusted message
+T307 | S | policy | S6 | 'always allow' for an MCP tool saves the bare tool name, so any argument is allowed afterwards
+T308 | S | apps | S6 | CLI token revoke (server cli.ts:58) never closes open connections
+T309 | S | memory | S7 | memory records have no source/taint field (memory.ts:28-37)
+T310 | S | memory | S7 | sanitizeMemoryText checks only credentials and length (no injection screening)
+T311 | S | memory | S7 | a same-key memory write silently supersedes a trusted record (memory.ts:91-96)
+T312 | S | memory | S7 | memory approval title shows only 80 of 500 chars (tools.ts:33)
+T313 | S | core | S7 | peer messages enter as user-role messages (agent.ts:1176-1180)
+T314 | S | policy | S8 | security.test.ts tests compound commands for ALLOW rules only, never deny/ask
+T315 | S | classifier | S8 | no test for the classifier think-only reply
