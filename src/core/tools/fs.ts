@@ -111,7 +111,7 @@ function syncDisk(ctx: ToolContext): boolean {
 }
 
 /** Read-before-edit (EAG S17) with the host version token; sync variant for validate() on disk. */
-function requireFreshReadSync(ctx: ToolContext, abs: string, display: string): void {
+export function requireFreshReadSync(ctx: ToolContext, abs: string, display: string): void {
   if (!ctx.ledger.has(abs)) throw new ToolError(`cannot edit ${display} before reading it. Read the file first: editing from memory rewrites code you never saw.`);
   if (!syncDisk(ctx)) return;
   let cur: number;
@@ -125,7 +125,7 @@ function requireFreshReadSync(ctx: ToolContext, abs: string, display: string): v
   if (stale) throw new ToolError(`${display} changed on disk since you read it (edited by the user or another process). Read it again before editing.`);
 }
 
-function requireFreshRead(ctx: ToolContext, abs: string, display: string, version: string): void {
+export function requireFreshRead(ctx: ToolContext, abs: string, display: string, version: string): void {
   if (!ctx.ledger.has(abs)) throw new ToolError(`cannot edit ${display} before reading it. Read the file first: editing from memory rewrites code you never saw.`);
   const seen = seenVersion(ctx.ledger, abs);
   let stale: boolean;
@@ -147,7 +147,7 @@ function requireFreshRead(ctx: ToolContext, abs: string, display: string, versio
  * a link to `.git/hooks` is refused. On every host: an editor (VS Code, an ACP client's fs/write_text_file) would
  * follow the link too, so the path is checked here before it is handed over.
  */
-function confineAtWrite(ctx: ToolContext, abs: string, tool = 'write_file'): void {
+export function confineAtWrite(ctx: ToolContext, abs: string, tool = 'write_file'): void {
   const real = realResolve(abs);
   const roots = [ctx.workspace, ...ctx.config.permissions.additionalDirectories].map((r) => realResolve(r));
   if (!roots.some((r) => isInside(real, r))) throw new ToolError(`refused at write time: ${abs} now resolves to ${real}, outside the workspace (a path component changed after the permission check). Nothing was written.`);
@@ -404,11 +404,11 @@ async function runEdits(ctx: ToolContext, tool: 'edit_file' | 'multi_edit', p: s
     const err = matchFailure(ctx, tool, abs, p, e, l.text);
     // A8: after two failed anchors on this file, an apply model may merge new_string as a snippet.
     if (!(cfg.applyModel && e.fail.reason === 'not_found' && failureCount(ctx.ledger, abs) >= 2)) throw err;
-    const idx = Number(/edit #(\d+)/.exec(e.message)?.[1] ?? 1) - 1;
-    const failed = edits[Math.max(0, Math.min(edits.length - 1, idx))];
+    // T120: the rescue only handles single edits; refuse a multi-edit before paying for a model call
+    if (edits.length > 1) throw new ToolError(`${err.message}\n(Apply-model rescue only handles single edits; send the remaining edits separately.)`);
+    const failed = edits[0];
     const applied = await runApplyModel(ctx.config, cfg.applyModel, { path: abs, original: l.text, snippet: failed.new_string, instruction: `Replace the code that resembles this (it may be slightly misquoted):\n${failed.old_string}\nwith the update.` }, ctx.signal);
     if (!applied.ok) throw new ToolError(`${err.message}\n(The apply model could not rescue it: ${applied.reason}.)`);
-    if (edits.length > 1) throw new ToolError(`${err.message}\n(Apply-model rescue only handles single edits; send the remaining edits separately.)`);
     updated = applied.text;
     summary = `old_string did not match, so the apply model (${applied.model}) merged new_string into the file: ${diffStat(l.text, updated)}. Check the result below carefully`;
     via = 'apply_model';
@@ -620,7 +620,7 @@ export const writeFileTool: ToolDef<{ path: string; content: string }> = {
     await commit(ctx, abs, content, `write_file ${a.path}`);
     clearFailures(ctx.ledger, abs);
     const final = await formatAndReread(ctx, abs, stripBom(content).text);
-    const lines = content.split('\n').length;
+    const lines = lineCount(content); // T107: a trailing newline is not another line
     let feedback = '';
     if (cfg.verify) {
       feedback = await afterEdit(abs, stripBom(before).text, final.text, verifyHostOf(ctx, abs), { preDiagnostics: pre, waitMs: cfg.diagnosticsWaitMs, snippet: false });
@@ -715,22 +715,20 @@ export const applyPatchTool: ToolDef<{ input: string; patch?: string }> = {
         if (v !== undefined) requireFreshRead(ctx, p, rel(ctx, p), v);
       }
     }
-    const host = hostOf(ctx);
     const lines: string[] = [];
     const feedback: string[] = [];
     const cfg = cfgOf(ctx);
     const pre = new Map<string, Awaited<ReturnType<typeof snapshotDiagnostics>>>();
     if (cfg.verify) for (const c of changes) if (c.kind !== 'delete' && c.before !== null) pre.set(c.path, await snapshotDiagnostics(verifyHostOf(ctx, c.path), c.path));
+    // T108: all files or none. Targets are checked first, new contents are staged next to their targets (disk host),
+    // and any failure while writing puts every file already touched back as it was.
+    await writeAllOrNone(ctx, changes);
     for (const c of changes) {
       const display = rel(ctx, c.path);
       if (c.kind === 'delete') {
-        confineAtWrite(ctx, c.path, 'apply_patch');
-        await host.delete(c.path);
-        ctx.ledger.forget(c.path);
         lines.push(`D ${display}`);
         continue;
       }
-      await commit(ctx, c.path, c.after ?? '', `apply_patch ${display}`);
       lines.push(`${c.from ? `R ${rel(ctx, c.from)} → ` : c.before === null ? 'A ' : 'M '}${display}`);
       if (cfg.verify) {
         const fb = await afterEdit(c.path, stripBom(c.before ?? '').text, stripBom(c.after ?? '').text, verifyHostOf(ctx, c.path), { snippet: c.before !== null, preDiagnostics: pre.get(c.path), waitMs: cfg.diagnosticsWaitMs });
@@ -746,6 +744,67 @@ export const applyPatchTool: ToolDef<{ input: string; patch?: string }> = {
     };
   },
 };
+
+/** Write every planned change or none (T108). */
+async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promise<void> {
+  const host = hostOf(ctx);
+  for (const c of changes) confineAtWrite(ctx, c.path, 'apply_patch'); // before anything is written
+  const disk = syncDisk(ctx);
+  const staged = new Map<PlannedChange, string>();
+  const dropStaged = () => {
+    for (const t of staged.values()) fs.rmSync(t, { force: true });
+    staged.clear();
+  };
+  if (disk) {
+    // stage: the new contents go to temp files in the target's folder, so the final step is a rename
+    try {
+      changes.forEach((c, i) => {
+        if (c.kind === 'delete') return;
+        fs.mkdirSync(path.dirname(c.path), { recursive: true });
+        const tmp = path.join(path.dirname(c.path), `.${path.basename(c.path)}.tug-${process.pid}-${i}.tmp`);
+        staged.set(c, tmp);
+        fs.writeFileSync(tmp, c.after ?? '', 'utf8');
+        try {
+          fs.chmodSync(tmp, fs.statSync(c.path).mode & 0o7777);
+        } catch {
+          /* new file: default mode */
+        }
+      });
+    } catch (e) {
+      dropStaged();
+      throw new ToolError(`could not stage the patch (${(e as Error).message}). No files were changed.`);
+    }
+  }
+  const done: PlannedChange[] = [];
+  try {
+    for (const c of changes) {
+      if (c.kind === 'delete') {
+        await host.delete(c.path);
+        ctx.ledger.forget(c.path);
+      } else if (disk) {
+        fs.renameSync(staged.get(c)!, c.path);
+        staged.delete(c);
+        recordRead(ctx.ledger, c.path, String(fs.statSync(c.path).mtimeMs));
+      } else {
+        await commit(ctx, c.path, c.after ?? '', `apply_patch ${rel(ctx, c.path)}`);
+      }
+      done.push(c);
+    }
+  } catch (e) {
+    dropStaged();
+    const failed: string[] = [];
+    for (const c of done.reverse()) {
+      try {
+        if (c.kind === 'delete' || c.before !== null) await host.writeText(c.path, c.before ?? '', { label: 'apply_patch rollback' });
+        else await host.delete(c.path);
+        ctx.ledger.forget(c.path);
+      } catch {
+        failed.push(rel(ctx, c.path));
+      }
+    }
+    throw new ToolError(`the patch failed while writing (${(e as Error).message}); ${failed.length ? `ROLLBACK INCOMPLETE, check: ${failed.join(', ')}` : 'every file already written was put back as it was'}.`);
+  }
+}
 
 function patchFs(ctx: ToolContext, versions?: Map<string, string>) {
   return {
@@ -776,27 +835,76 @@ export function editTools(cfg: Parameters<typeof resolveEditFormat>[0]): ToolDef
 
 // ---------------------------------------------------------------- walking
 
-function loadGitignore(root: string): (rel: string) => boolean {
-  const pats: string[] = [];
-  try {
-    const raw = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
-    for (let l of raw.split(/\r?\n/)) {
-      l = l.trim();
-      if (!l || l.startsWith('#') || l.startsWith('!')) continue;
-      const anchored = l.startsWith('/');
-      l = l.replace(/^\//, '').replace(/\/$/, '');
-      if (anchored || l.includes('/')) pats.push(l, `${l}/**`);
-      else pats.push(`**/${l}`, `**/${l}/**`);
+interface IgnoreRule {
+  base: string;
+  neg: boolean;
+  match: (rel: string, isDir: boolean) => boolean;
+}
+
+/**
+ * .gitignore rules for a walk (T106): the walked folder's own file, those of its parent folders up to the repository
+ * root, and nested ones as the walk enters each folder (`enter`). Later rules win and `!` lines re-include.
+ */
+function loadGitignore(root: string): { ignored: (abs: string, isDir: boolean) => boolean; enter: (dir: string) => void } {
+  const rules: IgnoreRule[] = [];
+  const load = (dir: string): void => {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(path.join(dir, '.gitignore'), 'utf8');
+    } catch {
+      return; // no .gitignore
     }
-  } catch {
-    /* no .gitignore */
+    for (let l of raw.split(/\r?\n/)) {
+      l = l.replace(/(?<!\\)\s+$/, '');
+      if (!l || l.startsWith('#')) continue;
+      const neg = l.startsWith('!');
+      if (neg) l = l.slice(1);
+      if (l.startsWith('\\#') || l.startsWith('\\!')) l = l.slice(1);
+      const dirOnly = l.endsWith('/');
+      l = l.replace(/\/$/, '');
+      const anchored = l.startsWith('/') || l.includes('/');
+      l = l.replace(/^\//, '');
+      if (!l) continue;
+      const pat = anchored ? l : `**/${l}`;
+      const self = picomatch(pat, { dot: true });
+      const inside = picomatch(`${pat}/**`, { dot: true });
+      rules.push({ base: dir, neg, match: (rel, isDir) => (self(rel) && (!dirOnly || isDir)) || inside(rel) });
+    }
+  };
+  // parent folders up to the repository root, outermost first
+  const parents: string[] = [];
+  for (let d = path.resolve(root); !fs.existsSync(path.join(d, '.git')); ) {
+    const up = path.dirname(d);
+    if (up === d) {
+      parents.length = 0; // not inside a work tree: only the walked folder's own file applies
+      break;
+    }
+    d = up;
+    parents.unshift(d);
   }
-  return pats.length ? picomatch(pats, { dot: true }) : () => false;
+  for (const d of parents) load(d);
+  const entered = new Set<string>();
+  const enter = (dir: string): void => {
+    if (entered.has(dir)) return;
+    entered.add(dir);
+    load(dir);
+  };
+  enter(path.resolve(root));
+  const ignored = (abs: string, isDir: boolean): boolean => {
+    let out = false;
+    for (const r of rules) {
+      const rel = path.relative(r.base, abs).split(path.sep).join('/');
+      if (!rel || rel.startsWith('..')) continue;
+      if (r.match(rel, isDir)) out = !r.neg;
+    }
+    return out;
+  };
+  return { ignored, enter };
 }
 
 export function walkFiles(root: string, opts: { maxFiles?: number; includeDirs?: boolean; signal?: AbortSignal; hidden?: (abs: string) => boolean } = {}): string[] {
   const out: string[] = [];
-  const ignored = loadGitignore(root);
+  const gi = loadGitignore(root);
   const max = opts.maxFiles ?? 50_000;
   const stack: string[] = [root];
   while (stack.length && out.length < max) {
@@ -810,13 +918,13 @@ export function walkFiles(root: string, opts: { maxFiles?: number; includeDirs?:
     }
     for (const e of entries) {
       const abs = path.join(dir, e.name);
-      const r = path.relative(root, abs).split(path.sep).join('/');
       if (e.isDirectory()) {
-        if (DEFAULT_IGNORES.includes(e.name) || ignored(r) || opts.hidden?.(abs)) continue;
+        if (DEFAULT_IGNORES.includes(e.name) || gi.ignored(abs, true) || opts.hidden?.(abs)) continue;
+        gi.enter(abs);
         if (opts.includeDirs) out.push(abs + path.sep);
         stack.push(abs);
       } else if (e.isFile()) {
-        if (ignored(r) || opts.hidden?.(abs)) continue;
+        if (gi.ignored(abs, false) || opts.hidden?.(abs)) continue;
         out.push(abs);
       }
     }

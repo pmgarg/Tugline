@@ -17,8 +17,6 @@ export interface TextInfo {
   eol: 'lf' | 'crlf' | 'mixed' | 'none';
   dominantEol: Eol;
   finalNewline: boolean;
-  /** '\t' for tab-indented text, otherwise the most common space step (2, 4, 8) */
-  indentUnit: '\t' | number;
 }
 
 export const BOM = '﻿';
@@ -36,30 +34,7 @@ export function detect(text: string): TextInfo {
     else lf++;
   }
   const eol = crlf && lf ? 'mixed' : crlf ? 'crlf' : lf ? 'lf' : 'none';
-  return { bom, eol, dominantEol: crlf > lf ? '\r\n' : '\n', finalNewline: t.endsWith('\n'), indentUnit: detectIndentUnit(t) };
-}
-
-export function detectIndentUnit(text: string): '\t' | number {
-  let tabs = 0;
-  let spaces = 0;
-  const steps = new Map<number, number>();
-  let prev = 0;
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    const ws = /^[ \t]*/.exec(line)![0];
-    if (ws.startsWith('\t')) tabs++;
-    else if (ws.length) spaces++;
-    if (!ws.includes('\t')) {
-      const d = ws.length - prev;
-      if (d > 0) steps.set(d, (steps.get(d) ?? 0) + 1);
-      prev = ws.length;
-    }
-  }
-  if (tabs > spaces) return '\t';
-  let best = 4;
-  let n = 0;
-  for (const [w, c] of steps) if ((w === 2 || w === 4 || w === 8) && c > n) [best, n] = [w, c];
-  return best;
+  return { bom, eol, dominantEol: crlf > lf ? '\r\n' : '\n', finalNewline: t.endsWith('\n') };
 }
 
 /** True when the buffer decodes as strict UTF-8 (a UTF-8 BOM is fine). */

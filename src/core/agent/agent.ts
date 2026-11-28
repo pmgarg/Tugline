@@ -1951,7 +1951,7 @@ export class Agent {
       if (src) this.markTainted(src);
       return fail(msg, tool.name);
     }
-    this.toolErrorStreak = out.isError ? this.toolErrorStreak + 1 : 0;
+    this.toolErrorStreak = out.isError || out.failed ? this.toolErrorStreak + 1 : 0;
     out.output = capOutput(out.output, this.config.agent.maxToolOutputChars);
     if (flush.note) out.output += `\n\n${flush.note}`;
     const untrusted = untrustedResult(tool, out);

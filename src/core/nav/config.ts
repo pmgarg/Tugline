@@ -45,7 +45,7 @@ export interface LspConfig {
    * server handles a language present in the workspace. true: also with name
    * matching alone (any supported language). false: never. Not on by default
    * without a server because the default CLI session sits at the tool-search
-   * threshold (20 tools): four more tools would defer everyone's other tools.
+   * threshold (20 tools): eight more tools would defer everyone's other tools.
    */
   enabled: boolean | 'auto';
   /** name → true (preset) | command line | spec. Empty = no servers (default). */

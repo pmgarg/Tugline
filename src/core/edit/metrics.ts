@@ -31,6 +31,7 @@ export interface EditMetrics {
   editCalls: { ok: number; failed: number };
   firstTry: Ratio;
   recovered: Ratio;
+  /** ok = runs whose integrity check passed; total = runs that had one */
   corrupted: Ratio;
   tiers: Record<string, number>;
 }
@@ -76,7 +77,7 @@ export function editMetrics(records: RawRunRecord[]): EditMetrics {
     const integrity = r.acceptance.filter((a) => a.command.startsWith(INTEGRITY_PREFIX));
     if (integrity.length) {
       m.corrupted.total++;
-      if (integrity.some((a) => a.exitCode !== 0)) m.corrupted.ok++;
+      if (!integrity.some((a) => a.exitCode !== 0)) m.corrupted.ok++; // ok = intact runs (T092)
     }
   }
   return m;
@@ -93,7 +94,7 @@ export function renderEditMetrics(rows: { arm: string; m: EditMetrics }[]): stri
   ];
   for (const { arm, m } of rows) {
     const tiers = Object.entries(m.tiers).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t} ${n}`).join(', ') || '—';
-    lines.push(`| ${arm} | ${m.runs} | ${pct(m.firstTry)} | ${pct(m.recovered)} | ${pct(m.corrupted)} | ${m.editCalls.ok} / ${m.editCalls.failed} | ${tiers} |`);
+    lines.push(`| ${arm} | ${m.runs} | ${pct(m.firstTry)} | ${pct(m.recovered)} | ${pct({ ok: m.corrupted.total - m.corrupted.ok, total: m.corrupted.total })} | ${m.editCalls.ok} / ${m.editCalls.failed} | ${tiers} |`);
   }
   lines.push('', 'first-try: per (run, file), the first edit call applied. recovered: per (run, file) whose first edit failed, a later edit applied. corrupted: the integrity acceptance check failed (bytes outside the change were damaged). Policy refusals are not counted as edit failures.');
   return lines.join('\n');

@@ -554,7 +554,7 @@ Set it per model with `editFormat` on the profile. Behaviour you can rely on:
 ```json
 { "lsp": { "servers": { "typescript": true, "python": true, "go": true } } }
 ```
-Presets: `typescript` (`typescript-language-server --stdio`; `npm i -g typescript-language-server typescript`), `python` (`pyright-langserver --stdio`), `go` (`gopls`), `rust` (`rust-analyzer`), `java` (`jdtls`). A command line or `{ "command": [...], "extensions": [...], "initializationOptions": {...} }` sets your own. Servers start on first use, run through the command wrappers (so the OS sandbox applies) with a scrubbed environment, and stop when the session ends. A missing server gives an install hint and the fallback answers. With a server configured, CLI post-edit verification uses its diagnostics (`lsp.diagnostics`, default on). Results in secret or ignored files are never shown. The tools are offered when a configured server handles a language in the workspace; `lsp.enabled: true` offers them with name matching alone (no server needed), `false` never. They are not on by default because four more tools push a default session past the tool-search threshold (20), which would defer your other tools.
+Presets: `typescript` (`typescript-language-server --stdio`; `npm i -g typescript-language-server typescript`), `python` (`pyright-langserver --stdio`), `go` (`gopls`), `rust` (`rust-analyzer`), `java` (`jdtls`). A command line or `{ "command": [...], "extensions": [...], "initializationOptions": {...} }` sets your own. Servers start on first use, run through the command wrappers (so the OS sandbox applies) with a scrubbed environment, and stop when the session ends. A missing server gives an install hint and the fallback answers. With a server configured, CLI post-edit verification uses its diagnostics (`lsp.diagnostics`, default on). Results in secret or ignored files are never shown. The tools are offered when a configured server handles a language in the workspace; `lsp.enabled: true` offers them with name matching alone (no server needed), `false` never. They are not on by default because eight more tools push a default session past the tool-search threshold (20), which would defer your other tools.
 
 **Compaction.** At `agent.compactAt` (0.75 of the window) old tool output is cleared, then older turns are summarised; your requests are kept verbatim. A summary is pre-built in the background at 60 % (`agent.backgroundCompaction`). `/compact [focus]` compacts now.
 
@@ -1166,7 +1166,7 @@ tug ask "Where is the context window of an Ollama model detected?"
 | Validator subagent | `agent.autoValidate` / `--validate` | costs an extra model pass |
 | Code search (`code_search`) | `search.embeddings.profile` (or `search.mode: "bm25"`) | needs an embedding endpoint; indexing reads the whole repository |
 | Language servers for navigation | `lsp.servers.<language>` | a server loads and runs project code and plugins |
-| Navigation by name matching only | `lsp.enabled: true` | four more tools push a default session past the tool-search threshold |
+| Navigation by name matching only | `lsp.enabled: true` | eight more tools push a default session past the tool-search threshold |
 | `ask_codebase` tool | `docs.ask.tool` | one more tool schema in every request; `tug ask` and `/ask` work without it |
 
 On by default but worth knowing: checkpoints (`checkpoints.enabled`), post-edit verification (`edit.verify`), model overlays, background compaction, the repo map, browser recording (`browser.record`), desktop recording, the usage ledger (`limits.ledger`) and per-model edit stats (`edit.recordStats`).
@@ -1228,7 +1228,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | `requireSandbox` | unset (refuse to run unsandboxed; on for scheduled, daemon and remote runs) |
 | `processLifetime` | `"session"` (commands and background jobs cannot outlive the session; `off`) |
 | `dockerImage` / `dockerNetwork` | `node:22-bookworm` / `none` |
-| `scrubEnv` | `TUG_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY OPENROUTER_API_KEY AWS_SECRET_ACCESS_KEY GITHUB_TOKEN GH_TOKEN` (plus name and value patterns) |
+| `scrubEnv` | `TUG_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY OPENROUTER_API_KEY AWS_SECRET_ACCESS_KEY GITHUB_TOKEN GH_TOKEN` (plus name and value patterns; every `npm_config_*` variable except a few harmless ones such as `cache`, `prefix`, `loglevel`, since npm exposes registry tokens that way) |
 
 ### `sandbox`
 | Key | Default |

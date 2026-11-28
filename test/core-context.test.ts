@@ -451,11 +451,11 @@ const NB = JSON.stringify(
 test('D11 AC1: notebook round-trips byte-exactly; an edit through the agent preserves metadata and other outputs', async () => {
   assert.equal(serializeNotebook(parseNotebook(NB), NB), NB, 'parse + serialize is lossless');
   const ws = tmpWorkspace({ 'nb.ipynb': NB });
-  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'notebook_edit', arguments: { path: 'nb.ipynb', op: 'replace', cell_index: 1, source: 'x = 2\nprint(x + 1)' } }] } : { content: 'ok' }));
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [{ name: 'read_file', arguments: { path: 'nb.ipynb' } }] } : i === 1 ? { toolCalls: [{ name: 'notebook_edit', arguments: { path: 'nb.ipynb', op: 'replace', cell_index: 1, source: 'x = 2\nprint(x + 1)' } }] } : { content: 'ok' }));
   const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo', ...NO_MAP }), mcp: false });
   const res = await agent.run('change x');
   await srv.close();
-  assert.match(lastToolResult(srv.requests[1]), /Replaced cell 1 in nb\.ipynb \(now 3 cell\(s\)\)/);
+  assert.match(lastToolResult(srv.requests[2]), /Replaced cell 1 in nb\.ipynb \(now 3 cell\(s\)\)/);
   const nb = JSON.parse(fs.readFileSync(path.join(ws, 'nb.ipynb'), 'utf8'));
   assert.deepEqual(nb.cells[1].source, ['x = 2\n', 'print(x + 1)']);
   assert.deepEqual(nb.cells[1].outputs, [], 'outputs of the replaced code cell cleared');

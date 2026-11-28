@@ -1,0 +1,271 @@
+{
+  "T003": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/shell.ts",
+      "src/core/tools/types.ts",
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T003 a non-zero exit"
+    ],
+    "note": "bash sets a new ToolOutput.failed flag on a non-zero exit or timeout (isError stays false so the text is unchanged); agent.ts (core area, one line) counts isError || failed in toolErrorStreak"
+  },
+  "T055": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/json.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T055 JSON repair never changes"
+    ],
+    "note": "repairs are one string-aware pass (trailing commas, Python literals and closers only outside strings; raw control chars re-encoded inside); output cut off inside a string and ambiguous single-quote input are refused with an error; header now true"
+  },
+  "T077": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/verify.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T077 a fixed error"
+    ],
+    "note": "newDiagnostics also keys on the offending line's text (multiset, one-to-one); a line outside the text falls back to message-only matching"
+  },
+  "T078": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/verify.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T078 a tree-sitter load"
+    ],
+    "note": "a loader that threw is no longer cached; only an answer of 'not available' is remembered"
+  },
+  "T079": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/verify.ts"
+    ],
+    "tests": [
+      "test/edit-verify.test.ts::A6 AC3 (core side)"
+    ],
+    "note": "when the host diagnostics give no new problem, the syntax check still runs; test/edit-verify.test.ts updated (it pinned the old behaviour)"
+  },
+  "T080": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/verify.ts"
+    ],
+    "tests": [],
+    "note": "removed the unused shell option from run()"
+  },
+  "T089": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/applyPatch.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T089 an add-only hunk"
+    ],
+    "note": "an add-only hunk with an @@ anchor is inserted right after the anchor line; without an anchor it still appends at EOF"
+  },
+  "T090": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/applyModel.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T090 an apply-model output identical"
+    ],
+    "note": "checkApplyOutput refuses output identical to the original"
+  },
+  "T091": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/routing.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T091 routing"
+    ],
+    "note": "only gpt-<digit> (not gpt-2), gpt-oss and codex route to apply_patch, so gpt-neo/gpt-neox/gpt-j do not"
+  },
+  "T092": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/metrics.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T092 corrupted counts"
+    ],
+    "note": "corrupted.ok now counts intact runs (total = runs with an integrity check); the report column prints total-ok, the corrupted share"
+  },
+  "T093": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/text.ts"
+    ],
+    "tests": [],
+    "note": "removed the unused indentUnit field and detectIndentUnit"
+  },
+  "T100": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/json.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T100 safeStringify"
+    ],
+    "note": "JSON.stringify(undefined) result falls back to String(v) so the length check cannot throw"
+  },
+  "T103": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/notebook.ts",
+      "src/core/tools/fs.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T103 notebook_edit needs a fresh read"
+    ],
+    "note": "notebook_edit validate() and run() call requireFreshRead(Sync) and run() calls confineAtWrite before writing; those three helpers are now exported from fs.ts"
+  },
+  "T104": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/shell.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T104 scrubbedEnv"
+    ],
+    "note": "scrubbedEnv drops every npm_config_* variable (any case) except an allow-list of harmless ones (cache, prefix, loglevel, registry without userinfo, ...); documented in USER_GUIDE"
+  },
+  "T106": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/fs.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T106 walkFiles"
+    ],
+    "note": "gitignore rules now come from the folder, its parents up to the repo root and nested files as the walk enters them; ! lines re-include, later rules win, trailing-slash rules match directories only"
+  },
+  "T107": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/fs.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T107 write_file"
+    ],
+    "note": "write_file counts lines with lineCount (a trailing newline is not a line)"
+  },
+  "T108": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/fs.ts",
+      "docs/DESIGN.md"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T108 apply_patch writes"
+    ],
+    "note": "apply_patch checks every target (confineAtWrite) first, stages new contents as temp files beside the targets on the disk host, renames them in order, and on any failure restores files already written (other hosts: same rollback via host writes)"
+  },
+  "T112": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/fallback.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T112 a Rust lifetime"
+    ],
+    "note": "for Rust the single-quote mask pattern now matches only real char literals, so a lifetime never opens a string; the dead guard is gone"
+  },
+  "T113": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/tools.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T113 code_rename_preview"
+    ],
+    "note": "code_rename_preview clears the line cache at the start of each run"
+  },
+  "T114": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/commands.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T114 tug lsp detect"
+    ],
+    "note": "lspDetectText applies the auto-detector's outside-workspace test and prints 'inside the workspace: not used' instead of 'enabled'"
+  },
+  "T115": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/fallback.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T115 an import of the identifier"
+    ],
+    "note": "imports() now requires the import line to name the defining module's file basename; merely naming the identifier no longer counts"
+  },
+  "T116": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/tools.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T116 a language-server edit"
+    ],
+    "note": "lspEdits throws on create/rename/delete resource operations so the edit is refused whole (viaLsp reports it and rename falls back to name matching) instead of applying only the text edits"
+  },
+  "T117": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/config.ts"
+    ],
+    "tests": [],
+    "note": "comment now says eight more tools"
+  },
+  "T120": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/fs.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T120 a multi_edit that failed twice"
+    ],
+    "note": "the single-edit check moved before runApplyModel, so a multi_edit is refused without calling the model"
+  },
+  "T121": {
+    "status": "fixed",
+    "files": [
+      "src/core/edit/match.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T121 an indent-tier match"
+    ],
+    "note": "line-tier results carry an 'also' list; when the match needed typographic-quote normalisation the tiers are unicode then indent"
+  },
+  "T149": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/fallback.ts",
+      "src/core/nav/tools.ts"
+    ],
+    "tests": [
+      "test/tools-review.test.ts::T149 a symbol with regex metacharacters"
+    ],
+    "note": "new escapeRe escapes every regex metacharacter; used in resolvePos, code_references and nameRe"
+  },
+  "T150": {
+    "status": "fixed",
+    "files": [
+      "docs/USER_GUIDE.md",
+      "src/core/nav/config.ts"
+    ],
+    "tests": [],
+    "note": "USER_GUIDE (two places) and config.ts now say eight more tools"
+  }
+}
