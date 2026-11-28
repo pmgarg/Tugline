@@ -25,7 +25,7 @@ const port = Number(arg('port') ?? 3128);
 const allow = JSON.parse(arg('allow') ?? '[]') as string[];
 const privateOk = JSON.parse(arg('trusted-private') ?? '[]') as string[];
 const upstream = arg('upstream');
-const proxy = new DomainProxy({ allowDomains: allow, privateOk, upstream, noProxy: privateOk });
+const proxy = new DomainProxy({ allowDomains: allow, privateOk, upstream, noProxy: privateOk, upstreamByName: process.argv.includes('--upstream-by-name') });
 let seen = 0;
 setInterval(() => {
   // log is capped at 500 entries, so its length stops moving: count by the total ever recorded

@@ -21,8 +21,12 @@
  * When the harness itself sits behind a corporate proxy (HTTPS_PROXY in its own
  * environment), allowed traffic is chained through it. The name is still resolved and checked here first: a name
  * that resolves to a private address is refused, and a name that cannot be resolved here is sent upstream only
- * when it is listed exactly (no wildcard). Limit: the corporate proxy resolves the name again on its side and
- * may get a different answer (split DNS, rebinding); only the proxy can close that.
+ * when it is listed exactly (no wildcard). T263: the upstream gets the checked ADDRESS (`CONNECT 93.184.216.34:443`,
+ * plain HTTP as `GET http://93.184.216.34/…` with the original Host header), so it cannot resolve the name again
+ * and reach another address; TLS inside the tunnel still uses the name (the client's SNI and certificate check).
+ * `sandbox.upstreamConnect: "name"` sends the name instead, for corporate proxies that filter by host name; the
+ * upstream then resolves it again on its side, and a rebinding answer there is out of our reach (documented limit).
+ * A name that cannot be resolved here always goes upstream by name (there is no address to send).
  */
 import dns from 'node:dns/promises';
 import http from 'node:http';
@@ -44,6 +48,13 @@ export interface ProxyOptions {
    * as host.docker.internal). Exact names only; everything else keeps the private-address block.
    */
   privateOk?: string[];
+  /** T263: send the name, not the checked address, to the upstream proxy (sandbox.upstreamConnect: "name"). */
+  upstreamByName?: boolean;
+}
+
+/** `host:port` for a CONNECT line or a URL authority (IPv6 in brackets). */
+export function authority(host: string, port: number): string {
+  return `${net.isIPv6(host) ? `[${host}]` : host}:${port}`;
 }
 
 export interface ProxyLogEntry {
@@ -172,9 +183,9 @@ export class DomainProxy {
   }
 
   /**
-   * Open a raw TCP tunnel to host:port. Direct connections go to the address
-   * pinned by check(); through an upstream proxy the name is sent (corporate
-   * proxies filter by host name, and resolve it on their side of the network).
+   * Open a raw TCP tunnel to host:port. Direct connections go to the address pinned by check(); through an upstream
+   * proxy the checked address is sent too (T263), unless upstreamByName (or there is no address: an exact-listed
+   * name that does not resolve here).
    */
   private tunnel(host: string, port: number, address?: string): Promise<{ sock: net.Socket; head: Buffer }> {
     if (!this.useUpstream(host)) {
@@ -188,7 +199,8 @@ export class DomainProxy {
     return new Promise((resolve, reject) => {
       const s = net.connect(Number(up.port || 80), up.hostname, () => {
         const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(up.username)}:${decodeURIComponent(up.password)}`).toString('base64')}\r\n` : '';
-        s.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`);
+        const target = authority(address && !this.opts.upstreamByName ? address : host.replace(/^\[|\]$/g, ''), port);
+        s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
       });
       let buf = Buffer.alloc(0);
       const onData = (d: Buffer) => {
@@ -260,7 +272,7 @@ export class DomainProxy {
     // Direct: connect to the checked address, keep the original Host header.
     headers.host = req.headers.host ?? url.host;
     const fwd = http.request(
-      up ? { host: up.hostname, port: Number(up.port || 80), method: req.method, path: url.href, headers } : { host: v.address, port, method: req.method, path: url.pathname + url.search, headers },
+      up ? { host: up.hostname, port: Number(up.port || 80), method: req.method, path: v.address && !this.opts.upstreamByName ? `http://${authority(v.address, port)}${url.pathname}${url.search}` : url.href, headers } : { host: v.address, port, method: req.method, path: url.pathname + url.search, headers },
       (r) => {
         res.writeHead(r.statusCode ?? 502, r.headers);
         r.pipe(res);

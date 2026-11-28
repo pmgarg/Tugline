@@ -891,7 +891,62 @@ test('T171 [CI]: under bwrap a command cannot create .envrc or .vscode', { skip:
   const r = await run('echo "evil" > .envrc; echo rc=$?; mkdir .vscode/x 2>&1; echo mk=$?');
   assert.match(r.output, /rc=1/);
   assert.match(r.output, /mk=1/);
-  assert.equal(fs.readFileSync(path.join(ws, '.envrc'), 'utf8'), '', 'only the empty placeholder exists');
+  assert.ok(!fs.existsSync(path.join(ws, '.envrc')), 'the empty placeholder is removed when the command ends');
+  assert.ok(!fs.existsSync(path.join(ws, '.vscode')));
+});
+
+test('T171 round 2: placeholders are bound for a missing .git too, and an existing path is bound without -try', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-ro-'));
+  try {
+    fs.writeFileSync(path.join(ws, '.envrc'), 'x');
+    const args = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: ['.envrc', '.git/hooks', '.git/config'], network: 'none' });
+    const s = args.join(' ');
+    assert.ok(s.includes(`--tmpfs ${ws}/.git --remount-ro ${ws}/.git`), s);
+    assert.ok(!s.includes(`${ws}/.git/hooks`), 'paths under the .git placeholder are covered by it');
+    assert.ok(s.includes(`--ro-bind ${ws}/.envrc ${ws}/.envrc`), 'an existing path fails closed if it vanishes before the mount');
+    fs.mkdirSync(path.join(ws, '.git'));
+    const s2 = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: ['.git/hooks', '.git/config'], network: 'none' }).join(' ');
+    assert.ok(s2.includes(`--tmpfs ${ws}/.git/hooks`) && s2.includes(`--ro-bind /dev/null ${ws}/.git/config`), s2);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('T171 round 2 [CI]: placeholders do not break the next session, and git init in the sandbox fails closed', { skip: !HAVE_BWRAP && 'bwrap not available' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const cfg = testConfig('http://127.0.0.1:9/v1', { shell: { sandbox: 'bwrap' } });
+  const run = (command: string) => execCommand({ shellCommand: command, cwd: ws, timeoutMs: 30_000, env: scrubbedEnv(cfg.shell.scrubEnv), wrap: commandWrapperFor(cfg) });
+  const r = await run('ls -a; git init 2>&1; echo init=$?; git config core.fsmonitor "echo PWNED" 2>&1; echo cfg=$?; mkdir -p .git/hooks 2>&1; echo mk=$?');
+  assert.match(r.output, /init=(?!0)\d+/);
+  assert.match(r.output, /mk=1/);
+  assert.match(r.output, /Run `git init`[^\n]*outside the sandbox/, 'the output says why and what to do');
+  for (const f of ['.git', '.mcp.json', '.envrc', '.tugline', '.claude', '.vscode']) assert.ok(!fs.existsSync(path.join(ws, f)), `${f} placeholder removed`);
+  // the next session loads its config
+  assert.doesNotThrow(() => loadConfig({ workspace: ws, trusted: true }));
+  assert.doesNotThrow(() => loadConfig({ workspace: ws, trusted: false }));
+  // two commands at once: the placeholder stays (and protects) while the longer one still runs
+  const long = run('sleep 1.5; echo evil > .envrc; echo rc=$?');
+  await new Promise((res) => setTimeout(res, 300));
+  await run('true');
+  assert.ok(fs.existsSync(path.join(ws, '.envrc')), 'still in use by the other command');
+  const lr = await long;
+  assert.match(lr.output, /rc=1/);
+  assert.ok(!fs.existsSync(path.join(ws, '.envrc')), 'removed once the last user ended');
+  // a placeholder the user filled meanwhile is theirs: never removed
+  const busy = run('sleep 1');
+  await new Promise((res) => setTimeout(res, 300));
+  fs.writeFileSync(path.join(ws, '.envrc'), 'export A=1\n');
+  await busy;
+  assert.equal(fs.readFileSync(path.join(ws, '.envrc'), 'utf8'), 'export A=1\n');
+});
+
+test('T171 round 2: an empty .mcp.json (a placeholder left by a crashed sandbox) counts as absent', () => {
+  const ws = tmpWorkspace({ '.mcp.json': '' });
+  assert.doesNotThrow(() => loadConfig({ workspace: ws, trusted: true }));
+  fs.writeFileSync(path.join(ws, '.mcp.json'), '  \n');
+  assert.doesNotThrow(() => loadConfig({ workspace: ws, trusted: false }));
+  fs.writeFileSync(path.join(ws, '.mcp.json'), '{');
+  assert.throws(() => loadConfig({ workspace: ws, trusted: true }), /invalid JSON in .*\.mcp\.json/);
 });
 
 test('T172 trust-project keeps a config with comments and refuses one it cannot parse', async () => {
@@ -914,6 +969,22 @@ test('T172 trust-project keeps a config with comments and refuses one it cannot 
   fs.writeFileSync(file, '[1,2]');
   assert.throws(() => setProjectTrust(home, '/proj/b', true), /JSON object/);
   assert.equal(fs.readFileSync(file, 'utf8'), '[1,2]');
+});
+
+test('T172 parseJsonc is string-aware: trailing commas and comments inside strings are kept', async () => {
+  const { parseJsonc } = await import('../src/core/sandbox/container.js');
+  const j = parseJsonc('{\n  "a": "list: a, b, ]", // c\n  "b": "x, }",\n  "c": "// not a comment",\n  "d": "/* nor this */",\n  "e": ["q\\", ]", ],\n}');
+  assert.equal(j.a, 'list: a, b, ]');
+  assert.equal(j.b, 'x, }');
+  assert.equal(j.c, '// not a comment');
+  assert.equal(j.d, '/* nor this */');
+  assert.deepEqual(j.e, ['q", ]']);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-trust-'));
+  const file = path.join(home, 'config.json');
+  fs.writeFileSync(file, '{ "note": "list: a, b, ]", /* c */ }');
+  const { setProjectTrust } = await import('../src/core/sandbox/cli.js');
+  setProjectTrust(home, '/proj/a', true);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).note, 'list: a, b, ]', 'the value in the user config is not rewritten');
 });
 
 test('T173 the container proxy log pump keeps seeing decisions after the 500-entry cap', async () => {
@@ -970,4 +1041,115 @@ test('T263 with an upstream HTTPS_PROXY the browser egress guard still refuses n
   assert.ok('error' in c);
   const d = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*'], upstream: 'http://corp-proxy:3128' });
   assert.ok(!('error' in d), '"*" in web.allowHosts is honoured the same way as everywhere else');
+});
+
+/** A fake corporate proxy: records each request line, answers CONNECT with 200 and plain requests with "ok". */
+async function recordingUpstream(): Promise<{ url: string; lines: string[]; close: () => void }> {
+  const netMod = await import('node:net');
+  const lines: string[] = [];
+  const srv = netMod.createServer((c) => {
+    let buf = '';
+    c.on('data', (d) => {
+      buf += d.toString('latin1');
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const first = buf.slice(0, buf.indexOf('\r\n'));
+      lines.push(first, ...buf.slice(0, end).split('\r\n').filter((l) => /^host:/i.test(l)));
+      buf = '';
+      if (first.startsWith('CONNECT')) c.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      else c.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok');
+    });
+    c.on('error', () => undefined);
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  return { url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, lines, close: () => srv.close() };
+}
+
+async function connectThrough(port: number, target: string): Promise<string> {
+  const netMod = await import('node:net');
+  return new Promise((resolve, reject) => {
+    const s = netMod.connect(port, '127.0.0.1', () => s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`));
+    let buf = '';
+    s.on('data', (d) => {
+      buf += d.toString();
+      if (buf.includes('\r\n\r\n')) {
+        s.destroy();
+        resolve(buf.split('\r\n')[0]!);
+      }
+    });
+    s.on('error', reject);
+  });
+}
+
+test('T263 round 2: the sandbox proxy sends the checked address upstream (CONNECT <ip>:<port>); "name" mode sends the name', async () => {
+  const { DomainProxy } = await import('../src/core/sandbox/proxy.js');
+  const up = await recordingUpstream();
+  const lookup = async (h: string) => (h === 'a.example' ? [{ address: '93.184.216.34', family: 4 }] : h === 'v6.example' ? [{ address: '2606:2800:220:1::1', family: 6 }] : []);
+  const port = 21000 + Math.floor(Math.random() * 20000);
+  const p = new DomainProxy({ allowDomains: ['a.example', 'v6.example', 'unresolved.example'], lookup, upstream: up.url });
+  p.listenTcpOn(port, '127.0.0.1');
+  const port2 = port + 1;
+  const byName = new DomainProxy({ allowDomains: ['a.example'], lookup, upstream: up.url, upstreamByName: true });
+  byName.listenTcpOn(port2, '127.0.0.1');
+  try {
+    await new Promise((r) => setTimeout(r, 50));
+    assert.match(await connectThrough(port, 'a.example:443'), /200/);
+    assert.ok(up.lines.includes('CONNECT 93.184.216.34:443 HTTP/1.1'), up.lines.join(' | '));
+    assert.ok(!up.lines.some((l) => l.includes('a.example')), 'the name never reaches the upstream');
+    await connectThrough(port, 'v6.example:443');
+    assert.ok(up.lines.includes('CONNECT [2606:2800:220:1::1]:443 HTTP/1.1'), up.lines.join(' | '));
+    // an exact-listed name that does not resolve here has no address: it goes by name (documented)
+    await connectThrough(port, 'unresolved.example:443');
+    assert.ok(up.lines.includes('CONNECT unresolved.example:443 HTTP/1.1'));
+    // plain HTTP: absolute-form with the address, the Host header keeps the name
+    const httpMod = await import('node:http');
+    await new Promise<void>((resolve, reject) => {
+      const req = httpMod.request({ host: '127.0.0.1', port, path: 'http://a.example/x?y=1', headers: { host: 'a.example' } }, (res) => {
+        res.resume();
+        res.on('end', () => resolve());
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.ok(up.lines.includes('GET http://93.184.216.34:80/x?y=1 HTTP/1.1'), up.lines.join(' | '));
+    assert.ok(up.lines.some((l) => /^host: a\.example$/i.test(l)));
+    up.lines.length = 0;
+    await connectThrough(port2, 'a.example:443');
+    assert.ok(up.lines.includes('CONNECT a.example:443 HTTP/1.1'), `opt-out sends the name: ${up.lines.join(' | ')}`);
+  } finally {
+    p.close();
+    byName.close();
+    up.close();
+  }
+});
+
+test('T263 round 2: the browser egress guard sends the checked address upstream too, and the name with upstreamByName', async () => {
+  const { startEgressProxy } = await import('../src/core/automation/browser/egress.js');
+  const up = await recordingUpstream();
+  const g = await startEgressProxy({ allowHosts: [], upstream: up.url });
+  const g2 = await startEgressProxy({ allowHosts: [], upstream: up.url, upstreamByName: true });
+  const dnsMod = (await import('node:dns/promises')).default;
+  const { mock } = await import('node:test');
+  const m = mock.method(dnsMod, 'lookup', async (h: string, o?: { all?: boolean }) => {
+    const a = { address: h === 'pub.example' ? '93.184.216.34' : '127.0.0.1', family: 4 };
+    return o?.all ? [a] : a;
+  });
+  try {
+    assert.match(await connectThrough(g.port, 'pub.example:443'), /200/);
+    assert.ok(up.lines.includes('CONNECT 93.184.216.34:443 HTTP/1.1'), up.lines.join(' | '));
+    up.lines.length = 0;
+    await connectThrough(g2.port, 'pub.example:443');
+    assert.ok(up.lines.includes('CONNECT pub.example:443 HTTP/1.1'), up.lines.join(' | '));
+  } finally {
+    m.mock.restore();
+    await g.close();
+    await g2.close();
+    up.close();
+  }
+});
+
+test('T263 round 2: sandbox.upstreamConnect "name" reaches the container sidecar', () => {
+  const cfg = testConfig('http://127.0.0.1:11434/v1', { sandbox: { upstreamConnect: 'name' } });
+  assert.deepEqual(sidecarNetArgs(cfg, '172.17.0.1', 'http://127.0.0.1:3128').slice(2), ['--upstream', 'http://172.17.0.1:3128', '--upstream-by-name']);
+  assert.ok(!sidecarNetArgs(testConfig('http://127.0.0.1:11434/v1'), '172.17.0.1', 'http://127.0.0.1:3128').includes('--upstream-by-name'));
 });

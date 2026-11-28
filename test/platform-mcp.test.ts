@@ -27,7 +27,10 @@ test('G3 AC1: a resource is read through mcp_resource and the prompt is listed (
     if (i === 1) return { toolCalls: [{ name: 'mcp_resource', arguments: { server: 'notes', uri: 'notes://readme' } }] };
     return { content: 'read it' };
   });
-  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', mcpServers: notesServer(true) }) });
+  // T070: this test is about resources and prompts, not tool search. It used to fit under agent.toolSearchThreshold
+  // (20) only because testConfig's searchProvider "none" also removed web_fetch (the T070 bug): with web_fetch back,
+  // the session has 21 tools and, as documented, MCP tools are then deferred behind tool_search (see the T070 test below).
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', mcpServers: notesServer(true), agent: { toolSearch: 'off' } }) });
   try {
     await agent.run('what do the notes say?');
     assert.match(lastToolResult(srv.requests[1]), /notes:\/\/readme — readme: The team notes file/);
@@ -45,6 +48,32 @@ test('G3 AC1: a resource is read through mcp_resource and the prompt is listed (
     const missing = await cmd!.run('', { agent, config: agent.config, workspace: ws, write: (t) => out.push(t), surface: 'cli' });
     assert.equal(missing, undefined);
     assert.match(out.join('\n'), /missing argument\(s\): name/);
+  } finally {
+    await agent.dispose();
+    await srv.close();
+  }
+});
+
+test('T070 a real session (web_search + web_fetch) with a few MCP tools: over the threshold, MCP tools are deferred and tool_search finds mcp_resource', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer((body, i) => {
+    if (i === 0) {
+      const names = body.tools.map((t: any) => t.function.name);
+      assert.ok(names.includes('tool_search') && names.includes('web_fetch') && names.includes('web_search'), names.join(','));
+      assert.ok(!names.includes('mcp_resource'), 'deferred while tool search is active');
+      assert.match(JSON.stringify(body.messages[0]), /mcp_resource/, 'listed by name in the system prompt');
+      return { toolCalls: [{ name: 'tool_search', arguments: { query: 'select:mcp_resource' } }] };
+    }
+    if (i === 1) {
+      assert.ok(body.tools.some((t: any) => t.function.name === 'mcp_resource'), 'loaded by tool_search');
+      return { toolCalls: [{ name: 'mcp_resource', arguments: { server: 'notes', uri: 'notes://readme' } }] };
+    }
+    return { content: 'done' };
+  });
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'ask', mcpServers: notesServer(true), web: { searchProvider: 'duckduckgo' } }) });
+  try {
+    await agent.run('what do the notes say?');
+    assert.match(lastToolResult(srv.requests[2]), /NOTES: the deploy password rotates on Fridays/);
   } finally {
     await agent.dispose();
     await srv.close();

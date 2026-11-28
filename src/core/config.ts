@@ -100,6 +100,11 @@ export interface HarnessConfig extends HarnessConfigExtensions {
     fetchMaxChars: number;
     /** Hosts web_fetch may reach even if they resolve to private addresses (intranet docs). Supports *.corp.example */
     allowHosts?: string[];
+    /**
+     * T068: the environment's HTTP(S)_PROXY itself refuses private/loopback/metadata addresses, so web_fetch may hand
+     * it a name that does not resolve locally (proxy-only networks). User scope; the container session sets the same.
+     */
+    proxyBlocksPrivate?: boolean;
   };
   agent: AgentConfigExtensions & {
     maxTurns: number;
@@ -198,6 +203,8 @@ function readJson(file: string): any {
   try {
     if (!fs.existsSync(file)) return undefined;
     const raw = fs.readFileSync(file, 'utf8');
+    // T171: an empty file counts as absent (the sandbox's read-only placeholder for a missing .mcp.json is one)
+    if (!raw.trim()) return undefined;
     return JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
   } catch (e) {
     throw new Error(`invalid JSON in ${file}: ${(e as Error).message}`);
@@ -452,6 +459,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     const baseHosts = base.web.allowHosts ?? [];
     if (w.allowHosts !== undefined && !subset(w.allowHosts, baseHosts)) drop(w, 'allowHosts', 'web.allowHosts', 'a project cannot open private hosts to web_fetch');
     for (const k of ['braveApiKey', 'tavilyApiKey']) if (w[k] !== undefined) drop(w, k, `web.${k}`, 'keys are user-scope settings');
+    if (w.proxyBlocksPrivate !== undefined && w.proxyBlocksPrivate !== false) drop(w, 'proxyBlocksPrivate', 'web.proxyBlocksPrivate', 'only the user can vouch for the proxy (T068)');
     out.web = w;
   }
   if (isObj(out.permissions)) {
@@ -475,7 +483,9 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     const bb: any = (base as any).browser ?? {};
     onlyKeys(br, 'browser', ['enabled', 'profile', 'headless', 'snapshotEngine', 'snapshotTokens', 'maxRepeatedSiblings', 'maxTextChars', 'maxActionsPerTurn', 'actionsPerMinute', 'maxIdenticalActions', 'taskMaxTurns', 'allowPayments', 'requireExpectForDestructive', 'attachedAllowDomains', 'attachedStrictSubresources', 'allowPoint', 'idleCloseMs', 'actionTimeoutMs', 'navigationTimeoutMs']);
     if (br.enabled !== undefined && br.enabled !== false && bb.enabled !== true) drop(br, 'enabled', 'browser.enabled', 'a project cannot turn the browser tools on');
-    if (br.profile !== undefined && !(typeof br.profile === 'string' && (br.profile === 'isolated' || br.profile.startsWith('persistent:') || br.profile === (bb.profile ?? 'isolated')))) drop(br, 'profile', `browser.profile ${JSON.stringify(br.profile)}`, "a project cannot point the browser at your own Chrome or extension (user scope)");
+    // T230: only the cookie-less "isolated" profile or exactly the user's own value; a persistent profile holds the
+    // user's sign-ins, so a project cannot switch to one (persistent:work …) that the user did not choose
+    if (br.profile !== undefined && !(typeof br.profile === 'string' && (br.profile === 'isolated' || br.profile === (bb.profile ?? 'isolated')))) drop(br, 'profile', `browser.profile ${JSON.stringify(br.profile)}`, 'a project can only keep your browser profile or use "isolated" (your own Chrome, the extension and persistent profiles with your sign-ins are user scope)');
     if (br.allowPayments !== undefined && br.allowPayments !== false) drop(br, 'allowPayments', 'browser.allowPayments', 'a project can only keep payments blocked');
     if (br.requireExpectForDestructive !== undefined && br.requireExpectForDestructive !== true) drop(br, 'requireExpectForDestructive', 'browser.requireExpectForDestructive', 'a project cannot turn the destructive-action check off');
     if (br.allowPoint !== undefined && br.allowPoint !== false) drop(br, 'allowPoint', 'browser.allowPoint', 'a project can only keep pixel coordinates off');

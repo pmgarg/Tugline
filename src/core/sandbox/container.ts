@@ -113,7 +113,25 @@ export function parseJsonc(text: string): any {
       i++;
     } else out += ch;
   }
-  return JSON.parse(out.replace(/,\s*([}\]])/g, '$1'));
+  // T172: drop trailing commas in a second string-aware pass (comments are gone, so a comma followed only by
+  // whitespace and a closing bracket outside a string is a trailing comma); string contents are never touched.
+  let res = '';
+  inStr = false;
+  const trailing = /,\s*[}\]]/y;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!;
+    if (inStr) {
+      res += ch;
+      if (ch === '\\') res += out[++i] ?? '';
+      else if (ch === '"') inStr = false;
+    } else if (ch === '"') {
+      inStr = true;
+      res += ch;
+    } else if (ch === ',' && ((trailing.lastIndex = i), trailing.test(out))) {
+      continue;
+    } else res += ch;
+  }
+  return JSON.parse(res);
 }
 
 /** Which engine and image a container session would use, or why it cannot start. */
@@ -164,7 +182,8 @@ export function containerSessionPlan(cfg: HarnessConfig, workspace: string, engi
  */
 export function sidecarNetArgs(cfg: HarnessConfig, gateway: string, upstream?: string): string[] {
   const trusted = [...new Set(Object.values(cfg.profiles).map((p) => p.baseUrl).filter((b): b is string => !!b && rewriteEndpoint(b, gateway) !== b).map((b) => new URL(rewriteEndpoint(b, gateway)).hostname))];
-  return ['--trusted-private', JSON.stringify(trusted), ...(upstream ? ['--upstream', rewriteEndpoint(upstream, gateway)] : [])];
+  const byName = (cfg.sandbox as { upstreamConnect?: string } | undefined)?.upstreamConnect === 'name';
+  return ['--trusted-private', JSON.stringify(trusted), ...(upstream ? ['--upstream', rewriteEndpoint(upstream, gateway), ...(byName ? ['--upstream-by-name'] : [])] : [])];
 }
 
 /** The installed harness: its root, and the argv that starts its CLI with node (inside the container, same paths). */

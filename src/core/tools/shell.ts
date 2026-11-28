@@ -246,6 +246,11 @@ export interface SpawnSpec {
   ptyInner?: { file: string; args: string[] };
   /** N36 review finding 9: the per-command container this spawn starts, killed on timeout or abort */
   container?: { engine: string; name: string };
+  /**
+   * T171: called once when the spawned process has ended, with its output; the wrapper that set it cleans up (the
+   * sandbox removes the placeholders it created) and may return a note to append to the output.
+   */
+  onExit?: (output: string) => string | undefined;
 }
 export type CommandWrap = (spec: SpawnSpec) => SpawnSpec;
 /** Factories return a wrapper for this config, or undefined to leave commands unchanged (SPEC S0.7). */
@@ -487,7 +492,10 @@ export function execCommand(opts: {
   const built = buildSpawnSpec(opts);
   opts.onSpawn?.(built);
   const { file, args, env, cwd } = built;
-  if (opts.signal?.aborted) return Promise.resolve({ exitCode: null, output: 'cancelled before start', timedOut: false, durationMs: 0 });
+  if (opts.signal?.aborted) {
+    built.onExit?.('');
+    return Promise.resolve({ exitCode: null, output: 'cancelled before start', timedOut: false, durationMs: 0 });
+  }
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
@@ -516,15 +524,24 @@ export function execCommand(opts: {
     child.stderr.on('data', (d) => {
       if (out.length < cap) out += d.toString();
     });
+    const ended = (output: string): string => {
+      let note: string | undefined;
+      try {
+        note = built.onExit?.(output);
+      } catch {
+        /* cleanup never breaks the result */
+      }
+      return note ? `${output.replace(/\n?$/, '\n')}${note}\n` : output;
+    };
     child.on('error', (e) => {
       clearTimeout(timer);
-      resolve({ exitCode: 127, output: `failed to start: ${e.message}`, timedOut: false, durationMs: Date.now() - started });
+      resolve({ exitCode: 127, output: ended(`failed to start: ${e.message}`), timedOut: false, durationMs: Date.now() - started });
     });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
       if (built.container) liveContainers.delete(built.container.name);
       opts.signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode: code ?? (sig ? 128 : null), output: out, timedOut, durationMs: Date.now() - started });
+      resolve({ exitCode: code ?? (sig ? 128 : null), output: ended(out), timedOut, durationMs: Date.now() - started });
     });
   });
 }
@@ -613,6 +630,7 @@ export const bashTool: ToolDef<BashArgs> = {
       if (!coreSettings(ctx.config).backgroundJobs) throw new ToolError('background jobs are disabled (agent.backgroundJobs is false). Run the command in the foreground with a timeout instead.');
       const spec = buildSpawnSpec({ argv, shellCommand: argv ? undefined : command, cwd, env, sandbox, wrap });
       const job = startJob({ ...spec, command, sessionId: ctx.sessionId, homeDir: ctx.config.homeDir, persist: !!a.persist });
+      if (spec.onExit) job.onEnd.push(() => void spec.onExit?.('')); // T171: the sandbox's placeholders go when the job ends
       ctx.emit({ type: 'job', jobId: job.id, phase: 'start', command });
       job.onEnd.push((j) => ctx.emit({ type: 'job', jobId: j.id, phase: 'end', command: j.command, exitCode: j.exitCode ?? null, text: j.status }));
       return {
@@ -631,7 +649,12 @@ export const bashTool: ToolDef<BashArgs> = {
       try {
         const spec = buildSpawnSpec(spawnOpts);
         onSpawn(spec);
-        res = await ctx.host.runCommand({ ...spec, command, timeoutMs, signal: ctx.signal });
+        try {
+          res = await ctx.host.runCommand({ ...spec, command, timeoutMs, signal: ctx.signal });
+        } finally {
+          const note = spec.onExit?.(res?.output ?? '');
+          if (res && note) res = { ...res, output: `${res.output.replace(/\n?$/, '\n')}${note}\n` };
+        }
       } catch (e) {
         throw new ToolError(`the ${ctx.host.kind} host failed to run the command (${(e as Error).message}); it was not run again. Check the result before retrying.`);
       }
