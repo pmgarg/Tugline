@@ -60,6 +60,24 @@ export interface ContainerSettings {
   mounts?: { from: string; to?: string; mode?: 'ro' | 'rw' }[];
   /** Extra environment for the session (Qwen: SANDBOX_ENV). Credential-looking names are refused. User scope only. */
   env?: Record<string, string>;
+  /**
+   * T320: your PreToolUse / PermissionRequest guard hooks in a container session. "refuse" (default): the session does
+   * not start while such hooks are configured (they would not run). "inside": they run inside the container, in the
+   * session's image (a hook whose command is missing there fails, and a failing guard blocks the call). User scope.
+   */
+  guardHooks?: 'refuse' | 'inside';
+}
+
+/** T320: the hook events that guard tool calls; a container session runs them inside or refuses to start. */
+export const GUARD_HOOK_EVENTS = ['PreToolUse', 'PermissionRequest'] as const;
+
+function guardHooksOf(cfg: HarnessConfig): Record<string, unknown[]> {
+  const out: Record<string, unknown[]> = {};
+  for (const ev of GUARD_HOOK_EVENTS) {
+    const list = (cfg.hooks as Record<string, unknown[] | undefined> | undefined)?.[ev];
+    if (Array.isArray(list) && list.length) out[ev] = list;
+  }
+  return out;
 }
 
 declare module '../config.js' {
@@ -143,6 +161,11 @@ export function containerSessionPlan(cfg: HarnessConfig, workspace: string, engi
   if (want === 'auto') engine = probe('docker') ? 'docker' : probe('podman') ? 'podman' : undefined;
   else engine = probe(want) ? (want as 'docker' | 'podman') : undefined;
   if (!engine) return { ok: false, reason: want === 'auto' ? 'neither docker nor podman can run here (install one, or start the Docker daemon)' : `${want} is not installed or cannot run (\`${want} version\` failed)` };
+  const guards = guardHooksOf(cfg);
+  if (Object.keys(guards).length && (st.guardHooks ?? 'refuse') !== 'inside') {
+    const list = Object.entries(guards).map(([ev, l]) => `${ev} (${l.length})`).join(', ');
+    return { ok: false, engine, reason: `you have guard hooks configured (${list}) and they would not run inside the container session. Set "container": { "guardHooks": "inside" } in your user config to run them inside the container (their commands must exist in the image; a guard that cannot run blocks the call), or remove them, or run without --container` };
+  }
   const trusted = cfg.trust?.workspaceTrusted ?? isWorkspaceTrusted(cfg.homeDir, workspace);
   const envFile = path.join(workspace, '.tugline', 'environment.Dockerfile');
   if (fs.existsSync(envFile)) {
@@ -298,7 +321,8 @@ export function innerConfig(cfg: HarnessConfig, gateway: string, relayUrl?: (bas
     web: { ...cfg.web, braveApiKey: undefined, tavilyApiKey: undefined },
     agent: cfg.agent,
     skills: { disabled: cfg.skills.disabled },
-    hooks: {},
+    // T320: guard hooks run inside only when the user asked (containerSessionPlan refuses otherwise); other hooks stay on the host side's config only
+    hooks: settingsOf(cfg).guardHooks === 'inside' ? guardHooksOf(cfg) : {},
     mcpServers: {},
     // the container is the sandbox: commands run inside it; the session switch is off so the inner harness does not recurse
     sandbox: { ...sb, session: 'host', runner: 'none', mode: undefined, require: false, required: false, containerSession: true },

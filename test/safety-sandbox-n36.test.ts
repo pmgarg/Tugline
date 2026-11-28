@@ -373,6 +373,27 @@ test('N36 AC3: Podman runs the same container session', { skip: !PODMAN && 'podm
   assert.equal(r.left, '');
 });
 
+test('T320 a container session with guard hooks refuses to start unless they run inside (container.guardHooks: "inside")', () => {
+  const probe = () => true;
+  const ws = tmpWorkspace({});
+  const guard = { PreToolUse: [{ matcher: 'Bash', command: 'exit 2' }], PermissionRequest: [{ command: 'true' }], PostToolUse: [{ command: 'echo post' }] };
+  const refused = containerSessionPlan(testConfig('http://x/v1', { hooks: guard }), ws, 'docker', probe);
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason!, /guard hooks configured \(PreToolUse \(1\), PermissionRequest \(1\)\) and they would not run inside the container session/);
+  assert.match(refused.reason!, /"guardHooks": "inside"/);
+  // non-guard hooks alone do not refuse the session
+  assert.equal(containerSessionPlan(testConfig('http://x/v1', { hooks: { PostToolUse: [{ command: 'echo post' }] } }), ws, 'docker', probe).ok, true);
+  assert.deepEqual((innerConfig(testConfig('http://x/v1', { hooks: guard }), '172.17.0.1') as any).hooks, {});
+  // "inside": the session starts and the inner config carries exactly the guard hooks
+  const cfg = testConfig('http://x/v1', { hooks: guard, container: { guardHooks: 'inside' } });
+  assert.equal(containerSessionPlan(cfg, ws, 'docker', probe).ok, true);
+  assert.deepEqual((innerConfig(cfg, '172.17.0.1') as any).hooks, { PreToolUse: guard.PreToolUse, PermissionRequest: guard.PermissionRequest });
+  // a project cannot choose "inside" for the user (container.* other than image is user scope)
+  const ws2 = tmpWorkspace({ '.tugline/config.json': JSON.stringify({ container: { guardHooks: 'inside' } }) });
+  const loaded = loadConfig({ workspace: ws2, trusted: true, noUserConfig: true } as any);
+  assert.notEqual((loaded as any).container?.guardHooks, 'inside');
+});
+
 test('N36 AC3: image selection: environment.Dockerfile and devcontainer need a trusted workspace; config and default otherwise (unit)', () => {
   const probe = () => true;
   const ws = tmpWorkspace({ '.tugline/environment.Dockerfile': 'FROM node:22-bookworm-slim\nRUN echo hi\n' });
