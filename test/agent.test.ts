@@ -86,7 +86,7 @@ test('headless run with ask mode denies risky calls instead of hanging', async (
 test('interactive approval: allow-always adds a session rule; deny feedback reaches the model', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((b, i) => {
-    if (i < 2) return { toolCalls: [{ name: 'bash', arguments: { command: i === 0 ? 'npm --version' : 'npm --version --json' } }] };
+    if (i < 2) return { toolCalls: [{ name: 'bash', arguments: { command: i === 0 ? 'ls -la' : 'ls -a' } }] };
     if (i === 2) return { toolCalls: [{ name: 'write_file', arguments: { path: 'x.txt', content: 'hi' } }] };
     return { content: 'done' };
   });
@@ -97,7 +97,7 @@ test('interactive approval: allow-always adds a session rule; deny feedback reac
   });
   await agent.run('go');
   await srv.close();
-  assert.equal(asked, 2, 'second npm call auto-allowed by the session rule bash(npm --version*)');
+  assert.equal(asked, 2, 'second ls call auto-allowed by the session rule bash(ls*) (npm would get an exact rule, T136)');
   assert.match(lastToolResult(srv.requests[3]), /use notes.md instead/);
 });
 
