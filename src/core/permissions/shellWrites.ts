@@ -27,7 +27,8 @@ export interface ShellWrite {
   by: string;
 }
 
-const FILE_REDIR = /^(?:\d*(?:>|>>|>\||<>)|&>|&>>|>&)$/;
+/** Redirections that open a file for writing: `>f` `>>f` `>|f` `<>f` `>&f` `&>f` `&>>f`, with or without a descriptor (`1>&f`, T189). */
+const FILE_REDIR = /^(?:\d*(?:>|>>|>\||<>|>&)|&>|&>>)$/;
 
 /** Positional words of argv[1..], skipping options and the values of `valueOpts`. */
 function positionals(args: string[], valueOpts: string[] = []): string[] {
@@ -73,7 +74,8 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   const add = (p: string | undefined, op: ShellWrite['op'], by: string) => {
     if (p && !/^\$|^-$/.test(p) && !/^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) out.push({ path: path.resolve(cwd, p), op, by });
   };
-  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(r.op === '>&' && /^\d+$|^-$/.test(r.target))) add(r.target, 'write', r.op.replace(/^\d+/, ''));
+  // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
+  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target))) add(r.target, 'write', r.op.replace(/^\d+/, ''));
   const [prog, ...args] = c.argv;
   if (!prog) return out;
   switch (prog) {
@@ -184,9 +186,9 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
  */
 export const UNKNOWN_CWD = '/__tug_unknown_cwd__';
 
-/** Where `cd ARGS` goes, or null when that is only known at run time. `cd` alone and `cd ~` go home. */
-function cdTarget(dir: string, args: string[]): string | null {
-  const a = args.filter((x) => !/^-[LPe@]+$/.test(x));
+/** Where `cd ARGS` goes, or null when that is only known at run time. `cd` alone and `cd ~` go home; `cd -` and `cd ~-` (the previous directory) are unknown. */
+export function cdTarget(dir: string, args: string[]): string | null {
+  const a = args.filter((x) => !/^-[LPe@]+$/.test(x) && x !== '--');
   if (a.length === 0) return os.homedir();
   if (a.length > 1) return null;
   const t = a[0]!;
@@ -201,14 +203,39 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
   const out: ShellWrite[] = [];
   let dir = cwd;
   let unknown = false;
+  // T126: pushd/popd keep a directory stack (an entry is null when that directory was unknown)
+  const stack: (string | null)[] = [];
+  const moveTo = (args: string[]) => {
+    const to = cdTarget(dir, args);
+    if (to === null) unknown = true;
+    else {
+      dir = to;
+      // an absolute cd re-anchors a directory that was unknown; a relative one after an unknown stays unknown
+      if (args.some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || !args.filter((x) => !x.startsWith('-')).length) unknown = false;
+    }
+  };
   for (const c of n.commands) {
-    if (c.argv[0] === 'cd') {
-      const to = cdTarget(dir, c.argv.slice(1));
-      if (to === null) unknown = true;
+    const prog = c.argv[0];
+    if (prog === 'cd') {
+      moveTo(c.argv.slice(1));
+      continue;
+    }
+    if (prog === 'pushd') {
+      const args = c.argv.slice(1).filter((x) => x !== '-n');
+      // `pushd` alone swaps the top two entries and `pushd +N` / `-N` rotates the stack: not followed, so unknown
+      if (!args.length || /^[+-]\d+$/.test(args[0]!)) unknown = true;
       else {
-        dir = to;
-        // an absolute cd re-anchors a directory that was unknown; a relative one after an unknown stays unknown
-        if (c.argv.slice(1).some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || c.argv.length === 1) unknown = false;
+        stack.push(unknown ? null : dir);
+        moveTo(args);
+      }
+      continue;
+    }
+    if (prog === 'popd') {
+      const back = c.argv.length === 1 && stack.length ? stack.pop() : null;
+      if (back === null || back === undefined) unknown = true;
+      else {
+        dir = back;
+        unknown = false;
       }
       continue;
     }
@@ -216,6 +243,6 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
     // after a `cd` we cannot follow the relative targets also land under an unknown directory: policy asks for those
     if (unknown) out.push(...targetsOf(c, UNKNOWN_CWD).filter((w) => w.path.startsWith(UNKNOWN_CWD)));
   }
-  if (depth < 4) for (const inner of [...n.shell, ...n.subst]) out.push(...shellWriteTargets(inner, dir, depth + 1));
+  if (depth < 4) for (const inner of [...n.shell, ...n.subst, ...n.execs]) out.push(...shellWriteTargets(inner, dir, depth + 1));
   return out;
 }

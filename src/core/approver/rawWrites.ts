@@ -81,7 +81,12 @@ export function rawSelfModWrite(command: string, cwd: string, isSelfMod: (absPat
   const pieces = command.split(/(?:&&|\|\||;|\n|(?<!>)\|(?!\|))/);
   for (const raw of pieces) {
     const piece = raw.replace(/^[\s({]+|[\s)}]+$/g, '');
-    if (/^(?:builtin\s+)?(?:cd|pushd)$/.test(piece)) {
+    // T126: `popd` and a bare `pushd` (swap) go to a directory we do not track: unknown
+    if (/^(?:builtin\s+)?(?:popd(?:\s.*)?|pushd(?:\s+[+-]\d+)?)$/.test(piece)) {
+      dir = null;
+      continue;
+    }
+    if (/^(?:builtin\s+)?cd$/.test(piece)) {
       dir = process.env.HOME ?? os.homedir(); // a bare `cd` goes home
       continue;
     }
@@ -89,7 +94,8 @@ export function rawSelfModWrite(command: string, cwd: string, isSelfMod: (absPat
     if (cd) {
       const t = stripRawRedirectTargetToken(cd[1]!.trim());
       // `cd -` goes to the previous directory, which we do not track: unknown, not a folder called "-"
-      dir = /[$`*?]/.test(t) || !t || t === '-' ? null : dir === null ? null : path.resolve(dir, t.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
+      // `cd ~-` / `cd ~+` (and `~user`) are not followed either; an absolute or ~ target re-anchors an unknown directory
+      dir = /[$`*?]/.test(t) || !t || t === '-' || /^~[^/]/.test(t) ? null : dir === null && !path.isAbsolute(t) && !t.startsWith('~') ? null : path.resolve(dir ?? '/', t.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
       continue;
     }
     const resolve = (t: string): string | null => {

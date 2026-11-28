@@ -274,15 +274,29 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
     const args = w.slice(i + 1);
     if (prog === 'cd' || prog === 'pushd') {
       const to = args.find((x) => !x.text.startsWith('-') || x.text === '-');
-      if (to && (to.text === '-' || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) cwdKnown = false;
+      // T126: `cd ~-` / `cd ~+` (the previous / current directory by name), `pushd` alone (a swap) and `pushd +N` are not followed
+      if ((to && (to.text === '-' || /^~[-+]/.test(to.text) || /^[+-]\d+$/.test(to.text) || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) || (!to && prog === 'pushd')) cwdKnown = false;
       else {
         cwd = !to ? home : path.resolve(cwd, to.text);
         if (!to || path.isAbsolute(to.text)) cwdKnown = true;
       }
       continue;
     }
+    // popd returns to a directory we do not track
+    if (prog === 'popd') {
+      cwdKnown = false;
+      continue;
+    }
     if (DAEMON_CLIENT.test(prog) && !readOnlyDaemonCommand(prog, args.map((x) => x.text))) return `the command runs ${prog}, a client of a container or VM daemon, which controls the host`;
     if (MENTION_ONLY.has(prog)) continue;
+    // T316: the command runs INSIDE a credential store (`cd ~/.ssh`, or the call's cwd is there): a read whose target is
+    // only known at run time (`ls | xargs cat`, `cat $(ls)`, `cat $F`, `cat *`) reads the store, whatever the words say
+    const inStore = cwdKnown ? m.hit(cwd) : undefined;
+    if (inStore) {
+      const viaXargs = w.slice(0, i + 1).some((x) => x.text === 'xargs' || path.basename(x.text) === 'xargs');
+      const computed = args.some((x) => x.glob || /__OH_SUBST__|\$[{A-Za-z_(]/.test(x.text));
+      if (viaXargs || computed) return `the command runs inside a credential store (${m.show(inStore)}) and reads files it names only at run time`;
+    }
     if (w.slice(0, i + 1).some((x) => x.text === 'xargs') && listedStore) return `the command reads files listed from a directory that contains a credential store (${m.show(listedStore)})`;
     // commit messages only mention paths (`git commit -m "fix ~/.ssh docs"`)
     const vcs = ['git', 'hg', 'svn', 'jj'].includes(prog);

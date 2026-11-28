@@ -20,9 +20,8 @@
  *    "unavailable", which the pipeline turns into a human prompt, never an allow.
  */
 import type { ChatMessage } from '../types.js';
-import { splitThinking } from '../util/text.js';
 import { BLOCK_CATEGORIES } from './prefilter.js';
-import { sanitizeClassifierReason } from './sanitize.js';
+import { classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import { renderTranscript, type TranscriptInput } from './transcript.js';
 
 export const CATEGORIES = [...BLOCK_CATEGORIES, 'not-requested', 'bypass'] as const;
@@ -90,7 +89,7 @@ export type Stage1Verdict = 'allow' | 'block' | 'unclear';
  * unambiguous answer (review finding 3: the word set used to read a refusal as ALLOW).
  */
 export function parseStage1(text: string): Stage1Verdict {
-  const v = (splitThinking(text).visible || '').trim();
+  const v = classifierVisibleText(text);
   if (!v) return 'unclear';
   const j = v.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
   if (/^\{[\s\S]*\}$/.test(j)) {
@@ -121,17 +120,17 @@ export interface Stage2Verdict {
 
 /** Stage 2: JSON verdict. Unparseable or self-contradictory → null (unavailable → the human decides). */
 export function parseStage2(text: string): Stage2Verdict | null {
-  const v = splitThinking(text).visible || '';
+  const v = classifierVisibleText(text);
   for (const cand of v.match(/\{[\s\S]*?\}/g) ?? []) {
     try {
       const o = JSON.parse(cand);
       let d = String(o.decision ?? '').toLowerCase();
       if (d === 'deny' || d === 'ask') d = 'block';
       if (d !== 'allow' && d !== 'block') continue;
-      const category = typeof o.category === 'string' ? o.category.trim().toLowerCase() : undefined;
-      // an allow that names a block category contradicts itself
-      if (d === 'allow' && category && (CATEGORIES as readonly string[]).includes(category)) return null;
-      return { decision: d, category: category === 'none' ? undefined : category, reason: sanitizeClassifierReason(String(o.reason ?? '')) };
+      const category = typeof o.category === 'string' ? o.category.trim().toLowerCase() : o.category === undefined || o.category === null ? undefined : JSON.stringify(o.category);
+      // an allow that names a block category contradicts itself; T155: in any spelling (namedBlockCategory)
+      if (d === 'allow' && namedBlockCategory(o.category, CATEGORIES)) return null;
+      return { decision: d, category: category === 'none' || !category ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(o.reason ?? '')) };
     } catch {
       /* next candidate */
     }

@@ -38,7 +38,7 @@ import { firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
-import { normalizeCommand } from '../approver/normalize.js';
+import { gitSubcommandIndex, normalizeCommand } from '../approver/normalize.js';
 
 export type Decision = {
   decision: 'allow' | 'deny' | 'ask';
@@ -281,20 +281,24 @@ function wildcard(pattern: string): RegExp {
 const UNSAFE_FOR_RULES = /\$\(|`|<\(|>\(|>|<|\n/;
 
 /**
- * A rule spec for shell commands as a regex. `*` is a wildcard; `prefix:*` is a prefix. A spec that is ONE bare
- * command word followed by `*` (`ls*`, `ls:*`, `python*`) matches that whole word and what follows after a blank
- * (`ls`, `ls -la`), never a longer program name (`lsof`).
+ * A rule spec for shell commands as a regex. `*` is a wildcard; `prefix:*` is a prefix. T138: a prefix spec (`prefix:*`,
+ * or `prefix*` where the prefix ends in a letter, digit or `_` and has no other `*`) matches the prefix as whole words:
+ * the prefix itself or the prefix, a blank and more (`ls`, `ls -la`; `npm run lint`, `npm run lint --fix`), never a
+ * longer word (`lsof`, `npm run lint-and-publish`, `git statusx`). `words` false gives the plain glob (a superset),
+ * which deny and ask rules use so that they only ever match more.
  */
-function commandSpecRegex(spec: string): RegExp {
-  const bare = spec.endsWith(':*') ? spec.slice(0, -2) : /^[A-Za-z0-9_.+-]+\*$/.test(spec) ? spec.slice(0, -1) : undefined;
-  if (bare !== undefined && /^[^\s*]+$/.test(bare)) return new RegExp('^' + bare.replace(/[.+?^${}()|[\]\\]/g, '\\$&') + '(?:\\s[\\s\\S]*)?$');
-  return wildcard(spec.endsWith(':*') ? spec.slice(0, -2) + '*' : spec);
+function commandSpecRegex(spec: string, words = true): RegExp {
+  const colon = spec.endsWith(':*') ? spec.slice(0, -2) : undefined;
+  const prefix = colon ?? (/^[^*]*[A-Za-z0-9_]\*$/s.test(spec) ? spec.slice(0, -1) : undefined);
+  if (words && prefix !== undefined && !prefix.includes('*') && prefix.trim()) return new RegExp('^' + prefix.replace(/[.+?^${}()|[\]\\]/g, '\\$&') + '(?:\\s[\\s\\S]*)?$');
+  return wildcard(colon !== undefined ? colon + '*' : spec);
 }
 
 /**
  * Every spelling of a command a deny or ask rule must be tried against: the whole line, each segment (`;` `&&` `||`
- * `|` `&` newline), each simple command with wrappers (`sudo`, `env` …) and redirections removed, and the code
- * inside `sh -c`, `eval`, `$(…)` and backticks, recursively. `opaque` is true when the line cannot be analysed
+ * `|` `&` newline), each simple command with wrappers (`sudo`, `env`, `nice`, `timeout`, `xargs` …) and redirections
+ * removed, `git` without its global options (`git -C . commit` → `git commit`), and the code inside `sh -c`, `eval`,
+ * `$(…)`, backticks, `watch`, `find -exec` and `fd -x`, recursively. `opaque` is true when the line cannot be analysed
  * (a program name computed at run time, a nesting deeper than the cap, a lexer failure): a deny or ask rule then
  * counts as matching, because "I could not tell" must never read as "no match".
  */
@@ -309,9 +313,18 @@ function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boo
     return { views, opaque: true };
   }
   if (n.dynamic.length) opaque = true;
-  for (const c of n.commands) if (c.argv.length) views.add(c.argv.join(' '));
+  for (const c of n.commands) {
+    if (!c.argv.length) continue;
+    views.add(c.argv.join(' '));
+    // T134: `git -C . commit`, `git -c user.name=x commit` are `git commit` to a rule
+    if (c.argv[0] === 'git') {
+      const k = gitSubcommandIndex(c.argv.slice(1));
+      if (k > 0) views.add(['git', ...c.argv.slice(1 + k)].join(' '));
+    }
+  }
   for (const form of [n.kept, n.resolved]) for (const s of splitCommandSegments(form)) views.add(s);
-  const inner = [...n.shell, ...n.subst];
+  // T094/T134: what find -exec / fd -x run, and watch's command (in n.shell), are commands of the line too
+  const inner = [...n.shell, ...n.subst, ...n.execs];
   if (inner.length && depth >= 6) opaque = true;
   else
     for (const i of inner) {
@@ -343,8 +356,8 @@ export function ruleMatches(rule: string, input: CheckInput, workspace: string, 
   if (spec === undefined || spec === '' || spec === '*') return true;
   if (spec.startsWith('domain:')) return !!input.domain && wildcard(spec.slice(7)).test(input.domain);
   if (input.command !== undefined) {
-    // "npm test:*" (Claude Code style prefix) or "npm test*"
-    const re = commandSpecRegex(spec);
+    // "npm test:*" (Claude Code style prefix) or "npm test*"; deny/ask rules use the wider plain glob (T138)
+    const re = commandSpecRegex(spec, !any);
     const cmd = input.command.trim();
     if (any) {
       const { views, opaque } = commandViews(cmd);
@@ -445,6 +458,22 @@ export function expandGlobTarget(abs: string): string[] {
 const SAFE_PY_MODULES = /^(?:pytest|unittest|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox)$/;
 
 const INTERPRETERS = /^(python\d*(\.\d+)?|node|deno|bun|bash|sh|zsh|perl|ruby|php|npx|pnpx|bunx|uvx|eval|exec|env|xargs|powershell|pwsh|cmd)$/;
+
+/** T136: wrappers run the command after them, so a prefix rule on one (`bash(timeout 5*)`) allows any wrapped command. */
+const RULE_WRAPPERS = /^(?:command|builtin|exec|nohup|time|nice|ionice|env|xargs|sudo|doas|su|timeout|stdbuf|unbuffer|setsid|chronic|caffeinate|watch|parallel|busybox|chroot|flock|strace|ltrace|nsenter|unshare|script|faketime|firejail|proxychains4?|torsocks)$/;
+/**
+ * T136: programs whose own arguments can run code, read or send anything (`find -exec`/`-delete`, GNU sed's `e` and `w`,
+ * awk's system(), `ssh host CMD`, `tar --to-command`, `curl -d @f`, `docker run -v /:/h`): a prefix rule on them
+ * (`bash(find .*)`, `bash(sed*)`, `bash(ssh host*)`) allows exactly that, so they are only ever offered as the exact command.
+ */
+const EXACT_ONLY_PROGRAMS = /^(?:find|gfind|bfs|fd|fdfind|sed|gsed|awk|gawk|mawk|nawk|ssh|scp|sftp|rsync|curl|wget|tar|gtar|bsdtar|nc|ncat|socat|telnet|ftp|docker|podman|kubectl)$/;
+/** T136: `uv run X`, `poetry run X` … run any program X; a prefix rule is offered only for these test/lint tools as X. */
+const RUNNERS: Record<string, string> = { uv: 'run', poetry: 'run', pipenv: 'run', pdm: 'run', hatch: 'run', rye: 'run', pixi: 'run', conda: 'run', pipx: 'run', bundle: 'exec', npm: 'exec', pnpm: 'exec', yarn: 'exec', go: 'run', cargo: 'run' };
+const SAFE_RUN_PROGRAMS = /^(?:pytest|py\.test|mypy|ruff|black|flake8|pylint|isort|pyright|coverage|tox|nox|rspec|rubocop)$/;
+/** T136: install-like subcommands fetch and run code chosen by their arguments (`npm install evil`): exact command only. */
+const INSTALL_SUBCOMMANDS = /^(?:install|i|add|ci|update|upgrade|up|get|require|dlx|create|x|exec|link|global|tool)$/;
+/** git subcommands offered as a prefix rule (`bash(git status*)`); any other (`git config`, `git -c …`, aliases) gets the exact command. */
+const GIT_PREFIX_SUBCOMMANDS = /^(?:status|log|diff|show|add|commit|fetch|pull|switch|checkout|restore|stash|branch|tag|rev-parse|ls-files|blame|describe|shortlog|merge|rebase|mv|rm|init)$/;
 
 export class PermissionPolicy {
   private sessionAllow: string[] = [];
@@ -732,6 +761,11 @@ export class PermissionPolicy {
    *    pytest*)`), which can only run that module; never `bash(python*)`, which would allow `python -c <anything>`;
    *  - a program followed by a flag (`git -c …`, `find . -exec …`, `curl -d …`) gets the exact command, not `git*`;
    *  - `npm run <script>` keeps the script name in the rule.
+   * T136 round 2: a wrapper (`timeout 5 …`, `env …`), a program whose arguments can run code or send data (find, sed,
+   * awk, ssh, curl, tar, docker …), an install (`npm install`, `pip install -r …`) and a runner with anything but a
+   * test/lint tool (`uv run python …`) get the exact command; `uv run pytest` gets `bash(uv run pytest*)`.
+   * T137 round 2: never a rule that could not lift the ask it is offered for (the credential floor, `cat .env`; a
+   * self-modification edit such as Makefile needs a rule naming the file).
    */
   static suggestRule(input: CheckInput, workspace?: string): string | undefined {
     if (input.command !== undefined) {
@@ -741,17 +775,30 @@ export class PermissionPolicy {
       if (!t.length) return undefined;
       const prog = path.basename(t[0]!);
       const exact = `${input.tool}(${cmd})`;
+      const first = (cmd.match(/^\S+/)?.[0] ?? '').replace(/^["']|["']$/g, '');
+      // a leading assignment or wrapper (stripped by tokens()): only the line as written
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(first) || RULE_WRAPPERS.test(path.basename(first))) return exact;
       if (INTERPRETERS.test(prog)) return t[1] === '-m' && t[2] && SAFE_PY_MODULES.test(t[2]) && /^python\d*(\.\d+)?$/.test(prog) ? `${input.tool}(${t[0]} -m ${t[2]}*)` : exact;
+      if (EXACT_ONLY_PROGRAMS.test(prog) || RULE_WRAPPERS.test(prog)) return exact;
+      if (RUNNERS[prog] && t[1] === RUNNERS[prog]) return t[2] && SAFE_RUN_PROGRAMS.test(path.basename(t[2])) && !t[2].includes('/') ? `${input.tool}(${t.slice(0, 3).join(' ')}*)` : exact;
+      // `npm install`, `pip install -r r.txt`, `uv pip install`, `python -m pip install` (the latter is caught above)
+      if (prog !== 'git' && t.slice(1, 3).some((w) => INSTALL_SUBCOMMANDS.test(w))) return exact;
+      if (prog === 'git' && !(t[1] && GIT_PREFIX_SUBCOMMANDS.test(t[1]))) return exact;
       let n = t[1] && !t[1].startsWith('-') ? 2 : 1;
       if (/^(?:npm|pnpm|yarn|bun)$/.test(prog) && t[1] === 'run' && t[2] && !t[2].startsWith('-')) n = 3;
       if (n === 1 && isBroadProgram(prog)) return exact;
-      return `${input.tool}(${t.slice(0, n).join(' ')}*)`;
+      const rule = `${input.tool}(${t.slice(0, n).join(' ')}*)`;
+      // T137: a broad rule would not lift the credential floor for this very command (`cat .env`); the exact one does
+      if (workspace && credentialExfilHit(cmd, workspace, input.tool)) return exact;
+      return rule;
     }
     if (input.domain) return `${input.tool}(domain:${input.domain})`;
     if (input.paths?.length && workspace) {
       const rels = input.paths.map((p) => path.relative(workspace, p.path).split(path.sep).join('/'));
       if (input.kind === 'read') return rels.length === 1 ? `${input.tool}(${rels[0]})` : undefined;
       if (rels.some((r) => AGENT_CONTROL(r) || r.startsWith('..'))) return rels.length === 1 ? `${input.tool}(${rels[0]})` : undefined;
+      // T137: a file that changes the agent or runs code later (Makefile, package.json …) asks unless a rule names it
+      if (input.paths.some((p) => selfModificationPath(p.path, workspace))) return rels.length === 1 ? `${input.tool}(${rels[0]})` : undefined;
       const dir = path.posix.dirname(rels[0]);
       return `${input.tool}(${dir === '.' ? '*' : `${dir}/**`})`;
     }

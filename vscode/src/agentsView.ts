@@ -182,8 +182,11 @@ export class AgentsView implements vscode.TreeDataProvider<SessionRow>, vscode.D
     if (!r || !req) return false;
     let reply: unknown;
     if (req.kind === 'permission') {
-      const decision = (answer as string | undefined) ?? (await vscode.window.showQuickPick(['allow', 'always', 'deny'], { title: `${r.title}: ${req.title}`, ignoreFocusOut: true }));
+      // T137: no "always" for an approval that no rule can lift
+      const choices = req.noAlways ? ['allow', 'deny'] : ['allow', 'always', 'deny'];
+      let decision = (answer as string | undefined) ?? (await vscode.window.showQuickPick(choices, { title: `${r.title}: ${req.title}`, ignoreFocusOut: true }));
       if (!decision) return false;
+      if (decision === 'always' && req.noAlways) decision = 'allow';
       reply = { decision, feedback: decision === 'deny' ? 'denied from the Agents view' : undefined };
     } else if (req.kind === 'plan') {
       const ok = answer ?? ((await vscode.window.showQuickPick(['Approve', 'Reject'], { title: `${r.title}: approve the plan?` })) === 'Approve');

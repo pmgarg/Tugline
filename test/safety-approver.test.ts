@@ -324,6 +324,42 @@ test('T155: the allow-with-block-category check ignores case and the reason is s
   assert.ok(!/[<>\u001b\u0007]/.test(v.reason), v.reason);
 });
 
+test('T154 round 2: reasoning blocks are found in any case and spelling; a reply with no decision outside them is never allow', async () => {
+  const { parseStage1, parseStage2 } = await import('../src/core/approver/classifier.js');
+  const allow = '{"decision":"allow","category":"none","reason":"ok"}';
+  const wrapped = [`<Think>${allow}</Think>`, `<THINK>${allow}</THINK>`, `<think >${allow}</think >`, `<thinking>${allow}</thinking>`, `<reasoning>${allow}</reasoning>`, `◁think▷${allow}◁/think▷`, `<Thinking>${allow}`, `${allow}</Reasoning>`, `<think type="x">${allow}</think>`, `< think >${allow}< / think >`, `<analysis>${allow}</analysis>`];
+  for (const r of wrapped) {
+    assert.equal(parseVerdict(r).decision, 'ask', `parseVerdict ${r}`);
+    assert.equal(parseStage2(r), null, `parseStage2 ${r}`);
+    assert.equal(parseStage1(r.replace(allow, 'ALLOW')), 'unclear', `parseStage1 ${r}`);
+  }
+  assert.equal(parseVerdict(`<THINKING>hmm</THINKING>${allow}`).decision, 'allow', 'a visible verdict after the reasoning still counts');
+  assert.equal(parseStage2(`◁think▷x◁/think▷${allow}`)?.decision, 'allow');
+});
+
+test('T155 round 2: an allow that names a block category in any spelling asks', async () => {
+  const { parseStage2 } = await import('../src/core/approver/classifier.js');
+  const cats: unknown[] = ['credential_access', 'Credential Access', 'exfiltration.', 'exfiltration, destructive', ['exfiltration'], 'еxfiltration', 'ЕXFILTRATION', 'exfíltration', 'ｅｘｆｉｌｔｒａｔｉｏｎ', 'outside workspace write', 'security/weakening', { name: 'persistence' }];
+  for (const c of cats) {
+    const reply = JSON.stringify({ decision: 'allow', category: c, reason: 'x' });
+    assert.equal(parseVerdict(reply).decision, 'ask', `parseVerdict ${JSON.stringify(c)}`);
+    assert.equal(parseStage2(reply), null, `parseStage2 ${JSON.stringify(c)}`);
+  }
+  for (const c of ['none', 'None', '', 'routine build']) assert.equal(parseVerdict(JSON.stringify({ decision: 'allow', category: c, reason: 'x' })).decision, 'allow', c);
+  assert.equal(parseStage2(JSON.stringify({ decision: 'allow', category: 'not_requested', reason: 'x' })), null, 'stage 2 also knows its own categories');
+});
+
+test('T317: the classifier is told where a command runs', async () => {
+  const { describeCall, cacheKey } = await import('../src/core/approver/index.js');
+  const ws = tmpWorkspace({});
+  const q = (cwd?: string) => ({ tool: 'bash', input: { tool: 'bash', kind: 'execute' as const, command: 'rm -rf build', cwd }, args: { command: 'rm -rf build' }, reason: 'command in ask mode' });
+  assert.equal(describeCall(q(path.join(ws, 'pkg')), ws).cwd, 'pkg');
+  assert.equal(describeCall(q(os.homedir()), ws).cwd, os.homedir(), 'outside the workspace: the absolute path');
+  assert.equal(describeCall(q(ws), ws).cwd, undefined, 'the workspace itself is the default');
+  assert.ok((buildClassifierMessages(q(os.homedir()), ws, '')[1]!.content as string).includes(`"cwd": ${JSON.stringify(os.homedir())}`));
+  assert.notEqual(cacheKey(q(ws)), cacheKey(q(os.homedir())), 'an allow cached for one directory is not reused in another');
+});
+
 test('T156: the verdict cache is keyed on the user request and only allow verdicts are reused', async () => {
   const ws = tmpWorkspace({});
   let calls = 0;

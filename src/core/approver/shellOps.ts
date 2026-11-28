@@ -8,10 +8,10 @@
  * Static analysis has limits (variables, interpreters, `xargs`); those spellings are what the
  * prefilter's obfuscation rules, the sandbox and the classifier are for.
  */
-import os from 'node:os';
 import path from 'node:path';
 import { normalizeCommand } from './normalize.js';
-import { shellWriteTargets } from '../permissions/shellWrites.js';
+import { cdTarget, shellWriteTargets } from '../permissions/shellWrites.js';
+import { patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 
 export interface ShellOps {
   reads: string[];
@@ -24,12 +24,12 @@ const READERS = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'ta
 const GREPS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
 const FETCHERS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'aria2c', 'httpie']);
 /**
- * Flags whose next argument is a value, not a file, for the grep-likes only. Every other reader treats ALL its
+ * Flags whose next argument is a value, not a file, exist for the grep-likes only, and per program (T161 round 2:
+ * readers.ts SEARCH_VALUE_FLAGS; GNU grep's -T and -t take no value, rg's do). Every other reader treats ALL its
  * non-flag words as files: a flag list shared by all programs made `cat -n secrets/k`, `cat -A .env` and `tail -f log`
  * swallow the file as a flag value, so a deny rule on that file never fired. A value mistaken for a file costs nothing
  * (a path that is not under the rule), a file mistaken for a value is a missed read, so this errs on the first.
  */
-const GREP_VALUE_FLAGS = new Set(['-e', '-m', '-A', '-B', '-C', '-g', '--glob', '-t', '--type', '-T', '--max-count']);
 /** Flags whose value is a file the program reads (`grep -f patterns`, `rg --file=…`). */
 const GREP_FILE_FLAGS = new Set(['-f', '--file']);
 
@@ -47,17 +47,24 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     return out;
   }
   let dir = cwd;
+  const stack: string[] = [];
   for (const c of n.commands) {
     const [prog, ...args] = c.argv;
     if (!prog) continue;
-    if (prog === 'cd' && args.length <= 1) {
-      if (!args[0] || args[0] === '~') dir = os.homedir();
-      else if (args[0].startsWith('~/')) dir = path.resolve(os.homedir(), args[0].slice(2));
-      else if (!/^[$~-]/.test(args[0])) dir = path.resolve(dir, args[0]);
+    // cd, and (T126) pushd/popd; a directory only known at run time leaves `dir` as it was (a deny rule cannot place it)
+    if (prog === 'cd' || prog === 'pushd') {
+      const to = cdTarget(dir, args.filter((a) => a !== '-n'));
+      if (prog === 'pushd') stack.push(dir);
+      if (to !== null && !(prog === 'pushd' && !args.length)) dir = to;
+      continue;
+    }
+    if (prog === 'popd') {
+      dir = stack.pop() ?? dir;
       continue;
     }
     for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) out.reads.push(path.resolve(dir, r.target));
     const grepLike = GREPS.has(prog);
+    const valueFlags = SEARCH_VALUE_FLAGS[prog];
     // cp/mv/scp/rsync: `-t DIR` / `--target-directory DIR` is the destination, every other word is a source
     const targetDir = ['cp', 'scp', 'rsync'].includes(prog) ? args.findIndex((a) => a === '-t' || a === '--target-directory') : -1;
     const pos: string[] = [];
@@ -70,7 +77,7 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
       if (a.startsWith('-')) {
         if (grepLike && GREP_FILE_FLAGS.has(a) && args[i + 1]) out.reads.push(path.resolve(dir, args[i + 1]!));
         else if (grepLike && /^--file=/.test(a)) out.reads.push(path.resolve(dir, a.slice(7)));
-        if (grepLike && GREP_VALUE_FLAGS.has(a)) i++;
+        if (grepLike && valueFlags?.has(a)) i++;
         else if (grepLike && GREP_FILE_FLAGS.has(a)) i++;
         else if (i === targetDir) i++;
         continue;
@@ -85,7 +92,7 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
       continue;
     }
     if (GREPS.has(prog)) {
-      const explicitPattern = args.some((a) => a === '-e' || a === '-f' || a.startsWith('--regexp') || a.startsWith('--file'));
+      const explicitPattern = patternByFlag(prog, args);
       for (const p of explicitPattern ? pos : pos.slice(1)) out.reads.push(path.resolve(dir, p));
       continue;
     }
@@ -102,7 +109,7 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     /* best effort */
   }
   if (depth < 3)
-    for (const inner of [...n.shell, ...n.subst]) {
+    for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
       const o = shellOps(inner, dir, depth + 1);
       out.reads.push(...o.reads);
       out.writes.push(...o.writes);

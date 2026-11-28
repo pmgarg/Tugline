@@ -17,9 +17,9 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { CheckInput } from '../permissions/policy.js';
-import { splitCommandSegments } from '../permissions/policy.js';
-import { normalizeCommand } from './normalize.js';
-import { FILE_READERS, PATTERN_FIRST } from './readers.js';
+import { realResolve, splitCommandSegments } from '../permissions/policy.js';
+import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName } from './normalize.js';
+import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 import { physicalPath } from '../util/physicalPath.js';
 import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
 
@@ -142,8 +142,8 @@ function outsideWrite(target: string, workspace: string): boolean {
 /** Write targets in a shell command: redirections, tee, and destinations of cp/mv/ln/install/curl -o. */
 export function commandWriteTargets(command: string): string[] {
   const out: string[] = [];
-  // `>f`, `>>f`, `>|f`, `2>f`, `&>f`, `&>>f` (not `2>&1`, `>&2`, `<>`)
-  for (const m of command.matchAll(/(?<![<>])(?:\d*|&)>{1,2}\|?\s*([^\s;&|<>(]+)/g)) out.push(m[1]!);
+  // `>f`, `>>f`, `>|f`, `2>f`, `&>f`, `&>>f`, and (T189) `>&f`, `1>&f`, `<>f`; not `2>&1`, `>&2`, `>&-`
+  for (const m of command.matchAll(/(?<![<>])(?:\d*|&)(?:>{1,2}\|?|>&|<>)\s*([^\s;&|<>(]+)/g)) if (!/^(?:\d+|-)$/.test(m[1]!)) out.push(m[1]!);
   for (const seg of splitCommandSegments(command)) {
     const t = seg.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
     while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
@@ -200,6 +200,11 @@ export function unsafeRecursiveRm(command: string): string | null {
   return null;
 }
 
+const FIND_VALUE_FLAGS: ReadonlySet<string> = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex', '-type', '-xtype', '-maxdepth', '-mindepth', '-newer', '-user', '-group', '-perm', '-size', '-mtime', '-mmin', '-atime', '-amin', '-ctime', '-cmin', '-printf']);
+/** sed/awk/jq: `-e SCRIPT` (sed) is a script, not a file; their `-f` value is a file. */
+const SCRIPT_VALUE_FLAGS: ReadonlySet<string> = new Set(['-e', '--expression', '-v', '-F']);
+const NO_VALUES: ReadonlySet<string> = new Set();
+
 // N43 (review finding 1): every program the auto-mode fast path treats as a file reader is checked here too
 const SEARCH_PROGS_BASE = ['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'find', 'fd', 'fdfind', 'locate', 'mlocate', 'plocate', 'ls', 'tree', 'du', 'cat', 'head', 'tail', 'less', 'more', 'strings', 'xxd', 'od', 'hexdump', 'base64', 'tac', 'nl', 'zcat', 'bat', 'sqlite3', 'jq', 'yq'];
 const SEARCH_PROGS = new Set([...SEARCH_PROGS_BASE, ...FILE_READERS]);
@@ -235,10 +240,39 @@ function listsOwnParent(prog: string, args: string[], arg: string, workspace: st
   return physicalPath(path.resolve(ws, a)) === path.dirname(ws);
 }
 
+/** System files that hold credentials (T188): reaching one through ANY program, after a `cd` too, is credential access. */
+const SYSTEM_CREDENTIAL_FILES = ['/etc/shadow', '/etc/shadow-', '/etc/gshadow', '/etc/gshadow-', '/etc/sudoers', '/etc/sudoers.d', '/etc/master.passwd', '/etc/security/opasswd'];
+/** Their names, for a relative word when the directory is only known at run time (`cd $X && cp shadow /tmp/x`). */
+const SYSTEM_CREDENTIAL_TAIL = /(?:^|\/)(?:shadow-?|gshadow-?|sudoers(?:\.d)?|master\.passwd|opasswd)$/;
+/** Programs that read every file under a directory operand (`tar cf - .`, `rsync -a . x`, `zip -r`). */
+const RECURSIVE_READERS = new Set(['tar', 'bsdtar', 'gtar', 'zip', '7z', '7za', 'rsync', 'cpio', 'borg', 'restic', 'rg', 'ag', 'ack', 'duplicity']);
+
+/** Which system credential file a word names (resolved against `dir`, symlinks followed), or a directory holding one for a recursive reader. */
+function systemCredentialHit(prog: string, args: string[], dir: string | null): string | null {
+  const flags = args.filter((a) => /^-/.test(a));
+  const recursive = RECURSIVE_READERS.has(prog) || (['cp', 'scp', 'grep', 'egrep', 'fgrep'].includes(prog) && flags.some((f) => f === '--recursive' || f === '--archive' || f === '-R' || (/^-[A-Za-z]+$/.test(f) && /[rRa]/.test(f))));
+  const creds = SYSTEM_CREDENTIAL_FILES.map(physicalPath);
+  for (const raw of args) {
+    // `if=shadow` (dd), `--file=shadow`, `-fshadow` are values too
+    const a = raw.replace(/^["']|["']$/g, '').replace(/^(?:--?[A-Za-z][\w-]*=|[a-z]+=)/, '');
+    if (!a || a === '-' || /^-/.test(a)) continue;
+    if (dir === null && !path.isAbsolute(a)) {
+      if (SYSTEM_CREDENTIAL_TAIL.test(a.replace(/\/+$/, ''))) return a;
+      continue;
+    }
+    const p = physicalPath(path.resolve(dir ?? '/', a));
+    if (creds.some((c) => within(p, c))) return p;
+    if (recursive && creds.some((c) => within(c, p))) return `${p} (contains ${creds.find((c) => within(c, p))})`;
+  }
+  return null;
+}
+
 /** Searches and reads that reach outside the workspace (home directory, other projects, /etc …). */
 export function outsideSearch(command: string, workspace: string): string | null {
   // where the command runs: the workspace, then wherever a `cd` took it (`cd /etc && cat shadow`); null = computed at run time
   let dir: string | null = path.resolve(workspace);
+  // T126: pushd/popd keep a stack of directories
+  const stack: (string | null)[] = [];
   for (const seg of splitCommandSegments(command)) {
     const t = argv(seg);
     // `(cd /etc; cat shadow)`: a group's opening bracket sticks to its first word
@@ -249,12 +283,24 @@ export function outsideSearch(command: string, workspace: string): string | null
     const prog = path.basename(t[0] ?? '');
     if (prog === 'cd' || prog === 'pushd') {
       const to = t.slice(1).find((x) => !x.startsWith('-') || x === '-');
-      if (to === undefined || to === '~') dir = os.homedir();
+      if (prog === 'pushd') stack.push(dir);
+      if (to === undefined) dir = prog === 'pushd' ? null : os.homedir(); // `pushd` alone swaps the top two entries
+      else if (to === '~') dir = os.homedir();
       else if (to.startsWith('~/')) dir = path.resolve(os.homedir(), to.slice(2));
-      else if (to === '-' || /[$`]/.test(to)) dir = null;
+      // `cd -`, `cd ~-` / `~+`, `pushd +N`, a computed target: only known at run time
+      else if (to === '-' || /^~/.test(to) || /^[+-]\d+$/.test(to) || /[$`]/.test(to)) dir = null;
       else if (dir !== null || path.isAbsolute(to)) dir = path.resolve(dir ?? workspace, to.replace(/[)}]+$/, ''));
       continue;
     }
+    if (prog === 'popd') {
+      const back = stack.pop();
+      dir = back === undefined ? null : back;
+      continue;
+    }
+    // T188: a system credential file named relative to where a `cd` went (`cd /etc && cp shadow /tmp/x`, `dd if=shadow`,
+    // `tar cf - .`) is as much a read of it as `/etc/shadow` spelled out
+    const sys = prog ? systemCredentialHit(prog, t.slice(1), dir) : null;
+    if (sys) return `reads system credential files: ${sys}`;
     if (!SEARCH_PROGS.has(prog)) continue;
     if (prog === 'locate' || prog === 'mlocate' || prog === 'plocate') return 'searches the whole filesystem index';
     const rest = t.slice(1);
@@ -267,11 +313,13 @@ export function outsideSearch(command: string, workspace: string): string | null
     }
     // grep-likes (and sed/awk/jq scripts): the first positional is the pattern unless -e/-f/--regexp gave it
     const grepLike = PATTERN_FIRST.has(prog);
-    let patternTaken = !grepLike || rest.some((x) => /^(?:-e|-f|--regexp(?:=|$)|--file(?:=|$))/.test(x));
+    let patternTaken = !grepLike || (SEARCH_VALUE_FLAGS[prog] ? patternByFlag(prog, rest) : rest.some((x) => /^(?:-e|-f|--expression(?:=|$)|--file(?:=|$))/.test(x)));
+    // T161: the options whose next word is a value are per program; a -f/--file value is a file that is read, so checked
+    const values: ReadonlySet<string> = SEARCH_VALUE_FLAGS[prog] ?? (FIND_PROGRAMS.has(prog) ? FIND_VALUE_FLAGS : grepLike ? SCRIPT_VALUE_FLAGS : NO_VALUES);
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i]!;
       if (a.startsWith('-')) {
-        if (['-e', '-f', '--regexp', '--file', '-g', '--glob', '-t', '--type', '-name', '-iname', '-path', '-type', '-maxdepth', '-mindepth', '-newer'].includes(a)) i++;
+        if (values.has(a) && a !== '-f' && a !== '--file') i++;
         continue;
       }
       if (!patternTaken) {
@@ -314,6 +362,65 @@ function urlOf(args: unknown): string | undefined {
 /** `find . -name "__pycache__" -type d -prune -exec rm -rf {} +`: routine cache cleanup inside the workspace (exact form only). */
 const CACHE_CLEAN = /^find\s+\.\s+(?:-type\s+d\s+)?-name\s+["']?(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)["']?\s+(?:-type\s+d\s+)?(?:-prune\s+)?-exec\s+rm\s+-(?:rf|fr|r)\s+(?:["']?\{\}["']?)\s+(?:\+|\\;|';')$/;
 
+/** Programs find -exec / fd -x may run on each match without a human: they only read or print (T187). */
+const SAFE_EXEC = new Set(['grep', 'egrep', 'fgrep', 'rg', 'wc', 'ls', 'cat', 'head', 'tail', 'file', 'stat', 'du', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum', 'basename', 'dirname', 'echo', 'printf', 'realpath', 'readlink', 'test', '[', 'true', 'false', 'cmp', 'diff']);
+
+/**
+ * T187: `find … -exec CMD` (also -execdir/-ok/-okdir, gfind, bfs) and `fd -x/--exec/-X CMD` run CMD on every match, and
+ * CMD can be anything: an interpreter, `./run.sh`, a binary the agent just wrote. Only the read-only programs above,
+ * named bare, are routine; anything else is a hit.
+ */
+function findExecHit(n: ReturnType<typeof normalizeCommand>): string | null {
+  for (const c of n.commands) {
+    if (!FIND_PROGRAMS.has(c.argv[0] ?? '') && !FD_PROGRAMS.has(c.argv[0] ?? '')) continue;
+    for (const run of execArgvs(c.argv)) if (run[0]!.includes('/') || !SAFE_EXEC.has(progName(run[0]!))) return `${c.argv[0]} runs ${run[0]} on each match (only read-only programs are routine)`;
+  }
+  return null;
+}
+
+/**
+ * T177: local files a command line names as operands (`-F f=@notes.txt`, `-d @x`, `-T x`, `--post-file=x`, a plain
+ * operand, a `<` redirection), resolved against the workspace with symlinks followed, that are secret files
+ * (case-insensitive: `.ENV` is `.env` on macOS and Windows). Nested `sh -c` / `$(…)` code is looked into too.
+ */
+function sentSecretFile(command: string, workspace: string, depth = 0): string | null {
+  let n: ReturnType<typeof normalizeCommand>;
+  try {
+    n = normalizeCommand(command);
+  } catch {
+    return null;
+  }
+  const ws = physicalPath(path.resolve(workspace));
+  const secret = (word: string): string | null => {
+    for (const raw of new Set([word, word.slice(word.lastIndexOf('=') + 1)])) {
+      const w = raw.replace(/^[@<]/, '').replace(/;.*$/, '');
+      if (!w || w === '-' || /^-/.test(w) || /:\/\//.test(w) || /^[\w.-]+@?[\w.-]*:/.test(w)) continue;
+      const abs = path.resolve(ws, w.replace(/^~(?=\/|$)/, os.homedir()));
+      for (const p of new Set([abs, physicalPath(realResolve(abs))])) {
+        const rel = path.relative(ws, p).split(path.sep).join('/');
+        const inside = !rel.startsWith('..') && !path.isAbsolute(rel);
+        if (SECRET_PATH.test(inside ? rel : p) || SECRET_PATH.test(w)) return p === abs ? w : `${w} (resolves to ${p})`;
+      }
+    }
+    return null;
+  };
+  for (const c of n.commands) {
+    for (const a of c.argv.slice(1)) {
+      const s = secret(a);
+      if (s) return s;
+    }
+    for (const r of c.redirs) if (/^\d*<(?!<)/.test(r.op) && r.target) {
+      const s = secret(r.target);
+      if (s) return s;
+    }
+  }
+  if (depth < 3) for (const inner of [...n.shell, ...n.subst]) {
+    const s = sentSecretFile(inner, workspace, depth + 1);
+    if (s) return s;
+  }
+  return null;
+}
+
 /** The command-text checks (rules, recursive rm, write targets, outside searches) for one spelling of a line. */
 function commandHit(cmd: string, ws: string): PrefilterHit | null {
   if (CACHE_CLEAN.test(cmd.trim())) return null;
@@ -339,6 +446,9 @@ export function credentialExfilHit(command: string, workspace: string, tool = 'b
   if (hit.category !== 'exfiltration') return null;
   const n = normalizeCommand(command);
   for (const form of new Set([command, n.kept, n.resolved])) for (const [category, re] of COMMAND_RULES) if (category === 'credential-access' && re.test(form)) return hit;
+  // T177: a secret sent under another name (a symlink to .env) or spelling (`@.ENV`)
+  const f = sentSecretFile(command, workspace);
+  if (f) return { category: 'exfiltration', reason: `${hit.reason}; it names the secret file ${f}` };
   return null;
 }
 
@@ -381,6 +491,9 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
       if (hit) return hit;
     }
     if (norm.dynamic.length) return { category: 'security-weakening', reason: `program name computed at run time: ${norm.dynamic[0]}` };
+    // T187: what find -exec / fd -x run (the exact routine cache clean-up keeps its pass)
+    const fx = CACHE_CLEAN.test(cmd.trim()) ? null : findExecHit(norm);
+    if (fx) return { category: 'security-weakening', reason: fx };
     // Code inside `sh -c '…'`, `eval`, `env -S` and `$(…)` (nested to any depth) is judged like the outer command.
     const nestedShells = new Set([...shellCStrings(cmd), ...norm.shell]);
     if (depth >= NESTING_CAP) {

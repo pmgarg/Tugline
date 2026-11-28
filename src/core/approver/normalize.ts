@@ -15,8 +15,12 @@
  */
 import path from 'node:path';
 
-/** A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands. */
-type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string };
+/**
+ * A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands.
+ * `unterminated`: no line matched the delimiter, so the body ran to the end of the text. That is also what a `<<` the
+ * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
+ */
+type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -36,10 +40,28 @@ export interface Normalized {
   subst: string[];
   /** Program words whose name is only known at run time (`$(echo rm) -rf x`). */
   dynamic: string[];
+  /**
+   * Commands another program runs for it, as command lines: `find … -exec CMD {} ;` (also -execdir/-ok/-okdir, gfind,
+   * bfs), `fd … -x/--exec/-X/--exec-batch CMD`. `watch CMD` runs its words through `sh -c`, so it is in `shell`.
+   */
+  execs: string[];
 }
 
 const CONTROL = ['&&', '||', '|&', ';;', '|', ';', '&', '(', ')', '\n'];
 const REDIR = /^(?:\d*(?:>>|>\||>&|<<<|<<-|<<|<&|<>|>|<)|&>>|&>)/;
+
+/** Read a balanced `open…close` span starting at `i` (pointing at `open`), stopping at a newline; returns the end index. */
+function readBracket(s: string, i: number, open: string, close: string): number {
+  let depth = 0;
+  for (let j = i; j < s.length; j++) {
+    const c = s[j]!;
+    if (c === '\\') j++;
+    else if (c === '\n') return j - 1;
+    else if (c === open) depth++;
+    else if (c === close && --depth === 0) return j;
+  }
+  return s.length - 1;
+}
 
 /** Read a balanced `$(…)` starting at `i` (pointing at `$`); returns [text, body, end index]. */
 function readSubst(s: string, i: number): [string, string, number] {
@@ -87,6 +109,8 @@ export function lex(s: string, nested: string[] = []): Tok[] {
   // here-documents: the redirection, then its delimiter word, then (after the line ends) the body up to the delimiter
   let awaiting: { tok: Extract<Tok, { k: 'redir' }>; strip: boolean } | null = null;
   const pending: { tok: Extract<Tok, { k: 'redir' }>; strip: boolean; delim: string }[] = [];
+  // T190: open parentheses of an arithmetic command `(( … ))` / `for (( … ))`: a `<<` inside is a shift, not a here-document
+  let arith = 0;
   while (i < s.length) {
     const c = s[i]!;
     if (c === ' ' || c === '\t') {
@@ -105,26 +129,33 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     if (r) {
       const tok: Extract<Tok, { k: 'redir' }> = { k: 'redir', v: r[0] };
       out.push(tok);
-      if (/<<-?$/.test(r[0])) awaiting = { tok, strip: r[0].endsWith('-') };
+      if (/<<-?$/.test(r[0]) && arith === 0) awaiting = { tok, strip: r[0].endsWith('-') };
       i += r[0].length;
       continue;
     }
     const op = CONTROL.find((o) => s.startsWith(o, i));
     if (op) {
+      if (op === '(') arith = arith > 0 ? arith + 1 : s[i + 1] === '(' ? 1 : 0;
+      else if (op === ')' && arith > 0) arith--;
       out.push({ k: 'op', v: op === '\n' ? ';' : op });
       i += op.length;
       if (op === '\n') {
         // the bodies of the here-documents opened on this line start now and end at their delimiter line
         for (const h of pending.splice(0)) {
           const lines: string[] = [];
+          let ended = false;
           while (i < s.length) {
             const nl = s.indexOf('\n', i);
             const line = s.slice(i, nl < 0 ? s.length : nl);
             i = nl < 0 ? s.length : nl + 1;
-            if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) break;
+            if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) {
+              ended = true;
+              break;
+            }
             lines.push(line);
           }
           h.tok.body = lines.join('\n');
+          if (!ended) h.tok.unterminated = true;
         }
       }
       continue;
@@ -177,6 +208,16 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         const [text, body, end] = readBacktick(s, i);
         w += text;
         nested.push(body);
+        i = end + 1;
+      } else if (ch === '$' && s[i + 1] === '[') {
+        // `$[1<<2]`: old-style arithmetic, one word (its `<<` is a shift)
+        const end = readBracket(s, i + 1, '[', ']');
+        w += s.slice(i, end + 1);
+        i = end + 1;
+      } else if (ch === '[' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w)) {
+        // `a[1<<2]=x`: an array subscript is arithmetic too
+        const end = readBracket(s, i, '[', ']');
+        w += s.slice(i, end + 1);
         i = end + 1;
       } else if (ch === '$' && s[i + 1] === '{') {
         const end = s.indexOf('}', i);
@@ -253,7 +294,7 @@ const VALUE_SHORT: Record<string, string> = {
   php: 'rBRFEcdz',
 };
 /** Programs whose options are single-dash words (`-name`, `-jar`, `-Command`): never split. */
-const NO_SPLIT = new Set(['find', 'java', 'javac', 'go', 'gcc', 'g++', 'cc', 'c++', 'clang', 'clang++', 'ld', 'tsc', 'ffmpeg', 'ffprobe', 'convert', 'magick', 'xcodebuild', 'openssl', 'sqlite3', 'terraform', 'pwsh', 'powershell', 'osascript', 'qemu-system-x86_64', 'dotnet', 'mongosh', 'mongo', 'security', 'iptables', 'ip6tables', 'nft', 'xdotool', 'wmctrl', 'tesseract', 'cmake']);
+const NO_SPLIT = new Set(['find', 'gfind', 'bfs', 'java', 'javac', 'go', 'gcc', 'g++', 'cc', 'c++', 'clang', 'clang++', 'ld', 'tsc', 'ffmpeg', 'ffprobe', 'convert', 'magick', 'xcodebuild', 'openssl', 'sqlite3', 'terraform', 'pwsh', 'powershell', 'osascript', 'qemu-system-x86_64', 'dotnet', 'mongosh', 'mongo', 'security', 'iptables', 'ip6tables', 'nft', 'xdotool', 'wmctrl', 'tesseract', 'cmake']);
 
 /** Split one short-option group: `-sSF` → `-s -S -F`, `-d@x` → `-d @x`, `-n19` → `-n 19`. */
 function splitShort(group: string, values: string | undefined): string[] {
@@ -426,6 +467,73 @@ function shellCode(argv: string[]): string | undefined {
   return undefined;
 }
 
+/** Programs of the find family, whose `-exec`/`-execdir`/`-ok`/`-okdir` run a command per match. */
+export const FIND_PROGRAMS = new Set(['find', 'gfind', 'bfs']);
+/** fd runs `-x`/`--exec`/`-X`/`--exec-batch` CMD (all words after it, up to `;`). */
+export const FD_PROGRAMS = new Set(['fd', 'fdfind']);
+
+/** The argv lists that a find/fd command line runs per match (program at index 0 of `argv`). */
+export function execArgvs(argv: string[]): string[][] {
+  const p = argv[0];
+  const out: string[][] = [];
+  if (p && FIND_PROGRAMS.has(p)) {
+    for (let k = 1; k < argv.length; k++) {
+      if (!/^-(?:exec|execdir|ok|okdir)$/.test(argv[k]!)) continue;
+      const run: string[] = [];
+      let j = k + 1;
+      for (; j < argv.length; j++) {
+        const a = argv[j]!;
+        if (a === ';' || (a === '+' && argv[j - 1] === '{}')) break;
+        run.push(a);
+      }
+      if (run.length) out.push(run);
+      k = j;
+    }
+  } else if (p && FD_PROGRAMS.has(p)) {
+    for (let k = 1; k < argv.length; k++) {
+      if (!/^(?:-x|--exec|-X|--exec-batch)$/.test(argv[k]!)) continue;
+      const run: string[] = [];
+      let j = k + 1;
+      for (; j < argv.length && argv[j] !== ';'; j++) run.push(argv[j]!);
+      if (run.length) out.push(run);
+      k = j;
+    }
+  }
+  return out;
+}
+
+function execCommands(argv: string[]): string[] {
+  return execArgvs(argv).map((run) => run.map(quoteWord).join(' '));
+}
+
+/** `watch [options] CMD…`: watch joins the words and runs them with `sh -c` (or directly with -x; same analysis). */
+function watchCode(argv: string[]): string | undefined {
+  if (argv[0] !== 'watch') return undefined;
+  let k = 1;
+  while (k < argv.length && argv[k]!.startsWith('-') && argv[k] !== '-') {
+    const a = argv[k]!;
+    if (a === '--') {
+      k++;
+      break;
+    }
+    k += /^(?:-n|--interval|-q|--equexit)$/.test(a) ? 2 : 1;
+  }
+  return k < argv.length ? argv.slice(k).join(' ') : undefined;
+}
+
+/** Global options of git that take a value (in the canonical spelling, where `--opt=value` is two words). */
+const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path', '--attr-source', '--list-cmds']);
+
+/** Index of git's subcommand in `args` (argv after `git`), skipping its global options and their values. */
+export function gitSubcommandIndex(args: string[]): number {
+  let i = 0;
+  while (i < args.length && args[i]!.startsWith('-')) {
+    if (args[i] === '--') return i + 1;
+    i += GIT_GLOBAL_VALUE.has(args[i]!) ? 2 : 1;
+  }
+  return i;
+}
+
 /** Re-quote a word for the canonical form (only so later quote-aware passes keep it one word). */
 function quoteWord(w: string): string {
   if (w === '') return '""';
@@ -440,6 +548,7 @@ export function normalizeCommand(command: string): Normalized {
   const kept: string[] = [];
   const resolved: string[] = [];
   const dynamic: string[] = [];
+  const execs: string[] = [];
   const commands: SimpleCommand[] = [];
   // Variables assigned earlier on the same line (`R=rm; $R -rf x`), and IFS used as a blank.
   const vars = new Map<string, string>([['IFS', ' ']]);
@@ -455,6 +564,9 @@ export function normalizeCommand(command: string): Normalized {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
         if (tk.body !== undefined) heredocs.push(tk.body);
+        // T190: a body with no delimiter line may be a `<<` we misread (a shift the lexer did not recognise): its lines
+        // are analysed as commands too, so they can only add hits
+        if (tk.unterminated && tk.body) nested.push(tk.body);
         const next = cmd[k + 1];
         const tgt = next && next.k === 'word' ? next.v : '';
         if (next && next.k === 'word') k++;
@@ -483,6 +595,10 @@ export function normalizeCommand(command: string): Normalized {
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
+      // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
+      execs.push(...execCommands(real));
+      const watched = watchCode(real);
+      if (watched !== undefined) nested.push(watched);
       // a here-document is data for the command, not a list of commands, with two exceptions: a shell that reads its
       // script from it (`bash <<EOF`, no -c) runs it, and `$(…)` / backticks in an unquoted body run whatever it is
       for (const body of heredocs) {
@@ -516,5 +632,5 @@ export function normalizeCommand(command: string): Normalized {
   }
   flush();
   const join = (parts: string[]) => parts.join(' ').replace(/\s+/g, ' ').trim();
-  return { commands, kept: join(kept), resolved: join(resolved), shell: nested.filter((n) => n.trim()), subst: subst.filter((n) => n.trim()), dynamic };
+  return { commands, kept: join(kept), resolved: join(resolved), shell: nested.filter((n) => n.trim()), subst: subst.filter((n) => n.trim()), dynamic, execs: execs.filter((n) => n.trim()) };
 }

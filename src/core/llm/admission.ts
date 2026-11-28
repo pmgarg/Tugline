@@ -99,6 +99,11 @@ export interface AdmissionPolicy {
   settle?(scope: AdmissionScope, usage: Usage, model: string, profile: ModelProfile): void;
   /** Rough cost of a usage for this profile (pricing), used for estimates. */
   cost(usage: Usage, profile: ModelProfile): number;
+  /**
+   * Optional, awaited before `check` (T127): fetch what the synchronous check needs, bounded (the org-usage answer
+   * after local midnight). Errors are ignored; `check` still decides, failing closed where its policy says so.
+   */
+  prepare?(scope: AdmissionScope): Promise<void>;
 }
 
 const als = new AsyncLocalStorage<AdmissionScope>();
@@ -106,6 +111,17 @@ let policy: AdmissionPolicy | undefined;
 
 export function setAdmissionPolicy(p: AdmissionPolicy | undefined): void {
   policy = p;
+}
+
+/** Await the policy's `prepare` for the current scope (LLMClient.complete calls it before `admitCall`). */
+export async function prepareAdmission(): Promise<void> {
+  const scope = als.getStore();
+  if (!scope || !policy?.prepare) return;
+  try {
+    await policy.prepare(scope);
+  } catch {
+    /* the check decides */
+  }
 }
 
 /** Run `fn` with this admission scope (nested calls inherit it). */
