@@ -20,7 +20,7 @@ import { TUGLINE_VERSION } from '../core/policy/managed.js';
 import { redactSecrets, contentToText } from '../core/util/text.js';
 import type { ChatMessage, PermissionMode } from '../core/types.js';
 import { exportMessages, listSessions, renameSession } from './sessions.js';
-import { NO_EXEC_CONFIG } from '../core/context/worktreeGit.js';
+import { hardenedGitSync } from '../core/context/worktreeGit.js';
 
 export const TUG_VERSION = TUGLINE_VERSION;
 
@@ -69,7 +69,7 @@ reg('copy', 'copy the last answer to the clipboard', (_a, ctx) => {
 });
 
 reg('diff', 'what changed in the workspace (git diff --stat, then the patch of files this session changed)', (_a, ctx) => {
-  const git = (args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...NO_EXEC_CONFIG, ...args], { cwd: ctx.workspace, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 }).toString();
+  const git = (args: string[]) => hardenedGitSync(ctx.workspace, args, { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
   try {
     const stat = git(['diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD']).trim();
     const untracked = git(['ls-files', '--others', '--exclude-standard']).trim();

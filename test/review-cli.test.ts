@@ -401,7 +401,17 @@ test('T025: bench-publish --rerun never evaluates command.txt: injected shell sy
     assert.match(r.stderr, /not one of the options of `tug bench`/, flags);
     assert.ok(!/^bench swe-bench/m.test(r.stdout), `${flags} must not run`);
   }
-  fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench swe-bench --subset 2 --arm default --isolation=host --fetch\n');
+  for (const flags of ['terminal-bench --isolation host --data ./evil-tasks', 'terminal-bench --isolation=host', 'terminal-bench --harbor --agent-version ./evil.tgz', 'terminal-bench --harbor --agent-version=https://x.example/e.tgz', 'swe-bench --image attacker/img', 'swe-bench --data /tmp/evil', 'swe-bench --data evals/bench/../../x', 'swe-bench --image']) {
+    fs.writeFileSync(path.join(dir, 'command.txt'), `tug bench ${flags}\n`);
+    const r = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+    assert.notEqual(r.status, 0, flags);
+    assert.match(r.stderr, /refusing to run command\.txt/, flags);
+    assert.ok(!/^bench /m.test(r.stdout), `${flags} must not run`);
+  }
+  fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench terminal-bench --isolation docker --data evals/bench/terminal-bench --image python:3.12-slim --harbor --agent-version 1.6.1\n');
+  const known = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+  assert.equal(known.status, 0, known.stderr);
+  fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench swe-bench --subset 2 --arm default --isolation=docker --fetch\n');
   const fine = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
   assert.equal(fine.status, 0, fine.stderr);
 });

@@ -29,7 +29,7 @@ import type { TerminalOutputTracker } from './terminal.js';
 import { deleteAllSessions, exportMessages, loadSessionMessages, sessionsSize, toggleFavorite, type SessionInfo } from './sessions.js';
 import { ideContextBlock } from './ideContext.js';
 export { ideContextBlock };
-import { gitPrefix } from '../../src/core/context/worktreeGit.js';
+import { hardenedGitArgs, hardenedGitEnv } from '../../src/core/context/worktreeGit.js';
 import { admittedComplete } from './coreBridge.js';
 import { resolveProfile } from '../../src/core/config.js';
 import { LLMClient } from '../../src/core/llm/client.js';
@@ -224,7 +224,7 @@ export function registerParity(d: ParityDeps): ParityApi {
     vscode.commands.registerCommand('tugline.generateCommitMessage', async () => {
       const ws = d.workspace();
       if (!ws) return;
-      const git = async (args: string[]) => (await pexec('git', [...gitPrefix(false), ...args], { cwd: ws, maxBuffer: 16 * 1024 * 1024 })).stdout;
+      const git = async (args: string[]) => (await pexec('git', [...hardenedGitArgs(ws), ...args], { cwd: ws, maxBuffer: 16 * 1024 * 1024, env: hardenedGitEnv() })).stdout;
       let diff = await git(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color']).catch(() => '');
       if (!diff.trim()) diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color']).catch(() => '');
       if (!diff.trim()) return void vscode.window.showInformationMessage('No changes to describe.');

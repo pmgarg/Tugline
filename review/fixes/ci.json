@@ -17,7 +17,7 @@
     "tests": [
       "test/review-cli.test.ts::T025"
     ],
-    "note": "--rerun never evals command.txt: it is parsed (bare safe words and single-quoted strings only, must start with `tug bench`) and run as an argv; anything else is refused. | round 2: the rerun parser now allow-lists `tug bench`'s own options; global flags (--mcp-config, --hooks-dir, --yolo, --base-url, --mode, ...), short flags and options naming a program (--harbor-bin, --agent-args, --pro-harness, --scripts-dir) are refused."
+    "note": "--rerun never evals command.txt: it is parsed (bare safe words and single-quoted strings only, must start with `tug bench`) and run as an argv; anything else is refused. | round 2: the rerun parser now allow-lists `tug bench`'s own options; global flags (--mcp-config, --hooks-dir, --yolo, --base-url, --mode, ...), short flags and options naming a program (--harbor-bin, --agent-args, --pro-harness, --scripts-dir) are refused. | round 3: a re-run also refuses --isolation other than docker, --data outside evals/bench (absolute or .. paths), --agent-version that is not a published version number (paths, URLs) and --image outside python:/tugline/bench-python:/jefzda/sweap-images:; tests for `--isolation host --data ./evil-tasks`, `--harbor --agent-version ./evil.tgz`, `--image attacker/img`, plus an accepted known-good command."
   },
   "T058": {
     "status": "design",

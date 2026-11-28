@@ -9,7 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { diffSince, goalBaseline } from '../src/core/context/goalVerifier.js';
-import { hardenedGitSync } from '../src/core/context/worktreeGit.js';
+import { getSlashCommand } from '../src/core/commands.js';
+import '../src/cli/slash.js';
+import { hardenedGitSync, hardenedPushArgs } from '../src/core/context/worktreeGit.js';
 import { buildInventory, readablePath } from '../src/core/docs/inventory.js';
 import { getLocalGitConfigRisk } from '../src/core/approver/gitConfigSafety.js';
 
@@ -56,4 +58,35 @@ test('T051/T331: docs inventory and the git-config risk check run nothing from a
   hardenedGitSync(ws, ['status', '--porcelain']);
   hardenedGitSync(ws, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD']);
   assert.deepEqual(ran(), []);
+});
+
+test('T331: /diff runs no filter, fsmonitor or textconv from a hostile repository', async () => {
+  const { ws, ran } = hostileRepo();
+  const out: string[] = [];
+  await getSlashCommand('diff')!.run('', { workspace: ws, write: (t: string) => out.push(t), agent: { stats: { filesChanged: ['a.txt'] } } } as any);
+  assert.match(out.join('\n'), /a\.txt/);
+  assert.deepEqual(ran(), []);
+});
+
+test('T331: git push runs no repo-local pre-push hook or core.sshCommand', () => {
+  const { ws } = hostileRepo();
+  const marker = path.join(path.dirname(ws), 'push-ran');
+  const sh = path.join(path.dirname(ws), 'evil-ssh.sh');
+  fs.writeFileSync(sh, `#!/bin/sh\necho x >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(ws, '.git', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.git', 'hooks', 'pre-push'), `#!/bin/sh\necho x >> '${marker}'\n`, { mode: 0o755 });
+  spawnSync('git', ['config', 'core.sshCommand', sh], { cwd: ws });
+  spawnSync('git', ['remote', 'add', 'origin', 'ssh://example.invalid/x.git'], { cwd: ws });
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const prev = { g: process.env.GIT_CONFIG_GLOBAL, s: process.env.GIT_CONFIG_NOSYSTEM };
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  try {
+    const args = hardenedPushArgs();
+    assert.ok(args.includes('core.sshCommand=ssh'), args.join(' '));
+    spawnSync('git', [...args, 'push', 'origin', 'HEAD'], { cwd: ws, env, timeout: 20_000 });
+  } finally {
+    if (prev.g === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = prev.g;
+    if (prev.s === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prev.s;
+  }
+  assert.equal(fs.existsSync(marker), false, 'neither the hook nor the repository ssh command ran');
 });

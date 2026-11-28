@@ -83,6 +83,29 @@ test('T003: 12 different failing bash commands (non-throw path) stop the run at 
   assert.equal(res.stats.commandsRun.length, 8);
 });
 
+test('T003: 10 no-match greps do not stop the run, but 8 real failures still do', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const srv = await startMockServer((_b, i) => (i < 10 ? { toolCalls: [{ name: 'bash', arguments: { command: `grep -c nomatch-${i} a.txt` } }] } : { content: 'nothing found' }));
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo' }), mcp: false });
+  const res = await agent.run('search');
+  await srv.close();
+  assert.notEqual(res.stopReason, 'thrashing');
+  assert.equal(res.stats.commandsRun.length, 10);
+  const srv2 = await startMockServer((_b, i) => ({ toolCalls: [{ name: 'bash', arguments: { command: `ls missing-${i}` } }] }));
+  const agent2 = await Agent.create({ workspace: ws, config: testConfig(srv2.url, { permissionMode: 'yolo' }), mcp: false });
+  const res2 = await agent2.run('do it');
+  await srv2.close();
+  assert.equal(res2.stopReason, 'thrashing');
+  assert.equal(res2.stats.commandsRun.length, 8);
+});
+
+test('T003: isQueryNoMatch only excuses exit 1 of a lone query command', async () => {
+  const { isQueryNoMatch } = await import('../src/core/tools/shell.js');
+  for (const c of ['grep foo a.txt', 'rg -n "a|b" src', 'cat x | grep y', 'diff a b', 'test -f x', '[ -f x ]', 'git diff --quiet', 'git grep foo', 'LC_ALL=C grep x y']) assert.equal(isQueryNoMatch(c, 1), true, c);
+  for (const c of ['grep foo a.txt && make', 'make; grep x y', 'ls missing', 'git diff', 'grep x y || false']) assert.equal(isQueryNoMatch(c, 1), false, c);
+  assert.equal(isQueryNoMatch('grep foo missing.txt', 2), false);
+});
+
 test('headless run with ask mode denies risky calls instead of hanging', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'echo hi' } }] } : { content: 'ok' }));

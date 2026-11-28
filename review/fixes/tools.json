@@ -8,9 +8,11 @@
     ],
     "tests": [
       "test/tools-review.test.ts::T003 a non-zero exit",
-      "test/agent.test.ts::T003: 12 different failing bash"
+      "test/agent.test.ts::T003: 12 different failing bash",
+      "test/agent.test.ts::T003: 10 no-match greps",
+      "test/agent.test.ts::T003: isQueryNoMatch"
     ],
-    "note": "bash sets a new ToolOutput.failed flag on a non-zero exit or timeout (isError stays false so the text is unchanged); agent.ts (core area, one line) counts isError || failed in toolErrorStreak | round 2: the 8-in-a-row ceiling is now checked through checkErrorCeiling() on the non-throw path too (failed bash via out.failed); agent-level test with 12 different failing bash commands stops at 8."
+    "note": "bash sets a new ToolOutput.failed flag on a non-zero exit or timeout (isError stays false so the text is unchanged); agent.ts (core area, one line) counts isError || failed in toolErrorStreak | round 2: the 8-in-a-row ceiling is now checked through checkErrorCeiling() on the non-throw path too (failed bash via out.failed); agent-level test with 12 different failing bash commands stops at 8. | round 3: exit status 1 of a lone query command (grep/egrep/fgrep/rg/ag/ack/diff/cmp/test/[/[[, git grep, git diff --quiet|--exit-code, or a pipeline ending in one) no longer counts toward the error streak (isQueryNoMatch in tools/shell.ts); anything chained with ; && || or other statuses (2+) still counts. Tests: 10 no-match greps do not stop the run, 8 real failures still do."
   },
   "T055": {
     "status": "fixed",
