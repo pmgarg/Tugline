@@ -22,7 +22,7 @@ registerSlashCommand({
 /** N35: the goal of each agent (for /goal status|pause|resume|clear). Resume after a restart reads the journal. */
 const goals = new WeakMap<object, { condition: string; args: ReturnType<typeof parseGoalArgs>; signal: { paused?: boolean }; status: string; label?: string; reason?: string; running: boolean }>();
 
-function lastGoalFromJournal(file: string | undefined): ReturnType<typeof parseGoalArgs> | undefined {
+export function lastGoalFromJournal(file: string | undefined): ReturnType<typeof parseGoalArgs> | undefined {
   if (!file || !fs.existsSync(file)) return undefined;
   let found: ReturnType<typeof parseGoalArgs> | undefined;
   for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -30,7 +30,7 @@ function lastGoalFromJournal(file: string | undefined): ReturnType<typeof parseG
     try {
       const r = JSON.parse(l);
       if (r.phase === 'start') found = { condition: r.condition, check: r.check, maxTurns: r.maxTurns, maxTokens: r.maxTokens, ...(r.verify && r.check ? { verify: true } : {}) };
-      if (r.phase === 'end' && r.status === 'met') found = undefined;
+      if (r.phase === 'end' && (r.status === 'met' || r.status === 'cleared')) found = undefined;
     } catch {
       /* torn line */
     }

@@ -173,6 +173,8 @@ export async function runGoal(agent: GoalAgent, condition: string, o: GoalOption
     return end({ status: 'max_turns', stopReason: 'max_turns', iterations: maxTurns, finalText, lastCheck: last, label: 'not met', reason: `max_turns: the goal was not ${o.check && !o.verify ? 'verified by the check' : 'judged met'} within ${maxTurns} iteration(s) (--max-turns)`, verdict });
   } catch (e) {
     if ((e as { kind?: string }).kind === 'budget') return end({ status: 'stopped', stopReason: 'budget', iterations: 0, finalText, label: 'not met', reason: `budget: ${(e as Error).message}`, verdict });
+    // the goal's budget pool must not stay attached to the agent after an unexpected error
+    if (pool && real) (real.opts as { budgetPools?: unknown[] }).budgetPools = (real.opts.budgetPools ?? []).filter((p) => p !== pool);
     throw e;
   }
 }

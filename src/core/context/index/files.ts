@@ -4,11 +4,11 @@
  * `.tuglineignore`, configured exclusions, the policy's ignore layers
  * (C5 `isHidden`) and the read policy (only reads allowed without asking).
  */
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { harnessIgnore, isSecretPath } from '../repomap.js';
+import { lsFilesHardened } from '../worktreeGit.js';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', 'vendor', 'target', '__pycache__', '.venv', 'venv', '.next', 'coverage', '.tugline', '.tox', '.mypy_cache', '.cache']);
 
@@ -54,8 +54,7 @@ export function listFiles(workspace: string, opts: { extensions?: Set<string>; m
   const max = opts.max ?? 5000;
   let files: string[] = [];
   try {
-    const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd: workspace, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString();
-    files = out.split('\n').filter(Boolean);
+    files = lsFilesHardened(workspace, 10_000);
   } catch {
     const walk = (dir: string, depth: number) => {
       if (depth > 12 || files.length > (max ? max * 2 : 200_000)) return;

@@ -120,7 +120,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `--acp` | speak the Agent Client Protocol on stdio (same as `tug acp`) |
 | `-h, --help` / `-v, --version` | help / version |
 
-**Mentions.** In the CLI and in `-p`, `@path` attaches a file, `@file:10-40` a line range, and `@dir/` a folder listing. Mentions are read through the permission engine: secret files and paths outside the workspace are not attached, and you get a note.
+**Mentions.** In the CLI and in `-p`, `@path` attaches a file, `@file:10-40` a line range, and `@dir/` a folder listing; `@codebase` anywhere in the message (when code search is enabled) appends the best matching code for the rest of the message as a `<codebase>` block. Mentions are read through the permission engine: secret files and paths outside the workspace are not attached, and you get a note.
 
 **Cancelling.** Ctrl+C during a run cancels it. Ctrl+C twice within 2 seconds also pulls the automation kill switch (browser and desktop tools stop until `/desktop resume`). Ctrl+C twice when idle quits.
 
@@ -1326,7 +1326,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | `embeddings.batchSize` / `timeoutMs` | `32` / `60000` |
 | `embeddings.queryPrefix` / `documentPrefix` | `"search_query: "` / `"search_document: "` for nomic-embed models, else empty |
 | `maxFiles` | `20000` (0 = no limit) |
-| `exclude` | eval task trees and fixtures, `docs/evidence/**`, lock files |
+| `exclude` | eval task trees and fixtures, `docs/evidence/**`, lock files (your list is added to these) |
 | `k` | `8` |
 
 ### `lsp` (code navigation)

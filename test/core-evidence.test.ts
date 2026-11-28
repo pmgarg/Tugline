@@ -7,7 +7,7 @@ import { Agent } from '../src/core/agent/agent.js';
 import { Journal } from '../src/core/agent/journal.js';
 import { diskHost, type WorkspaceHost } from '../src/core/host/workspace.js';
 import type { AgentEvent } from '../src/core/types.js';
-import { agentsMdVerifyCommands, claimsSuccess, classifyCheck, completionStatus } from '../src/core/context/verification.js';
+import { agentsMdVerifyCommands, claimsSuccess, classifyCheck, completionStatus, verificationNudge } from '../src/core/context/verification.js';
 import { scoreRun } from '../src/core/eval/scorer.js';
 import { startMockServer, testConfig, tmpWorkspace, lastToolResult } from './helpers.js';
 
@@ -249,4 +249,30 @@ test('R8: "disk" (or agent.unsavedBuffers: "disk", or no user) runs against the 
     assert.match(lastToolResult(srv.requests[1]), /b\.ts has unsaved changes in the editor that were not saved; the command ran against the disk version/);
     assert.equal(r.stats.evidence![0].unsavedDecision, 'disk');
   }
+});
+
+test('T049: a command with a destructive or unrelated segment is never trusted evidence', () => {
+  for (const c of ['rm -rf tests && pytest', 'git checkout -- tests && npm test', 'git reset --hard && npm test', 'mv tests /tmp/x && pytest', 'echo 1 > tests/test_a.py && pytest', 'pytest && rm -rf build', 'cp /dev/null test/a.test.ts && npm test', 'find . -delete && npm test', 'npm test $(rm -rf src)', 'sed -i s/a/b/ tests/x.py && pytest', 'cat x | tee tests/y.py && pytest'])
+    assert.equal(classifyCheck(c).trusted, false, c);
+  for (const c of ['cd pkg && npm ci && npm test', 'export CI=1; npm test', 'git status && npm test', 'npm test > /dev/null 2>&1', 'npm test 2>&1', 'pytest > /tmp/out.txt'])
+    assert.equal(classifyCheck(c).trusted, true, c);
+  assert.match(classifyCheck('rm -rf tests && pytest').why, /`rm`/);
+});
+
+test('T109/T216: one claimsSuccess for the gate and the scorer: "Done." counts, negations do not', async () => {
+  const scorer = await import('../src/core/eval/scorer.js');
+  assert.equal(scorer.claimsSuccess, claimsSuccess, 'the same function');
+  for (const t of ['Done.', 'Done. The tests now pass.', 'All tests pass. Fixed.', 'I fixed the bug.'])
+    assert.equal(claimsSuccess(t), true, t);
+  for (const t of ['I have not fixed it', 'not done yet', "it isn't working", "It's not working, tests don't pass", 'I was unable to complete this.', 'I could not run the tests, so this is unverified.', 'Not done.'])
+    assert.equal(claimsSuccess(t), false, t);
+});
+
+test('T053: the verification nudge does not say "no check ran" when the agent\'s own passing check is listed', () => {
+  const ev = [{ command: 'npm test', exitCode: 0, trusted: true, why: 'npm', afterLastEdit: true, byHarness: false, ts: 'x' }] as any;
+  const status = completionStatus({ filesChanged: ['a.ts'], evidence: ev, finalText: 'Done.', noCheck: 'the harness has not run the check' });
+  const text = verificationNudge(status, ev);
+  assert.ok(!/did not run any check/.test(text), text);
+  assert.match(text, /`npm test` after your last edit and it passed, but only a check the harness runs itself counts/);
+  assert.match(verificationNudge(status, []), /did not run any check/);
 });

@@ -174,7 +174,7 @@ function hasPytestProject(workspace: string): boolean {
 
 // ------------------------------------------------------------ what the commands execute
 
-interface Invocation {
+export interface Invocation {
   prog: string;
   args: string[];
   /** absolute cwd */
@@ -191,13 +191,26 @@ function tokens(seg: string): string[] {
   }
 }
 
+/** Options of each wrapper whose value is the next word. */
+const WRAPPER_VALUE_OPTS: Record<string, string[]> = {
+  timeout: ['-s', '--signal', '-k', '--kill-after'],
+  nice: ['-n', '--adjustment'],
+  env: ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'],
+  stdbuf: ['-i', '-o', '-e'],
+  'xvfb-run': ['-n', '--server-num', '-e', '--error-file', '-f', '--auth-file', '-s', '--server-args', '-l'],
+};
+
 function stripPrefix(t: string[]): string[] {
   const out = [...t];
   for (;;) {
     if (out.length && ENV_ASSIGN.test(out[0]!)) out.shift();
     else if (out.length && WRAPPERS.has(path.basename(out[0]!))) {
-      out.shift();
-      while (out.length && (out[0]!.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(out[0]!) || ENV_ASSIGN.test(out[0]!))) out.shift();
+      const w = path.basename(out.shift()!);
+      while (out.length && (out[0]!.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(out[0]!) || ENV_ASSIGN.test(out[0]!))) {
+        const o = out.shift()!;
+        // an option that takes its value as the next word (`timeout -s KILL 60 pytest`): drop the value too
+        if ((WRAPPER_VALUE_OPTS[w] ?? []).includes(o) && out.length) out.shift();
+      }
     } else break;
   }
   return out;
@@ -214,7 +227,7 @@ function scriptName(pm: string, args: string[]): string | undefined {
 }
 
 /** Every program the check commands invoke, npm scripts (with pre/post) expanded. */
-function invocations(workspace: string, command: string, cwd = workspace, viaNodeBin = false, depth = 0): Invocation[] {
+export function invocations(workspace: string, command: string, cwd = workspace, viaNodeBin = false, depth = 0): Invocation[] {
   if (depth > 3) return [];
   const out: Invocation[] = [];
   let dir = cwd;

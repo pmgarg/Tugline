@@ -133,7 +133,7 @@ test('R2 batch 4: a node_modules runner must be lockfile-pinned and unchanged in
   /** `calls` after a change to src/a.js; `later` is a second run of the same session (one more change to src/a.js) */
   const runIn = async (ws: string, calls: any[], later = false) => {
     const steps: any[] = [{ name: 'read_file', arguments: { path: 'src/a.js' } }, W('src/a.js', 'y\n'), ...calls, null, W('src/a.js', 'z\n'), null];
-    const srv = await startMockServer((_b, i) => (steps[i] ? { toolCalls: [steps[i]] } : { content: 'Done.' }));
+    const srv = await startMockServer((_b, i) => (steps[i] ? { toolCalls: [steps[i]] } : { content: 'That is all.' }));
     const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo', agent: NO_MAP }), mcp: false, journal: false });
     const r = await a.run('change a');
     const r2 = later ? await a.run('change a again') : undefined;

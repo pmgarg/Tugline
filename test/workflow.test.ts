@@ -821,3 +821,23 @@ test('N18 RR3: the authority backstop compares out-of-workspace roots by real-pa
   assert.match(broaderThan(auth([path.join(shared, 'link')]), parent).join(' '), /additional directories the parent does not have/, 'a link inside that leads out is broader');
   assert.match(broaderThan(auth([path.join(shared, 'sub', '..', '..', 'other')]), parent).join(' '), /additional directories/);
 });
+
+test('T056: a retried item is told why the previous attempt failed', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x\n' });
+  const seen: string[] = [];
+  const srv = await startMockServer((b) => {
+    const u = firstUser(b);
+    seen.push(u);
+    return { content: seen.length === 1 ? 'no json here' : 'ok\n{"answer": "1"}' };
+  });
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
+  try {
+    const r = await runWorkflow(a, parseWorkflowSpec({ name: 'why', items: ['x'], task: { prompt: 'ITEM {{item}}', output: { required: ['answer'] } } }));
+    assert.equal(r.items[0]!.status, 'ok');
+    assert.equal(seen.length, 2);
+    assert.ok(!/\[retry\]/.test(seen[0]!), 'the first attempt has no retry note');
+    assert.match(seen[1]!, /\[retry\] Your previous attempt on this item failed: .*not a JSON object/);
+  } finally {
+    await srv.close();
+  }
+});

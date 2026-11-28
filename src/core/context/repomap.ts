@@ -13,8 +13,7 @@
  *      as fit the token budget:  path:\n  ⋮ class Bar\n  ⋮   method(a, b)
  * Per-file extraction is cached by mtime + size.
  */
-import { NO_ATTR_FILES, repoDriverOverrides } from './worktreeGit.js';
-import { execFileSync } from 'node:child_process';
+import { lsFilesHardened } from './worktreeGit.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -463,8 +462,7 @@ const cache = new Map<string, Map<string, FileInfo>>();
 export function listSourceFiles(workspace: string, max = 0): string[] {
   let files: string[] = [];
   try {
-    const out = execFileSync('git', ['-c', 'core.fsmonitor=', ...NO_ATTR_FILES, ...repoDriverOverrides(workspace), 'ls-files', '-co', '--exclude-standard'], { cwd: workspace, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString();
-    files = out.split('\n').filter(Boolean);
+    files = lsFilesHardened(workspace, 5000);
   } catch {
     const walk = (dir: string, depth: number) => {
       if (depth > 12 || files.length > (max ? max * 2 : WALK_LIMIT)) return;
@@ -638,6 +636,39 @@ export interface RepoMap {
   ranked?: string[];
 }
 
+const FOCUS_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'when', 'then', 'into', 'make', 'add', 'fix', 'use', 'get', 'set', 'not', 'are', 'was', 'should', 'does', 'after', 'before', 'file', 'code', 'bug', 'error', 'please', 'also', 'only', 'now', 'new', 'all', 'any', 'can', 'its', 'has', 'have', 'need', 'want', 'change', 'update', 'test', 'tests', 'function', 'method', 'class']);
+
+/** Words of an identifier or sentence: snake_case, kebab-case and camelCase split, lower-cased, crudely stemmed (receipts, receipted → receipt). */
+export function wordStems(text: string): string[] {
+  const out: string[] = [];
+  for (const w of text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(/[^A-Za-z0-9]+/)) {
+    const l = w.toLowerCase();
+    if (l.length < 3) continue;
+    out.push(l.length > 5 ? l.replace(/(?:ing|ed|es|ion|s)$/, '') : l.replace(/s$/, ''));
+  }
+  return out;
+}
+
+/**
+ * Definition names the prompt talks about without writing them (T119): "receipt email" matches send_receipt and
+ * sendReceiptEmail. A name matches when it shares two word stems with the prompt, or one stem that few names have.
+ */
+export function fuzzyFocusNames(text: string, names: Iterable<string>): Set<string> {
+  const want = new Set(wordStems(text).filter((w) => w.length >= 4 && !FOCUS_STOP.has(w)));
+  const out = new Set<string>();
+  if (!want.size) return out;
+  const hits: { name: string; shared: string[] }[] = [];
+  const stemCount = new Map<string, number>();
+  for (const name of names) {
+    const shared = [...new Set(wordStems(name))].filter((w) => want.has(w));
+    if (!shared.length) continue;
+    hits.push({ name, shared });
+    for (const w of shared) stemCount.set(w, (stemCount.get(w) ?? 0) + 1);
+  }
+  for (const h of hits) if (h.shared.length >= 2 || (stemCount.get(h.shared[0]!) ?? 0) <= 3) out.add(h.name);
+  return out;
+}
+
 function mentionedFiles(text: string, rels: string[]): Set<string> {
   const out = new Set<string>();
   if (!text) return out;
@@ -691,6 +722,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   for (const r of mentionedFiles(opts.focusText ?? '', rels)) focus.add(idx.get(r)!);
   const focusIdents = new Set<string>();
   for (const m of (opts.focusText ?? '').matchAll(IDENT)) if (m[0].length >= 4 && definers.has(m[0])) focusIdents.add(m[0]);
+  for (const n of fuzzyFocusNames(opts.focusText ?? '', definers.keys())) focusIdents.add(n);
   const pers = new Array(N).fill(1);
   for (const i of focus) pers[i] = 100;
   for (const id of focusIdents) for (const i of definers.get(id)!) pers[i] += 10;
@@ -725,7 +757,11 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
         if (f === gi || files[f].lang !== g.lang || (files[f].visible && !files[f].visible!.has(name))) return false;
         const parents = memberParents[f].get(name);
         if (!parents) return true;
-        return [...parents].some((p) => g.idents.has(p)) && ![...parents].every((p) => definers.get(p)?.has(gi));
+        if ([...parents].every((p) => definers.get(p)?.has(gi))) return false;
+        if ([...parents].some((p) => g.idents.has(p))) return true;
+        // T118: a call like `obj.sendReceipt()` in a file that never names the class: still an edge when the method name
+        // is specific (a long camelCase / snake_case name defined in at most two files) and the file calls it qualified; weighted lower below
+        return (g.qualified.get(name) ?? 0) > 0 && ds.size <= 2 && name.length >= 8 && (/[a-z][A-Z]/.test(name) || /[a-z]_[a-z]/i.test(name));
       });
       // Ambiguity is judged over what the use can actually resolve to.
       if (!targets.length || targets.length > 12) continue;
@@ -743,7 +779,8 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
           // qualified + class mentioned is as specific as a long identifier
           const q = g.qualified.get(name) ?? 0;
           if (!q) continue;
-          wf = Math.sqrt(q) * 10 * (targets.length > 5 ? 0.1 : 1) * (focusIdents.has(name) ? 10 : 1);
+          const named = [...memberParents[f].get(name)!].some((p) => g.idents.has(p));
+          wf = Math.sqrt(q) * 10 * (targets.length > 5 ? 0.1 : 1) * (focusIdents.has(name) ? 10 : 1) * (named ? 1 : 0.1);
         } else if (name.length <= 4) wf *= 0.3; // short unqualified top-level names (rel, git) collide with locals everywhere
         edges[gi].set(f, (edges[gi].get(f) ?? 0) + wf);
         contrib.push({ g: gi, f, name, w: wf });
@@ -869,7 +906,6 @@ export function renderSignature(d: Pick<Def, 'kind' | 'text'>): string {
   return redactSecrets(t);
 }
 
-/** Clear the per-file cache (tests). */
 /** Secret-file families that are never mapped or indexed (shared with N2 / N3). */
 export function isSecretPath(rel: string): boolean {
   return SECRET_PATH(rel);
@@ -903,6 +939,7 @@ export async function defsForFile(rel: string, text: string): Promise<{ defs: De
   return { defs: extractDefsRegex(lang, text), engine: 'regex' };
 }
 
+/** Clear the per-file cache (tests). */
 export function clearRepoMapCache(): void {
   cache.clear();
 }
