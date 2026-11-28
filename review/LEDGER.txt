@@ -318,3 +318,8 @@ T312 | S | memory | S7 | memory approval title shows only 80 of 500 chars (tools
 T313 | S | core | S7 | peer messages enter as user-role messages (agent.ts:1176-1180)
 T314 | S | policy | S8 | security.test.ts tests compound commands for ALLOW rules only, never deny/ask
 T315 | S | classifier | S8 | no test for the classifier think-only reply
+# Found by the independent review (round 1)
+T316 | S | policy | V1-review | with the working directory inside ~/.ssh, `ls | xargs cat`, `cat $(ls)` and `echo id_rsa | xargs cat` read keys without asking
+T317 | S | classifier | V1-review | the auto-mode classifier is never shown the command's working directory (describeCall)
+T318 | S | policy | V1-review | policyForConfig omits credentialPaths and autoClassifyAllShell, which the agent passes
+T319 | S | policy | V1-review | the git -C <dir> allowlist check is textual: a symlink pointing outside the workspace is accepted
