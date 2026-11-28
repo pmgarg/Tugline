@@ -327,3 +327,9 @@ T320 | S | hooks | V2-review | container sessions set hooks: {} in the inner con
 T321 | S | core | V3-review | transcript redaction never redacts secrets that appear in object keys (any depth)
 T322 | B | core | V3-review | a stream that ends with [DONE] but no finish_reason now fails every call after 3 retries; treat [DONE] as a clean end
 T323 | B | core | V3-review | approving a plan-mode subagent's plan switches the PARENT session from plan mode to acceptEdits (shared policy)
+# Found by the independent review (round 2)
+T324 | S | policy | V1-review2 | write targets starting with ~ resolve as <workspace>/~/...: in yolo `echo x > ~/.bashrc`, `tee -a ~/.bashrc`, `ln -sf k ~/.bashrc`, `touch ~/x` get no outside-workspace ask
+T325 | S | policy | V1-review2 | protected-path hard deny misses find/fd/xargs deletes: `find tests -delete`, `find tests -exec rm {} +`, `fd . tests -X rm`, `echo tests/a.test.ts | xargs rm`, `find tests -exec truncate -s0 {} +`
+T326 | S | policy | V1-review2 | in auto mode `bash(git log*)` allows `git log --output=/tmp/x` (git --output writes files the floor doesn't see)
+T327 | S | policy | V1-review2 | `bash(sed*)` is not flagged dangerous although GNU sed's e command/flag runs programs (`sed "s/x/id/e" f`)
+T328 | S | policy | V1-review2 | a symlinked secret can be read with an allow rule like bash(cat*): `cat notes.txt` (-> .env) is allowed while `cat .env` asks
