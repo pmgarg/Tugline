@@ -1,0 +1,63 @@
+{
+  "F012": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "src/core/context/repomap.ts", "src/core/context/settings.ts", "src/core/context/worktreeGit.ts", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/speed.test.ts::F012: agent.repoMapWaitMs defaults to 0",
+      "test/speed.test.ts::F012: the first request does not wait for a slow repo map",
+      "test/speed.test.ts::F012: when the map is already built (prewarm), the first request carries it in the prompt",
+      "test/speed.test.ts::F012: repoMapWaitMs > 0 is an explicit opt-in to waiting",
+      "test/run-timing.test.ts::first message: a prompt does not wait for a slow repo map"
+    ],
+    "note": "repoMapWaitMs now defaults to 0: the build starts in the background once the first request is on its way (async git listing, 8 ms time slices), the map rides on the prompt only if prewarm already finished, else it is attached once at the next turn boundary as a tagged <repo_map late> user message (system prompt and history untouched); a positive repoMapWaitMs keeps the old waiting as an explicit opt-in. agent.ts change is small: withRepoMap branch, repoMapTurnBoundary, a start flag in callLLM."
+  },
+  "F013": {
+    "status": "fixed",
+    "files": ["src/core/context/repomap.ts", "src/core/agent/agent.ts", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/speed.test.ts::F013: an unchanged repository is not re-ranked",
+      "test/speed.test.ts::F013: an update between turns is bounded",
+      "test/speed.test.ts::F013: after the agent edits files, the map is refreshed in the background"
+    ],
+    "note": "The scan was already stat-based per file; added a ranking memo (no new ranking when no file hash and no option changed), exported counters (parsed/scans/ranks/memoHits) as the test spy, and maxReparse/deadlineMs bounds so a between-turn update parses at most 200 changed files within 500 ms; the agent refreshes the map in the background at a turn boundary after files were edited."
+  },
+  "F014": {
+    "status": "fixed",
+    "files": ["src/core/context/settings.ts", "src/core/agent/agent.ts", "src/core/docs/llm.ts", "src/core/tools/web.ts", "src/core/tools/types.ts", "src/core/context/goalVerifier.ts", "src/cli/main.ts", "vscode/src/parity.ts", "vscode/src/chat.ts", "vscode/src/roleStatus.ts", "vscode/media/main.js", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/speed.test.ts::F014: every auxiliary role takes routing.<role>, else smallProfile",
+      "test/speed.test.ts::F014: the agent serves each role with the profile the table names",
+      "test/speed.test.ts::F014: the VS Code status lines show each role",
+      "test/speed.test.ts::F014: every model call site in the code is listed with a role",
+      "test/cli-parity.test.ts::F014: `tug doctor` lists every model role"
+    ],
+    "note": "ROLE_TABLE in settings.ts is the single source for which profile serves summarizer, explore, approver, commit, docs, extract (smallProfile fallback) and planner, editor, verifier (main fallback; a verifier is never silently downgraded); llmFor, docs, web extraction, the VS Code commit message and the verifier use it; tug doctor and the VS Code status/model tooltips print it. Session titles are derived from the first prompt and make no model call, so there is nothing to route. A manifest test fails when a new model call site is added without a role."
+  },
+  "F015": {
+    "status": "fixed",
+    "files": ["src/core/llm/sibling.ts", "src/core/config.ts", "src/cli/main.ts", "vscode/src/connections.ts", "vscode/src/connectionsHost.ts", "vscode/src/settingsConfig.ts", "vscode/package.json", "vscode/media/main.js", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/speed.test.ts::F015 Ollama",
+      "test/speed.test.ts::F015 OpenRouter",
+      "test/speed.test.ts::F015 vLLM",
+      "test/speed.test.ts::F015 OpenAI",
+      "test/speed.test.ts::F015 Gemini",
+      "test/speed.test.ts::F015 Groq",
+      "test/cli-parity.test.ts::F015: `tug setup` offers a small sibling",
+      "test/vscode-settings.test.ts::F015: tugline.smallModel",
+      "test/connections.test.ts::F015: a connection keeps the small model"
+    ],
+    "note": "suggestSmallModel(models, main): same family, 0.5-8B or mini/flash/haiku/small/lite/nano/tiny, not the main model and smaller than it, no embedding/speech/image models; ranked by generation, tier, size. tug setup asks [y/N] (default sets nothing; --small-model, --no-small); the VS Code connection form shows one button and saves tugline.smallModel, which governedConfig turns into a <profile>-small sibling and smallProfile."
+  },
+  "F016": {
+    "status": "fixed",
+    "files": ["scripts/bench-latency.mts", "scripts/mock-openai.mjs", "package.json", "docs/TESTING.md"],
+    "tests": [
+      "test/latency-budget.test.ts::F016: first model request < 300 ms with a warm repo-map cache",
+      "test/latency-budget.test.ts::F016: permission check p95 < 5 ms per command",
+      "test/latency-budget.test.ts::F016: the loop adds < 250 ms of harness time per turn",
+      "test/latency-budget.test.ts::F016: the permission-check corpus is the fixed one"
+    ],
+    "note": "npm run bench:latency (scripts/bench-latency.mts, mock server with arrival timestamps) measures first request cold/warm/prewarmed against the old 3000 ms wait, per-turn overhead and policy.check over the 526 bash commands of test/fixtures/approver-*.json; the test asserts budgets on a generated 120-file repository, median of 5 runs, TUG_LATENCY_HEADROOM widens them for slow CI, never skipped."
+  }
+}

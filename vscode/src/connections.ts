@@ -100,6 +100,8 @@ export interface Connection {
   maxOutputTokens?: number;
   toolMode: ToolMode;
   vision?: boolean;
+  /** F015: a smaller model on the same server for summaries and quick tasks (smallProfile); only ever set by the user accepting a suggestion */
+  smallModel?: string;
   /** names of the custom headers (their values are secrets) */
   headerNames?: string[];
   lastTest?: LastTest;
@@ -129,6 +131,8 @@ export interface ConnectionInput {
   maxOutputTokens?: number | null;
   toolMode?: string;
   vision?: boolean;
+  /** F015: omitted keeps the saved value; '' or null removes it */
+  smallModel?: string | null;
   /** typed: replaces the saved key */
   apiKey?: string;
   /** remove the saved key */
@@ -331,6 +335,7 @@ export class ConnectionStore {
       maxOutputTokens: i.maxOutputTokens === undefined && old ? old.maxOutputTokens : posInt(i.maxOutputTokens ?? undefined),
       toolMode,
       vision: i.vision === undefined && old ? old.vision : i.vision === true ? true : undefined,
+      smallModel: i.smallModel === undefined && old ? old.smallModel : typeof i.smallModel === 'string' && i.smallModel.trim() ? i.smallModel.trim().slice(0, 200) : undefined,
       headerNames: headerNames?.length ? headerNames : undefined,
       // a changed server or model has not been tested yet
       lastTest: old && !moved && old.model === i.model.trim() ? old.lastTest : undefined,

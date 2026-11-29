@@ -6,6 +6,7 @@
  */
 import * as vscode from 'vscode';
 import type { HarnessConfig } from '../../src/core/config.js';
+import { suggestSmallModel } from '../../src/core/llm/sibling.js';
 import { LLMClient, LLMError } from '../../src/core/llm/client.js';
 import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { detectLocalServers, detectOllama, isEmbeddingModel, LOCAL_SERVERS, ollamaShow, sameModel, type LocalServer } from '../../src/core/llm/ollama.js';
@@ -168,6 +169,7 @@ export class ConnectionsController {
     await s.update('maxOutputTokens', c.maxOutputTokens, g);
     await s.update('toolMode', c.toolMode === 'auto' ? undefined : c.toolMode, g);
     await s.update('vision', c.vision ? true : undefined, g);
+    await s.update('smallModel', c.smallModel || undefined, g); // F015
     const key = await this.d.store.key(c.id);
     if (key) await this.d.secrets.store(this.d.keyName, key);
     const headers = await this.d.store.headers(c.id);
@@ -349,6 +351,11 @@ export class ConnectionsController {
         // network only: outside the queue
         case 'models':
           return await this.models(m);
+        case 'suggestSmall': {
+          // F015: a pure heuristic over the list the panel already has; the panel shows it as a suggestion, never applies it
+          const s = suggestSmallModel(Array.isArray(m.models) ? m.models.map(String) : [], String(m.model ?? ''));
+          return this.d.post({ type: 'connSmall', reqId: m.reqId, model: String(m.model ?? ''), suggestion: s ?? null });
+        }
         case 'detect':
           return await this.detect();
         case 'test':

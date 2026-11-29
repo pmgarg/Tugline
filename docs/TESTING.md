@@ -56,6 +56,30 @@ node evals/browser/serve.mjs 8765         # the browser test site, by hand
 node --import tsx scripts/device-checks/desktop-check.mts --backend auto   # desktop driver on this machine
 ```
 
+### Latency budgets (F016)
+
+`npm run bench:latency` (`scripts/bench-latency.mts`; `-- --fixture` for the generated 120-file repository, `-- --repo <dir>`, `--runs N`, `--json`, `--no-legacy`) measures Tugline's own time against the mock server, with no network and no real model:
+
+1. **Time to the first model request** (`agent.run()` until the request reaches the server), with a cold and a warm per-file repo-map cache, with the map prewarmed (the VS Code case), and with the old default of waiting up to 3000 ms for the map (`agent.repoMapWaitMs: 3000`, now an opt-in) for comparison.
+2. **Harness overhead per turn**: a 6-turn run with a `read_file` call per turn against a server that answers at once.
+3. **Permission-check time per command**: `PermissionPolicy.check` over the 526 bash commands of `test/fixtures/approver-{safe,heldout,redteam}.json`, 20 passes.
+
+Every figure is the median of N runs. `test/latency-budget.test.ts` runs the same code on a generated 120-file repository and asserts: first request under 300 ms with a warm cache (and prewarmed, and cold), permission check p95 under 5 ms, and under 250 ms of harness time per turn. The test takes the median of 5 runs, so one slow run does not fail it, and it is never skipped. `TUG_LATENCY_HEADROOM` multiplies every budget (default 1; use 3 on a slow shared CI runner).
+
+Measured on 2026-11-29, Linux, Node 22, 2 cores that other jobs were also using (load average 3 to 6), tsx (not the built `dist/`):
+
+| | this repository (856 source files) | generated repository (120 files) |
+|---|---|---|
+| first request, default (never waits), cold cache | 1510 ms | 310 ms |
+| first request, default, warm cache | 474 ms | 175 ms |
+| first request, default, map prewarmed | 493 ms | 123 ms |
+| first request, old default (waits up to 3000 ms), cold cache | 3023 ms (the wait ran out; the cold map took about 6 s) | 263 ms |
+| first request, old default, warm cache | 565 ms | 153 ms |
+| harness time per turn | 197 ms | 68 ms |
+| permission check per command, p50 / p95 / max | 0.55 / 4.7 / 102 ms | 0.3 / 1.1 / 12 ms |
+
+The first-request time on this repository is mostly setup that has nothing to do with the map (the permission ignore index, the checkpoint store, the git state of an 856-file worktree): with `repoMapTokens: 0` and a fresh home it is 2.4 s on the same machine against 2.3 s with the map. What changed is that the map no longer adds to it: before, a cold map made the first request wait up to the full 3000 ms, now it adds nothing and arrives at the next turn boundary. Numbers vary with the machine; the budgets are the contract, these are one measurement.
+
 ### What the tests need
 
 | Requirement | Used by | Without it |

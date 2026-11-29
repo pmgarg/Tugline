@@ -30,6 +30,8 @@ import { fileURLToPath } from 'node:url';
 import { stdin, stdout } from 'node:process';
 import { Agent, bundledDirs, type AgentUI } from '../core/agent/agent.js';
 import { defaultConfig, loadConfig, readUserConfigFile, resolveProfile, trustWorkspace, writeStarterConfig, type HarnessConfig, type HookConfig } from '../core/config.js';
+import { roleReport } from '../core/context/settings.js';
+import { suggestSmallModel } from '../core/llm/sibling.js';
 import { addPendingProjectHooks, hookHash, isHookApproved, type ProjectHook } from '../core/agent/hooks.js';
 import { Journal } from '../core/agent/journal.js';
 import { LLMClient } from '../core/llm/client.js';
@@ -576,12 +578,26 @@ async function cmdSetup(a: Args): Promise<void> {
   }
   profile.model = ((a.model as string) || (await ask(`Model name${models[0] ? ` [${models[0]}]` : ''}: `)) || models[0] || '').trim();
   profile.contextWindow = Number((await ask('Context window in tokens [32768]: ')) || 32768);
+  // F015: offer a small sibling for smallProfile; nothing is set unless the user answers y (or passes --small-model)
+  let small: any;
+  const existingSmall = ((): string | undefined => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).smallProfile;
+    } catch {
+      return undefined;
+    }
+  })();
+  const wantSmall = typeof a['small-model'] === 'string' ? (a['small-model'] as string).trim() : undefined;
+  const sug = existingSmall || a['no-small'] ? undefined : suggestSmallModel(models, profile.model);
+  const smallId = wantSmall || (sug && /^y(es)?$/i.test((await ask(`Suggested small model for summaries, the classifier and commit messages: ${c.bold(sug.id)} (${sug.reason}). Use it as smallProfile? [y/N]: `)).trim()) ? sug.id : '');
+  if (smallId) small = { name: `${name}-small`, baseUrl, apiKey, toolMode: 'auto', model: smallId, contextWindow: profile.contextWindow };
   rl.close();
   stdout.write('Probing tool-calling support…\n');
   const rep = (await cachedProbe({ ...resolveProfile(loadConfig({ workspace: process.cwd(), noUserConfig: true })), ...profile, apiKey: apiKey.startsWith('env:') ? process.env[apiKey.slice(4)] ?? '' : apiKey }, home, { force: true })).report;
   printProbe(rep);
   profile.toolMode = rep.nativeTools ? 'native' : rep.textTools ? 'text' : 'auto';
-  const file = writeStarterConfig(home, profile);
+  const file = writeStarterConfig(home, profile, small);
+  if (small) stdout.write(c.green(`✔ smallProfile "${small.name}" = ${small.model}\n`));
   stdout.write(c.green(`\n✔ saved profile "${name}" to ${file}\n`) + `Run ${c.bold('tug')} in a project directory to start.\n`);
 }
 
@@ -607,6 +623,10 @@ async function cmdDoctor(cfg: HarnessConfig, workspace: string): Promise<void> {
   }
   stdout.write(`${c.bold('playwright')}  ${pw ? c.green('found') : c.yellow('not found (screenshot tool unavailable: npm i -g playwright)')}\n`);
   stdout.write(`${c.bold('search')}      ${cfg.web.searchProvider}\n`);
+  // F014: which profile serves each model role, and the setting that chose it
+  stdout.write(`${c.bold('model roles')}\n`);
+  for (const r of roleReport(cfg)) stdout.write(`  ${r.role.padEnd(11)} ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''}  ${c.dim(`via ${r.source}; ${r.what}`)}\n`);
+  if (!cfg.smallProfile) stdout.write(`  ${c.dim('no smallProfile set: summaries, classifier, commit messages, docs and web extraction use the main model (tug setup suggests a small one)')}\n`);
   // RC7: the OS certificate store (review F13)
   if (caStatus) stdout.write(`${c.bold('certificates')} ${caStatus.applied ? c.green(describeSystemCa(caStatus)) : c.yellow(describeSystemCa(caStatus))}\n`);
   // N30: what model commands run under

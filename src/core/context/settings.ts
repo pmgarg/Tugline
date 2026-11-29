@@ -19,9 +19,64 @@ export interface RoutingConfig {
   approver?: string;
   /** v1.8 F010: the independent reviewer before the final answer (agent.review); default: the main profile */
   reviewer?: string;
+  /** F014: commit-message generation (VS Code); falls back to smallProfile */
+  commit?: string;
+  /** F014: docs/wiki/changelog summaries and `ask`; falls back to docs.profile, routing.explore, then smallProfile */
+  docs?: string;
+  /** F014: web_fetch page extraction; falls back to smallProfile */
+  extract?: string;
+  /** F014: the independent goal verifier; falls back to goal.verifierModel, then the main model (never silently a small one) */
+  verifier?: string;
 }
 
 export type RoutingRole = keyof RoutingConfig | 'main';
+
+/**
+ * F014: every auxiliary model call has a role; this table is the one place that says which profile serves it.
+ * `chain` is tried in order (config paths, then `profile`/`smallProfile`); the first that names a profile that exists wins.
+ * The agent's `llmFor`, `tug doctor` and the VS Code status all read it, so they cannot disagree.
+ */
+export interface RoleSpec {
+  role: string;
+  what: string;
+  chain: string[];
+  /** true when the role falls back to smallProfile (a cheap model is fine); false when the main model is the safe default */
+  small: boolean;
+}
+export const ROLE_TABLE: RoleSpec[] = [
+  { role: 'main', what: 'the agent loop', chain: ['profile'], small: false },
+  { role: 'planner', what: 'the loop in plan mode', chain: ['routing.planner', 'profile'], small: false },
+  { role: 'editor', what: 'apply-edit model', chain: ['edit.applyModel', 'routing.editor', 'profile'], small: false },
+  { role: 'summarizer', what: 'compaction and auto-memory summaries', chain: ['routing.summarizer', 'smallProfile', 'profile'], small: true },
+  { role: 'explore', what: 'explore subagents', chain: ['routing.explore', 'smallProfile', 'profile'], small: true },
+  { role: 'approver', what: 'auto-mode classifier', chain: ['approver.profile', 'routing.approver', 'smallProfile', 'profile'], small: true },
+  { role: 'commit', what: 'commit messages (VS Code)', chain: ['routing.commit', 'smallProfile', 'profile'], small: true },
+  { role: 'docs', what: 'wiki, docs, changelog and ask summaries', chain: ['docs.profile', 'routing.docs', 'routing.explore', 'smallProfile', 'profile'], small: true },
+  { role: 'extract', what: 'web_fetch page extraction', chain: ['routing.extract', 'smallProfile', 'profile'], small: true },
+  { role: 'verifier', what: 'independent goal verifier', chain: ['goal.verifierModel', 'routing.verifier', 'profile'], small: false },
+  { role: 'reviewer', what: 'review before the final answer (agent.review)', chain: ['routing.reviewer', 'profile'], small: false },
+];
+/** Roles whose client falls back to smallProfile when no `routing.<role>` is set. */
+export const SMALL_ROLES: ReadonlySet<string> = new Set(ROLE_TABLE.filter((r) => r.small).map((r) => r.role));
+
+const lookup = (cfg: unknown, dotted: string): unknown => dotted.split('.').reduce<any>((o, k) => (o && typeof o === 'object' ? o[k] : undefined), cfg);
+
+/** F014: the profile that serves a role, and the setting that chose it. */
+export function roleProfile(cfg: HarnessConfig, role: string): { role: string; profile: string; source: string } {
+  const spec = ROLE_TABLE.find((r) => r.role === role);
+  for (const src of spec?.chain ?? ['profile']) {
+    const v = lookup(cfg, src);
+    if (typeof v === 'string' && v && cfg.profiles?.[v]) return { role, profile: v, source: src === 'profile' ? 'main profile' : src };
+  }
+  return { role, profile: cfg.profile, source: 'main profile' };
+}
+/** F014: every role with its profile (doctor, VS Code status). */
+export function roleReport(cfg: HarnessConfig): { role: string; what: string; profile: string; model: string; source: string }[] {
+  return ROLE_TABLE.map((r) => {
+    const p = roleProfile(cfg, r.role);
+    return { role: r.role, what: r.what, profile: p.profile, model: cfg.profiles?.[p.profile]?.model ?? '', source: p.source };
+  });
+}
 
 declare module '../config.js' {
   interface HarnessConfigExtensions {
@@ -54,7 +109,11 @@ declare module '../config.js' {
     repoMapMaxFiles?: number;
     /** R15: persist per-file extraction under <homeDir>/index/<project>/ so later sessions reparse only changed files (default true) */
     repoMapCache?: boolean;
-    /** How long a prompt waits for the repo map before it is sent without it (the map then rides on the next prompt). Default 3000 ms. */
+    /**
+     * F012: how long the first model request may wait for the repo map. Default 0: it never waits; the map is built in
+     * the background and used when it is already ready, else attached at the next turn boundary as a context message.
+     * A positive value is an explicit opt-in to waiting (up to that many ms) so the very first request carries the map.
+     */
     repoMapWaitMs?: number;
     /** D8: pre-build the compaction summary in the background at 60% of the budget (default true) */
     backgroundCompaction?: boolean;
@@ -112,7 +171,7 @@ export const DEFAULT_CORE_SETTINGS: CoreSettings = {
   repoMapExclude: ['**/evals/**/tasks/**'],
   repoMapMaxFiles: 0,
   repoMapCache: true,
-  repoMapWaitMs: 3000,
+  repoMapWaitMs: 0, // F012: never wait; opt in to waiting with a positive value
   backgroundCompaction: true,
   taint: 'ask',
   taintShellNetwork: 'none',

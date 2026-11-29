@@ -44,7 +44,7 @@ import { parseJsonLenient } from '../util/json.js';
 import { bashBackgroundTool, bashTool, checkAllowlisted, commandWrapperFor, containerSandboxFor, execCommand, registerSecretValues, resetSessionCwd, scrubbedEnv } from '../tools/shell.js';
 import { CORE_TOOL_NAMES, makeToolSearchTool } from '../tools/search.js';
 import { makeTaskResultTool, type BackgroundTask } from '../tools/meta.js';
-import { coreSettings, type RoutingRole } from '../context/settings.js';
+import { coreSettings, SMALL_ROLES, type RoutingRole } from '../context/settings.js';
 import { applyOverlayDefaults, profileWithCapabilities, selectOverlay } from '../llm/overlays.js';
 import { killJob, killSessionJobs, listJobs } from '../jobs/manager.js';
 import { createWorktree, finishWorktree, removeWorktree, type Worktree } from '../context/worktree.js';
@@ -1110,7 +1110,7 @@ export class Agent {
       if (!c) this.roleClients.set(name, (c = new LLMClient(this.tuneProfile(name), this.log)));
       return c;
     }
-    return role === 'summarizer' || role === 'explore' || role === 'approver' ? this.shared.smallLlm : this.llm;
+    return SMALL_ROLES.has(role) ? this.shared.smallLlm : this.llm; // F014: ROLE_TABLE says which roles take the small model
   }
 
   /** Meter a call made outside the main loop (usage event tagged with its role, counted in stats and totals). */
@@ -1449,6 +1449,7 @@ export class Agent {
         this.injectSteers();
         // N34: inbound teammate messages (delivered by the team inbox's beforeTurn), as data, never as the user
         this.injectInbound();
+        await this.repoMapTurnBoundary(); // F012/F013
         const tokens = estimateMessagesTokens(this.messages);
         const budget = this.budget();
         if (tokens > budget) await this.compactNow(false);
@@ -1630,8 +1631,44 @@ export class Agent {
    */
   prewarm(): Promise<unknown> {
     if (this.depth !== 0 || coreSettings(this.config).repoMapTokens <= 0) return Promise.resolve();
-    this.repoMapWarm ??= buildRepoMap(this.workspace, this.repoMapOptions('')).catch((e) => this.log('warn', `repo map warm-up failed: ${(e as Error).message}`));
+    this.repoMapWarm ??= buildRepoMap(this.workspace, this.repoMapOptions(''))
+      .then(() => void (this.repoMapReady = true))
+      .catch((e) => this.log('warn', `repo map warm-up failed: ${(e as Error).message}`));
     return this.repoMapWarm;
+  }
+  /** F012: the background build finished; a build for the prompt then costs a stat pass, so it is safe to await. */
+  private repoMapReady = false;
+  private repoMapStartPending = false;
+  private repoMapPrompt = '';
+  private repoMapEdits = 0;
+
+  /**
+   * F012/F013: at a turn boundary, (a) attach a deferred repo map once, as a tagged context message (never the system
+   * prompt), when the background build is ready; (b) after files were edited, refresh the map incrementally in the
+   * background (changed files only, bounded) so the next attach or `repo_map` call is current.
+   */
+  private async repoMapTurnBoundary(): Promise<void> {
+    if (this.depth !== 0 || coreSettings(this.config).repoMapTokens <= 0) return;
+    if (this.repoMapDeferred && this.repoMapReady) {
+      this.repoMapDeferred = false;
+      if (!this.hasRepoMap()) {
+        try {
+          const m = await buildRepoMap(this.workspace, this.repoMapOptions(this.repoMapPrompt));
+          if (m.text) this.push({ role: 'user', content: attachmentBlock('repo_map', { late: 'true' }, this.repoMapBody(m)), _meta: { synthetic: true } });
+        } catch (e) {
+          this.log('warn', `repo map failed: ${(e as Error).message}`);
+        }
+      }
+    }
+    const edits = this.stats.filesChanged.length;
+    if (edits !== this.repoMapEdits && this.repoMapReady) {
+      this.repoMapEdits = edits;
+      const prev = this.repoMapWarm ?? Promise.resolve();
+      this.repoMapWarm = prev.then(() => buildRepoMap(this.workspace, { ...this.repoMapOptions(this.repoMapPrompt), maxReparse: 200, deadlineMs: 500 })).catch(() => undefined);
+    }
+  }
+  private repoMapBody(m: { files: string[]; totalFiles: number; text: string }): string {
+    return `Ranked outline of this repository (${m.files.length} of ${m.totalFiles} source files; ⋮ = elided code). Use it to decide what to read; it is not the full code.\n${m.text}`;
   }
 
   /**
@@ -1646,22 +1683,34 @@ export class Agent {
     // from the history: a cleared, truncated or edited conversation gets the map again; a deferred one on its next prompt
     if (this.messages.some((m) => m.role === 'user' && contentToText(m.content).includes('<repo_map'))) return content;
     if (this.messages.some((m) => m.role === 'user' || m.role === 'assistant') && !this.repoMapDeferred) return content;
+    this.repoMapPrompt = promptText;
+    if (st.repoMapWaitMs <= 0) {
+      // F012: the first request never waits. Build in the background; use the map only if it is already ready, else it
+      // is attached at the next turn boundary (repoMapTurnBoundary).
+      this.repoMapStartPending = !this.repoMapWarm; // the build starts once the request is on its way (callLLM)
+      if (!this.repoMapReady) {
+        this.repoMapDeferred = true;
+        return content;
+      }
+    }
     try {
       // a warm-up already running fills the cache: wait for it rather than scanning the repository twice
       const build = (this.repoMapWarm ?? Promise.resolve()).then(() => buildRepoMap(this.workspace, this.repoMapOptions(promptText)));
       const timedOut = Symbol('timeout');
       let timer: NodeJS.Timeout | undefined;
-      const m = await Promise.race([build, new Promise<typeof timedOut>((r) => (timer = setTimeout(() => r(timedOut), st.repoMapWaitMs)))]).finally(() => clearTimeout(timer));
+      // repoMapWaitMs 0 only gets here when the background build is ready: awaiting it is a stat pass, not a build
+      const m = st.repoMapWaitMs <= 0 ? await build : await Promise.race([build, new Promise<typeof timedOut>((r) => (timer = setTimeout(() => r(timedOut), st.repoMapWaitMs)))]).finally(() => clearTimeout(timer));
       if (m === timedOut) {
         // keep building in the background (it fills the cache), attach on the next prompt
         this.repoMapDeferred = true;
-        this.repoMapWarm = build.catch(() => undefined);
+        this.repoMapWarm = build.then(() => void (this.repoMapReady = true)).catch(() => undefined);
         this.log('info', `repo map not ready after ${st.repoMapWaitMs} ms; the prompt is sent without it`);
         return content;
       }
       this.repoMapDeferred = false;
+      this.repoMapReady = true;
       if (!m.text) return content;
-      return `${content}\n\n${attachmentBlock('repo_map', {}, `Ranked outline of this repository (${m.files.length} of ${m.totalFiles} source files; ⋮ = elided code). Use it to decide what to read; it is not the full code.\n${m.text}`)}`;
+      return `${content}\n\n${attachmentBlock('repo_map', {}, this.repoMapBody(m))}`;
     } catch (e) {
       this.log('warn', `repo map failed: ${(e as Error).message}`);
       return content;
@@ -1776,6 +1825,11 @@ export class Agent {
     const planning = this.policy.mode === 'plan' && !!this.config.routing?.planner && this.depth === 0;
     const client = planning ? this.llmFor('planner') : this.llm;
     if (this.stats.setupMs === undefined && this.runStartedAt) this.stats.setupMs = Date.now() - this.runStartedAt;
+    // F012: the repo map builds while the model works, never ahead of the request it would delay
+    if (this.repoMapStartPending) {
+      this.repoMapStartPending = false;
+      setTimeout(() => void this.prewarm(), 50).unref?.();
+    }
     const res = await client.complete({
       messages: this.messages,
       tools: this.toolSpecs(),
@@ -1813,6 +1867,7 @@ export class Agent {
       signal: this.abortCtl!.signal,
       llm: this.llm,
       smallLlm: this.shared.smallLlm,
+      llmFor: (role) => this.llmFor(role as RoutingRole),
       policy: this.policy,
       skills: this.skills,
       emit: (e) => this.emit(e),

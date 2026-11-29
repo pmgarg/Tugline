@@ -315,7 +315,7 @@
     const act = picker.connections.find((c) => c.active);
     const t = act?.lastTest;
     $('modelBtn').querySelector('.lglyph').className = `lglyph ${!t ? 'idle' : !t.ok ? 'fail' : t.tools === 'text' ? 'warn' : 'ok'}`;
-    $('modelBtn').title = `Model for this chat: ${picker.model || 'none'}${act ? `, on ${act.name}` : picker.baseUrl ? ` at ${picker.baseUrl}` : ''}. Click to switch the model or the connection.`;
+    $('modelBtn').title = `Model for this chat: ${picker.model || 'none'}${act ? `, on ${act.name}` : picker.baseUrl ? ` at ${picker.baseUrl}` : ''}. Click to switch the model or the connection.${picker.roles && picker.roles.length ? `\nAuxiliary models:\n${picker.roles.map((r) => `${r.role}: ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''} via ${r.source}`).join('\n')}` : ''}`;
   }
   function setEffortLabel() {
     const e = EFFORTS.find((x) => x.value === picker.effort) || EFFORTS[0];
@@ -1057,6 +1057,7 @@
       outCustom: '',
       toolMode: c?.toolMode || 'auto',
       vision: !!c?.vision,
+      smallModel: c?.smallModel || '',
       headers: (c?.headerNames || []).map((n) => ({ name: n, saved: true })),
       headersOpen: !!(c?.headerNames || []).length,
       savedCtx: c?.contextWindow || 0,
@@ -1108,6 +1109,7 @@
       maxOutputTokens: out ?? null,
       toolMode: d.toolMode,
       vision: d.vision,
+      smallModel: d.smallModel || '',
       headers: d.headers.filter((h) => h.name.trim()).map((h) => (h.value === undefined || (h.saved && h.value === '') ? { name: h.name.trim() } : { name: h.name.trim(), value: h.value })),
     };
     for (const k of Object.keys(dr)) if (dr[k] === undefined) delete dr[k];
@@ -1128,6 +1130,7 @@
         <div class="field"><label for="cfModel">Model</label>
           <div class="combo"><span class="cicon">${ic('search')}</span><input id="cfModel" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="${conn.listOpen}" aria-controls="cfModels" placeholder="${d.baseUrl ? 'Search the server’s models or type a name' : 'Enter the base URL first'}" value="${esc(d.model)}" ${locked.model ? 'disabled' : ''}><button class="ib" data-c="reload" title="Load the models again" aria-label="Load the models again">${ic('refresh')}</button></div>
           <div id="cfModels"></div></div>
+        <div class="field" id="cfSmallField"><div id="cfSmall"></div></div>
         <div class="field"><label>Context window</label><div class="chips2" id="cfCtx"></div><span class="hint" id="cfCtxNote"></span></div>
         <details class="fmore" ${d.moreOpen ? 'open' : ''}><summary>${ic('chevron-right')}More options<span class="hint" id="cfMoreSum"></span></summary>
           <div class="field"><label>Longest reply</label><div class="chips2" id="cfOut"></div><span class="hint">Tokens the model may write in one reply. Larger allows bigger edits.</span></div>
@@ -1146,7 +1149,22 @@
     renderHeaders();
     renderTest();
     renderSuggest();
+    renderSmall();
     renderFormMsg();
+  }
+  /** F015: the small-model suggestion for the chosen model: explicit, one click, never applied by itself. */
+  function askSmall() {
+    if (!conn.d || !conn.d.model || !conn.models.length) return;
+    conn.smallReq = (conn.smallReq || 0) + 1;
+    vscode.postMessage({ type: 'conn', action: 'suggestSmall', reqId: conn.smallReq, model: conn.d.model, models: conn.models.map((x) => x.id) });
+  }
+  function renderSmall() {
+    const el = $('cfSmall');
+    if (!el || !conn.d) return;
+    const d = conn.d;
+    if (d.smallModel) el.innerHTML = `<label>Small model</label><div class="chips2"><span class="badge">${esc(d.smallModel)}</span><button class="linkbtn" data-c="nosmall">Remove</button></div><span class="hint">Summaries, the auto-mode classifier, commit messages and docs use this model; the chat keeps ${esc(d.model || 'its model')}.</span>`;
+    else if (conn.small && conn.small.id && conn.small.id !== d.model) el.innerHTML = `<button class="suggest" data-c="usesmall" data-id="${esc(conn.small.id)}">${ic('lightbulb')}<span>Use <b>${esc(conn.small.id)}</b> (${esc(conn.small.reason || 'a smaller sibling')}) for summaries and quick tasks. Faster and cheaper</span></button>`;
+    else el.innerHTML = '';
   }
 
   function renderSuggest() {
@@ -1397,6 +1415,12 @@
           return renderForm(pane);
         case 'reload':
           return loadModels(true);
+        case 'usesmall':
+          conn.d.smallModel = b.dataset.id || conn.small?.id || '';
+          return renderSmall();
+        case 'nosmall':
+          conn.d.smallModel = '';
+          return renderSmall();
         case 'usesuggest': {
           const u = conn.suggest || conn.test?.suggest;
           if (!u) return;
@@ -1445,6 +1469,9 @@
     renderModelList();
     renderSizes();
     if (!conn.d.name && conn.d.provider === 'custom') $('cfName')?.setAttribute('placeholder', id);
+    conn.small = null;
+    renderSmall();
+    askSmall();
   }
 
   // ---- behaviour and safety
@@ -1546,6 +1573,13 @@
         renderModelList();
         renderSizes();
         renderSuggest();
+        conn.small = null;
+        askSmall();
+        break;
+      case 'connSmall':
+        if (!conn.d || m.model !== conn.d.model || m.reqId !== conn.smallReq) break;
+        conn.small = m.suggestion || null;
+        renderSmall();
         break;
       case 'connTest': {
         const t = conn.test;
@@ -1617,6 +1651,7 @@
         picker.items = m.picker || [];
         picker.effort = m.effort || 'default';
         picker.connections = m.connections || [];
+        picker.roles = m.roles || [];
         setModelLabel();
         renderHero();
         setEffortLabel();
@@ -1782,6 +1817,7 @@
       case 'connections':
       case 'connLocal':
       case 'connModels':
+      case 'connSmall':
       case 'connTest':
       case 'connSaved':
       case 'connError':

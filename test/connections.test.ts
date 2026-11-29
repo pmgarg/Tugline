@@ -218,3 +218,15 @@ test('T290: a test passed on an unsaved draft is remembered for the connection s
   assert.match(host, /testFingerprint\(/);
   assert.match(host, /draftTests\.recall\(/);
 });
+
+test('F015: a connection keeps the small model the user accepted; leaving it out keeps it, an empty value removes it', async () => {
+  const { store } = fakes();
+  const { connection } = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b', smallModel: 'llama3.1:8b' });
+  assert.equal(connection.smallModel, 'llama3.1:8b');
+  const again = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b' });
+  assert.equal(again.connection.smallModel, 'llama3.1:8b', 'omitted keeps the saved value');
+  const cleared = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b', smallModel: '' });
+  assert.equal(cleared.connection.smallModel, undefined);
+  const none = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b' });
+  assert.equal(none.connection.smallModel, undefined, 'never set unless the user accepts one');
+});

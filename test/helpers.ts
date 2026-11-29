@@ -21,16 +21,19 @@ export type Script = (body: any, callIndex: number) => MockReply;
 export interface MockServer {
   url: string;
   requests: any[];
+  /** ids GET /models lists (default: mock-model); a test may set it */
+  models: string[];
   close: () => Promise<void>;
 }
 
 /** A tiny OpenAI-compatible server driven by a script function. */
 export async function startMockServer(script: Script): Promise<MockServer> {
   const requests: any[] = [];
+  const state = { models: ['mock-model'] };
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url?.endsWith('/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+      res.end(JSON.stringify({ data: state.models.map((id) => ({ id })) }));
       return;
     }
     let raw = '';
@@ -75,7 +78,17 @@ export async function startMockServer(script: Script): Promise<MockServer> {
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const port = (server.address() as any).port;
-  return { url: `http://127.0.0.1:${port}/v1`, requests, close: () => new Promise((r) => server.close(() => r())) };
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    get models() {
+      return state.models;
+    },
+    set models(m: string[]) {
+      state.models = m;
+    },
+    close: () => new Promise((r) => server.close(() => r())),
+  };
 }
 
 /**
@@ -130,7 +143,8 @@ export function testConfig(baseUrl: string, over: any = {}): HarnessConfig {
 /** Last user/tool message text in a request body */
 export function lastToolResult(body: any): string {
   const msgs = body.messages as any[];
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'tool' || msgs[i].role === 'user') return String(msgs[i].content);
+  // F012: a repo map attached at a turn boundary is context, not the tool result the test is after
+  for (let i = msgs.length - 1; i >= 0; i--) if ((msgs[i].role === 'tool' || msgs[i].role === 'user') && !String(msgs[i].content).startsWith('<repo_map')) return String(msgs[i].content);
   return '';
 }
 

@@ -398,6 +398,8 @@ export async function runVerifier(agent: Agent, input: VerifierInput): Promise<V
   // (the envelopes the harness itself puts around the workspace and the agent's output do not count: the agent can
   // read those same files without being tainted)
   let verifierTaint: string | undefined;
+  // F014: goal.verifierModel, else routing.verifier, else the main model (a verifier is never silently downgraded to the small model)
+  const verifierProfile = g.verifierModel ?? agent.config.routing?.verifier;
   const spawned = await agent.spawnChild({
     agentType: 'verifier',
     description: 'independent goal verifier',
@@ -409,14 +411,14 @@ export async function runVerifier(agent: Agent, input: VerifierInput): Promise<V
     writeOnly: VERIFIER_POLICY.writeOnly,
     // F17: the verifier reads untrusted evidence by design; its output is already data, so its taint stays with it
     isolateTaint: true,
-    profile: g.verifierModel,
+    profile: verifierProfile,
     maxTurns: g.verifierMaxTurns,
     onEvent: (e) => {
       if (e.type === 'tool_end' && e.meta?.untrusted === true) verifierTaint ??= `${e.name} output`;
     },
   });
   const v = spawned.agent;
-  if (!g.verifierModel || !agent.config.profiles[g.verifierModel]) v.setProfileObject({ ...v.llm.profile, temperature: g.verifierTemperature });
+  if (!verifierProfile || !agent.config.profiles[verifierProfile]) v.setProfileObject({ ...v.llm.profile, temperature: g.verifierTemperature });
   try {
     const r = await v.run(verifierPrompt(input, g.maxDiffChars));
     agent.mergeChildStats(v, r);

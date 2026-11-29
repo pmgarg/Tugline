@@ -56,6 +56,8 @@ export interface ToolContext {
   signal: AbortSignal;
   llm: LLMClient;
   smallLlm: LLMClient;
+  /** F014: the client for an auxiliary role (routing.<role>, else smallProfile, else main) */
+  llmFor?: (role: string) => LLMClient;
   policy: PermissionPolicy;
   skills: SkillManager;
   emit: (e: AgentEvent) => void;

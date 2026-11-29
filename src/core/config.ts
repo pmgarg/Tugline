@@ -743,11 +743,13 @@ export function resolveProfile(cfg: HarnessConfig, name = cfg.profile): ModelPro
 }
 
 /** Write a starter user config if none exists. Returns the path. */
-export function writeStarterConfig(homeDir: string, profile: Partial<ModelProfile>): string {
+export function writeStarterConfig(homeDir: string, profile: Partial<ModelProfile>, small?: Partial<ModelProfile>): string {
   const file = path.join(homeDir, 'config.json');
   fs.mkdirSync(homeDir, { recursive: true });
   const existing = readJson(file) ?? {};
-  const next = deepMerge(existing, { profile: profile.name ?? 'default', profiles: { [profile.name ?? 'default']: profile } });
+  const name = profile.name ?? 'default';
+  // F015: the small sibling the user accepted: a second profile on the same endpoint, named as smallProfile
+  const next = deepMerge(existing, { profile: name, profiles: { [name]: profile, ...(small ? { [small.name ?? `${name}-small`]: small } : {}) }, ...(small ? { smallProfile: small.name ?? `${name}-small` } : {}) });
   fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
   return file;
 }
