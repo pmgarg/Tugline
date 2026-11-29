@@ -1077,12 +1077,31 @@ test('T329 round 5 [CI] under bwrap: the same three layouts are neutralised afte
   await round5(true);
 });
 
-test('T329 round 5: detection is at least as permissive as git (HEAD file or symlink, objects/refs of any kind), and a config next to a HEAD is always a git dir', async () => {
+test('T329 round 5: detection is at least as permissive as git (HEAD file or symlink, objects/refs of any kind), and a config next to a valid HEAD is always a git dir', async () => {
   const { isGitDirLayout } = await import('../src/core/permissions/nestedGit.js');
-  const ws = tmpWorkspace({ 'a/HEAD': 'x', 'a/config': '', 'b/HEAD': 'x', 'b/objects': '', 'b/refs': '', 'c/HEAD': 'x', 'c/commondir': '..', 'd/HEAD': 'x', 'd/objects/.k': '', 'e/config': '', 'e/objects/.k': '', 'e/refs/.k': '' });
+  const ws = tmpWorkspace({ 'a/HEAD': 'ref: refs/heads/main\n', 'a/config': '', 'b/HEAD': 'x', 'b/objects': '', 'b/refs': '', 'c/HEAD': 'x', 'c/commondir': '..', 'd/HEAD': 'x', 'd/objects/.k': '', 'e/config': '', 'e/objects/.k': '', 'e/refs/.k': '' });
   fs.mkdirSync(path.join(ws, 'f'));
   fs.symlinkSync('refs/heads/main', path.join(ws, 'f', 'HEAD'));
   fs.mkdirSync(path.join(ws, 'f', 'objects'));
   fs.symlinkSync('../d/objects', path.join(ws, 'f', 'refs'));
   for (const [d, want] of [['a', true], ['b', true], ['c', true], ['d', false], ['e', false], ['f', true]] as const) assert.equal(isGitDirLayout(path.join(ws, d)), want, d);
+});
+
+test('T329 round 5 backstop: an ordinary folder with a HEAD file and an INI config is not treated as a git dir', async () => {
+  const { isGitDirLayout } = await import('../src/core/permissions/nestedGit.js');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-headcfg-'));
+  try {
+    fs.writeFileSync(path.join(d, 'HEAD'), 'release notes heading\n');
+    fs.writeFileSync(path.join(d, 'config'), '[app]\nport = 8080\nname = demo\n');
+    assert.equal(isGitDirLayout(d), false, 'a HEAD that is not a git ref does not make a git dir');
+    fs.writeFileSync(path.join(d, 'HEAD'), 'ref: refs/heads/main\n');
+    assert.equal(isGitDirLayout(d), true, 'a real symbolic ref does');
+    fs.writeFileSync(path.join(d, 'HEAD'), 'a'.repeat(40) + '\n');
+    assert.equal(isGitDirLayout(d), true, 'a detached object id does');
+    fs.rmSync(path.join(d, 'HEAD'));
+    fs.symlinkSync('refs/heads/main', path.join(d, 'HEAD'));
+    assert.equal(isGitDirLayout(d), true, 'a symlinked HEAD does');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
 });

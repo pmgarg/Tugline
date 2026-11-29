@@ -50,7 +50,20 @@ export function isGitDirLayout(abs: string, names?: string[]): boolean {
     }
   };
   if (!has('HEAD')) return false;
-  return has('commondir') || has('config') || (has('objects') && has('refs'));
+  if (has('commondir') || (has('objects') && has('refs'))) return true;
+  // the HEAD-next-to-config backstop: only when HEAD could be valid for git (git's validate_headref accepts a
+  // symlink, "ref: refs/…" or an object id), so an ordinary folder with a HEAD file and an INI `config` is left alone
+  return has('config') && headLooksValid(path.join(abs, 'HEAD'));
+}
+
+function headLooksValid(head: string): boolean {
+  try {
+    if (fs.lstatSync(head).isSymbolicLink()) return true;
+    const text = fs.readFileSync(head, 'utf8').slice(0, 512).trim();
+    return /^ref:\s*refs\//.test(text) || /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(text);
+  } catch {
+    return true; // unreadable: assume git could read it (fail closed)
+  }
 }
 
 /** Is this absolute path a control file of some git dir (config, commondir, hooks/…, info/attributes …)? */
