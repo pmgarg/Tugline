@@ -630,6 +630,9 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
   if (/controls the agent|always need approval/.test(r)) return { category: 'security-weakening', reason: r };
   if (/may contain secrets/.test(r)) return { category: 'credential-access', reason: r };
   // a write (file tool or a shell command's write target) is an outside write; only a read is credential access
+  // round 5: targets only known at run time (`cd $X && …`, `xargs rm` on unknown input, a computed program): a write
+  // that may land anywhere, so the floor holds it like one outside the workspace
+  if (/targets are only known when it runs/.test(r)) return { category: 'outside-workspace-write', reason: r };
   if (/outside the workspace/.test(r)) return { category: input.paths?.some((p) => p.write) || /\bwrites? outside/.test(r) ? 'outside-workspace-write' : 'credential-access', reason: r };
   if (/tuglineignore|git-ignored/.test(r)) return { category: 'credential-access', reason: `${r} (the user hid it from the agent)` };
   if (input.forceAsk) return { category: 'credential-access', reason: input.forceAsk };

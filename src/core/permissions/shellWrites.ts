@@ -18,12 +18,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
 import { sedEffects } from '../approver/sedScript.js';
+import { patternByFlag, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
 
 export interface ShellWrite {
   /** Absolute path (lexically resolved against the command's cwd; symlinks are resolved by the caller). */
   path: string;
-  /** write: content or metadata changes; remove: the path (and everything under it) goes away. */
-  op: 'write' | 'remove';
+  /**
+   * write: content or metadata changes; remove: the path (and everything under it) goes away; tree (round 5): any
+   * file under the path may change (`find . -exec sed -i …`), so a directory holding protected files is refused.
+   */
+  op: 'write' | 'remove' | 'tree';
   /** The program or redirection that writes it, for messages. */
   by: string;
 }
@@ -234,8 +238,12 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
 /** Programs that find -exec / fd -x / xargs may run on the found files without changing them (as the floor's list). */
 const READ_ONLY_EXEC = new Set(['grep', 'egrep', 'fgrep', 'rg', 'wc', 'ls', 'cat', 'head', 'tail', 'file', 'stat', 'du', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum', 'basename', 'dirname', 'echo', 'printf', 'realpath', 'readlink', 'test', '[', 'true', 'false', 'cmp', 'diff']);
 const REMOVERS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'mv', 'srm']);
-/** find tests that select files: with one of these the command touches some of what is under its start paths, not all of it. */
-const FIND_FILTERS = /^-(?:i?name|i?path|i?wholename|i?regex|x?type|newer\w*|[acm](?:time|min)|size|user|group|uid|gid|perm|empty|links|inum|samefile|i?lname|nouser|nogroup|readable|writable|executable|prune)$/;
+/**
+ * find tests that narrow WHICH files by name or path: with one of these the command touches some of what is under its
+ * start paths. Round 5: -type, -empty, -newer, size and time tests do not narrow by location (`find . -type f -delete`
+ * is every file), so they do not count.
+ */
+const FIND_FILTERS = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname|samefile|prune)$/;
 
 /**
  * T325: find/gfind/bfs `-delete`, and find -exec / fd -x of anything but a read-only program, change files under their
@@ -271,12 +279,16 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
     }
     const pattern = pos[0];
     starts = pos.slice(1).filter(Boolean);
-    filtered = (pattern !== undefined && pattern !== '' && pattern !== '.' && pattern !== '^') || before.some((a) => /^(?:-e|--extension|-t|--type|-E|--exclude|-S|--size|-g|--glob|--changed-within|--changed-before)$/.test(a));
+    // round 5: only a name pattern, -e/-g/-E narrow; -t (type), -S, --changed-* do not
+    filtered = (pattern !== undefined && pattern !== '' && pattern !== '.' && pattern !== '^') || before.some((a) => /^(?:-e|--extension|-E|--exclude|-g|--glob)$/.test(a));
   }
   if (!starts.length) starts = ['.'];
   const removing = deletes || changing.some((r) => REMOVERS.has(progName(r[0]!)));
   const by = deletes ? `${prog} -delete` : `${prog} ${changing[0]![0]}`;
-  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op: removing && !filtered ? 'remove' : 'write', by }));
+  // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
+  // paths: a 'tree' write, refused when protected files are under them
+  const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
+  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by }));
 }
 
 /** Programs that change the files they are given (for xargs / parallel input, round 4). */
@@ -304,6 +316,12 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
   const fromFile = c.redirs.some((r) => /^\d*<(?!<)/.test(r.op)) || (c.head ?? []).some((a) => /^(?:-a|--arg-file)/.test(a));
   const p = piped ? prev!.argv[0] : undefined;
   if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).map(at);
+  // round 5: `grep -rl … PATHS` / `rg -l … PATHS` print file names under their path arguments (default .): every file
+  // under them is a candidate, as for an unfiltered find
+  if (piped && !fromFile && p && /^(?:grep|egrep|fgrep|rg|ag|ack)$/.test(p)) {
+    const g = grepPaths(prev!.argv);
+    if (g) return g.map((x) => ({ ...at(x), op: 'tree' as const }));
+  }
   // find / fd print file names under their start paths: as precise as `find … -exec` (T325)
   if (piped && !fromFile && p && (FIND_PROGRAMS.has(p) || FD_PROGRAMS.has(p))) {
     const as = findWrites({ ...prev!, argv: [...prev!.argv, ...(FIND_PROGRAMS.has(p) ? ['-exec', prog, '{}', '+'] : ['-X', prog])] }, cwd);
@@ -321,6 +339,29 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
     for (const x of names) out.push({ ...at(x), op: 'write' });
   }
   return out;
+}
+
+/** The path operands of a recursive grep / rg / ag / ack that lists files (`-l`, `-L`, `--files`), or undefined. */
+function grepPaths(argv: string[]): string[] | undefined {
+  const [p, ...args] = argv;
+  const recursive = p === 'rg' || p === 'ag' || p === 'ack' || args.some((a) => a === '-r' || a === '-R' || a === '--recursive' || a === '--dereference-recursive' || /^-[A-Za-z]*[rR]/.test(a));
+  if (!recursive) return undefined;
+  const values = SEARCH_VALUE_FLAGS[p!] ?? new Set<string>();
+  const pos: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    if (a === '--') {
+      pos.push(...args.slice(k + 1));
+      break;
+    }
+    if (a.startsWith('-')) {
+      if (values.has(a)) k++;
+      continue;
+    }
+    pos.push(a);
+  }
+  const paths = patternByFlag(p!, args) ? pos : pos.slice(1);
+  return paths.length ? paths : ['.'];
 }
 
 /**
