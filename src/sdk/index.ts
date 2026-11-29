@@ -37,7 +37,7 @@ import '../core/tools/providers.js';
 
 export type { Agent, RunResult, AgentUI } from '../core/agent/agent.js';
 export { PERMISSION_MODES, MODE_INFO, isPermissionMode } from '../core/approver/modes.js';
-export type { AgentEvent, PermissionRequest, PermissionAnswer, PermissionMode, RunStats, StopReason, ToolKind, ModelProfile, TodoItem, Usage, ReviewEvent, ReviewIssue, ReviewOutcome } from '../core/types.js';
+export type { AgentEvent, PermissionRequest, PermissionAnswer, PermissionMode, RunStats, StopReason, ToolKind, ModelProfile, TodoItem, Usage, ReviewEvent, ReviewIssue, ReviewOutcome, GoalEvent } from '../core/types.js';
 export type { HarnessConfig } from '../core/config.js';
 export type { ToolDef, ToolContext, ToolOutput } from '../core/tools/types.js';
 export { ToolError } from '../core/tools/types.js';

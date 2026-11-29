@@ -12,7 +12,7 @@ import type { Agent } from '../../src/core/agent/agent.js';
 import type { HarnessConfig } from '../../src/core/config.js';
 import type { CompletionRequest, CompletionResult, LLMClient } from '../../src/core/llm/client.js';
 import type { FlushReport } from '../../src/core/host/workspace.js';
-import type { ChatMessage, CompletionStatus, ReviewEvent, ReviewIssue } from '../../src/core/types.js';
+import type { ChatMessage, CompletionStatus, GoalEvent, ReviewEvent, ReviewIssue } from '../../src/core/types.js';
 import type { SessionState } from '../../src/core/context/sessionState.js';
 
 // ------------------------------------------------------------ R4
@@ -142,6 +142,27 @@ export function reviewLine(e: ReviewEvent): ReviewLine | undefined {
   if (o.status === 'passed' || o.status === 'aborted') return undefined;
   if (o.status === 'issues_open') return { cls: 'fail', icon: 'error', label: `${n(o.issues.length)} left open after review`, detail: o.reason, issues: issues(o.issues) };
   return { cls: 'warn', icon: 'circle-slash', label: 'Not reviewed', detail: o.reason };
+}
+
+// ------------------------------------------------------------ v1.8 F029: /goal and its independent verifier
+
+/**
+ * The chat line for a goal event (rendered like a review line: escaped text, a native <details> for the citations).
+ * A goal the verifier decided reads "judged met" and says no harness check decided it; "met" is only a passing check.
+ */
+export function goalLine(e: GoalEvent): ReviewLine | undefined {
+  const it = e.iteration ? `iteration ${e.iteration}` : '';
+  const items = [...(e.citations ?? []).map((c) => ({ where: 'validated', problem: c })), ...(e.dropped ?? []).map((d) => ({ where: 'dropped', problem: `${d.citation}: ${d.why}` }))];
+  const dropped = e.dropped?.length ? `; ${e.dropped.length} citation${e.dropped.length === 1 ? '' : 's'} dropped` : '';
+  if (e.phase === 'start') return { cls: 'info', icon: 'target', label: 'Working toward the goal', detail: e.condition.length > 160 ? `${e.condition.slice(0, 159)}…` : e.condition };
+  if (e.phase === 'iteration') return undefined;
+  if (e.phase === 'verdict') {
+    if (e.status === 'judged_met') return { cls: 'ok', icon: 'pass', label: 'Judged met by the independent verifier', detail: `${it}; ${e.claims ?? 0} claim${e.claims === 1 ? '' : 's'}, citations validated${dropped}`, issues: items };
+    return { cls: 'warn', icon: 'warning', label: 'Verifier: not met yet', detail: `${it}${dropped}`, issues: [...(e.reasons ?? []).map((r) => ({ problem: r })), ...items.filter((x) => x.where === 'dropped')] };
+  }
+  if (e.status === 'met') return { cls: 'ok', icon: 'pass-filled', label: 'Goal met', detail: e.label && e.label !== 'met' ? `${e.label}: the check passed and the verifier judged it met` : 'the check passed (run by the harness)' };
+  if (e.status === 'judged_met') return { cls: 'ok', icon: 'pass', label: 'Goal judged met', detail: 'independent verifier, citations validated; no harness check decided it' };
+  return { cls: e.status === 'impossible' ? 'warn' : 'fail', icon: e.status === 'paused' ? 'debug-pause' : 'error', label: `Goal ${e.status === 'impossible' ? 'impossible' : 'not met'}`, detail: e.status ? `${String(e.status).replace(/_/g, ' ')}${e.label && e.label !== 'not met' ? `; ${e.label}` : ''}` : undefined, ...(e.reasons?.length ? { issues: e.reasons.map((r) => ({ problem: r })) } : {}) };
 }
 
 // ------------------------------------------------------------ R14

@@ -65,10 +65,10 @@ test('N18 CLI: `tug workflow run wf.json` fans out and reports; `tug workflow li
 test('N35 CLI: `tug goal "<condition>"` runs until the independent verifier judges it met, labelled as such', async () => {
   const ws = tmpWorkspace({ 'calc.py': 'def add(a, b):\n    return a + b\n' });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-cli-home-'));
-  const srv = await startMockServer((b) => (sys(b).includes('independent goal verifier') ? { content: JSON.stringify({ met: true, reasons: ['ok'], evidence: [{ file: 'calc.py', line: 2, quote: 'return a + b' }] }) } : { content: 'done' }));
+  const srv = await startMockServer((b) => (sys(b).includes('independent goal verifier') ? { content: JSON.stringify({ verdict: 'met', claims: [{ claim: 'add sums', evidence: [{ kind: 'file', path: 'calc.py', lines: [2, 2], quote: 'return a + b' }] }], missing: [] }) } : { content: 'done' }));
   const r = await oh(['--cwd', ws, '--base-url', srv.url, '--model', 'mock-model', 'goal', 'calc.py adds two numbers', '--max-turns', '3', '--json'], home);
   await srv.close();
   assert.equal(r.code, 0, r.out + r.err);
   const j = JSON.parse(r.out.slice(r.out.indexOf('{')));
-  assert.deepEqual([j.status, j.label, j.iterations], ['met', 'judged met (independent verifier)', 1]);
+  assert.deepEqual([j.status, j.label, j.judged, j.iterations], ['judged_met', 'judged met', true, 1]);
 });

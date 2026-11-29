@@ -159,7 +159,7 @@ export type AgentEvent =
   // ---- v1.2 WS17: workflows (N18), agent teams (N34), goals with an independent verifier (N35)
   | { type: 'workflow'; runId: string; name: string; phase: 'start' | 'item' | 'reduce' | 'end'; index?: number; status?: string; attempt?: number; detail?: string; counts?: { done: number; failed: number; total: number } }
   | { type: 'team'; teamId: string; name: string; phase: 'created' | 'member' | 'task' | 'message' | 'disbanded'; member?: { name: string; role?: string; status: string; model?: string; worktree?: string; color?: string }; task?: { id: string; title: string; status: string; owner?: string; deps?: string[] }; message?: { from: string; to: string; text: string; tainted?: boolean }; summary?: string }
-  | { type: 'goal'; phase: 'start' | 'iteration' | 'verdict' | 'end'; condition: string; iteration?: number; status?: string; /** "verified" (harness-run check) | "judged met (independent verifier)" | "not met" */ label?: string; reasons?: string[] }
+  | GoalEvent
   // ---- v1.8 F007-F011: the independent reviewer that checks a run's work before the final answer
   | ReviewEvent;
 
@@ -193,6 +193,30 @@ export interface ReviewOutcome {
  * its issues; `note` says why a reply counted as needs_work when it could not be parsed), `end` (the outcome of the run's
  * review, once per reviewed run).
  */
+/**
+ * v1.2 N35 / v1.8 F029: a `/goal` loop's progress. `status` on `end`: "met" (a harness-run check passed), "judged_met"
+ * (the independent verifier judged it, citations validated; never reported as plain "met"), "impossible", "max_turns",
+ * "thrashing", "stopped", "paused"; on `verdict`: "judged_met" | "not met".
+ */
+export interface GoalEvent {
+  type: 'goal';
+  phase: 'start' | 'iteration' | 'verdict' | 'end';
+  condition: string;
+  iteration?: number;
+  status?: string;
+  /** "met" (harness-run check) | "judged met" (independent verifier) | "met; judged met" (both, --verify) | "not met" | "impossible" */
+  label?: string;
+  reasons?: string[];
+  /** F029: the independent verifier judged the goal met (validated citations) */
+  judged?: boolean;
+  /** F029: claims that kept at least one valid citation */
+  claims?: number;
+  /** F029: the validated citations, one line each (`file:a-b`, `` `cmd` exit 0 ``, `test name`) */
+  citations?: string[];
+  /** F029: citations the harness dropped, with the reason */
+  dropped?: { citation: string; why: string }[];
+}
+
 export type ReviewEvent =
   | { type: 'review'; phase: 'start'; round: number; maxRounds: number; files?: number; diffSource?: string }
   | { type: 'review'; phase: 'verdict'; round: number; maxRounds: number; verdict: 'pass' | 'needs_work'; issues: ReviewIssue[]; note?: string }
