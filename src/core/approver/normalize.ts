@@ -21,7 +21,8 @@ import path from 'node:path';
  * `unterminated`: no line matched the delimiter, so the body ran to the end of the text. That is also what a `<<` the
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
-type Tok = { k: 'word'; v: string; subs?: string[] } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
+/** `lit` (T360): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
+type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -133,6 +134,8 @@ function readSubst(s: string, i: number): [string, string, number] {
   let depth = 0;
   let j = i + 1;
   let q: string | null = null;
+  // T359 (fuzz): a `case` pattern's `)` (`$(case x in x) rm y;; esac)`) does not end the substitution
+  let cases = 0;
   for (; j < s.length; j++) {
     const c = s[j]!;
     if (q) {
@@ -140,13 +143,19 @@ function readSubst(s: string, i: number): [string, string, number] {
       else if (c === q) q = null;
       continue;
     }
+    const atWord = j === 0 || /[\s;&|(]/.test(s[j - 1]!);
+    if (atWord && /^case(?=\s)/.test(s.slice(j, j + 5))) cases++;
+    else if (atWord && /^esac(?![\w-])/.test(s.slice(j, j + 5))) cases = Math.max(0, cases - 1);
     if (c === '\\') j++;
     else if (c === "'" || c === '"') q = c;
     else if (c === '(') depth++;
+    else if (c === ')' && cases > 0 && depth === 1) continue;
     else if (c === ')' && --depth === 0) break;
   }
   const text = s.slice(i, j + 1);
-  const body = text.startsWith('$((') ? text.slice(3, -2) : text.slice(2, text.endsWith(')') ? -1 : undefined);
+  // T358 (fuzz): `$((cmd) > f)` is a command substitution that starts with a subshell, not arithmetic: only `$((…))`
+  // is arithmetic (its last character used to be cut off: `> tests/a.ts` became `> tests/a.t`)
+  const body = text.startsWith('$((') && text.endsWith('))') ? text.slice(3, -2) : text.slice(2, text.endsWith(')') ? -1 : undefined);
   return [text, body, j];
 }
 
@@ -240,22 +249,42 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     // A word: everything up to unquoted blank / operator / redirection.
     let w = '';
     const n0 = nested.length;
+    // T360: where the `$`s of the word come from (quoted ones are literal text, not variables)
+    let quotedDollar = false;
+    const live0 = () => (w.match(/\$/g) ?? []).length;
+    let quotedCount = 0;
     while (i < s.length) {
       const ch = s[i]!;
       if (ch === ' ' || ch === '\t' || CONTROL.some((o) => s.startsWith(o, i))) break;
       if ((ch === '>' || ch === '<') || (ch === '&' && s[i + 1] === '>')) break;
       if (ch === '\\') {
+        if (s[i + 1] === '$') {
+          quotedDollar = true;
+          quotedCount++;
+        }
         if (s[i + 1] !== '\n' && i + 1 < s.length) w += s[i + 1];
         i += 2;
       } else if (ch === "'") {
         const end = s.indexOf("'", i + 1);
-        w += s.slice(i + 1, end < 0 ? undefined : end);
+        const part = s.slice(i + 1, end < 0 ? undefined : end);
+        const k = (part.match(/\$/g) ?? []).length;
+        if (k) {
+          quotedDollar = true;
+          quotedCount += k;
+        }
+        w += part;
         i = end < 0 ? s.length : end + 1;
       } else if (ch === '$' && s[i + 1] === "'") {
         let j = i + 2;
         let body = '';
         for (; j < s.length && s[j] !== "'"; j++) body += s[j] === '\\' && j + 1 < s.length ? s[j] + s[++j] : s[j];
-        w += ansiC(body);
+        const part = ansiC(body);
+        const k = (part.match(/\$/g) ?? []).length;
+        if (k) {
+          quotedDollar = true;
+          quotedCount += k;
+        }
+        w += part;
         i = j + 1;
       } else if (ch === '"') {
         let j = i + 1;
@@ -307,7 +336,9 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         i++;
       }
     }
-    out.push(nested.length > n0 ? { k: 'word', v: w, subs: nested.slice(n0) } : { k: 'word', v: w });
+    const tok: Extract<Tok, { k: 'word' }> = nested.length > n0 ? { k: 'word', v: w, subs: nested.slice(n0) } : { k: 'word', v: w };
+    if (quotedDollar && live0() === quotedCount) tok.lit = true;
+    out.push(tok);
     if (awaiting) {
       pending.push({ ...awaiting, delim: w });
       awaiting = null;
@@ -894,9 +925,10 @@ export function gitSubcommandIndex(args: string[]): number {
 /** Re-quote a word for the canonical form (only so later quote-aware passes keep it one word). */
 function quoteWord(w: string): string {
   if (w === '') return '""';
-  // T341 (fuzz): a word with a backslash keeps it exactly in single quotes (the double-quote form changed the text of
-  // a `$(…)` inside it: `sh -c 'echo "$(r\<newline>m x)"'` run by find -exec lost its rm)
-  if (/\\/.test(w)) return `'${w.replace(/'/g, `'\\''`)}'`;
+  // T341 (fuzz): a word with a backslash, a double quote or a backquote keeps its text exactly in single quotes (the
+  // double-quote form changed the text of a `$(…)` inside it: `sh -c 'echo "$(r\<newline>m x)"'` run by find -exec,
+  // or a function's `sh -c "a[\$(rm"" x)]=1"`, lost their rm)
+  if (/[\\"`]/.test(w)) return `'${w.replace(/'/g, `'\\''`)}'`;
   return /[\s;&|<>()"'\\]/.test(w) ? `"${w.replace(/[\\"]/g, '\\$&')}"` : w;
 }
 
@@ -952,7 +984,7 @@ export function normalizeCommand(command: string): Normalized {
       } else if (tk.k === 'word') {
         if (tk.subs) wordSubs.push(...tk.subs);
         // expansion of a known variable is split into words, as the shell does for unquoted ones
-        const e = expand(tk.v);
+        const e = tk.lit ? tk.v : expand(tk.v);
         words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
@@ -1149,7 +1181,11 @@ export function normalizeCommand(command: string): Normalized {
     }
     // (a definition may open a group or follow a keyword: `{ f() { …; }; f; }`, `then f() …`)
     let lead = 0;
-    while (lead < words.length - 1 && /^(?:\{|then|do|else|!)$/.test(words[lead]!)) lead++;
+    while (lead < words.length - 1 && /^(?:\{|then|do|else|elif|if|while|until|!|coproc|time)$/.test(words[lead]!)) {
+      // `coproc NAME { …`: the coprocess's name is not a function name
+      if (words[lead] === 'coproc' && words[lead + 2] === '{' && /^[A-Za-z_]\w*$/.test(words[lead + 1] ?? '')) lead++;
+      lead++;
+    }
     const kw = words[lead] === 'function';
     const nameAt = lead + (kw ? 1 : 0);
     const name = words[nameAt];

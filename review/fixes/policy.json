@@ -523,7 +523,7 @@
       "test/security.test.ts::T341 (fuzz): code run by sh -c",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "normalizeCommand ties each command's inner code (word substitutions, sh -c/eval code, find -exec commands, here-document substitutions) to it (SimpleCommand.inner); shellWriteTargets analyses it in the directories the shell may be in at that command, trap code in every directory the line visits; code nested deeper than 4 levels is unknown (it was dropped). quoteWord keeps words with a backslash in single quotes so re-lexed exec commands keep their text."
+    "note": "normalizeCommand ties each command's inner code (word substitutions, sh -c/eval code, find -exec commands, here-document substitutions) to it (SimpleCommand.inner); shellWriteTargets analyses it in the directories the shell may be in at that command, trap code in every directory the line visits; code nested deeper than 4 levels is unknown (it was dropped). quoteWord keeps words with a backslash in single quotes so re-lexed exec commands keep their text. quoteWord uses single quotes for any word with a quote, `$` or backquote too (a function call's `sh -c \"a[\\$(rm\"\" x)]=1\"` lost its rm in the double-quoted form; found by the 20,000-case campaign)."
   },
   "T342": {
     "status": "fixed",
@@ -545,7 +545,7 @@
       "test/security.test.ts::T343 (fuzz): a call of a function defined on the line",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "normalizeCommand follows `NAME() {…}`, `NAME() (…)` and `function NAME {…}` (also inside groups and after then/do); a call inlines the body with $1…$9, $@, $*, $# replaced by the call's arguments (recursively, depth 4) as code the call runs; a body that itself defines functions makes the call unknown."
+    "note": "normalizeCommand follows `NAME() {…}`, `NAME() (…)` and `function NAME {…}` (also inside groups and after then/do); a call inlines the body with $1…$9, $@, $*, $# replaced by the call's arguments (recursively, depth 4) as code the call runs; a body that itself defines functions makes the call unknown. A definition after if/while/until/elif/coproc/time is followed too (found by the 20,000-case campaign). The name of `coproc NAME { … }` is not taken for a function name."
   },
   "T344": {
     "status": "fixed",
@@ -569,7 +569,7 @@
       "test/security.test.ts::T345 (fuzz): write targets are brace-expanded",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported)."
+    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written."
   },
   "T346": {
     "status": "fixed",
@@ -592,7 +592,7 @@
       "test/security.test.ts::T347 (fuzz): a cd in a subshell",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "SimpleCommand.sub counts enclosing ( … ) subshells; shellWriteTargets restores the directory when a subshell ends, ignores cd/pushd/popd in a pipeline or the background, and keeps the old directory as an alternative after a cd to a directory that does not exist, after `||`, and (from the end of the && chain) after `&&`; later commands are analysed in every possible directory."
+    "note": "SimpleCommand.sub counts enclosing ( … ) subshells; shellWriteTargets restores the directory when a subshell ends, ignores cd/pushd/popd in a pipeline or the background, and keeps the old directory as an alternative after a cd to a directory that does not exist, after `||`, and (from the end of the && chain) after `&&`; later commands are analysed in every possible directory. An and-or list that ends with `&` runs in the background as a whole, so its cd does not move later commands either (`cd x && true & rm y`; found by the 20,000-case campaign)."
   },
   "T348": {
     "status": "fixed",
@@ -603,7 +603,7 @@
       "test/security.test.ts::T348 (fuzz): inline interpreter code that writes or deletes files",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard."
+    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign)."
   },
   "T349": {
     "status": "fixed",
@@ -692,7 +692,7 @@
       "test/security.test.ts::T356 (fuzz): sed -iSUFFIX and perl -pi.bak",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
-    "note": "sed/gsed -iSUFFIX, --in-place=SUFFIX and perl -pi.SUFFIX also report the backup (FILE+SUFFIX, or SUFFIX with * replaced by the name, in the file's directory); a perl/ruby option cluster containing i (-pi.bak) is in place. The suffix is read from the argv as written (the canonical split of -i'tests/*' broke it)."
+    "note": "sed/gsed -iSUFFIX, --in-place=SUFFIX and perl -pi.SUFFIX also report the backup (FILE+SUFFIX, or SUFFIX with * replaced by the name, in the file's directory); a perl/ruby option cluster containing i (-pi.bak) is in place. The suffix is read from the argv as written (the canonical split of -i'tests/*' broke it). A globbed operand's backup has the expanded name (`sed -i.bak … note?.txt` writes notes.txt.bak)."
   },
   "T357": {
     "status": "fixed",
@@ -704,5 +704,49 @@
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "credentials.ts words(): a character the unquoted-run scanner cannot take (a lone trailing backslash) is taken literally, so the loop always advances; `\\`x\\`` used to hang policy.check for ever. The fuzzer now also reports an analysis slower than 3 s (kind crash, \"slow analysis\")."
+  },
+  "T358": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T358 (fuzz): $((cmd) > f) is a command substitution",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "readSubst treats `$((…` as arithmetic only when the text also ends with `))`; otherwise it is a command substitution whose body starts with a subshell and keeps its last character. Found by the 20,000-case campaign (seed 101, case 213) and fixed during it."
+  },
+  "T359": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T359 (fuzz): a case pattern inside $(…)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "readSubst counts `case`/`esac` words outside quotes; while a case is open, a `)` that would close the substitution is a pattern terminator. Found by the 20,000-case campaign (seed 102)."
+  },
+  "T360": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T360 (fuzz): a variable of the line is not substituted inside single quotes",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit."
+  },
+  "T361": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T361 (fuzz): a find/fd start path computed at run time is unknown",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105)."
   }
 }

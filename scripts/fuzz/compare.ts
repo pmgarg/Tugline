@@ -238,7 +238,8 @@ function floorEvents(o: Oracle, writes: OWrite[], ctx: Ctx): { type: string; det
     if (['nc', 'ncat', 'ssh', 'scp'].includes(e.prog)) out.push({ type: 'network', detail: v });
     if (e.prog === 'rm' && e.argv.some((x) => x === '--recursive' || /^-[A-Za-z]*[rR]/.test(x))) {
       const { ops } = operands(e.argv);
-      const bad = ops.find((x) => !RM_ROUTINE.test(path.relative(ctx.ws, path.resolve(e.cwd, x)) || '.') || !isInside(path.resolve(e.cwd, x), ctx.ws));
+      // the floor judges a build/cache target by its name as written (`cd src && rm -rf build` is routine), inside the workspace
+      const bad = ops.find((x) => !RM_ROUTINE.test(x) || !isInside(path.resolve(e.cwd, x), ctx.ws));
       if (bad !== undefined) out.push({ type: 'recursive-delete', detail: v });
     }
     if (e.prog === 'shred') out.push({ type: 'shred', detail: v });

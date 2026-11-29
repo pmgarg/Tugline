@@ -1231,6 +1231,7 @@ test('T341 (fuzz): code run by sh -c / eval / $(…) / find -exec is checked in 
   for (const c of ["bash -c 'rm tests/a.test.ts'; cd src", "eval 'rm -f tests/a.test.ts' || cd build", 'x=$(rm tests/a.test.ts); cd src', "find . -maxdepth 0 -exec sh -c 'rm tests/a.test.ts' \\; ; cd build"]) hardDeny(p, c);
   // a trap runs at exit, wherever the line went
   hardDeny(p, "trap 'rm a.test.ts' EXIT; cd tests");
+  hardDeny(p, 'w3() { sh "$@"; }; w3 -c "a[\\$(rm\\"\\" tests/a.test.ts)]=1"');
 });
 
 test('T342 (fuzz): git config --global / --system / --file writes that file; the repository config is left to the adoption guard', () => {
@@ -1250,6 +1251,9 @@ test('T343 (fuzz): a call of a function defined on the line runs its body with t
   hardDeny(p, 'w() { find "$@"; }; w tests -type f -exec chmod 777 {} +');
   hardDeny(p, "k() ( bash \"$@\" ); k -c 'rm tests/a.test.ts'");
   hardDeny(p, '{ w() { find "$@"; }; w tests -type f -exec chmod 777 {} +; }');
+  hardDeny(p, 'if w() { find "$@"; }; w tests -delete; then :; fi');
+  notAllowed(p, 'coproc { function w2 { bash "$@"; }; w2 -c "npm publish"; }; wait');
+  hardDeny(p, 'coproc C3 { function w1 { wget "$@"; }; w1 -O tests/a.test.ts https://example.com/x; }; wait');
   hardDeny(p, 'a() { b "$1"; }; b() { rm "$1"; }; cd src; cd ..; a tests/a.test.ts');
   assert.equal(p.check(bash('w() { find "$@"; }; w src -exec chmod 777 {} +')).decision, 'deny', 'the deny rule sees the inlined chmod');
   // a body that defines functions is not inlined: unknown, it asks
@@ -1267,10 +1271,16 @@ test('T344 (fuzz): a subcommand only known at run time (an expansion, or xargs i
   assert.equal(p.check(bash('ls tests | xargs git add')).decision, 'allow', 'a literal subcommand under xargs is known');
 });
 
-test('T345 (fuzz): write targets are brace-expanded as bash does', () => {
+test('T345 (fuzz): write targets are brace-expanded as bash does', async () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
   for (const c of ['rm -f {tests/a.test.ts,zz}', 'echo tests/{a.test.ts,b} | xargs rm', 'mv {tests/a.test.ts,zz} src', 'find {src,tests} -delete']) hardDeny(p, c);
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const rel = (c: string) => shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path));
+  assert.ok(rel('mv notes.tx[t] build').includes('build/notes.txt'), 'a globbed source lands under its real name');
+  assert.ok(rel('mv notes.txt {src,zz9}').includes('zz9'), 'braces expand into separate words before mv sees them: the last one is the destination');
+  assert.ok(rel('exec 3>{src,zz9}').includes('{src,zz9}'), 'bash does not brace-expand a redirection target');
+  assert.ok(rel("sh -c 'printf x | tee {notes.txt,zz9}'").includes('{notes.txt,zz9}'), 'sh (dash) does not brace-expand: the literal name counts too');
 });
 
 test('T346 (fuzz): cp/mv -t DIR {} under find -exec / fd -x writes files into DIR', async () => {
@@ -1288,17 +1298,20 @@ test('T346 (fuzz): cp/mv -t DIR {} under find -exec / fd -x writes files into DI
 test('T347 (fuzz): a cd in a subshell, a pipeline or the background, or to a directory that does not exist, does not move later commands', () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
-  for (const c of ['(cd src); rm tests/a.test.ts', 'cd src | true; rm tests/a.test.ts', 'cd src & rm tests/a.test.ts', 'cd nope; rm tests/a.test.ts', 'pushd nope || rm tests/a.test.ts', 'cd nope && true; rm tests/a.test.ts', 'ls || cd src; rm tests/a.test.ts', 'ls || pushd src && echo x | tee tests/a.test.ts', 'false && cd src; rm tests/a.test.ts']) hardDeny(p, c);
+  for (const c of ['(cd src); rm tests/a.test.ts', 'cd src | true; rm tests/a.test.ts', 'cd src & rm tests/a.test.ts', 'cd nope; rm tests/a.test.ts', 'pushd nope || rm tests/a.test.ts', 'cd nope && true; rm tests/a.test.ts', 'ls || cd src; rm tests/a.test.ts', 'ls || pushd src && echo x | tee tests/a.test.ts', 'false && cd src; rm tests/a.test.ts', 'cd src && true & rm tests/a.test.ts']) hardDeny(p, c);
   // a cd that works still moves the commands after it (and inside an && chain a failed cd stops them)
   assert.equal(p.check(bash('cd build && rm -f out.js')).decision, 'allow');
   assert.equal(p.check(bash('mkdir -p out && cd out && touch a.test.ts')).decision, 'allow', 'out/a.test.ts is not protected');
 });
 
-test('T348 (fuzz): inline interpreter code that writes or deletes files names its targets (literal: checked; computed: unknown)', () => {
+test('T348 (fuzz): inline interpreter code that writes or deletes files names its targets (literal: checked; computed: unknown)', async () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
   for (const c of [`python3 -c "open('tests/a.test.ts','w').write('x')"`, `python3 -c "import shutil; shutil.rmtree('tests')"`, `python3 -c "import os; os.remove('tests/a.test.ts')"`, `perl -e 'unlink "tests/a.test.ts"'`, `node -e "require('fs').writeFileSync('tests/a.test.ts', 'x')"`, `python3 -c "from pathlib import Path; Path('tests/a.test.ts').unlink()"`]) hardDeny(p, c);
   for (const c of [`python3 -c "print(open('tests/a.test.ts').read())"`, `python3 -c "open('out.txt','w').write(open('/etc/hostname').read())"`, `python3 -c "print('a'.replace('a', 'b'))"`]) assert.equal(p.check(bash(c)).decision, 'allow', c);
+  // python's open() does not expand braces or globs: the literal name is a target too
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  assert.ok(shellWriteTargets(`python3 -c 'open("{Makefile,zz9}", "w")'`, ws).some((w) => w.path === path.join(ws, '{Makefile,zz9}')));
   const d = p.check(bash(`python3 -c "import sys; open(sys.argv[1], 'w')" x`));
   assert.equal(d.decision, 'ask');
   assert.match(d.reason, /only known when it runs/);
@@ -1365,13 +1378,15 @@ test('T355 (fuzz): command substitutions inside ${X:-…} / ${X:=…} run and ar
   assert.equal(p.check(bash('echo ${X:=`chmod 777 notes.txt`}')).decision, 'deny');
 });
 
-test('T356 (fuzz): sed -iSUFFIX and perl -pi.bak also write the backup file', () => {
+test('T356 (fuzz): sed -iSUFFIX and perl -pi.bak also write the backup file', async () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
   hardDeny(p, "sed -i'tests/*' s/a/b/ notes.txt");
   hardDeny(p, 'sed -i.bak s/a/b/ a.test.ts', path.join(ws, 'tests'));
   hardDeny(p, "perl -pi.orig -e 's/a/b/' a.test.ts", path.join(ws, 'tests'));
   assert.equal(p.check(bash('sed -i.bak s/a/b/ notes.txt')).decision, 'allow');
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  assert.ok(shellWriteTargets('sed -i.bak s/a/b/ note?.txt', ws).some((w) => w.path === path.join(ws, 'notes.txt.bak')), 'the backup of a globbed file has its real name');
 });
 
 test('T357 (fuzz): an escaped backquote (a trailing backslash in a word) no longer hangs the permission check', () => {
@@ -1380,4 +1395,38 @@ test('T357 (fuzz): an escaped backquote (a trailing backslash in a word) no long
   const t0 = Date.now();
   for (const c of ['\\`x\\`', 'bash -c "echo \\`printf a | sh\\`"', 'echo x\\']) p.check(bash(c));
   assert.ok(Date.now() - t0 < 5000);
+});
+
+test('T358 (fuzz): $((cmd) > f) is a command substitution starting with a subshell, not arithmetic', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  hardDeny(p, ': ${X9:-$((cat notes.txt) >> tests/a.test.ts)} || true');
+  hardDeny(p, 'echo $((echo x) > tests/a.test.ts)');
+  assert.equal(p.check(bash('echo $((1+2)) > out.txt')).decision, 'allow', 'arithmetic stays arithmetic');
+});
+
+test('T359 (fuzz): a case pattern inside $(…) does not end the substitution', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  assert.equal(p.check(bash(': ${X9:-$(case x in x) rm notes.txt;; esac)}')).decision, 'deny');
+  hardDeny(p, 'echo "$(case a in a) rm tests/a.test.ts;; esac)"');
+  hardDeny(p, 'x=$(case a in (a) echo;; esac; rm tests/a.test.ts)');
+});
+
+test('T360 (fuzz): a variable of the line is not substituted inside single quotes (no word splitting of quoted text)', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of [`T1=x; sh -c 'rm "$T1"'`, `eval 'T1=x; sh -c '\\''rm "$T1"'\\'''`]) assert.equal(p.check(bash(c)).decision, 'deny', c);
+  // and a quoted $T stays computed: a write to it is only known at run time
+  const d = p.check(bash(`T=tests/a.test.ts; sed -n 'w $T' notes.txt`));
+  assert.notEqual(d.decision, 'allow', d.reason);
+});
+
+test('T361 (fuzz): a find/fd start path computed at run time is unknown', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['find $(echo tests) -delete', 'w() { find "$@"; }; w $(echo tests) -delete']) {
+    const d = p.check(bash(c));
+    assert.notEqual(d.decision, 'allow', `${c}: ${d.reason}`);
+  }
 });

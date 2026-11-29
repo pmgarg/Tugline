@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
+import picomatch from 'picomatch';
 import { sedEffects } from '../approver/sedScript.js';
 import { patternByFlag, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
 
@@ -102,11 +103,20 @@ function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean):
   return [d];
 }
 
-function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
+function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] {
+  // T345: bash brace-expands the words before the program sees them (`mv x {a,b}` moves x and a into b): the targets
+  // of the expanded words, and (for sh, which does not expand) of the words as written
+  if (!braced && c.argv.slice(1).some((a) => braceExpand(a).length > 1)) {
+    const expanded = [c.argv[0]!, ...c.argv.slice(1).flatMap((a) => braceExpand(a))];
+    return [...targetsOf({ ...c, argv: expanded }, cwd, true), ...targetsOf(c, cwd, true)];
+  }
   const out: ShellWrite[] = [];
-  const add = (p: string | undefined, op: ShellWrite['op'], by: string): void => {
-    // T345 (fuzz): bash expands braces before anything else (`rm {tests/a.test.ts,x}` removes tests/a.test.ts)
+  const add = (p: string | undefined, op: ShellWrite['op'], by: string, shellWord = true): void => {
+    // T345 (fuzz): bash expands braces before anything else (`rm {tests/a.test.ts,x}` removes tests/a.test.ts); a
+    // path inside interpreter code is not a shell word: it is also the literal name (python's open() does not expand)
+    // (sh, which is dash on many systems, does not brace-expand either: the literal word counts as well)
     const forms = p ? braceExpand(p) : [];
+    if (p && (forms.length > 1 || (!shellWord && /[*?[]/.test(p))) && !computedTarget(p)) out.push({ path: path.resolve(cwd, expandHome(p)), op, by });
     if (forms.length > 1) return forms.forEach((f) => add(f, op, by));
     // T346 (fuzz): `DIR/{}` (cp -t DIR / mv -t DIR run by find -exec or fd -x) is each found file's name inside DIR
     if (p && /\/\{\}$/.test(p) && p !== '/{}') return add(p.slice(0, -3) || '/', 'tree', by);
@@ -118,7 +128,7 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   };
   // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
   // (a process substitution `> >(cmd)` is a pipe, not a file: its code is analysed as code)
-  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target)) && !/^[<>]\(/.test(r.target)) add(r.target, 'write', r.op.replace(/^\d+/, ''));
+  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target)) && !/^[<>]\(/.test(r.target)) add(r.target, 'write', r.op.replace(/^\d+/, ''), false); // (bash does not brace-expand a redirection target: the literal name counts too)
   const [prog, ...args] = c.argv;
   if (!prog) return out;
   switch (prog) {
@@ -136,7 +146,8 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
         break;
       }
       // T345: sources are brace-expanded before cp/mv see them (`mv {a,b} dir` moves dir/a and dir/b)
-      const srcs = (t ? pos : pos.slice(0, -1)).flatMap((x) => braceExpand(x));
+      // (and globbed: `mv notes.tx[t] docs` moves docs/notes.txt)
+      const srcs = (t ? pos : pos.slice(0, -1)).flatMap((x) => braceExpand(x)).flatMap((x) => globNames(cwd, x));
       const dests = t ? intoDest(cwd, srcs, t, true) : pos.length >= 2 ? intoDest(cwd, srcs, pos[pos.length - 1]!, false) : prog === 'ln' && pos.length === 1 ? [path.resolve(cwd, path.basename(pos[0]!))] : [];
       for (const d of dests) add(d, 'write', prog);
       // mv removes its sources (`mv tests tests.bak` replaces the protected directory)
@@ -170,7 +181,7 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       // T356 (fuzz): `-iSUFFIX` / `--in-place=SUFFIX` also writes a backup: FILE+SUFFIX, or SUFFIX with `*` replaced by
       // the file's name (which may put it in another directory)
       const suffix = (c.rawArgv?.slice(1) ?? args).map((a) => (prog === "perl" ? /^-[A-Za-z]*i(.+)$/ : /^-i(.+)$/).exec(a)?.[1] ?? /^--in-place=(.+)$/.exec(a)?.[1]).find((x) => x !== undefined && !x.startsWith('-'));
-      if (suffix && (prog === 'sed' || prog === 'gsed' || prog === 'perl')) for (const p of pos) add(suffix.includes('*') ? path.join(path.dirname(p), suffix.replace(/\*/g, path.basename(p))) : p + suffix, 'write', `${prog} -i backup`);
+      if (suffix && (prog === 'sed' || prog === 'gsed' || prog === 'perl')) for (const p of pos.flatMap((x) => globNames(cwd, x))) add(suffix.includes('*') ? path.join(path.dirname(p), suffix.replace(/\*/g, path.basename(p))) : p + suffix, 'write', `${prog} -i backup`);
       break;
     }
     case 'truncate':
@@ -288,7 +299,7 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   const code = inlineCode(c.argv);
   if (code !== undefined) {
     const fx = inlineFileWrites(code);
-    for (const t of fx.targets) add(t.path, t.op, `${prog} code`);
+    for (const t of fx.targets) add(t.path, t.op, `${prog} code`, false);
     if (fx.unknown) out.push({ path: `${UNKNOWN_CWD}/<files named by ${prog} code>`, op: 'write', by: `${prog} code that writes files it names at run time (${fx.unknown})` });
   }
   return out;
@@ -435,6 +446,21 @@ export function inlineFileWrites(code: string): { targets: { path: string; op: S
   return { targets, ...(unknown ? { unknown } : {}) };
 }
 
+/** T345: the names a glob operand expands to in `cwd` (its last segment; directories as written), or the word itself. */
+function globNames(cwd: string, w: string): string[] {
+  const base = path.basename(w);
+  if (!/[*?[]/.test(base) || /[*?[]/.test(path.dirname(w))) return [w];
+  const dir = path.dirname(w);
+  let names: string[] = [];
+  try {
+    const m = picomatch(base, { dot: base.startsWith('.') });
+    names = fs.readdirSync(path.resolve(cwd, expandHome(dir))).filter((n) => m(n)).slice(0, 500);
+  } catch {
+    /* not a directory */
+  }
+  return names.length ? names.map((n) => (dir === '.' && !w.startsWith('./') ? n : path.join(dir, n))) : [w];
+}
+
 /** T352: the file name a download of `url` is saved under (the last path segment; index.html when there is none). */
 function urlFileName(url: string): string {
   const p = url.replace(/^[a-z][\w+.-]*:\/\/[^/]*/i, '').replace(/[?#].*$/, '');
@@ -559,7 +585,8 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
-  return starts.flatMap((s) => braceExpand(s)).map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
+  // T361 (fuzz): a start path computed at run time (`find $(echo .github) -delete`) is only known when it runs
+  return starts.flatMap((s) => braceExpand(s)).map((s) => (computedTarget(expandHome(s)) ? { path: `${UNKNOWN_CWD}/${s}`, op, by } : { path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
 }
 
 /**
@@ -782,7 +809,10 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
     if (prev && prev.sep !== '&&' && pendingAlt.length) flushAlt();
     const prog = c.argv[0];
     // T347: a cd in a pipeline or in the background runs in a subshell: it does not move the commands after it
-    const isolated = c.sep === '|' || c.sep === '|&' || c.sep === '&' || prev?.sep === '|' || prev?.sep === '|&';
+    // (an and-or list that ends with `&` runs in the background as a whole: `cd x && make &`)
+    let k = ci;
+    while (k < n.commands.length - 1 && (n.commands[k]!.sep === '&&' || n.commands[k]!.sep === '||')) k++;
+    const isolated = c.sep === '|' || c.sep === '|&' || c.sep === '&' || prev?.sep === '|' || prev?.sep === '|&' || n.commands[k]!.sep === '&';
     if ((prog === 'cd' || prog === 'pushd' || prog === 'popd') && isolated) continue;
     if ((prog === 'cd' || prog === 'pushd') && cdAnywhere && c.argv.slice(1).some((x) => !x.startsWith('-') && !path.isAbsolute(x) && !/^(?:\.\.?(?:\/|$)|~)/.test(x))) {
       unknown = everUnknown = true;
