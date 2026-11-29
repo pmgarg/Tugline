@@ -119,6 +119,9 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
     // T345 (fuzz): bash expands braces before anything else (`rm {tests/a.test.ts,x}` removes tests/a.test.ts); a
     // path inside interpreter code is not a shell word: it is also the literal name (python's open() does not expand)
     // (sh, which is dash on many systems, does not brace-expand either: the literal word counts as well)
+    // T445 (fuzz): a word whose `$` was quoted (`tee '$HOME/.bashrc'`) names that literal file (as well: the same text
+    // may also be written unquoted elsewhere on the line)
+    if (p && op !== 'maybe' && c.literal?.includes(p)) out.push({ path: path.resolve(cwd, p), op, by: `${by} (literal name)` });
     const forms = p ? braceExpand(p) : [];
     if (p && (forms.length > 1 || (!shellWord && /[*?[]/.test(p))) && !computedTarget(p)) out.push({ path: path.resolve(cwd, expandHome(p)), op, by });
     if (forms.length > 1) return forms.forEach((f) => add(f, op, by));

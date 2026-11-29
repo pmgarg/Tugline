@@ -62,6 +62,11 @@ export interface SimpleCommand {
   here?: string[];
   /** T440: the body of the line-defined function this command calls (it runs in the current shell too). */
   call?: string;
+  /**
+   * T445: words (and redirection targets) of this command with a quoted `$` or backquote (`'$HOME/x'`): their text is
+   * literal, so as a file name it is the name as written, not an expansion.
+   */
+  literal?: string[];
 }
 
 export interface Normalized {
@@ -308,6 +313,11 @@ export function lex(s: string, nested: string[] = []): Tok[] {
           const d = s[j]!;
           if (d === '\\' && j + 1 < s.length && '$`"\\\n'.includes(s[j + 1]!)) {
             if (s[j + 1] !== '\n') w += s[j + 1];
+            // T445: `"\$HOME"` is a literal `$` too
+            if (s[j + 1] === '$') {
+              quotedDollar = true;
+              quotedCount++;
+            }
             j++;
           } else if (d === '$' && s[j + 1] === '(') {
             const [text, body, end] = readSubst(s, j);
@@ -1010,6 +1020,7 @@ export function normalizeCommand(command: string): Normalized {
     const rawRedirs: { op: string; target: string }[] = [];
     const heredocs: string[] = [];
     const literalDollar = new Set<number>();
+    const literalWords: string[] = [];
     for (let k = 0; k < cmd.length; k++) {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
@@ -1019,6 +1030,7 @@ export function normalizeCommand(command: string): Normalized {
         if (tk.unterminated && tk.body) nested.push(tk.body);
         const next = cmd[k + 1];
         const tgt = next && next.k === 'word' ? next.v : '';
+        if (next && next.k === 'word' && next.qd && /[$`]/.test(next.v)) literalWords.push(next.v);
         if (next && next.k === 'word') {
           k++;
           if (next.subs) wordSubs.push(...next.subs);
@@ -1030,6 +1042,7 @@ export function normalizeCommand(command: string): Normalized {
         // expansion of a known variable is split into words, as the shell does for unquoted ones
         const e = tk.lit ? tk.v : expand(tk.v);
         if (tk.qd) literalDollar.add(words.length);
+        if (tk.qd && /[$`]/.test(tk.v)) literalWords.push(tk.v);
         words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
@@ -1183,6 +1196,7 @@ export function normalizeCommand(command: string): Normalized {
       if (here.some((x) => x.trim())) self.here = here.filter((x) => x.trim());
       if (callBody?.trim()) self.call = callBody;
       if (pendingOps.length) self.pre = pendingOps;
+      if (literalWords.length) self.literal = literalWords;
       pendingOps = [];
       commands.push(self);
       trackFunction(words, at, sep);

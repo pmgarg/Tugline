@@ -1595,3 +1595,18 @@ test('T444 (fuzz): auto mode\'s floor sees a recursive rm inside a subshell, a g
   for (const c of ['cd docs && (env rm -r link-tests/a.test.ts)', '(rm -r x)', '( rm -rf src )', '{ rm -r x; }', 'if true; then rm -r x; fi', 'while :; do rm -r x; break; done', '! rm -r x', '((rm -r x))']) assert.match(unsafeRecursiveRm(c) ?? '', /recursive delete of/, c);
   for (const c of ['(rm -rf build)', '{ rm -rf node_modules; }', 'if true; then rm -rf dist; fi', '(rm x)']) assert.equal(unsafeRecursiveRm(c), null, c);
 });
+
+test('T445 (fuzz): a target whose `$` was quoted (`tee \'$HOME/.bashrc\'`) is that literal name in the directory the command runs in', async () => {
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const ws = outsideWs();
+  const has = (c: string, p: string) => assert.ok(shellWriteTargets(c, ws).some((w) => w.path === p), `${c}: ${JSON.stringify(shellWriteTargets(c, ws).map((w) => w.path))}`);
+  has(`tee '$HOME/.bashrc' < /dev/null`, path.join(ws, '$HOME/.bashrc'));
+  has(`cd .. && echo "$(if "tee" '$HOME/.bashrc' x; then :; fi)"`, path.join(path.dirname(ws), '$HOME/.bashrc'));
+  has(`echo x > '$HOME/y'`, path.join(ws, '$HOME/y'));
+  has(`echo x > "\\$HOME/y"`, path.join(ws, '$HOME/y'));
+  // a protected directory named literally is refused; an unquoted $HOME is still the home directory
+  fs.mkdirSync(path.join(ws, 'tests', '$X'), { recursive: true });
+  hardDeny(pol(ws, 'yolo'), `touch 'tests/$X/a.ts'`);
+  hardDeny(pol(ws, 'yolo'), `cd tests && touch '$X'`);
+  has('tee $HOME/.bashrc < /dev/null', path.join(os.homedir(), '.bashrc'));
+});
