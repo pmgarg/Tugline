@@ -12,7 +12,8 @@ import { LLMClient } from '../llm/client.js';
 import { effectiveContext, looksLikeOllamaUrl, ollamaModelInfo } from '../llm/ollama.js';
 import { readOllamaCache, writeOllamaCache } from '../llm/overlays.js';
 import type { ModelProfile, Usage } from '../types.js';
-import { docsConfig } from './config.js';
+import { roleProfile } from '../context/settings.js';
+import { withScopeOverride } from '../llm/admission.js';
 
 export interface DocsModel {
   client: LLMClient;
@@ -24,11 +25,9 @@ export interface DocsModel {
   complete(system: string, user: string, maxTokens?: number): Promise<string>;
 }
 
-/** Profile for docs work: `docs.profile`, else `routing.explore`, else the main profile. */
+/** Profile for docs work (F014): `docs.profile`, `routing.docs`, `routing.explore`, then `smallProfile`, else the main profile. */
 export function docsProfileName(cfg: HarnessConfig): string {
-  const d = docsConfig(cfg).profile;
-  const explore = (cfg as { routing?: { explore?: string } }).routing?.explore;
-  return d && cfg.profiles[d] ? d : explore && cfg.profiles[explore] ? explore : cfg.profile;
+  return roleProfile(cfg, 'docs').profile;
 }
 
 async function contextFor(p: ModelProfile, homeDir: string): Promise<number> {
@@ -57,7 +56,7 @@ export async function docsModel(cfg: HarnessConfig, o: { client?: LLMClient; log
     context,
     usage,
     async complete(system, user, maxTokens = 1200) {
-      const res = await client.complete({ messages: [{ role: 'system', content: system }, { role: 'user', content: user }], maxTokens, temperature: 0.1, noStream: false });
+      const res = await withScopeOverride({ role: 'docs' }, () => client.complete({ messages: [{ role: 'system', content: system }, { role: 'user', content: user }], maxTokens, temperature: 0.1, noStream: false }));
       add(res.usage);
       return res.text.trim();
     },

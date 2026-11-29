@@ -31,8 +31,13 @@ function reply(body) {
   return { content: exact ? exact[1] : 'OK from mock' };
 }
 
-export function startMockOpenAI({ port = 0, host = '127.0.0.1' } = {}) {
+/**
+ * `script(body, index)` may replace the default reply ({content?, toolCalls?: [{id, name, arguments}]}); `times` holds
+ * performance.now() at the arrival of each chat request (the latency bench reads the first one).
+ */
+export function startMockOpenAI({ port = 0, host = '127.0.0.1', script } = {}) {
   const requests = [];
+  const times = [];
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && /\/models\/?$/.test(req.url ?? '')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -54,8 +59,9 @@ export function startMockOpenAI({ port = 0, host = '127.0.0.1' } = {}) {
         res.writeHead(400).end();
         return;
       }
+      times.push(performance.now());
       requests.push(body);
-      const r = reply(body);
+      const r = (script && script(body, requests.length - 1)) || reply(body);
       const usage = { prompt_tokens: 50, completion_tokens: 5, total_tokens: 55 };
       const toolCalls = (r.toolCalls ?? []).map((t, index) => ({ index, id: t.id, type: 'function', function: { name: t.name, arguments: t.arguments } }));
       const finish = toolCalls.length ? 'tool_calls' : 'stop';
@@ -79,7 +85,7 @@ export function startMockOpenAI({ port = 0, host = '127.0.0.1' } = {}) {
     server.once('error', reject);
     server.listen(port, host, () => {
       const url = `http://${host}:${server.address().port}/v1`;
-      resolve({ url, requests, close: () => new Promise((r) => server.close(() => r())) });
+      resolve({ url, requests, times, close: () => new Promise((r) => server.close(() => r())) });
     });
   });
 }

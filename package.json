@@ -29,6 +29,7 @@
     "cli": "node --import tsx src/cli/main.ts",
     "vscode:build": "cd vscode && npm run build",
     "vscode:package": "cd vscode && npm run package",
+    "bench:latency": "node --import tsx scripts/bench-latency.mts",
     "test:serial": "node scripts/run-tests.mjs --serial",
     "review": "node review/check.mjs"
   },

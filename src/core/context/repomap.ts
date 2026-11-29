@@ -13,7 +13,7 @@
  *      as fit the token budget:  path:\n  ⋮ class Bar\n  ⋮   method(a, b)
  * Per-file extraction is cached by mtime + size.
  */
-import { lsFilesHardened } from './worktreeGit.js';
+import { lsFilesHardened, lsFilesHardenedAsync } from './worktreeGit.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -407,6 +407,7 @@ export function setDefExtractorLoader(loader: (() => Promise<DefExtractor | unde
   extractorLoader = loader ?? defaultTreeSitter;
   extractorPromise = undefined;
   cache.clear();
+  lastRank.clear();
 }
 
 // ------------------------------------------------------------ files + cache
@@ -458,6 +459,17 @@ export function visibleNames(lang: Lang, text: string, defs: Def[]): Set<string>
 
 const cache = new Map<string, Map<string, FileInfo>>();
 
+/**
+ * F013: counters for tests and the latency bench (a spy that needs no mocking): files parsed, scans run, rankings
+ * computed and builds answered from the last ranking because nothing had changed.
+ */
+export const repoMapCounters = { parsed: 0, scans: 0, ranks: 0, memoHits: 0 };
+export function resetRepoMapCounters(): void {
+  repoMapCounters.parsed = repoMapCounters.scans = repoMapCounters.ranks = repoMapCounters.memoHits = 0;
+}
+/** F013: the last ranking per workspace, reused while the scanned files and the options are the same. */
+const lastRank = new Map<string, { key: string; map: RepoMap }>();
+
 /** Source files of the workspace (git ls-files, else a walk), sorted; `max` 0 = all (R15: no fixed cap). */
 export function listSourceFiles(workspace: string, max = 0): string[] {
   let files: string[] = [];
@@ -482,10 +494,23 @@ export function listSourceFiles(workspace: string, max = 0): string[] {
     };
     walk('', 0);
   }
+  return sourceFilter(files, max);
+}
+
+function sourceFilter(files: string[], max: number): string[] {
   return files
     .filter((f) => LANG_BY_EXT[path.extname(f).toLowerCase()] && !f.split('/').some((p) => SKIP_DIRS.has(p)) && !/\.min\.js$/.test(f))
     .sort()
     .slice(0, max > 0 ? max : undefined);
+}
+
+/** F012: `listSourceFiles` without a blocking git spawn (the map is built in the background while a model request goes out). */
+export async function listSourceFilesAsync(workspace: string, max = 0): Promise<string[]> {
+  try {
+    return sourceFilter(await lsFilesHardenedAsync(workspace, 5000), max);
+  } catch {
+    return listSourceFiles(workspace, max); // not a git repository: the bounded walk
+  }
 }
 
 // ------------------------------------------------------------ persistent cache (R15)
@@ -526,9 +551,11 @@ export interface ScanStats {
   /** files read and parsed in this scan (the rest came from the cache) */
   reparsed: number;
   ms: number;
+  /** F013: the update hit its bounds (maxReparse / deadlineMs); the remaining changes are picked up by the next call */
+  partial?: boolean;
 }
 
-async function scan(workspace: string, include: (rel: string, abs: string) => boolean, o: { cacheDir?: string; maxFiles?: number } = {}): Promise<{ files: FileInfo[]; engine: string; stats: ScanStats }> {
+async function scan(workspace: string, include: (rel: string, abs: string) => boolean, o: { cacheDir?: string; maxFiles?: number; maxReparse?: number; deadlineMs?: number } = {}): Promise<{ files: FileInfo[]; engine: string; stats: ScanStats }> {
   const t0 = Date.now();
   extractorPromise ??= extractorLoader().catch(() => undefined);
   const ts = await extractorPromise;
@@ -540,9 +567,28 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
   const out: FileInfo[] = [];
   const seen = new Set<string>();
   let usedTs = false;
-  for (const rel of listSourceFiles(workspace, o.maxFiles ?? 0)) {
+  let partial = false;
+  repoMapCounters.scans++;
+  // F012: a cold build parses thousands of files in a synchronous loop; yield now and then so the first model request is not held behind it
+  let slice = Date.now();
+  for (const rel of await listSourceFilesAsync(workspace, o.maxFiles ?? 0)) {
+    if (Date.now() - slice > 8) {
+      await new Promise<void>((r) => setImmediate(r));
+      slice = Date.now();
+    }
     const abs = path.join(workspace, rel);
     if (!include(rel, abs)) continue;
+    // F013: out of time for this update: keep the last parse of what is known, the next call carries on
+    if (o.deadlineMs !== undefined && Date.now() - t0 > o.deadlineMs) {
+      partial = true;
+      const known = byRel.get(rel);
+      if (known) {
+        seen.add(rel);
+        out.push(known);
+        if (known.engine === 'tree-sitter') usedTs = true;
+      }
+      continue;
+    }
     let st: fs.Stats;
     try {
       st = fs.statSync(abs);
@@ -573,7 +619,17 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
       dropped++; // metadata changed: persist
       continue;
     }
+    if (o.maxReparse !== undefined && reparsed >= o.maxReparse) {
+      partial = true;
+      if (hit) {
+        seen.add(rel);
+        out.push(hit);
+        if (hit.engine === 'tree-sitter') usedTs = true;
+      } else seen.delete(rel);
+      continue;
+    }
     reparsed++;
+    repoMapCounters.parsed++;
     const lang = LANG_BY_EXT[path.extname(rel).toLowerCase()];
     let defs: Def[] | undefined;
     let engine = 'regex';
@@ -597,7 +653,7 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
       dropped++;
     }
   if (o.cacheDir && (reparsed || dropped || !fs.existsSync(cacheFile(o.cacheDir)))) saveDiskCache(o.cacheDir, extractor, byRel);
-  return { files: out, engine: usedTs ? 'tree-sitter' : 'regex', stats: { files: out.length, reparsed, ms: Date.now() - t0 } };
+  return { files: out, engine: usedTs ? 'tree-sitter' : 'regex', stats: { files: out.length, reparsed, ms: Date.now() - t0, ...(partial ? { partial } : {}) } };
 }
 
 // ------------------------------------------------------------ ranking
@@ -621,6 +677,13 @@ export interface RepoMapOptions {
   cacheDir?: string;
   /** R15: max files scanned; 0 / unset = no limit */
   maxFiles?: number;
+  /**
+   * F013: bounds for an incremental update between turns. At most `maxReparse` changed files are parsed per call and the
+   * stat pass stops after `deadlineMs`; what is left keeps its last parse (or joins the map on a later call), so an
+   * update never stalls a turn. Unset = a full, unbounded scan (the first build).
+   */
+  maxReparse?: number;
+  deadlineMs?: number;
 }
 
 export interface RepoMap {
@@ -632,6 +695,8 @@ export interface RepoMap {
   totalFiles: number;
   /** R15: scan statistics (files seen, files reparsed, ms) */
   scan?: ScanStats;
+  /** F013: true when this answer came from the previous ranking because no file changed */
+  unchanged?: boolean;
   /** R15: every file with definitions, best first (the map's file ranking beyond the token budget; localisation evals use it) */
   ranked?: string[];
 }
@@ -687,8 +752,16 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   const ignored = ignoreMatcher([...readLines(path.join(workspace, '.tuglineignore'))]);
   const excluded = picomatch(opts.exclude ?? DEFAULT_REPOMAP_EXCLUDE, { dot: true });
   const include = (rel: string, abs: string) => !SECRET_PATH(rel) && !ignored(rel) && !excluded(rel) && (!opts.canRead || opts.canRead(abs));
-  const scanned = await scan(workspace, include, { cacheDir: opts.cacheDir, maxFiles: opts.maxFiles });
+  const scanned = await scan(workspace, include, { cacheDir: opts.cacheDir, maxFiles: opts.maxFiles, maxReparse: opts.maxReparse, deadlineMs: opts.deadlineMs });
   const engine = scanned.engine;
+  // F012: ranking is CPU work on the agent's own thread; yield every few ms so a model request being sent is never held behind it
+  let sliceAt = Date.now();
+  const tick = async () => {
+    if (Date.now() - sliceAt > 8) {
+      await new Promise<void>((r) => setImmediate(r));
+      sliceAt = Date.now();
+    }
+  };
   // Copies of a file (vendored code, fixtures: repo/ + solution/) are mapped once.
   const seenShape = new Set<string>();
   const files = scanned.files.filter((f) => {
@@ -698,6 +771,17 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
     return true;
   });
   if (!files.length || budget <= 0) return { text: '', files: [], defs: 0, engine, totalFiles: files.length, scan: scanned.stats };
+  // F013: nothing changed since the last ranking with the same options: no new ranking (a build between turns costs a stat pass)
+  const rankKey = crypto
+    .createHash('sha1')
+    .update(JSON.stringify([budget, opts.focusText ?? '', [...(opts.focusFiles ?? [])].sort(), scanned.engine, files.map((f) => `${f.rel}\u0000${f.hash}`)]))
+    .digest('hex');
+  const prev = lastRank.get(workspace);
+  if (prev && prev.key === rankKey) {
+    repoMapCounters.memoHits++;
+    return { ...prev.map, scan: scanned.stats, unchanged: true };
+  }
+  repoMapCounters.ranks++;
   const rels = files.map((f) => f.rel);
   const idx = new Map(rels.map((r, i) => [r, i]));
   const N = files.length;
@@ -743,7 +827,8 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   // graph: edges[g] = Map<f, weight>, plus per-identifier contributions
   const edges: Map<number, number>[] = files.map(() => new Map());
   const contrib: { g: number; f: number; name: string; w: number }[] = [];
-  files.forEach((g, gi) => {
+  for (const [gi, g] of files.entries()) {
+    await tick();
     for (const [name, count] of g.idents) {
       const ds = definers.get(name);
       if (!ds) continue;
@@ -787,7 +872,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
         contrib.push({ g: gi, f, name, w: wf });
       }
     }
-  });
+  }
   const outW = edges.map((e) => [...e.values()].reduce((a, b) => a + b, 0));
   // Evidence-damped transfer: a file passes on rank in proportion to its outgoing weight over (that weight + SELF_WEIGHT).
   // Plain PageRank hands ALL of a file's rank to whatever few things it references, so a hub that names one helper once
@@ -800,6 +885,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   const d = 0.85;
   let rank = p.slice();
   for (let it = 0; it < 30; it++) {
+    await tick();
     const next = p.map((x) => (1 - d) * x);
     let dangling = 0;
     let leaked = 0;
@@ -889,6 +975,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   let hi = items.length;
   let best = { text: '', order: [] as number[] };
   while (lo <= hi) {
+    await tick();
     const mid = Math.floor((lo + hi) / 2);
     const r = render(mid);
     if (estimateTokens(r.text) <= budget) {
@@ -899,7 +986,9 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   const ranked: string[] = [];
   const seenRank = new Set<number>();
   for (const it of items) if (!seenRank.has(it.fi)) (seenRank.add(it.fi), ranked.push(files[it.fi].rel));
-  return { text: best.text, files: best.order.map((i) => files[i].rel), defs: lo - 1, engine, totalFiles: N, scan: scanned.stats, ranked };
+  const built: RepoMap = { text: best.text, files: best.order.map((i) => files[i].rel), defs: lo - 1, engine, totalFiles: N, scan: scanned.stats, ranked };
+  lastRank.set(workspace, { key: rankKey, map: built });
+  return built;
 }
 
 /**
@@ -951,6 +1040,7 @@ export async function defsForFile(rel: string, text: string): Promise<{ defs: De
 /** Clear the per-file cache (tests). */
 export function clearRepoMapCache(): void {
   cache.clear();
+  lastRank.clear();
 }
 
 // ------------------------------------------------------------ tool

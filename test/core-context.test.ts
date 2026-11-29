@@ -369,7 +369,7 @@ test('D7 AC2: personalisation ranks a mentioned file first', async () => {
   assert.equal(m.files[0], 'zeta_tools.py');
   // and the first-turn context carries it
   const srv = await startMockServer(() => ({ content: 'ok' }));
-  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url), mcp: false });
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { agent: { repoMapWaitMs: 10_000 } }), mcp: false }); // F012: waiting is an explicit opt-in
   await agent.run('please fix zeta_tools.py');
   await agent.run('second prompt');
   await srv.close();
@@ -417,7 +417,7 @@ test('D7 security: secret files, ignored dirs and policy-denied reads are never 
   for (const leak of ['sk-live', 'hunter2', 'AKIA', 'supersecret', 'credentials.ts', 'awsLogin', '.env.ts', 'openVault', 'private/', 'blockedFn']) assert.ok(!m.text.includes(leak), `map must not contain ${leak}:\n${m.text}`);
   // the first-turn context goes through the agent's read policy too
   const srv = await startMockServer(() => ({ content: 'ok' }));
-  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo' }), mcp: false });
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo', agent: { repoMapWaitMs: 10_000 } }), mcp: false });
   await agent.run('look at connect');
   await srv.close();
   const first = JSON.stringify(srv.requests[0].messages);

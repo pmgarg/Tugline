@@ -188,6 +188,31 @@ export function lsFilesHardened(workspace: string, timeoutMs: number): string[] 
   return out.split('\n').filter(Boolean);
 }
 
+/** F012: `repoDriverOverrides` without blocking the event loop (a build in the background must not hold up a model request). */
+export async function repoDriverOverridesAsync(cwd: string): Promise<string[]> {
+  const out: string[] = [];
+  let stdout = '';
+  try {
+    stdout = (await pexec('git', ['config', '--show-scope', '--includes', '--name-only', '--get-regexp', DRIVER_KEYS], { cwd, encoding: 'utf8', timeout: 10_000 })).stdout;
+  } catch (e) {
+    stdout = String((e as { stdout?: string }).stdout ?? ''); // exit 1 = no match
+  }
+  for (const line of stdout.split('\n')) {
+    const m = /^(\S+)\s+(\S+)$/.exec(line.trim());
+    if (!m || !['local', 'worktree'].includes(m[1]!)) continue;
+    out.push('-c', `${m[2]}=`);
+    if (/^filter\./i.test(m[2]!)) out.push('-c', `${m[2]!.replace(/\.[^.]+$/, '')}.required=false`);
+  }
+  return out;
+}
+
+/** F012: `lsFilesHardened` on the event loop's terms: the same hardened arguments, no blocking spawn. Throws when git fails. */
+export async function lsFilesHardenedAsync(workspace: string, timeoutMs: number): Promise<string[]> {
+  const args = [...NO_HOOKS, ...NO_EXEC_CONFIG, '-c', 'core.pager=cat', ...NO_ATTR_FILES, ...(fs.existsSync(workspace) ? await repoDriverOverridesAsync(workspace) : []), 'ls-files', '-co', '--exclude-standard'];
+  const r = await pexec('git', args, { cwd: workspace, env: hardenedGitEnv(), timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' });
+  return r.stdout.split('\n').filter(Boolean);
+}
+
 /**
  * The `-c` prefix for any git call that reads or writes the working tree (T051/T331): no hooks, no fsmonitor, no
  * external diff, no attribute file outside the repository, and the repository's OWN filter/diff/merge drivers

@@ -871,6 +871,12 @@
           "default": "",
           "markdownDescription": "Model profile for inline edits (Ctrl+Shift+K). Empty = the chat's model."
         },
+        "tugline.smallModel": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "A smaller model on the same server for summaries, the auto-mode classifier, commit messages and docs (`smallProfile`). Empty = the chat's model. The connection form suggests one; nothing sets it for you."
+        },
         "tugline.visionProfile": {
           "type": "string",
           "default": "",

@@ -33,6 +33,7 @@ export { ideContextBlock };
 import { hardenedGitArgs, hardenedGitEnv } from '../../src/core/context/worktreeGit.js';
 import { admittedComplete } from './coreBridge.js';
 import { resolveProfile } from '../../src/core/config.js';
+import { roleProfile } from '../../src/core/context/settings.js';
 import { LLMClient } from '../../src/core/llm/client.js';
 import type { PermissionAnswer, PermissionRequest } from '../../src/core/types.js';
 
@@ -250,7 +251,7 @@ export function registerParity(d: ParityDeps): ParityApi {
       if (!diff.trim()) diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color']).catch(() => '');
       if (!diff.trim()) return void vscode.window.showInformationMessage('No changes to describe.');
       const cfg = await provider.buildConfig(ws);
-      const p = resolveProfile(cfg, cfg.smallProfile && cfg.profiles[cfg.smallProfile] ? cfg.smallProfile : undefined);
+      const p = resolveProfile(cfg, roleProfile(cfg, 'commit').profile); // F014: routing.commit, else smallProfile, else main
       // the diff is data (it may contain anything); the model writes a message, nothing is executed or committed
       const res = await admittedComplete(
         new LLMClient(p),
@@ -262,7 +263,7 @@ export function registerParity(d: ParityDeps): ParityApi {
           temperature: 0.2,
           noStream: true,
         },
-        { config: cfg, kind: 'commit-message', role: 'commit-message' },
+        { config: cfg, kind: 'commit-message', role: 'commit' },
       );
       const msg = String(res.text ?? '').trim().replace(/^```\w*\n?|```$/g, '').trim();
       const gitApi = vscode.extensions.getExtension('vscode.git')?.exports?.getAPI?.(1);

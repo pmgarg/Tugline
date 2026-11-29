@@ -47,6 +47,7 @@ import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { SessionAction } from './agents.js';
 import { sandboxStatus } from '../../src/core/sandbox/index.js';
 import { sandboxBadge, type SandboxBadge } from './sandboxBadge.js';
+import { roleLines, roleSummary } from './roleStatus.js';
 import type { Worktree } from './worktreeSession.js';
 import { addMcpServer, applyMcpToggles, configFile, localServerName, MCP_REGISTRY_URL, mcpToggleKey, parseRegistry, readConfigFile, removeMcpServer, rulesFile, setHooks, setMcpToggle, setPermissionMode, setPermissionRules, setProtectedPaths, setSkillEnabled, type ConfigScope } from './configEdit.js';
 import { hardenedGitArgs, hardenedGitEnv, noExecDiffArgs } from '../../src/core/context/worktreeGit.js';
@@ -578,7 +579,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const model = a?.llm.profile.model ?? fb.model;
     const baseUrl = a?.llm.profile.baseUrl ?? fb.baseUrl;
     this.status.text = `$(hubot) ${model}`;
-    this.status.tooltip = `Tugline: ${model} @ ${baseUrl} — click to configure`;
+    let roles = '';
+    try {
+      const cfg = a?.config ?? this.lastConfig;
+      if (cfg) roles = `\n\nAuxiliary models (F014):\n${roleSummary(cfg)}`;
+    } catch {
+      /* the roles are a convenience */
+    }
+    this.status.tooltip = `Tugline: ${model} @ ${baseUrl} — click to configure${roles}`;
     this.updateSandboxStatus();
   }
 
@@ -633,6 +641,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       effort: chat.selection.effort ?? 'default',
       voice: vscode.workspace.getConfiguration('tugline').get<boolean>('voice.enabled', false),
       connections: this.connections.brief(),
+      roles: (() => {
+        try {
+          const cfg = a?.config ?? this.lastConfig;
+          return cfg ? roleLines(cfg) : [];
+        } catch {
+          return [];
+        }
+      })(),
     });
   }
 

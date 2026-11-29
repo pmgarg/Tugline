@@ -203,8 +203,9 @@ test('T033/T034: the board lock lives next to the board, a lock of another machi
 
 test('T060: a non-numeric agent.repoMapWaitMs falls back to the default instead of NaN', () => {
   const cfg = (v: unknown) => coreSettings({ agent: { repoMapWaitMs: v } } as any).repoMapWaitMs;
-  assert.equal(cfg('soon'), 3000);
-  assert.equal(cfg(Number.NaN), 3000);
+  assert.equal(cfg('soon'), 0); // F012: the default never waits
+  assert.equal(cfg(Number.NaN), 0);
+  assert.equal(coreSettings({} as any).repoMapWaitMs, 0);
   assert.equal(cfg(250), 250);
   assert.equal(cfg(-5), 0);
 });

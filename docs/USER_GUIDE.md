@@ -41,7 +41,7 @@ tug models                                  # models the endpoint serves
 ```jsonc
 {
   "profile": "company",
-  "smallProfile": "company-small",           // cheaper model for summaries, web extraction, explore subagents
+  "smallProfile": "company-small",           // cheaper model for summaries, the classifier, commit messages, docs, web extraction, explore subagents
   "profiles": {
     "company": {
       "baseUrl": "https://llm.corp.example/v1",
@@ -564,7 +564,7 @@ Set it per model with `editFormat` on the profile. Behaviour you can rely on:
 
 **Skills.** `SKILL.md` folders in `.tugline/skills`, `.claude/skills`, `.agents/skills`, `.codex/skills`, `skills.dirs`, `~/.tugline/skills`, `~/.claude/skills`, `~/.codex/skills`, then the bundled ones. `skills.disabled` turns some off.
 
-**Repo map.** The first prompt of a session includes a ranked map of definitions (`agent.repoMapTokens`, 1800; 0 = off; about 5,700 characters at the 3.2 characters-per-token estimate, the same volume 1500 tokens held before that estimate was corrected). Only files the read policy allows without asking are mapped; secret files never are. The `repo_map` tool builds one focused on given files. There is no file cap (`agent.repoMapMaxFiles`, 0 = all); per-file parses are cached in `~/.tugline/index/<project>/repomap.json`, so a new session reparses only files whose content changed (`agent.repoMapCache: false` keeps the cache in memory only). A prompt waits at most `agent.repoMapWaitMs` (3000) for the map; if it is not ready (a first build on a large repository), the prompt is sent without it and the map comes with the next prompt. The VS Code panel builds the map in the background as soon as a chat opens.
+**Repo map.** The first prompt of a session includes a ranked map of definitions (`agent.repoMapTokens`, 1800; 0 = off; about 5,700 characters at the 3.2 characters-per-token estimate, the same volume 1500 tokens held before that estimate was corrected). Only files the read policy allows without asking are mapped; secret files never are. The `repo_map` tool builds one focused on given files. There is no file cap (`agent.repoMapMaxFiles`, 0 = all); per-file parses are cached in `~/.tugline/index/<project>/repomap.json`, so a new session reparses only files whose content changed (`agent.repoMapCache: false` keeps the cache in memory only). **The first model request never waits for the map** (`agent.repoMapWaitMs`, default `0`). The map is built in the background (from the per-file cache when it is warm) once the request is on its way; if it is already built when the prompt is sent (the VS Code panel builds it as soon as a chat opens), the prompt carries it. Otherwise it is attached once, at the next turn boundary, as a separate context message tagged `<repo_map late="true">`, after the history so far: the system prompt never changes during a run and the history is only appended to. After the agent edits files, the map is refreshed in the background between turns: only files whose modification time or size changed are parsed again (at most 200 per update, within 500 ms; the rest on the next update), and nothing is ranked again when nothing changed. A positive `agent.repoMapWaitMs` (for example `3000`) is an explicit opt-in to waiting up to that long so that even the first request carries the map.
 
 **Code search (`code_search`).** Finds code by meaning or keywords and returns the best functions, classes or doc sections as `file:lines` with a snippet. Chunks follow definition boundaries (tree-sitter, else the repo-map regexes); ranking fuses BM25 keyword scores with embedding similarity (reciprocal rank fusion). Embeddings come from any OpenAI-compatible `/v1/embeddings` endpoint, so nothing leaves your network:
 ```json
@@ -625,6 +625,24 @@ Run it with `tug workflow run migrate.json`, the `workflow_run` tool, or by name
 - Visible in the CLI (`/team status`, `tug team run` progress), the VS Code Agents view (members, tasks and the latest messages under the lead's chat, live) and `tug serve` (`team` events).
 
 **Routing.** `routing.planner` (the main loop in plan mode), `routing.summarizer` (compaction, auto-memory) and `routing.explore` (explore subagents) take profile names. Summarizer and explore fall back to `smallProfile`, then the main profile; planner falls back to the main profile. Every call's usage is tagged with its role. `routing.editor` names the apply model when `edit.applyModel` is not set, and `routing.approver` names the classifier profile when `approver.profile` is not set.
+
+Every auxiliary model call has a role, and `smallProfile` serves the ones where a cheap model is enough. Each role takes the first of these that names a profile that exists:
+
+| Role | What it does | Order |
+|---|---|---|
+| `summarizer` | compaction and auto-memory summaries | `routing.summarizer`, `smallProfile`, main |
+| `explore` | explore subagents | `routing.explore`, `smallProfile`, main |
+| `approver` | the auto-mode classifier | `approver.profile`, `routing.approver`, `smallProfile`, main |
+| `commit` | commit messages (VS Code) | `routing.commit`, `smallProfile`, main |
+| `docs` | wiki, docs, changelog and `ask` summaries | `docs.profile`, `routing.docs`, `routing.explore`, `smallProfile`, main |
+| `extract` | `web_fetch` page extraction | `routing.extract`, `smallProfile`, main |
+| `planner` | the main loop in plan mode | `routing.planner`, main |
+| `editor` | the apply-edit model | `edit.applyModel`, `routing.editor`, main |
+| `verifier` | the independent goal verifier | `goal.verifierModel`, `routing.verifier`, main |
+
+The verifier and the planner never fall back to the small model: a weak verifier would accept work that is not done. Session titles come from the first prompt and make no model call. `tug doctor` lists every role with the profile serving it and the setting that chose it; in VS Code the same list is in the status bar tooltip and in the model button's tooltip.
+
+**A small model for `smallProfile`.** `tug setup` looks at the server's model list after you choose the main model and, when it finds a small sibling, asks: `Suggested small model for summaries, the classifier and commit messages: llama3.1:8b (8B parameters, same llama family). Use it as smallProfile? [y/N]`. `y` writes a second profile on the same endpoint (`<name>-small`) and sets `smallProfile`; anything else sets nothing (`--small-model <id>` names one without asking, `--no-small` skips the question). A sibling is a model of the same family (`llama3.1:70b` and `llama3.2:3b`, `gpt-4o` and `gpt-4o-mini`, `gemini-2.5-pro` and `gemini-2.5-flash`, `claude-sonnet-4.5` and `claude-haiku-4.5`) with 0.5 to 8 billion parameters or `mini`, `flash`, `haiku`, `small`, `lite`, `nano` or `tiny` in its name, never the main model itself and never an embedding, speech, image or moderation model. In VS Code the connection form shows the same suggestion under the model as one button ("Use … for summaries and quick tasks"); clicking it fills the connection's small model (setting `tugline.smallModel`, which becomes a sibling profile named as `smallProfile` on that connection's endpoint and key), and "Remove" takes it away again. Nothing is chosen for you.
 
 **Overlays.** Per-family prompt notes and request defaults for Qwen, gpt-oss, GLM, Kimi, DeepSeek, Llama, Mistral and Gemma. They only fill fields your profile does not set. `agent.modelOverlays: false` turns them off.
 
@@ -1227,7 +1245,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 |---|---|---|
 | `profile` | `"default"` | active profile |
 | `profiles.<name>` | `default` profile (below) | model endpoints |
-| `smallProfile` | unset | cheaper model for summaries, extraction, explore |
+| `smallProfile` | unset | cheaper model for summaries, the classifier, commit messages, docs, extraction, explore (see Routing for every role) |
 | `permissionMode` | `"ask"` | `ask` \| `acceptEdits` \| `plan` \| `auto` \| `yolo` |
 | `outputStyle` | `"default"` | `default` \| `concise` \| `explanatory` \| `custom:<name\|file>` |
 | `statusLine.command` / `statusLine.timeoutMs` | unset / `2000` | CLI status line |
@@ -1343,7 +1361,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | `repoMapExclude` | `["**/evals/**/tasks/**"]` |
 | `repoMapMaxFiles` | `0` (no limit; was a fixed 3000) |
 | `repoMapCache` | `true` (persistent per-project parse cache) |
-| `repoMapWaitMs` | `3000` (how long a prompt waits for the repo map) |
+| `repoMapWaitMs` | `0` (the first request never waits for the repo map; a positive value waits up to that many ms) |
 | `backgroundCompaction` | `true` |
 | `taint` | `"ask"` (`off`): after untrusted content, outbound actions need a human ([§5](#untrusted-content-and-outbound-actions-agenttaint)) |
 | `taintJobs` | `"stop"` (`keep`): background jobs started before the run was tainted |

@@ -835,3 +835,36 @@ test('N49 RF15: headless output (text, json, stream-json, including streamed chu
     if (fmt === 'stream-json') assert.match(r.out, /"type":"text_delta"/, 'text is still streamed');
   }
 });
+
+test('F014: `tug doctor` lists every model role with the profile serving it and the setting that chose it', { timeout: 120_000 }, async () => {
+  const ws = tmpWorkspace({});
+  const h = home();
+  const srv = await mock(() => ({ content: 'ok' }));
+  fs.mkdirSync(path.join(h, '.tugline'), { recursive: true });
+  fs.writeFileSync(path.join(h, '.tugline', 'config.json'), JSON.stringify({ profiles: { small: { baseUrl: srv.url, model: 'tiny-3b', apiKey: 'x' }, verify: { baseUrl: srv.url, model: 'big-verifier', apiKey: 'x' } }, smallProfile: 'small', routing: { verifier: 'verify' } }));
+  const r = await runCli([...base(srv, ws), 'doctor'], { HOME: h });
+  for (const role of ['main', 'planner', 'editor', 'summarizer', 'explore', 'approver', 'commit', 'docs', 'extract', 'verifier']) assert.match(r.out, new RegExp(`^  ${role} `, 'm'), `${role}\n${r.out}`);
+  assert.match(r.out, /summarizer\s+small \(tiny-3b\)\s+via smallProfile/, r.out);
+  assert.match(r.out, /commit\s+small \(tiny-3b\)\s+via smallProfile/, r.out);
+  assert.match(r.out, /verifier\s+verify \(big-verifier\)\s+via routing\.verifier/, r.out);
+  assert.match(r.out, /planner\s+\S+.*via main profile/, r.out);
+});
+
+test('F015: `tug setup` offers a small sibling of the chosen model, and sets smallProfile only when the answer is yes', { timeout: 120_000 }, async () => {
+  const ws = tmpWorkspace({});
+  const srv = await mock(() => ({ content: 'ok' }));
+  srv.models = ['llama3.1:70b', 'llama3.2:3b', 'nomic-embed-text:latest'];
+  const answers = (small: string) => ['default', srv.url, '', 'llama3.1:70b', '8192', small, ''].join('\n') + '\n';
+  const no = home();
+  const r1 = await runCli(['--cwd', ws, 'setup'], { HOME: no, TUG_HOME: path.join(no, 't') }, answers('n'));
+  assert.match(r1.out, /Suggested small model[^\n]*llama3\.2:3b/, r1.out + r1.err);
+  const cfg1 = JSON.parse(fs.readFileSync(path.join(no, 't', 'config.json'), 'utf8'));
+  assert.equal(cfg1.smallProfile, undefined, 'declining sets nothing');
+  const yes = home();
+  const r2 = await runCli(['--cwd', ws, 'setup'], { HOME: yes, TUG_HOME: path.join(yes, 't') }, answers('y'));
+  const cfg2 = JSON.parse(fs.readFileSync(path.join(yes, 't', 'config.json'), 'utf8'));
+  assert.equal(cfg2.smallProfile, 'default-small', r2.out + r2.err);
+  assert.equal(cfg2.profiles['default-small'].model, 'llama3.2:3b');
+  assert.equal(cfg2.profiles['default-small'].baseUrl, cfg2.profiles.default.baseUrl);
+  assert.equal(cfg2.profile, 'default');
+});
