@@ -26,7 +26,7 @@ import { contentToText } from '../../src/core/util/text.js';
 import { SkillManager, defaultSkillDirs } from '../../src/core/skills/manager.js';
 import { ideConfig } from '../../src/core/host/vscode-contract.js';
 import { DiagnosticsWatch, VsCodeBufferHost } from './host.js';
-import { admittedComplete, completionBadge, historyWithState } from './coreBridge.js';
+import { admittedComplete, completionBadge, historyWithState, reviewLine } from './coreBridge.js';
 import type { ReviewManager } from './review.js';
 import { resolveMentions, rankFiles, SPECIAL_ITEMS, type MentionDiagnostic, type MentionEnv } from './mentions.js';
 import { buildUserMessage, describePrompt, type ImageText, type PastedImage } from './images.js';
@@ -472,7 +472,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (e.type === 'usage' || e.type === 'assistant_message' || e.type === 'run_end' || e.type === 'compaction') this.postMeter(chat);
     if (e.type === 'run_end') this.sessionsChanged.fire();
     // R2: the completion badge is computed here (one place for the wording) and rendered by the webview
-    this.post({ type: 'event', chatId: chat.id, event: e.type === 'run_end' ? { ...e, badge: completionBadge(e.completion) } : e });
+    // v1.8 F011: the reviewer's line likewise ("Reviewed: passed" / "Reviewer found N issues", the issues expandable)
+    this.post({ type: 'event', chatId: chat.id, event: e.type === 'run_end' ? { ...e, badge: completionBadge(e.completion) } : e.type === 'review' ? { ...e, line: reviewLine(e) } : e });
   }
 
   postMeter(chat: ChatState): void {

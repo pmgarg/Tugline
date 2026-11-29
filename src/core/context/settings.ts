@@ -17,6 +17,8 @@ export interface RoutingConfig {
   explore?: string;
   /** classifier approver (C3) */
   approver?: string;
+  /** v1.8 F010: the independent reviewer before the final answer (agent.review); default: the main profile */
+  reviewer?: string;
 }
 
 export type RoutingRole = keyof RoutingConfig | 'main';

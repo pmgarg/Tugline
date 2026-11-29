@@ -327,12 +327,35 @@ function clampDesktopLayer(out: any, source: string, note: (msg: string) => void
 }
 
 /**
+ * v1.8 F007: the independent reviewer (agent.review / agent.reviewRounds) is the user's or the managed policy's to turn
+ * off. A project layer may only make it stricter: a mode at least as strict as the one in effect (off < auto < always)
+ * and a whole number of rounds of at least 1. Applied to every trusted project layer, including one the user lets
+ * loosen the sandbox (sandbox.trustProjectConfig is about the sandbox, not the reviewer).
+ */
+const REVIEW_RANK: Record<string, number> = { off: 0, auto: 1, always: 2 };
+function clampReviewLayer(out: any, base: HarnessConfig | undefined, source: string, note: (msg: string) => void): void {
+  if (!isObj(out.agent)) return;
+  const ag: any = { ...out.agent };
+  const cur = (base?.agent as { review?: string } | undefined)?.review;
+  const curRank = REVIEW_RANK[cur ?? 'auto'] ?? REVIEW_RANK.auto;
+  if (ag.review !== undefined && !(typeof ag.review === 'string' && ag.review in REVIEW_RANK && REVIEW_RANK[ag.review]! >= curRank)) {
+    note(`${source}: agent.review ${JSON.stringify(ag.review)} ignored: a project can only make the reviewer stricter (user or managed scope turns it off)`);
+    delete ag.review;
+  }
+  if (ag.reviewRounds !== undefined && !(typeof ag.reviewRounds === 'number' && Number.isInteger(ag.reviewRounds) && ag.reviewRounds >= 1)) {
+    note(`${source}: agent.reviewRounds ${JSON.stringify(ag.reviewRounds)} ignored: a project may only set a whole number of review rounds of at least 1`);
+    delete ag.reviewRounds;
+  }
+  out.agent = ag;
+}
+
+/**
  * N43 / S7: whatever the trust, a project layer can never loosen the approval mode. It may ask for a STRICTER
  * mode (ask, plan); `acceptEdits`, `auto` and `yolo`, and the auto-mode and classifier-approver settings, are
  * user or managed scope only.
  */
 const PROJECT_MODES = new Set(['ask', 'plan']);
-function noProjectLoosening(layer: any, source: string, ignored: string[], projectAllow: { rule: string; source: string }[]): any {
+function noProjectLoosening(layer: any, source: string, ignored: string[], projectAllow: { rule: string; source: string }[], base?: HarnessConfig): any {
   if (!isObj(layer)) return layer;
   const out = { ...layer };
   // N43 / S7 (review finding 5): a project allow rule may not pre-approve what auto mode's floor keeps for a human;
@@ -355,6 +378,7 @@ function noProjectLoosening(layer: any, source: string, ignored: string[], proje
     delete out[k];
   }
   clampDesktopLayer(out, source, (m) => ignored.push(m));
+  clampReviewLayer(out, base, source, (m) => ignored.push(m));
   return out;
 }
 
@@ -516,6 +540,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
   // N43: modes are a partial order (`auto` and `acceptEdits` incomparable, `yolo` loosest): a project mode must be within the user's
   if (out.permissionMode !== undefined && !modeWithin(String(out.permissionMode), base.permissionMode)) drop(out, 'permissionMode', `permissionMode ${JSON.stringify(out.permissionMode)}`, `it is looser than the user's "${base.permissionMode}"`);
   clampDesktopLayer(out, source, (m) => clamped.push(m));
+  clampReviewLayer(out, base, source, (m) => clamped.push(m));
   if (isObj(out.approver)) {
     const ap: any = { ...out.approver };
     if (ap.enabled !== undefined && ap.enabled !== false && (base as any).approver?.enabled !== true) drop(ap, 'enabled', 'approver.enabled', 'a project cannot turn on auto-approval');
@@ -626,7 +651,7 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     // N43 / S7: never a looser approval mode, autoMode or approver from a project; allow rules (only kept where the
     // user lets this project loosen settings) go through the governance gate
     if (trusted) {
-      cfg = unionLists(cfg, noProjectLoosening(mayLoosen ? layer : clampProjectLayer(layer, cfg, src, clamped), src, ignored, projectAllow));
+      cfg = unionLists(cfg, noProjectLoosening(mayLoosen ? layer : clampProjectLayer(layer, cfg, src, clamped), src, ignored, projectAllow, cfg));
     }
     else {
       // untrusted: only restrictions; tightening sandbox keys are honoured too (a project may always ask for more safety)

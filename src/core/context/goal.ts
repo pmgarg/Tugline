@@ -117,6 +117,7 @@ export async function runGoal(agent: GoalAgent, condition: string, o: GoalOption
   real?.journalWrite({ type: 'goal', phase: 'start', condition, check: o.check, verify: useVerifier, maxTurns, maxTokens: o.maxTokens });
   emit({ phase: 'start' });
   const end = (r: GoalResult): GoalResult => {
+    if (real) real.activeGoal = undefined;
     if (pool && real) (real.opts as { budgetPools?: unknown[] }).budgetPools = (real.opts.budgetPools ?? []).filter((p) => p !== pool);
     real?.journalWrite({ type: 'goal', phase: 'end', condition, status: r.status, label: r.label, reason: r.reason, iterations: r.iterations, verdict: r.verdict });
     emit({ phase: 'end', status: r.status, label: r.label, iteration: r.iterations, reasons: r.verdict?.reasons });
@@ -127,6 +128,8 @@ export async function runGoal(agent: GoalAgent, condition: string, o: GoalOption
       if (o.signal?.paused) return end({ status: 'paused', stopReason: 'aborted', iterations: i - 1, finalText, lastCheck: last, label: 'not met', reason: 'paused by the user (/goal resume continues)', verdict });
       say(`goal iteration ${i}/${maxTurns}`);
       emit({ phase: 'iteration', iteration: i });
+      // v1.8 F008: the independent reviewer of each run sees which goal it works toward
+      if (real) real.activeGoal = { condition, check: o.check, iteration: i, maxTurns };
       // R2: the user's check is the task's acceptance command, so the agent running it counts as a trusted check
       if (o.check && agent.acceptanceChecks && !agent.acceptanceChecks.includes(o.check)) agent.acceptanceChecks.push(o.check);
       const r = await agent.run(prompt);
@@ -174,6 +177,7 @@ export async function runGoal(agent: GoalAgent, condition: string, o: GoalOption
   } catch (e) {
     if ((e as { kind?: string }).kind === 'budget') return end({ status: 'stopped', stopReason: 'budget', iterations: 0, finalText, label: 'not met', reason: `budget: ${(e as Error).message}`, verdict });
     // the goal's budget pool must not stay attached to the agent after an unexpected error
+    if (real) real.activeGoal = undefined;
     if (pool && real) (real.opts as { budgetPools?: unknown[] }).budgetPools = (real.opts.budgetPools ?? []).filter((p) => p !== pool);
     throw e;
   }

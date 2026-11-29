@@ -159,7 +159,44 @@ export type AgentEvent =
   // ---- v1.2 WS17: workflows (N18), agent teams (N34), goals with an independent verifier (N35)
   | { type: 'workflow'; runId: string; name: string; phase: 'start' | 'item' | 'reduce' | 'end'; index?: number; status?: string; attempt?: number; detail?: string; counts?: { done: number; failed: number; total: number } }
   | { type: 'team'; teamId: string; name: string; phase: 'created' | 'member' | 'task' | 'message' | 'disbanded'; member?: { name: string; role?: string; status: string; model?: string; worktree?: string; color?: string }; task?: { id: string; title: string; status: string; owner?: string; deps?: string[] }; message?: { from: string; to: string; text: string; tainted?: boolean }; summary?: string }
-  | { type: 'goal'; phase: 'start' | 'iteration' | 'verdict' | 'end'; condition: string; iteration?: number; status?: string; /** "verified" (harness-run check) | "judged met (independent verifier)" | "not met" */ label?: string; reasons?: string[] };
+  | { type: 'goal'; phase: 'start' | 'iteration' | 'verdict' | 'end'; condition: string; iteration?: number; status?: string; /** "verified" (harness-run check) | "judged met (independent verifier)" | "not met" */ label?: string; reasons?: string[] }
+  // ---- v1.8 F007-F011: the independent reviewer that checks a run's work before the final answer
+  | ReviewEvent;
+
+/** v1.8 F008: one problem the reviewer found (strings sanitised by the harness; written by the reviewer model, so data). */
+export interface ReviewIssue {
+  /** workspace-relative path, when the reviewer named one */
+  file?: string;
+  /** 1-based line, when the reviewer named one */
+  line?: number;
+  problem: string;
+  fix?: string;
+}
+
+/** v1.8 F009: how the review of a run ended. */
+export interface ReviewOutcome {
+  /** passed | issues_open (round limit, budget, or the run stopped) | not_run (could not start; never a pass) | aborted */
+  status: 'passed' | 'issues_open' | 'not_run' | 'aborted';
+  /** review rounds that ran */
+  rounds: number;
+  maxRounds: number;
+  /** issues still open (the last verdict's) */
+  issues: ReviewIssue[];
+  /** issues raised by earlier rounds that the agent then addressed (a pass after a needs_work) */
+  addressed?: number;
+  /** why the review did not run or stopped; the parser's note on a malformed reply */
+  reason?: string;
+}
+
+/**
+ * v1.8 F011: review events. `start` (a round begins), `verdict` (the parsed reply of one round: pass or needs_work with
+ * its issues; `note` says why a reply counted as needs_work when it could not be parsed), `end` (the outcome of the run's
+ * review, once per reviewed run).
+ */
+export type ReviewEvent =
+  | { type: 'review'; phase: 'start'; round: number; maxRounds: number; files?: number; diffSource?: string }
+  | { type: 'review'; phase: 'verdict'; round: number; maxRounds: number; verdict: 'pass' | 'needs_work'; issues: ReviewIssue[]; note?: string }
+  | { type: 'review'; phase: 'end'; round: number; maxRounds: number; outcome: ReviewOutcome };
 
 export interface RunStats {
   turns: number;

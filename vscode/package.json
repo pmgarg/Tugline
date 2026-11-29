@@ -818,6 +818,22 @@
           "description": "Run an independent validator subagent before the agent finishes coding tasks.",
           "scope": "application"
         },
+        "tugline.review": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Review the run's work before the final answer when the run changed files (default)",
+            "Review every run, even one that changed no file",
+            "Never review (only your user settings or managed policy can turn it off)"
+          ],
+          "default": "auto",
+          "description": "Independent reviewer: a read-only subagent checks the run's diff, commands and verification before the agent's final answer; its issues go back to the agent (agent.review).",
+          "scope": "application"
+        },
         "tugline.webSearchProvider": {
           "type": "string",
           "enum": [

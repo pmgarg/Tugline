@@ -11,6 +11,7 @@ import * as pw from 'playwright';
 import { chromium, type Browser, type Page } from 'playwright';
 import { resolveExecutable } from '../src/core/automation/browser/launch.js';
 import { PROVIDERS } from '../vscode/src/connections.js';
+import { reviewLine } from '../vscode/src/coreBridge.js';
 
 const MEDIA = path.resolve('vscode/media');
 const CODICONS = [path.resolve('vscode/node_modules/@vscode/codicons/dist/codicon.css'), path.join(MEDIA, 'codicons/codicon.css')].find((f) => fs.existsSync(f));
@@ -344,5 +345,32 @@ test('webview: T272 the model menu search box is focused when it opens; T273 emp
   assert.equal(await p.textContent('#modeBtn .lbl'), 'YOLO');
   await post(p, { type: 'status', chatId: 'c1', model: 'qwen3-coder-30b', baseUrl: 'https://ai.example.com/api', mode: 'ask', running: false, picker: [], choice: '', effort: 'default', connections: [] });
   assert.equal(await p.textContent('#modeBtn .lbl'), 'Ask first');
+  await p.close();
+});
+
+test('webview: F011 the reviewer line: "Reviewed: passed", and "Reviewer found N issues" whose issues expand as text', async () => {
+  const p = await open('dark');
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: 'Add sub() to calc.py.' });
+  const ev = (e: any) => post(p, { type: 'event', chatId: 'c1', event: { ...e, line: reviewLine(e) } });
+  await ev({ type: 'review', phase: 'start', round: 1, maxRounds: 2, files: 1 });
+  await ev({ type: 'review', phase: 'verdict', round: 1, maxRounds: 2, verdict: 'needs_work', issues: [{ file: 'calc.py', line: 4, problem: 'sub() returns a + b <img src=x onerror="window.__pwned=1">', fix: 'return a - b' }, { problem: 'no test for sub()' }] });
+  await ev({ type: 'review', phase: 'start', round: 2, maxRounds: 2, files: 1 });
+  await ev({ type: 'review', phase: 'verdict', round: 2, maxRounds: 2, verdict: 'pass', issues: [] });
+  await ev({ type: 'review', phase: 'end', round: 2, maxRounds: 2, outcome: { status: 'passed', rounds: 2, maxRounds: 2, issues: [], addressed: 2 } });
+  const lines = await p.evaluate(() => [...document.querySelectorAll('.msg.review')].map((e) => ({ cls: e.className, text: (e.querySelector('summary') ?? e).textContent })));
+  assert.deepEqual(lines.map((l) => l.cls), ['msg review info', 'msg review warn', 'msg review info', 'msg review ok']);
+  assert.match(lines[1]!.text!, /^Reviewer found 2 issuesround 1 of 2$/);
+  assert.match(lines[3]!.text!, /^Reviewed: passed/);
+  // the issues are collapsed until the user opens them (a native <details>: no script handler under the CSP)
+  const details = p.locator('.msg.review.warn details');
+  assert.equal(await details.evaluate((d) => (d as HTMLDetailsElement).open), false);
+  assert.equal(await p.locator('.msg.review.warn .issues li').first().isVisible(), false);
+  await p.click('.msg.review.warn summary');
+  assert.equal(await details.evaluate((d) => (d as HTMLDetailsElement).open), true);
+  assert.equal(await p.locator('.msg.review.warn .issues li').count(), 2);
+  assert.match((await p.locator('.msg.review.warn .issues li').first().textContent())!, /^calc\.py:4 sub\(\) returns a \+ b <img src=x onerror="window\.__pwned=1">Fix: return a - b$/);
+  assert.equal(await p.locator('.msg.review img').count(), 0, 'reviewer text is never markup');
+  assert.equal(await p.evaluate(() => (window as any).__pwned), undefined);
+  await shot(p, 'review-dark');
   await p.close();
 });
