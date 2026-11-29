@@ -4,7 +4,7 @@
     "verdict": "confirmed"
   },
   "T025": {
-    "note": "Round 2: global flags are refused ('--mcp-config', '--hooks-dir', '--yolo', '-y', '--base-url=', '--', '--scripts-dir' all refused; '--arm=--yolo' stays one arm value). But bench's own options still let a downloaded command.txt run its own code: 'tug bench terminal-bench --isolation host --data ./evil-tasks' is accepted, and with host isolation the tasks' hidden tests run on the host (bench.ts:558 only forces docker for Harbor/Pro tasks). '--harbor --agent-version ./evil.tgz' and '--image attacker/img' are accepted too (these run in a container). Refuse --isolation host on a re-run (or force docker), and refuse --data/--agent-version/--image that point outside the repository's bench data, or ask first.",
+    "note": "Round 3 value checks hold: '--isolation=docker --isolation host', '--isolation host' in quotes, a bare '--isolation', --data with /abs, ./, .. (also quoted), '--image docker.io/...', a second bad --image, '--agent-version 1.2.3+../../x', and '--Isolation' are refused. Gap: when --isolation is LEFT OUT, the re-run is accepted and bench uses 'auto', which is host when Docker is unreachable (isolation.ts resolveIsolation) or when TUG_BENCH_ISOLATION=host; and --data evals/bench/... resolves against the caller's cwd, because the script never cds to $ROOT. So running the script from inside a downloaded result directory that has its own evals/bench/evil tasks runs those tasks' tests on the host ('tug bench terminal-bench --data evals/bench/evil' accepted). Fix: cd \"$ROOT\" before running and always pass --isolation docker. Minor: '--agent-version tugline@1.2.3-evil.tgz' matches the version pattern (only used inside the Harbor container).",
     "verdict": "weak"
   },
   "T058": {

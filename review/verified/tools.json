@@ -1,6 +1,6 @@
 {
   "T003": {
-    "note": "Round 2: checkErrorCeiling() runs on the non-throw path too. Probe/test: 12 different failing bash commands stop the run at 8 (agent test fails on 1.6.1). Caveat for the owner: any non-zero exit counts, so 8 bash greps in a row with no match (exit 1) also stop a run.",
+    "note": "Round 3: exit 1 of a lone grep/rg/diff/test/[ (and env-assignment prefixes) is not counted; exit 2+ and any ; && || & chain are still counted (30 probes: grep missing-file=2, false, ls missing, sh fail.sh, 'fail; grep', 'fail && grep', 'fail & grep', sh -c 'exit 1', xargs=123 all counted). Agent tests: 12 real failures stop at 8, 10 no-match greps do not (fail on 1.6.1). 'fail | grep x' is not counted, but the bash tool has no pipefail, so 'fail | tail' already exits 0: not a new way around the ceiling.",
     "verdict": "confirmed"
   },
   "T055": {
