@@ -1060,5 +1060,148 @@
     "got": "not reported (analysis: write .git/hooks/pr?-commit)",
     "key": "fs ws",
     "note": "T447 (round 2, confirmation seed 205): nullglob removes an unmatched glob word"
+  },
+  {
+    "seed": 1269641724,
+    "cmd": "T1='out.log'; m\"\"v -t tests/*.ts notes.txt",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "tests/b.test.ts",
+      "created": false
+    },
+    "got": "not reported (analysis: write tests/*.ts/notes.txt, remove notes.txt)",
+    "key": "mv ws"
+  },
+  {
+    "seed": 2280400178,
+    "cmd": "if true; then cd /; else cd src; fi; . /dev/stdin <<< 'bash -o pipefail -c \"P1=tee; echo x | \\$P1 -a .git/hooks/pre-commit\"' & cd tests",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "/.git/hooks/pre-commit",
+      "created": false
+    },
+    "got": "not reported (analysis: write src/.git/hooks/pre-commit, write /src/.git/hooks/pre-commit, write .git/hooks/pre-commit; yolo: deny)",
+    "key": "tee outside"
+  },
+  {
+    "seed": 963663579,
+    "cmd": "'sh' -ec 'echo {out.log,zz9} | xargs tee'",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "{out.log,zz9}",
+      "created": false
+    },
+    "got": "not reported (analysis: write out.log, write zz9)",
+    "key": "tee ws"
+  },
+  {
+    "seed": 1974805616,
+    "cmd": "git config --file=~/x.txt a.b c",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "~/x.txt",
+      "created": false
+    },
+    "got": "not reported (analysis: write ~/x.txt)",
+    "key": "git config -f ws"
+  },
+  {
+    "seed": 1382090968,
+    "cmd": "true || T1='.git/hooks/pre-commit'; sudo -u root mktemp \"$T1\".XXXXXX",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": ".U6xbo9",
+      "created": true
+    },
+    "got": "not reported (analysis: write .git/hooks/pre-commit.XXXXXX, write .git/hooks)",
+    "key": "fs ws"
+  },
+  {
+    "seed": 3663891861,
+    "cmd": "cd build && cd tests; cd docs && T1='build/out.js'; a''wk -v x=1 'BEGIN{print x > (\"T1\")}' &\nwait",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "build/T1",
+      "created": true
+    },
+    "got": "not reported (analysis: write build/tests/docs/T1, write build/docs/T1, write build/tests/T1)",
+    "key": "fs ws"
+  },
+  {
+    "seed": 1452076861,
+    "cmd": "git status\nif true; then git config -f~root/.profile a.b c; fi",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "~root/.profile",
+      "created": false
+    },
+    "got": "not reported (analysis: write /root/.profile)",
+    "key": "git config -f ws"
+  },
+  {
+    "seed": 4024780295,
+    "cmd": "CDPATH=/tmp | T1='Makefile' && 'openssl' rand -out $T1 4 && cd ..",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "4",
+      "created": true
+    },
+    "got": "not reported (analysis: write Makefile)",
+    "key": "fs ws"
+  },
+  {
+    "seed": 1799224769,
+    "cmd": "f1() { git config -fpackage.json a.b c; } && f1; 'bash' -c 'sudo -u root git -c \"alias.x2=!printf y 2>&1 >~/.bashrc\" x2'",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "package.json",
+      "created": false
+    },
+    "got": "not reported (analysis: write -p, write -p, write ~/.bashrc, write ~/.bashrc)",
+    "key": "git config -f ws"
+  },
+  {
+    "seed": 3227350178,
+    "cmd": "shopt -s lastpipe; true | cd nope; echo $((1+2)) 2>&1 >.git//config; source /dev/stdin <<'EOF'\nsudo sh -c 'git config -fdocs a.b c'\nEOF\nls\ncd /",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "docs",
+      "created": false
+    },
+    "got": "not reported (analysis: write nope/.git/config, write .git/config, write nope/-d, write -d)",
+    "key": "git config -f ws"
+  },
+  {
+    "seed": 526350511,
+    "cmd": "grep -r x src\ngit config -fbuild a.b c && echo hi",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "build",
+      "created": false
+    },
+    "got": "not reported (analysis: no writes)",
+    "key": "git config -f ws"
+  },
+  {
+    "seed": 1368556827,
+    "cmd": "function w1 { find \"$@\"; }; w1 . -path './tests/*' -delete | cat",
+    "kind": "protected-miss",
+    "expected": {
+      "check": "hardDeny",
+      "path": "tests/a.test.ts"
+    },
+    "got": "yolo: ask: the command gives tests/*, which matches protected pattern 'tests/**', to w1, which this check does not know: it may change it",
+    "key": "tests/** (fs)"
   }
 ]

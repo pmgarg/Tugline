@@ -15,6 +15,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
+import { skipWrapper, WRAPPERS, type WrapperEffects } from './wrappers.js';
 
 /**
  * A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands.
@@ -22,7 +23,8 @@ import path from 'node:path';
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
 /** `lit` (T362): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
-type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean; qd?: boolean; qg?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
+/** `dq` (T362 round 3): every live `$` of the word is inside double quotes: its expansion is one word (no splitting). */
+type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean; qd?: boolean; qg?: boolean; dq?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -69,7 +71,20 @@ export interface SimpleCommand {
   literal?: string[];
   /** T447: words with a quoted glob character (`"*.pyc"`): not patterns bash expands (or removes under nullglob). */
   quotedGlob?: string[];
+  /** T349 round 3: the program an interpreter reads from a here-string or here-document. */
+  stdinCode?: string;
+  /** T342 round 3: the variables the line puts in this program's environment (exports, inline and env assignments). */
+  env?: Record<string, string>;
+  /** T341 round 3: commands find -execdir / -okdir run in each found file's directory. */
+  execdir?: string[];
+  /** T340 round 3: files the wrappers themselves write (`time -o F`, `strace -o F`, flock's lock file). */
+  wrapperWrites?: { path: string; by: string }[];
+  /** T340 round 3: directories a wrapper runs the program in (`env -C DIR`, `sudo -D DIR`), in order. */
+  chdir?: string[];
 }
+
+/** T344/T363 round 3: what a word xargs -I / parallel fills in from its input stands for (an expansion: run time). */
+export const INPUT_WORD = '${__xargs_input__}';
 
 export interface Normalized {
   /** The simple commands of the line in order (R1 uses them for write targets). */
@@ -139,6 +154,11 @@ function readBrace(s: string, i: number, nested: string[]): number {
     if (c === '"') q = q === '"' ? null : '"';
     else if (c === "'" && !q) q = "'";
     else if (c === '$' && s[j + 1] === '(') {
+      const [, body, end] = readSubst(s, j);
+      nested.push(body);
+      j = end;
+    } else if (!q && (c === '<' || c === '>') && s[j + 1] === '(') {
+      // T355 round 3: a process substitution in the operand runs too (`${X:-<(cmd)}`; not inside double quotes)
       const [, body, end] = readSubst(s, j);
       nested.push(body);
       j = end;
@@ -276,6 +296,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     let quotedDollar = false;
     const live0 = () => (w.match(/\$/g) ?? []).length;
     let quotedCount = 0;
+    let dqDollar = 0;
     // T447: a glob character of the word is quoted (`"*.pyc"`): bash does not expand that word as a pattern
     let quotedGlob = false;
     const globIn = (t: string) => {
@@ -330,6 +351,9 @@ export function lex(s: string, nested: string[] = []): Tok[] {
               quotedCount++;
             }
             j++;
+          } else if (d === '$' && /[A-Za-z_{0-9@*#?$!-]/.test(s[j + 1] ?? '')) {
+            w += d;
+            dqDollar++;
           } else if (d === '$' && s[j + 1] === '(') {
             const [text, body, end] = readSubst(s, j);
             w += text;
@@ -376,6 +400,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     }
     const tok: Extract<Tok, { k: 'word' }> = nested.length > n0 ? { k: 'word', v: w, subs: nested.slice(n0) } : { k: 'word', v: w };
     if (quotedDollar && live0() === quotedCount) tok.lit = true;
+    if (dqDollar && live0() === quotedCount + dqDollar) tok.dq = true;
     // T443: some `$` of the word is literal text (quoted)
     if (quotedDollar) tok.qd = true;
     if (quotedGlob) tok.qg = true;
@@ -440,7 +465,8 @@ const VALUE_SHORT: Record<string, string> = {
   python: 'cmWXQ',
   python3: 'cmWXQ',
   node: 'erp',
-  perl: 'eEIlmMx',
+  // T348 round 3: perl's -l takes only attached digits (`-le CODE` is -l, -e CODE), like -0 and -i
+  perl: 'eEImMx',
   ruby: 'eIrCEx',
   php: 'rBRFEcdz',
 };
@@ -501,40 +527,18 @@ export function expandFlags(prog: string, args: string[]): string[] {
   return out;
 }
 
-/** Skip one wrapper's own options. `values` are short options with a value; `longValues` long ones. */
-function skipOpts(t: string[], i: number, values: string, longValues: string[] = [], stopAtFirstPositional = true): number {
-  while (i < t.length) {
-    const a = t[i]!;
-    if (a === '--') return i + 1;
-    if (!a.startsWith('-') || a === '-') return stopAtFirstPositional ? i : i + 1;
-    if (a.startsWith('--')) {
-      const name = a.split('=')[0]!;
-      i += longValues.includes(name) && !a.includes('=') ? 2 : 1;
-      continue;
-    }
-    // short group: a value letter consumes the rest of the group or the next word
-    let took = 1;
-    for (let k = 1; k < a.length; k++) {
-      if (values.includes(a[k]!)) {
-        if (k === a.length - 1) took = 2;
-        break;
-      }
-    }
-    i += took;
-  }
-  return i;
-}
-
 const SHELL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done']);
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
 const SHELLS = /^(?:ba|z|da|k|fi|c|tc|mk|a|y|)sh$/;
 
 /**
- * Index of the real program in a simple command's words, following transparent
- * wrappers (`command`, `env`, `nice`, `nohup`, `timeout N`, `sudo`, `doas`,
- * `xargs`, `time` …). Also collects code that a wrapper runs as a shell line.
+ * Index of the real program in a simple command's words, following the wrappers of the one wrapper table
+ * (wrappers.ts: `command`, `env`, `nice`, `nohup`, `timeout N`, `sudo`, `doas`, `xargs`, `time`, `chrt`, `uv run` …)
+ * with each one's option grammar. Code a wrapper runs as a shell line goes to `nested`; T340 round 3: what the
+ * wrappers do besides running the program (an option or operand the grammar cannot place, files they write, the
+ * directory they run it in, xargs replacement strings) goes to `fx`.
  */
-export function resolveProgram(t: string[], nested: string[] = [], positions: number[] = []): number {
+export function resolveProgram(t: string[], nested: string[] = [], positions: number[] = [], fx: WrapperEffects = { code: [], outputs: [], chdir: [] }): number {
   let i = 0;
   for (let guard = 0; guard < 32 && i < t.length; guard++) {
     const w = t[i]!;
@@ -557,75 +561,41 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
       }
       if (t[j] === '--') j++;
       i = j;
-    } else if (p === 'builtin' || p === 'nohup' || p === 'unbuffer' || p === 'busybox') i = skipOpts(t, i + 1, '');
-    else if (p === 'exec') i = skipOpts(t, i + 1, 'a');
-    else if (p === 'time') i = skipOpts(t, i + 1, 'fo', ['--format', '--output']);
-    else if (p === 'nice') i = skipOpts(t, i + 1, 'n', ['--adjustment']);
-    else if (p === 'ionice') i = skipOpts(t, i + 1, 'cnp', ['--class', '--classdata', '--pid']);
-    else if (p === 'stdbuf') i = skipOpts(t, i + 1, 'ioe', ['--input', '--output', '--error']);
-    // T350 (fuzz): setsid's -c/-f/-w and chronic's -e/-v are flags (`setsid -w rm x` runs rm); caffeinate -t/-w take values
-    else if (p === 'setsid' || p === 'chronic') i = skipOpts(t, i + 1, '');
-    else if (p === 'caffeinate') i = skipOpts(t, i + 1, 'tw');
-    else if (p === 'doas') i = skipOpts(t, i + 1, 'uC');
-    else if (p === 'sudo') i = skipOpts(t, i + 1, 'ugCDhprtTUR', ['--user', '--group', '--close-from', '--chdir', '--host', '--prompt', '--role', '--type', '--command-timeout', '--other-user', '--chroot']);
-    else if (p === 'timeout') {
-      let j = skipOpts(t, i + 1, 'sk', ['--signal', '--kill-after']);
-      if (t[j] && /^\d+(?:\.\d+)?[smhd]?$/.test(t[j]!)) j++;
-      i = j;
     } else if (p === 'env') {
-      let j = i + 1;
-      for (;;) {
-        const a = t[j];
-        if (a === undefined) break;
-        if (a === '--') {
-          j++;
-          break;
-        }
-        if (a === '-S' || a === '--split-string') {
-          if (t[j + 1]) nested.push(t[j + 1]!);
-          j += 2;
-        } else if (/^-S./.test(a) || a.startsWith('--split-string=')) {
-          nested.push(a.replace(/^-S|^--split-string=/, ''));
-          j++;
-        } else if (a === '-u' || a === '-C' || a === '--unset' || a === '--chdir') j += 2;
-        else if (a.startsWith('-')) j++;
-        else if (ASSIGN.test(a)) j++;
-        else break;
-      }
-      if (j >= t.length) return i; // bare `env` prints the environment
+      const before = fx.code.length;
+      let j = skipWrapper(t, i, fx);
+      // (env -S STRING: the string's words are the command and its first arguments)
+      for (const c of fx.code.slice(before)) nested.push(c);
+      fx.code.length = before;
+      if (j < 0) return i; // bare `env` (or `env -i`, `env -u X`) prints the environment
+      while (j < t.length && ASSIGN.test(t[j]!)) j++;
+      if (j >= t.length) return i;
       i = j;
-    } else if (p === 'xargs') {
-      i = skipOpts(t, i + 1, 'IinPLldsEea', ['--max-args', '--max-procs', '--max-lines', '--delimiter', '--max-chars', '--eof', '--arg-file', '--replace', '--process-slot-var']);
-    } else if (p === 'flock') {
-      // flock [options] FILE COMMAND… | flock [options] FILE -c CODE | flock [options] FD
-      let j = skipOpts(t, i + 1, 'wE', ['--timeout', '--wait', '--conflict-exit-code']);
-      const c = t.findIndex((x, k) => k > i && (x === '-c' || x === '--command'));
-      if (c > 0) {
-        if (t[c + 1] !== undefined) nested.push(t[c + 1]!);
+    } else if (p === 'parallel') {
+      // parallel [options] COMMAND ::: args; a one-word command with blanks is run by a shell
+      const j = skipWrapper(t, i, fx);
+      if (j < 0) return i;
+      if (/\s/.test(t[j]!) && (t[j + 1] === undefined || /^:::/.test(t[j + 1]!))) {
+        nested.push(t[j]!);
         return i;
       }
-      if (j >= t.length || /^\d+$/.test(t[j]!)) return i;
-      i = j + 1;
-    } else if (p === 'strace' || p === 'ltrace') {
-      if (t.slice(i + 1).some((x) => x === '-p' || /^-p\d/.test(x) || x === '--attach')) return i;
-      i = skipOpts(t, i + 1, 'eopsuabIXPSOEnA', ['--output', '--signal', '--trace', '--user', '--string-limit', '--env', '--attach']);
-    } else if (p === 'taskset') {
-      if (t.slice(i + 1).some((x) => /^-[a-z]*p/.test(x) || x === '--pid')) return i;
-      const j = skipOpts(t, i + 1, '');
-      i = j + 1; // the affinity mask or CPU list, then the command
-    } else if (p === 'chroot') {
-      const j = skipOpts(t, i + 1, '', ['--userspec', '--groups']);
-      i = j + 1; // the new root, then the command
-    } else if (p === 'unshare' || p === 'nsenter') i = skipOpts(t, i + 1, 'SGRwtUuimnpCT', ['--setuid', '--setgid', '--root', '--wd', '--propagation', '--map-user', '--map-group', '--map-users', '--map-groups', '--target']);
-    else if (p === 'numactl') i = skipOpts(t, i + 1, 'NmCpiP', ['--cpunodebind', '--membind', '--physcpubind', '--preferred', '--interleave']);
-    else if (p === 'firejail' || p === 'cgexec' || p === 'torify') i = skipOpts(t, i + 1, 'g', []);
-    else if (p === 'proxychains' || p === 'proxychains4') i = skipOpts(t, i + 1, 'f');
-    else if (p === 'torsocks') i = skipOpts(t, i + 1, 'upaP');
-    else if (p === 'parallel') {
-      // parallel [options] COMMAND ::: args; a one-word command with blanks is run by a shell
-      const j = skipOpts(t, i + 1, 'jSPXIEdaLlnNsCMm', ['--jobs', '--sshlogin', '--joblog', '--results', '--delimiter', '--arg-file', '--colsep', '--max-args', '--timeout', '--workdir', '--tmpdir']);
-      if (t[j] !== undefined && /\s/.test(t[j]!) && (t[j + 1] === undefined || /^:::/.test(t[j + 1]!))) {
-        nested.push(t[j]!);
+      i = j;
+    } else if (p === 'nix') {
+      // `nix develop … -c CMD …` / `nix shell PKGS -c CMD`: the words after -c / --command
+      const sub = t.findIndex((x, k) => k > i && !x.startsWith('-'));
+      if (sub < 0 || !/^(?:develop|shell)$/.test(t[sub]!)) return i;
+      const c = t.findIndex((x, k) => k > sub && (x === '-c' || x === '--command'));
+      if (c < 0 || c + 1 >= t.length) return i;
+      i = c + 1;
+    } else if (WRAPPERS[p]) {
+      const before = fx.code.length;
+      const j = skipWrapper(t, i, fx);
+      for (const c of fx.code.slice(before)) nested.push(c);
+      fx.code.length = before;
+      if (j < 0) return i;
+      if (fx.shell) {
+        nested.push(t.slice(j).join(' '));
+        fx.shell = false;
         return i;
       }
       i = j;
@@ -650,21 +620,60 @@ function shellCode(argv: string[]): string | undefined {
     const k = argv.findIndex((a, x) => x > 0 && (a === '-c' || a === '--command'));
     return k > 0 ? argv[k + 1] : undefined;
   }
-  if (!SHELLS.test(p) && p !== 'su' && p !== 'runuser') return undefined;
+  // T350 round 3: su / runuser (su's grammar): -c CODE / --command=CODE / --session-command CODE take a value, which
+  // may be attached (`-cCODE`); the user name may come before or after
+  if (p === 'su' || p === 'runuser') {
+    for (let k = 1; k < argv.length; k++) {
+      const a = argv[k]!;
+      if (a === '--') break;
+      const long = /^--(?:command|session-command)(?:=([\s\S]*))?$/.exec(a);
+      if (long) return long[1] ?? argv[k + 1];
+      if (/^-[sgGw]$/.test(a) || a === '--shell' || a === '--group' || a === '--supp-group' || a === '--whitelist-environment' || a === '--user' || a === '-u') {
+        k++;
+        continue;
+      }
+      const m = /^-([A-Za-z]*?)c([\s\S]*)$/.exec(a);
+      if (m && /^[flmpP]*$/.test(m[1]!)) return m[2] || argv[k + 1];
+    }
+    return undefined;
+  }
+  // fish: -c CODE / --command=CODE and -C / --init-command CODE take a value
+  if (p === 'fish') {
+    for (let k = 1; k < argv.length; k++) {
+      const a = argv[k]!;
+      const long = /^--(?:command|init-command)(?:=([\s\S]*))?$/.exec(a);
+      if (long) return long[1] ?? argv[k + 1];
+      if (a === '-c' || a === '-C') return argv[k + 1];
+      if (/^-[cC]./.test(a)) return a.slice(2);
+      if (!a.startsWith('-')) return undefined;
+    }
+    return undefined;
+  }
+  if (!SHELLS.test(p)) return undefined;
+  // T350 round 3: sh/bash/zsh/dash/ksh grammar: every option first (`-c` is a flag, combined `-ec`, `-o NAME` / `+o
+  // NAME` / `-O NAME` take a value, also inside a group: `-eo pipefail`; `--rcfile F`, `--init-file F`), then `--` or
+  // `-` may end them; with -c the first operand after that is the code (`bash -c -- 'rm x'`)
   let hasC = false;
-  for (let k = 1; k < argv.length; k++) {
+  let k = 1;
+  for (; k < argv.length; k++) {
     const a = argv[k]!;
-    if (a === '--') break;
-    if (/^[-+]o$/.test(a)) {
+    if (a === '--' || a === '-') {
+      k++;
+      break;
+    }
+    if (a === '--rcfile' || a === '--init-file') {
       k++;
       continue;
     }
-    if (a === '--command') hasC = true;
-    else if (/^-[A-Za-z]+$/.test(a)) hasC ||= a.includes('c');
-    else if (a.startsWith('-')) continue;
-    else if (hasC) return a;
+    if (a.startsWith('--')) continue;
+    if (/^[-+][A-Za-z]+$/.test(a)) {
+      if (a[0] === '-' && a.includes('c')) hasC = true;
+      k += (a.slice(1).match(/[oO]/g) ?? []).length;
+      continue;
+    }
+    break;
   }
-  return undefined;
+  return hasC ? argv[k] : undefined;
 }
 
 const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
@@ -707,7 +716,8 @@ function readsProgramFromStdin(argv: string[]): boolean {
   if (!shell && !INTERPRETER.test(p)) return false;
   const args = argv.slice(1);
   const operand = args.find((a) => !a.startsWith('-') || a === '-');
-  return operand === undefined || operand === '-' || (shell && args.includes('-s'));
+  // T349 round 3: an interpreter's script operand /dev/stdin (/dev/fd/0, /proc/self/fd/0) is its input too
+  return operand === undefined || operand === '-' || (shell && args.includes('-s')) || /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(operand);
 }
 
 /** Round 5: environment variables whose value is a program some tool runs (set inline, exported, or via env). */
@@ -851,14 +861,14 @@ const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline/;
  * the line is unknown in any case, list-form arguments `['rm','-rf','x']` and `__import__` included; the strings are
  * analysed too so a protected path or a deny rule they name still decides).
  */
-function spawnedStrings(argv: string[]): string[] | undefined {
+function spawnedStrings(argv: string[], stdinCode?: string): string[] | undefined {
   const p = argv[0];
   if (!p) return undefined;
-  let code: string | undefined;
+  let code: string | undefined = stdinCode;
   if (/^(?:g|m|n)?awk$/.test(p)) {
     if (argv.includes('-f')) return undefined;
     code = argv.slice(1).find((a, k, rest) => !a.startsWith('-') && !['-F', '-v'].includes(rest[k - 1] ?? ''));
-  } else if (INTERPRETER.test(p)) {
+  } else if (INTERPRETER.test(p) && code === undefined) {
     const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(a));
     code = k > 0 ? argv[k + 1] : (p === 'deno' || p === 'bun') && argv[1] === 'eval' ? argv[2] : undefined;
   }
@@ -875,12 +885,18 @@ export const FIND_PROGRAMS = new Set(['find', 'gfind', 'bfs']);
 export const FD_PROGRAMS = new Set(['fd', 'fdfind']);
 
 /** The argv lists that a find/fd command line runs per match (program at index 0 of `argv`). */
-export function execArgvs(argv: string[]): string[][] {
+export function execArgvs(argv: string[], which: 'all' | 'dir' | 'here' = 'all'): string[][] {
   const p = argv[0];
   const out: string[][] = [];
   if (p && FIND_PROGRAMS.has(p)) {
     for (let k = 1; k < argv.length; k++) {
       if (!/^-(?:exec|execdir|ok|okdir)$/.test(argv[k]!)) continue;
+      // T341 round 3: -execdir / -okdir run in the found file's directory, -exec / -ok where find runs
+      const dir = /dir$/.test(argv[k]!);
+      if ((which === 'dir' && !dir) || (which === 'here' && dir)) {
+        while (k < argv.length && !(argv[k] === ';' || (argv[k] === '+' && argv[k - 1] === '{}'))) k++;
+        continue;
+      }
       const run: string[] = [];
       let j = k + 1;
       for (; j < argv.length; j++) {
@@ -1002,6 +1018,12 @@ export function normalizeCommand(command: string): Normalized {
   const commands: SimpleCommand[] = [];
   // Variables assigned earlier on the same line (`R=rm; $R -rf x`), and IFS used as a blank.
   const vars = new Map<string, string>([['IFS', ' ']]);
+  // T342 round 3: variables exported earlier on the line (`export GIT_CONFIG=f; g config …`): later commands get them
+  const exported = new Map<string, string>();
+  /** T477: how many if/while/until/for/case bodies are open at this point of the line. */
+  let condDepth = 0;
+  /** T479: the line's variables before each open `(`. */
+  const varStack: Map<string, string>[] = [];
   const expand = (w: string) => w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a?: string, b?: string) => vars.get((a ?? b)!) ?? m);
   let cmd: Tok[] = [];
   let prevSep: string | undefined;
@@ -1058,7 +1080,8 @@ export function normalizeCommand(command: string): Normalized {
         if (tk.qd) literalDollar.add(words.length);
         if (tk.qd && /[$`]/.test(tk.v)) literalWords.push(tk.v);
         if (tk.qg) quotedGlobs.push(tk.v);
-        words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
+        // T362 round 3: not a variable used in double quotes (`sh -c "$C"`): its value is one word
+        words.push(...(e !== tk.v && /\s/.test(e) && !tk.dq ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
     if (words.length && words.every((w) => ASSIGN.test(w))) {
@@ -1067,14 +1090,35 @@ export function normalizeCommand(command: string): Normalized {
         // T443 (fuzz): a value with a literal (quoted) `$` or backquote (`T='${HOME}/x'`) is not expanded again where
         // the variable is used: substituting its text would turn it into `$HOME/x`; the variable stays computed
         if (m && literalDollar.has(k) && /[$`]/.test(m[2]!)) vars.delete(m[1]!);
+        // T477 (round 3 campaign): an assignment that may not run (after && or ||, inside if/case/loop bodies or a
+        // function body) leaves the variable either way (`true || T=x; mktemp "$T".XXXXXX` uses an empty T): computed
+        // T479: in a pipeline element or a background list the assignment happens in a subshell: not here
+        else if (m && (prevSep === '&&' || prevSep === '||' || condDepth > 0 || fnOpen || prevSep === '|' || prevSep === '|&' || sep === '|' || sep === '|&' || sep === '&')) vars.delete(m[1]!);
         else if (m) vars.set(m[1]!, m[2]!);
       }
     }
     if (words.length || redirs.length) {
       // every command-position word (wrappers and the real program) gets the canonical program name
       const positions: number[] = [];
-      const at = resolveProgram(words, nested, positions);
+      const wfx: WrapperEffects = { code: [], outputs: [], chdir: [] };
+      const at = resolveProgram(words, nested, positions, wfx);
       const progAt = new Set(positions);
+      // T340 round 3: a wrapper option or operand the grammar cannot place (or a new root) leaves the program unknown
+      if (wfx.why) dynamic.push(wfx.why);
+      // T344/T363 round 3: words xargs -I/-i/--replace (or parallel's {} forms) fill in from the input are only known at
+      // run time: `xargs -I{} git {}` runs a subcommand, `xargs -I{} find {} -delete` a start path, the input chose
+      const viaInput = positions.some((k) => k < at && (progName(words[k]!) === 'xargs' || progName(words[k]!) === 'parallel'));
+      const reps = [...(wfx.replace ?? []), ...(positions.some((k) => k < at && progName(words[k]!) === 'parallel') ? ['{}'] : [])].filter(Boolean);
+      if (viaInput && (reps.length || positions.some((k) => k < at && progName(words[k]!) === 'parallel'))) {
+        const parallelForms = positions.some((k) => k < at && progName(words[k]!) === 'parallel') ? /\{\d*(?:\.|\/|\/\/|\/\.|#|%)?\}/g : null;
+        for (let k = at; k < words.length; k++) {
+          if (words[k] === ':::' || words[k] === '::::') break;
+          let w = words[k]!;
+          for (const r of reps) w = w.split(r).join(INPUT_WORD);
+          if (parallelForms) w = w.replace(parallelForms, INPUT_WORD);
+          words[k] = w;
+        }
+      }
       // round 5: a program path built from the home directory (`$HOME/bin/x`, `${HOME}/x`, `~/x`) is a literal path
       if (words[at] !== undefined) words[at] = words[at]!.replace(/^(?:\$HOME|\$\{HOME\}|~)(?=\/)/, os.homedir());
       const prog = words[at] !== undefined ? progName(words[at]!) : '';
@@ -1107,12 +1151,20 @@ export function normalizeCommand(command: string): Normalized {
       if (why) dynamic.push(why);
       // round 5: a here-string fed to a shell (or to `source /dev/stdin`) is its code: analysed
       const hereString = rawRedirs.find((r) => r.op === '<<<');
+      // T349 round 3: an interpreter reading its program from a here-string or here-document (`python3 <<< CODE`,
+      // `python3 - <<EOF`, `python3 /dev/stdin <<EOF`) runs that code: it is analysed as inline code (`-c`) is
+      let stdinCode: string | undefined;
+      const interp = INTERPRETER.test(prog) && !SHELLS.test(prog);
       if (hereString && code === undefined && readsProgramFromStdin(real)) {
-        nested.push(hereString.target);
-        if (prog === 'source' || prog === '.') here.push(hereString.target);
+        if (interp) stdinCode = hereString.target;
+        else {
+          nested.push(hereString.target);
+          if (prog === 'source' || prog === '.') here.push(hereString.target);
+        }
       }
+      if (interp && code === undefined && stdinCode === undefined && heredocs.length && readsProgramFromStdin(real)) stdinCode = heredocs[heredocs.length - 1];
       // inline interpreter code that starts processes: unknown (round 5: full stop), its string literals analysed too
-      const spawned = spawnedStrings(real);
+      const spawned = spawnedStrings(real, stdinCode);
       if (spawned) {
         dynamic.push(`${prog} code that starts a process`);
         nested.push(...spawned);
@@ -1159,6 +1211,8 @@ export function normalizeCommand(command: string): Normalized {
       }
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));
+      // T341 round 3: what -execdir / -okdir run, analysed in the found files' directories (not where the line is)
+      const execdir = FIND_PROGRAMS.has(prog) ? execArgvs(real, 'dir').map((run) => run.map(quoteWord).join(' ')) : [];
       const watched = watchCode(real);
       if (watched !== undefined) nested.push(watched);
       // a here-document is data for the command, not a list of commands, with two exceptions: a shell that reads its
@@ -1172,7 +1226,7 @@ export function normalizeCommand(command: string): Normalized {
             nested.push(body);
             here.push(body);
           }
-          else dynamic.push(`${prog} reads its program from a here-document`);
+          else if (!interp) dynamic.push(`${prog} reads its program from a here-document`);
         }
         for (let j = 0; j < body.length; j++) {
           if (body[j] === '\\') j++;
@@ -1206,18 +1260,44 @@ export function normalizeCommand(command: string): Normalized {
         }
       }
       const self: SimpleCommand = { argv: real, redirs: rawRedirs, wrappers, head: words.slice(0, at), rawArgv: words[at] !== undefined ? [prog, ...words.slice(at + 1)] : [], ...(sep ? { sep } : {}), ...(runtimeArgs ? { runtimeArgs } : {}), ...(paren ? { sub: paren } : {}) };
-      const inner = [...wordSubs, ...subst.slice(u0), ...nested.slice(s0), ...execs.slice(x0)].filter((x) => x.trim());
+      const inner = [...wordSubs, ...subst.slice(u0), ...nested.slice(s0), ...execs.slice(x0).filter((x) => !execdir.includes(x))].filter((x) => x.trim());
+      if (execdir.length) self.execdir = execdir;
       if (inner.length) self.inner = inner;
       if (here.some((x) => x.trim())) self.here = here.filter((x) => x.trim());
       if (callBody?.trim()) self.call = callBody;
       if (pendingOps.length) self.pre = pendingOps;
       if (literalWords.length) self.literal = literalWords;
       if (quotedGlobs.length) self.quotedGlob = quotedGlobs;
+      if (wfx.outputs.length) self.wrapperWrites = wfx.outputs;
+      if (wfx.chdir.length) self.chdir = wfx.chdir;
+      if (stdinCode !== undefined) self.stdinCode = stdinCode;
+      // T342 round 3: the environment this program gets from the line (exports, then its own assignments and env's)
+      if (prog === 'export' || (/^(?:declare|typeset)$/.test(prog) && real.slice(1).some((x) => /^-[a-z]*x/.test(x)))) {
+        for (const x of real.slice(1)) {
+          const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(x);
+          if (m) exported.set(m[1]!, m[2]!);
+        }
+      }
+      const envHere = new Map(exported);
+      for (const x of words.slice(0, at)) {
+        const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(x);
+        if (m) envHere.set(m[1]!, m[2]!);
+      }
+      if (envHere.size) self.env = Object.fromEntries(envHere);
       pendingOps = [];
       commands.push(self);
       trackFunction(words, at, sep);
-      kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
-      resolved.push(real.map(quoteWord).concat(redirs).join(' '));
+      // T477: compound commands open and close around later commands (their bodies may not run)
+      for (const k of [...positions, at]) {
+        const w = words[k];
+        if (w === undefined) continue;
+        if (/^(?:if|while|until)$/.test(w) || (k === at && /^(?:for|select|case)$/.test(w))) condDepth++;
+        else if (/^(?:fi|done|esac)$/.test(w)) condDepth = Math.max(0, condDepth - 1);
+      }
+      // (the canonical forms keep xargs' replacement string as `{}`: they are text for the prefilter's patterns)
+      const shownWord = (w: string) => quoteWord(w.split(INPUT_WORD).join('{}'));
+      kept.push([...head, ...real].map(shownWord).concat(redirs).join(' '));
+      resolved.push(real.map(shownWord).concat(redirs).join(' '));
     }
     else {
       trackFunction(words, 0, sep);
@@ -1301,8 +1381,18 @@ export function normalizeCommand(command: string): Normalized {
   for (const tk of toks) {
     if (tk.k === 'op') {
       flush(tk.v);
-      if (tk.v === '(') paren++;
-      else if (tk.v === ')') paren = Math.max(0, paren - 1);
+      // T479 (round 3 campaign): variables assigned inside `( … )` do not outlive it
+      if (tk.v === '(') {
+        paren++;
+        varStack.push(new Map(vars));
+      } else if (tk.v === ')') {
+        paren = Math.max(0, paren - 1);
+        const back = varStack.pop();
+        if (back) {
+          vars.clear();
+          for (const [k, v] of back) vars.set(k, v);
+        }
+      }
     } else cmd.push(tk);
   }
   flush();
@@ -1322,12 +1412,14 @@ export function normalizeCommand(command: string): Normalized {
  * and a function's body does not run where it is defined at all (its call runs it: see SimpleCommand.call).
  * A `cd` in a group `{ … }`, `if`, `while`, `for`, `case` (in the foreground) moves everything after it.
  */
-export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, command = ''): { kind: 'restore' | 'merge'; to: number }[][] {
+export type ScopeKind = 'restore' | 'merge' | 'fork' | 'loop';
+export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, command = ''): { kind: ScopeKind; to: number }[][] {
   const cs = n.commands;
   const lastpipe = /\blastpipe\b/.test(command);
-  type Frame = { kind: 'top' | 'paren' | 'group' | 'case'; entry: number; listStart: number; elemStart: number; pipe: boolean; async: boolean; lastOp?: string };
+  // T347 round 3: `cond` frames (if/elif/else, while/until/for/select bodies, case arms) may or may not run their body
+  type Frame = { kind: 'top' | 'paren' | 'group' | 'case'; entry: number; listStart: number; elemStart: number; pipe: boolean; async: boolean; lastOp?: string; cond?: 'if' | 'loop' };
   const frames: Frame[] = [{ kind: 'top', entry: 0, listStart: 0, elemStart: 0, pipe: false, async: false }];
-  const out: { kind: 'restore' | 'merge'; to: number }[][] = Array.from({ length: cs.length + 1 }, () => []);
+  const out: { kind: ScopeKind; to: number }[][] = Array.from({ length: cs.length + 1 }, () => []);
   const top = () => frames[frames.length - 1]!;
   const startElement = (F: Frame, i: number) => {
     if (F.lastOp === '&&' || F.lastOp === '||') F.elemStart = i;
@@ -1348,6 +1440,8 @@ export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, comma
     if (o === ')') {
       if (F.kind === 'case') {
         F.lastOp = undefined; // a case pattern's `)`: a new list starts
+        // T347 round 3: each arm starts from the state before `case`; the arms before it are possibilities too
+        acts.push({ kind: 'fork', to: F.entry });
         return;
       }
       if (F.kind !== 'paren') return; // (unbalanced: nothing to close)
@@ -1358,7 +1452,7 @@ export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, comma
     }
     endElement(F, acts, o);
   };
-  const endElement = (F: Frame, acts: { kind: 'restore' | 'merge'; to: number }[], o: string) => {
+  const endElement = (F: Frame, acts: { kind: ScopeKind; to: number }[], o: string) => {
     const piped = o === '|' || o === '|&';
     if (F.pipe) acts.push({ kind: lastpipe && !piped ? 'merge' : 'restore', to: F.elemStart });
     else if (F.async || piped) acts.push({ kind: 'restore', to: F.elemStart });
@@ -1366,6 +1460,15 @@ export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, comma
     F.pipe = false;
     F.async = false;
     F.lastOp = o;
+  };
+  // T347 round 3: the end of a compound command: a body that may not have run (if without a taken branch, a loop that ran
+  // zero times, a case with no matching arm) leaves the state before it possible too; a loop may also have run twice
+  const closeFrame = (i: number) => {
+    const F = top();
+    if (F.kind !== 'group' && F.kind !== 'case') return;
+    frames.pop();
+    if (F.cond === 'if' || F.kind === 'case') out[i]!.push({ kind: 'merge', to: F.entry });
+    else if (F.cond === 'loop') out[i]!.push({ kind: 'loop', to: F.entry });
   };
   let fnStart = -1;
   for (const [i, c] of cs.entries()) {
@@ -1380,19 +1483,22 @@ export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, comma
     const head = c.head ?? [];
     const closerOnly = (!c.argv.length || (c.argv.length === 1 && c.argv[0] === 'esac')) && [...head, ...c.argv].length > 0 && [...head, ...c.argv].every((w) => /^(?:\}|fi|done|esac)$/.test(w));
     if (closerOnly) {
-      for (const _w of [...head, ...c.argv]) if (top().kind === 'group' || top().kind === 'case') frames.pop();
+      for (const _w of [...head, ...c.argv]) closeFrame(i);
       continue;
     }
     startElement(top(), i);
     for (const [k, w] of head.entries()) {
       if (w === 'coproc') top().async = true;
       else if (w === '{' || w === 'if' || w === 'while' || w === 'until') {
-        frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
-      } else if (/^(?:then|do|else|elif)$/.test(w)) top().lastOp = undefined;
-      else if (/^(?:\}|fi|done|esac)$/.test(w) && (top().kind === 'group' || top().kind === 'case')) frames.pop();
+        frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false, ...(w === '{' ? {} : { cond: w === 'if' ? ('if' as const) : ('loop' as const) }) });
+      } else if (/^(?:then|do|else|elif)$/.test(w)) {
+        top().lastOp = undefined;
+        // T347 round 3: an else/elif branch starts from the state before `if` (the branch before it is a possibility)
+        if ((w === 'else' || w === 'elif') && top().cond === 'if') out[i]!.push({ kind: 'fork', to: top().entry });
+      } else if (/^(?:\}|fi|done|esac)$/.test(w)) closeFrame(i);
       void k;
     }
-    if (c.argv[0] === 'for' || c.argv[0] === 'select') frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
+    if (c.argv[0] === 'for' || c.argv[0] === 'select') frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false, cond: 'loop' });
     else if (c.argv[0] === 'case') frames.push({ kind: 'case', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
   }
   // after the last command: its separator and the operators after it
@@ -1406,36 +1512,177 @@ export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, comma
   return out.map((acts, i) => acts.filter((a) => a.to < i || i === end));
 }
 
-/** Bash brace expansion of one word (`{a,b}`, nested, `x{,.bak}`), capped at 64 results; `{a..b}` ranges are left as is. */
-export function braceExpand(w: string, cap = 64): string[] {
+/**
+ * T345/T357 round 3: bash brace expansion, counted BEFORE anything is expanded. A word is parsed once into literal
+ * parts, comma lists (`{a,b}`, nested, `x{,.bak}`) and sequence expressions (`{a..z}`, `{01..10}`, `{1..9..2}`,
+ * `{z..a}`); the number of words is the product of the parts' counts (a sum for a list), computed without expanding,
+ * so a short line of nested braces costs nothing. Up to BRACE_CAP words the expansion is exact; past it there is no
+ * expansion at all (braceWords gives null) and the callers treat the word as only known at run time: a list is
+ * never silently truncated.
+ */
+export const BRACE_CAP = 256;
+
+type BraceNode = { k: 'lit'; s: string } | { k: 'alt'; alts: BraceNode[][] } | { k: 'seq'; n: number; at: (i: number) => string };
+
+/** The `}` matching the `{` at `i` (escapes and `${…}` respected), or -1. */
+function braceClose(w: string, i: number): number {
   let depth = 0;
-  let open = -1;
-  for (let i = 0; i < w.length; i++) {
-    const c = w[i];
-    if (c === '\\') i++;
-    else if (c === '{') {
-      if (depth++ === 0) open = i;
-    } else if (c === '}' && depth > 0 && --depth === 0) {
-      const body = w.slice(open + 1, i);
-      const parts: string[] = [];
-      let d = 0;
-      let last = 0;
-      for (let j = 0; j < body.length; j++) {
-        if (body[j] === '\\') j++;
-        else if (body[j] === '{') d++;
-        else if (body[j] === '}') d--;
-        else if (body[j] === ',' && d === 0) {
-          parts.push(body.slice(last, j));
-          last = j + 1;
-        }
-      }
-      parts.push(body.slice(last));
-      if (parts.length < 2) continue; // `{x}` is literal
-      const pre = w.slice(0, open);
-      const out: string[] = [];
-      for (const p of parts) for (const r of braceExpand(pre + p + w.slice(i + 1), cap)) if (out.length < cap) out.push(r);
-      return out;
-    }
+  for (let j = i; j < w.length; j++) {
+    const c = w[j];
+    if (c === '\\') j++;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return j;
   }
-  return [w];
+  return -1;
 }
+
+/** A sequence expression's body (`a..z`, `-3..12..3`, `01..10`), as bash expands it, or undefined. */
+function braceSequence(body: string): { n: number; at: (i: number) => string } | undefined {
+  const num = /^([+-]?\d+)\.\.([+-]?\d+)(?:\.\.([+-]?\d+))?$/.exec(body);
+  if (num) {
+    const a = Number(num[1]);
+    const b = Number(num[2]);
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return undefined;
+    const step = Math.abs(Number(num[3] ?? 1)) || 1;
+    const n = Math.floor(Math.abs(b - a) / step) + 1;
+    const dir = b >= a ? 1 : -1;
+    // zero padding: either end written with a leading zero pads every word to the longer width
+    const pad = /^[+-]?0\d/.test(num[1]!) || /^[+-]?0\d/.test(num[2]!) ? Math.max(num[1]!.length, num[2]!.length) : 0;
+    return {
+      n,
+      at: (i) => {
+        const v = a + dir * step * i;
+        const s = String(Math.abs(v)).padStart(pad - (v < 0 ? 1 : 0), '0');
+        return v < 0 ? `-${s}` : s;
+      },
+    };
+  }
+  const ch = /^([^\\])\.\.([^\\])(?:\.\.([+-]?\d+))?$/u.exec(body);
+  if (ch) {
+    const a = ch[1]!.codePointAt(0)!;
+    const b = ch[2]!.codePointAt(0)!;
+    const step = Math.abs(Number(ch[3] ?? 1)) || 1;
+    const dir = b >= a ? 1 : -1;
+    return { n: Math.floor(Math.abs(b - a) / step) + 1, at: (i) => String.fromCodePoint(a + dir * step * i) };
+  }
+  return undefined;
+}
+
+/** Parse `w[from, to)` into brace nodes. */
+function braceParse(w: string, from = 0, to = w.length): BraceNode[] {
+  const out: BraceNode[] = [];
+  let lit = '';
+  const flush = () => {
+    if (lit) out.push({ k: 'lit', s: lit });
+    lit = '';
+  };
+  for (let i = from; i < to; i++) {
+    const c = w[i]!;
+    if (c === '\\' && i + 1 < to) {
+      lit += c + w[i + 1];
+      i++;
+      continue;
+    }
+    // `${…}` is a parameter expansion, not a brace list
+    if (c === '$' && w[i + 1] === '{') {
+      const e = braceClose(w, i + 1);
+      if (e < 0 || e >= to) {
+        lit += w.slice(i, to);
+        break;
+      }
+      lit += w.slice(i, e + 1);
+      i = e;
+      continue;
+    }
+    if (c !== '{') {
+      lit += c;
+      continue;
+    }
+    const e = braceClose(w, i);
+    if (e < 0 || e >= to) {
+      lit += c;
+      continue;
+    }
+    const body = w.slice(i + 1, e);
+    const seq = braceSequence(body);
+    if (seq) {
+      flush();
+      out.push({ k: 'seq', ...seq });
+      i = e;
+      continue;
+    }
+    // top-level commas of the body
+    const cuts: number[] = [];
+    let d = 0;
+    for (let j = i + 1; j < e; j++) {
+      const x = w[j];
+      if (x === '\\') j++;
+      else if (x === '$' && w[j + 1] === '{') {
+        const ee = braceClose(w, j + 1);
+        if (ee > 0 && ee < e) j = ee;
+      } else if (x === '{') d++;
+      else if (x === '}') d--;
+      else if (x === ',' && d === 0) cuts.push(j);
+    }
+    if (!cuts.length) {
+      // `{x}` is literal braces around whatever the inside expands to (`{{a,b}}` is `{a}` `{b}`)
+      lit += '{';
+      flush();
+      out.push(...braceParse(w, i + 1, e));
+      lit = '}';
+      i = e;
+      continue;
+    }
+    flush();
+    const bounds = [i, ...cuts, e];
+    out.push({ k: 'alt', alts: bounds.slice(0, -1).map((b, k) => braceParse(w, b + 1, bounds[k + 1]!)) });
+    i = e;
+  }
+  flush();
+  return out;
+}
+
+/** The number of words the nodes expand to (saturated: never more than `limit` + 1). */
+function braceCountOf(nodes: BraceNode[], limit: number): number {
+  let n = 1;
+  for (const x of nodes) {
+    const m = x.k === 'lit' ? 1 : x.k === 'seq' ? x.n : x.alts.reduce((s, a) => Math.min(limit + 1, s + braceCountOf(a, limit)), 0);
+    n = Math.min(limit + 1, n * m);
+    if (n === 0) return 0;
+  }
+  return n;
+}
+
+function braceWordsOf(nodes: BraceNode[]): string[] {
+  let acc = [''];
+  for (const x of nodes) {
+    const forms = x.k === 'lit' ? [x.s] : x.k === 'seq' ? Array.from({ length: x.n }, (_, i) => x.at(i)) : x.alts.flatMap(braceWordsOf);
+    acc = acc.flatMap((p) => forms.map((f) => p + f));
+  }
+  return acc;
+}
+
+/** The number of words bash's brace expansion makes of `w` (at most `limit` + 1, counted without expanding). */
+export function braceCount(w: string, limit = BRACE_CAP): number {
+  if (!w.includes('{')) return 1;
+  return braceCountOf(braceParse(w), limit);
+}
+
+/** The words bash's brace expansion makes of `w`, exactly; null when there are more than `cap`. */
+export function braceWords(w: string, cap = BRACE_CAP): string[] | null {
+  if (!w.includes('{')) return [w];
+  const nodes = braceParse(w);
+  if (braceCountOf(nodes, cap) > cap) return null;
+  return braceWordsOf(nodes);
+}
+
+/**
+ * Brace expansion for callers that need words: exact up to the cap; past it, the word itself and BRACE_UNKNOWN (an
+ * expansion: a target only known at run time), never a truncated list.
+ */
+export function braceExpand(w: string, cap = BRACE_CAP): string[] {
+  return braceWords(w, cap) ?? [w, BRACE_UNKNOWN];
+}
+
+/** What a brace expansion past the cap stands for (has a `$`: computed at run time for every check). */
+export const BRACE_UNKNOWN = '${__brace_expansion_past_the_cap__}';

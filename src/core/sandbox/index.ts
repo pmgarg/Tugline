@@ -962,6 +962,30 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
   };
 }
 
+/**
+ * v1.8 round 3 (the yolo sandbox rule): does every command of this config run under an OS sandbox that confines its
+ * writes to the workspace (plus temp and the default package caches, which the policy treats as scratch) with the
+ * protected paths and agent-control files read-only in the kernel? Then a description of it (for the reason the user
+ * sees), else null. Yes for bwrap, Seatbelt and per-command docker/podman containers that are really in force (not
+ * refusing), with the default read-only paths kept and no extra writable directory beyond the defaults and the
+ * agent's own additional directories. No for Landlock (it cannot make a path read-only beneath the writable
+ * workspace, landlock.ts), for no sandbox, and for an eval container (it mounts the workspace writable as a whole).
+ */
+export function writeConfinement(cfg: HarnessConfig, avail: (k: AvailKind) => boolean = runnerAvailable): string | null {
+  try {
+    if ((cfg as { evalContainer?: unknown }).evalContainer) return null;
+    const st = sandboxStatus(cfg, avail);
+    if (st.refusing || !['bwrap', 'seatbelt', 'docker', 'podman'].includes(st.runner)) return null;
+    const sb = sandboxConfig(cfg);
+    if (!DEFAULT_READ_ONLY_PATHS.every((p) => sb.readOnlyPaths.includes(p))) return null;
+    const defaults = new Set(DEFAULT_SANDBOX.allowWrite.map((w) => path.resolve(expandHome(w))));
+    if (sb.allowWrite.some((w) => !defaults.has(path.resolve(expandHome(w))))) return null;
+    return `${st.runner}: writes confined to the workspace${sb.filesystem === 'read-only' ? ' (mounted read-only)' : ''}, temp and package caches, protected paths read-only`;
+  } catch {
+    return null;
+  }
+}
+
 registerCommandWrapper('ws3-sandbox', (cfg) => sandboxWrapper(cfg));
 // re-check RC-2: the project clamp compares with the runner "auto" really selects here
 setEffectiveRunnerHook((cfg) => selectRunner(cfg).kind as RunnerName);

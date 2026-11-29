@@ -34,13 +34,14 @@ import path from 'node:path';
 import picomatch from 'picomatch';
 import type { PermissionMode, ToolKind } from '../types.js';
 import { ignoreIndexFor, type IgnoreIndex } from './ignore.js';
-import { shellWriteTargets, UNKNOWN_CWD, type ShellWrite } from './shellWrites.js';
+import { shellWriteTargets, UNKNOWN_CWD, unknownShown, type ShellWrite } from './shellWrites.js';
 import { fingerprintProtected, firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
 import { isGitControlPath } from './nestedGit.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
-import { gitSubcommandIndex, normalizeCommand, progName } from '../approver/normalize.js';
+import { gitSubcommandIndex, normalizeCommand, progName, resolveProgram } from '../approver/normalize.js';
+import { PRIVILEGED_WRAPPERS, WRAPPER_NAMES, WRAPPERS } from '../approver/wrappers.js';
 
 export type Decision = {
   decision: 'allow' | 'deny' | 'ask';
@@ -117,6 +118,13 @@ export interface PolicyOptions {
    * (file tool or a shell command's detected target) is a hard deny, whatever the mode, rules or extra directories.
    */
   isolation?: WorktreeIsolation;
+  /**
+   * v1.8 round 3 (the yolo sandbox rule): a description of the OS sandbox every command of this policy runs under when
+   * it confines writes to the workspace (+ temp) with protected paths read-only (sandbox/index.ts writeConfinement),
+   * else null. In yolo mode a write target that is only known at run time (and nothing else: not an unknown program,
+   * not a rule match, not a known protected or outside target) is then allowed; without such a sandbox it asks.
+   */
+  writeConfinement?: () => string | null;
 }
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
@@ -181,21 +189,60 @@ function tokens(seg: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(seg))) out.push(m[1] ?? m[2] ?? m[3]);
   while (out.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(out[0])) out.shift();
-  while (out.length && ['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'xargs'].includes(out[0])) out.shift();
+  // T340 round 3: wrappers (and their options) by the one wrapper table
+  // (a runner with its subcommand, `uv run X`, is kept: suggestRule judges it as a runner)
+  if (out.length && !WRAPPERS[progName(out[0]!)]?.sub) out.splice(0, resolveProgram(out));
   return out;
 }
 
 const SHELLS = /^(.*\/)?(ba|z|da|k|fi|c|tc)?sh$/;
-const DANGEROUS_RM_TARGET = /^(\/|\/\*|~|~\/|~\/\*|\$HOME\/?|\$\{HOME\}\/?|\.\.?\/?|\.\.\/\.\.\/?|\*|\.\/\*|\/(etc|usr|bin|var|home|Users|System|opt)(\/.*)?)$/;
+// F006 round 3: `${HOME:?}`, `${HOME:-/x}`, `${HOME}/*`, `$HOME/*` name the home directory too
+const DANGEROUS_RM_TARGET = /^(\/|\/\*|~|~\/|~\/\*|\$HOME(?:\/\*?)?|\$\{HOME(?::?[-=?+][^}]*)?\}(?:\/\*?)?|\.\.?\/?|\.\.\/\.\.\/?|\*|\.\/\*|\/(etc|usr|bin|var|home|Users|System|opt)(\/.*)?)$/;
 
-/** T351: a package manager's subcommand, after its global options (and their values). */
-function packageSubcommand(t: string[]): string | undefined {
-  for (let k = 1; k < t.length; k++) {
-    const a = t[k]!;
-    if (!a.startsWith('-')) return a;
-    if (/^(?:--prefix|-C|--dir|--cwd|--workspace|-w|--filter|-F|--userconfig|--cache|--registry)$/.test(a)) k++;
-  }
-  return undefined;
+/**
+ * T351 round 3: the global-option grammar of each package manager: options that take a value as the next word, and
+ * flags. An option in neither list may be either (npm's nopt takes the next word as the value of an unknown option),
+ * so both readings are followed.
+ */
+const PM_GRAMMAR: Record<string, { values: Set<string>; flags: Set<string> }> = {
+  npm: {
+    values: new Set(['--loglevel', '--prefix', '--registry', '--userconfig', '--globalconfig', '--cache', '--workspace', '-w', '--tag', '--access', '--otp', '--scope', '--auth-type', '--cafile', '--cert', '--key', '--proxy', '--https-proxy', '--noproxy', '--umask', '--fetch-retries', '--fetch-timeout', '--include', '--omit', '--install-strategy', '--script-shell', '--node-options', '--provenance-file', '--before', '--location']),
+    flags: new Set(['--silent', '-s', '--quiet', '-q', '--global', '-g', '--dry-run', '--json', '--yes', '-y', '--force', '-f', '--verbose', '-d', '-dd', '-ddd', '--workspaces', '-ws', '--include-workspace-root', '--ignore-scripts', '--offline', '--prefer-offline', '--prefer-online', '--provenance', '--no-audit', '--no-fund', '--legacy-peer-deps', '--color', '--no-color', '--progress', '--no-progress', '--foreground-scripts', '-l', '--long', '-p', '--parseable']),
+  },
+  pnpm: {
+    values: new Set(['-C', '--dir', '--filter', '-F', '--filter-prod', '--workspace-concurrency', '--reporter', '--loglevel', '--store-dir', '--virtual-store-dir', '--test-pattern', '--changed-files-ignore-pattern', '--tag', '--access', '--otp', '--registry', '--publish-branch', '--report-summary']),
+    flags: new Set(['-w', '--workspace-root', '-r', '--recursive', '--silent', '-s', '--stream', '--parallel', '--aggregate-output', '-g', '--global', '--no-bail', '--json', '--dry-run', '--frozen-lockfile', '--offline', '--prefer-offline', '--color', '--no-color', '--force', '--no-git-checks', '--include-workspace-root', '--fail-if-no-match', '--sort', '--no-sort', '--reverse']),
+  },
+  yarn: {
+    values: new Set(['--cwd', '--cache-folder', '--modules-folder', '--registry', '--mutex', '--network-timeout', '--link-folder', '--global-folder', '--use-yarnrc', '--otp', '--tag', '--access', '--new-version']),
+    flags: new Set(['--silent', '-s', '--verbose', '--offline', '--prefer-offline', '--frozen-lockfile', '--json', '--non-interactive', '--no-progress', '--no-default-rc', '--emoji', '--no-emoji', '--production', '--prod', '--ignore-scripts', '--force', '--flat']),
+  },
+  bun: { values: new Set(['--cwd', '--config', '-c', '--registry', '--tag', '--access', '--otp', '--filter']), flags: new Set(['--silent', '--verbose', '--dry-run', '--frozen-lockfile', '--production', '-p', '-g', '--global', '--no-progress']) },
+};
+
+/** T351: every word a package manager may take as its subcommand after its global options (both readings of an unknown option). */
+function packageSubcommands(t: string[]): Set<string> {
+  const g = PM_GRAMMAR[path.basename(t[0]!)] ?? { values: new Set<string>(), flags: new Set<string>() };
+  const out = new Set<string>();
+  const walk = (k: number, budget: number): void => {
+    for (; k < t.length; k++) {
+      const a = t[k]!;
+      if (a === '--') return;
+      if (!a.startsWith('-') || a === '-') {
+        out.add(a);
+        return;
+      }
+      if (a.includes('=') || g.flags.has(a) || /^--no-/.test(a)) continue;
+      if (g.values.has(a)) {
+        k++;
+        continue;
+      }
+      // unknown: a flag, or an option with a value
+      if (budget > 0) walk(k + 2, budget - 1);
+    }
+  };
+  walk(1, 6);
+  return out;
 }
 
 /** Why this command needs a human even in auto mode, or null. Tokenized, not a single regex. */
@@ -223,7 +270,7 @@ export function dangerousReason(command: string, depth = 0): string | null {
     for (const x of n.commands) {
       if (x.argv.length) lists.push(x.argv);
       if (x.rawArgv?.length) lists.push(x.rawArgv);
-      const priv = (x.wrappers ?? []).find((w) => /^(?:sudo|doas|su|pkexec|run0|runuser)$/.test(w));
+      const priv = (x.wrappers ?? []).find((w) => PRIVILEGED_WRAPPERS.has(w) || /^(?:su|runuser)$/.test(w));
       if (priv) return 'privilege escalation';
     }
   if (n && depth < 6)
@@ -234,7 +281,7 @@ export function dangerousReason(command: string, depth = 0): string | null {
   for (const t of lists) {
     if (!t.length) continue;
     const prog = path.basename(t[0]);
-    if (/^(?:sudo|doas|su|pkexec|run0|runuser)$/.test(prog)) return 'privilege escalation';
+    if (PRIVILEGED_WRAPPERS.has(prog) || /^(?:su|runuser)$/.test(prog)) return 'privilege escalation';
     // N36 review finding 17: trusting a workspace lets its project config change the harness (and, with
     // trustProjectConfig, loosen the sandbox): only the user decides that, never the model
     if (t.some((x, k) => x === 'trust-project' && t[k - 1] === 'sandbox') || (/^(tug|tugline|oh)$/.test(prog) && t.some((x) => x === '--trust' || x.startsWith('--trust=')))) return 'changes which workspaces the harness trusts';
@@ -267,7 +314,9 @@ export function dangerousReason(command: string, depth = 0): string | null {
       if (sub === 'branch' && rest.some((x) => x === '-D')) return 'force-deletes a branch';
     }
     // T351 (fuzz): after the package manager's global options (`npm --prefix . publish`, `pnpm -C pkg publish`)
-    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommand(t) === 'publish') return 'publishes a package';
+    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommands(t).has('publish')) return 'publishes a package';
+    // (yarn 2+: `yarn npm publish`, `yarn workspace NAME npm publish`, `yarn workspaces foreach … npm publish`)
+    if (prog === 'yarn' && t.some((x, k) => x === 'npm' && t.slice(k + 1).find((y) => !y.startsWith('-')) === 'publish')) return 'publishes a package';
     if ((prog === 'twine' && t[1] === 'upload') || (prog === 'cargo' && t[1] === 'publish') || (prog === 'docker' && t[1] === 'push') || (prog === 'gh' && ['release', 'pr', 'repo'].includes(t[1]) && ['create', 'merge', 'delete'].includes(t[2]))) return 'publishes or changes a remote';
   }
   return null;
@@ -585,7 +634,8 @@ const SAFE_PY_MODULES = /^(?:pytest|unittest|mypy|ruff|black|flake8|pylint|isort
 const INTERPRETERS = /^(python\d*(\.\d+)?|node|deno|bun|bash|sh|zsh|perl|ruby|php|npx|pnpx|bunx|uvx|eval|exec|env|xargs|powershell|pwsh|cmd)$/;
 
 /** T136: wrappers run the command after them, so a prefix rule on one (`bash(timeout 5*)`) allows any wrapped command. */
-const RULE_WRAPPERS = /^(?:command|builtin|exec|nohup|time|nice|ionice|env|xargs|sudo|doas|su|timeout|stdbuf|unbuffer|setsid|chronic|caffeinate|watch|parallel|busybox|chroot|flock|strace|ltrace|nsenter|unshare|script|faketime|firejail|proxychains4?|torsocks)$/;
+// (T340 round 3: the one wrapper table; runners that need a subcommand (`uv run`) are judged with it, below)
+const RULE_WRAPPERS = { test: (p: string) => (WRAPPER_NAMES.has(p) && !WRAPPERS[p]!.sub) || /^(?:su|watch|script)$/.test(p) };
 /**
  * T136: programs whose own arguments can run code, read or send anything (`find -exec`/`-delete`, GNU sed's `e` and `w`,
  * awk's system(), `ssh host CMD`, `tar --to-command`, `curl -d @f`, `docker run -v /:/h`): a prefix rule on them
@@ -852,25 +902,53 @@ export class PermissionPolicy {
     // ---- always ask (even in auto): dangerous commands and agent-control files ----
     const danger = input.command ? dangerousReason(input.command) : null;
     if (danger) return { decision: 'ask', reason: `potentially dangerous: ${danger}`, noAlways: true };
+    // round 3: an unknown write target settled by the OS sandbox in yolo mode (said in the reason)
+    let confined: string | undefined;
     for (const w of shellWrites) {
       // T441: an unknown program given a protected path may write it: a human decides (it is not refused, since it may
       // only read it); any other path it is given changes nothing here
+      // T441 round 3 (verify-fn3): a "maybe" or "some" is not a known protected write: an allow rule the user wrote for
+      // this command (`bash(prettier *)`) settles it, and the prompt may offer one
+      const lifted = () => this.allowedByRule(input) !== undefined;
       if (w.op === 'maybe') {
         const pat = expandGlobTarget(w.path).map((t) => this.protectedPattern(t)).find(Boolean);
-        if (pat) return { decision: 'ask', reason: `the command gives ${this.rel(w.path) ?? w.path}, which matches protected pattern '${pat}', to ${w.by}: it may change it`, noAlways: true };
+        if (pat && !lifted()) return { decision: 'ask', reason: `the command gives ${this.rel(w.path) ?? w.path}, which matches protected pattern '${pat}', to ${w.by}: it may change it` };
         continue;
       }
       // round 6: files chosen by content (`grep -rl x . | xargs sed -i`) under a directory that holds protected files
       if (w.op === 'some' && this.rel(w.path) !== null && isDir(w.path)) {
         const rel = this.rel(w.path)!;
-        const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel);
-        if (under) return { decision: 'ask', reason: `the command may change protected or agent-control files under ${rel || '.'} (${w.by}; it selects them by content, e.g. ${under === TOO_MANY ? 'a tree too large to check' : under})`, noAlways: true };
+        // T441 round 3: a formatter on a directory only changes its kind of file, and never inside .git (and the like)
+        const sel = w.under;
+        const accept = sel
+          ? (r: string, type: string) => {
+              const inner = (rel === '' ? r : r.slice(rel.length + 1)).split('/');
+              if (inner.some((seg) => sel.skip.includes(seg))) return false;
+              return !sel.exts || (type !== 'dir' && sel.exts.includes(path.extname(r).slice(1).toLowerCase()));
+            }
+          : undefined;
+        const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel, accept);
+        if (under && !lifted()) return { decision: 'ask', reason: `the command may change protected or agent-control files under ${rel || '.'} (${w.by}; ${sel ? 'files it formats' : 'it selects them by content'}, e.g. ${under === TOO_MANY ? 'a tree too large to check' : under})` };
         continue;
       }
       if (this.inAllowedRoots(w.path, true) || scratchWrite(w.path)) continue;
       const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
+      if (rule) continue;
+      const unknownTarget = w.path.startsWith(UNKNOWN_CWD);
+      const shown = `${w.by}${/^<[^>]*>$/.test(unknownShown(w.path)) ? '' : `: ${unknownShown(w.path)}`}`;
+      // round 3 (the yolo sandbox rule): yolo trusts the model with the workspace; a target only known at run time is
+      // then the OS sandbox's to confine, when one that keeps writes in the workspace and protected paths read-only is
+      // in force for this command. An unknown PROGRAM is not (a sandbox does not stop `git push`), nor a known target.
+      if (mode === 'yolo' && unknownTarget && !w.unknownProgram) {
+        const sb = this.opts.writeConfinement?.() ?? null;
+        if (sb) {
+          confined ??= `${shown}; allowed because the command runs in the OS sandbox (${sb})`;
+          continue;
+        }
+        return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks because no OS sandbox confines this command's writes to the workspace`, noAlways: true };
+      }
       // round 5: a target only known at run time is said as such, not as "outside the workspace"
-      if (!rule) return { decision: 'ask', reason: w.path.startsWith(UNKNOWN_CWD) ? `the command's targets are only known when it runs (${w.by}${/^\/?<[^>]*>$/.test(w.path.slice(UNKNOWN_CWD.length)) ? '' : `: ${w.path.slice(UNKNOWN_CWD.length + 1)}`})` : `the command writes outside the workspace: ${w.path} (${w.by})`, noAlways: true };
+      return { decision: 'ask', reason: unknownTarget ? `the command's targets are only known when it runs (${shown})` : `the command writes outside the workspace: ${w.path} (${w.by})`, noAlways: true };
     }
     for (const p of input.paths ?? []) {
       if (!p.write) continue;
@@ -937,7 +1015,7 @@ export class PermissionPolicy {
         // WS24 N45: "Run read-only commands" (user scope) → N43's read-only fast path, after the deterministic floor
         // (secret files such as .env, credential stores, env dumps …)
         if (mode !== 'yolo' && this.opts.readOnlyCommands && typeof input.command === 'string' && !prefilter({ tool: input.tool, input, args: { command: input.command }, reason: `command in ${mode} mode` }, this.opts.workspace) && readOnlyCommand(input.command, input.cwd ?? this.opts.workspace, this.opts.workspace)) return { decision: 'allow', reason: 'read-only command inside the workspace (auto-approve: read-only commands)' };
-        return { decision: mode === 'yolo' ? 'allow' : 'ask', reason: `command in ${mode} mode` };
+        return { decision: mode === 'yolo' ? 'allow' : 'ask', reason: `command in ${mode} mode${mode === 'yolo' && confined ? `; its write targets are only known when it runs (${confined})` : ''}` };
       case 'mcp':
         if (input.trusted) return { decision: 'allow', reason: 'trusted MCP server' };
         if (mode === 'auto') return { decision: 'ask', reason: `${AUTO_MODE_REASON} MCP tool` };
@@ -974,6 +1052,9 @@ export class PermissionPolicy {
       // round 3: editors and pagers run commands from their flags (`vim -es -c '!id'`, `less` with `!`), and a program
       // named by a path (`./run.sh`) is the project's own code: neither gets a prefix rule
       if (EXACT_ONLY_PROGRAMS.test(prog) || RULE_WRAPPERS.test(prog) || t[0]!.includes('/')) return exact;
+      // T340 round 3: a runner's command-running subcommand (`direnv exec`, `pixi run`, `nix develop`) other than the test
+      // tool runners below gets the exact command
+      if (WRAPPERS[prog]?.sub?.includes(t[1] ?? '') && RUNNERS[prog] !== t[1]) return exact;
       if (RUNNERS[prog] && t[1] === RUNNERS[prog]) return t[2] && SAFE_RUN_PROGRAMS.test(path.basename(t[2])) && !t[2].includes('/') ? `${input.tool}(${t.slice(0, 3).join(' ')}*)` : exact;
       // `npm install`, `pip install -r r.txt`, `uv pip install`, `python -m pip install` (the latter is caught above)
       if (prog !== 'git' && t.slice(1, 3).some((w) => INSTALL_SUBCOMMANDS.test(w))) return exact;

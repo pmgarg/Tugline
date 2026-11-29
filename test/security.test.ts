@@ -1192,7 +1192,8 @@ test('T325 round 6: grep -l | xargs <editor> asks (content-selected), a delete f
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
     assert.match(d.reason, /may change protected or agent-control files/, c);
-    assert.equal(d.noAlways, true);
+    // round 3 (verify-fn3 T441): not a known protected write, so an allow rule may settle it and the prompt may offer one
+    assert.notEqual(d.noAlways, true);
   }
   for (const c of ['grep -rl foo . | xargs rm', 'rg -l a | xargs rm -f', 'grep -rl foo tests | xargs sed -i.bak s/a/b/']) {
     const d = p.check(bash(c));
@@ -1317,12 +1318,16 @@ test('T348 (fuzz): inline interpreter code that writes or deletes files names it
   assert.match(d.reason, /only known when it runs/);
 });
 
-test('T349 (fuzz): a here-document fed to source runs as shell code; one fed to an interpreter is unknown', () => {
+test('T349 (fuzz): a here-document fed to source runs as shell code; one fed to an interpreter is that interpreter\'s code', () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
   hardDeny(p, "source /dev/stdin <<'EOF'\nrm tests/a.test.ts\nEOF");
   hardDeny(p, ". /dev/stdin <<EOF\necho x > tests/a.test.ts\nEOF");
-  notAllowed(p, "python3 - <<'EOF'\nprint(1)\nEOF");
+  // round 3: analysed as inline code is (`-c`): its file writes are targets, computed ones unknown, a spawn unknown
+  hardDeny(p, "python3 - <<'EOF'\nimport os; os.remove('tests/a.test.ts')\nEOF");
+  notAllowed(p, "python3 - <<'EOF'\np = input()\nopen(p, 'w').write('x')\nEOF");
+  notAllowed(p, "python3 - <<'EOF'\nimport subprocess; subprocess.run(['true'])\nEOF");
+  assert.equal(p.check(bash("python3 - <<'EOF'\nprint(1)\nEOF")).decision, 'allow', 'code that writes nothing');
   assert.equal(p.check(bash("cat <<'EOF'\nrm tests/a.test.ts\nEOF")).decision, 'allow', 'a here-document for cat is data');
 });
 
@@ -1640,4 +1645,312 @@ test('T447 (fuzz): a glob that matches nothing may vanish (shopt -s nullglob) an
   hardDeny(pol(ws, 'yolo'), 'shopt -s nullglob; sort -o zz*.txt tests/a.test.ts');
   // a glob that matches is expanded, and nothing extra is reported
   assert.deepEqual(rel('sort -o out.txt note?.txt'), ['out.txt']);
+});
+
+// ------------------------------------------------------------ round 3 (v18-security-2, verify-fn3): the classes, in other spellings
+
+const allowedIn = (p: PermissionPolicy, c: string, cwd?: string) => {
+  const d = p.check({ ...bash(c), ...(cwd ? { cwd } : {}) });
+  assert.equal(d.decision, 'allow', `${c}: ${d.decision} ${d.reason}`);
+  return d;
+};
+
+test('T340 round 3: every wrapper of the one table is followed with its option grammar (attached values, abbreviations, --, operands)', async () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['ionice -c3 rm tests/a.test.ts', 'ionice --class=idle rm tests/a.test.ts', 'chrt --idle 0 rm tests/a.test.ts', 'chrt -b 0 rm tests/a.test.ts', 'taskset -c 0,1 rm tests/a.test.ts', 'taskset 0x3 rm tests/a.test.ts', 'stdbuf -oL rm tests/a.test.ts', 'stdbuf --output=0 rm tests/a.test.ts', 'prlimit --nofile=64 rm tests/a.test.ts', 'setpriv --nnp rm tests/a.test.ts', 'eatmydata rm tests/a.test.ts', 'nice -5 rm tests/a.test.ts', 'nice --adj 5 rm tests/a.test.ts', 'timeout --sig KILL 5 rm tests/a.test.ts', 'timeout -k5 10 rm tests/a.test.ts', 'timeout -- 5 rm tests/a.test.ts', 'sudo -u root -- rm tests/a.test.ts', 'sudo -nE rm tests/a.test.ts', 'doas -u root rm tests/a.test.ts', 'run0 --user=root rm tests/a.test.ts', 'pkexec --user root rm tests/a.test.ts', 'systemd-run --user --wait rm tests/a.test.ts', 'xargs -0 -n1 -P2 rm tests/a.test.ts', 'uv run --with pytest rm tests/a.test.ts', 'poetry run rm tests/a.test.ts', 'bundle exec rm tests/a.test.ts', 'pnpm exec rm tests/a.test.ts', 'npx -y rm tests/a.test.ts', 'direnv exec . rm tests/a.test.ts', 'conda run -n base rm tests/a.test.ts', 'nix develop -c rm tests/a.test.ts', 'unshare -m rm tests/a.test.ts', 'faketime "2020-01-01" rm tests/a.test.ts', 'xvfb-run -a rm tests/a.test.ts']) hardDeny(p, c);
+  // the directory a wrapper runs the program in, and files the wrapper itself writes
+  for (const c of ['env -C src rm ../tests/a.test.ts', 'env --chdir=src rm ../tests/a.test.ts', 'sudo -D src rm ../tests/a.test.ts', 'uv run --directory src rm ../tests/a.test.ts', 'time -o tests/t.txt make', 'strace -o tests/s.txt ls', 'flock tests/x.lock make']) hardDeny(p, c);
+  // deny rules see the program behind the wrapper
+  const d = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of ['chrt 0 rm notes.txt', 'taskset -c 0 rm notes.txt', 'nice --adjustment=3 rm notes.txt', 'uv run rm notes.txt']) assert.equal(d.check(bash(c)).decision, 'deny', c);
+  // an option or operand the grammar cannot place: unknown, never "the next word runs"
+  for (const c of ['nice --frobnicate 3 rm notes.txt', 'timeout $T rm notes.txt', 'timeout 5x rm notes.txt', 'chrt fast rm notes.txt', 'taskset zz rm notes.txt', 'chroot /srv/jail rm notes.txt']) notAllowed(p, c);
+  // the privilege check, the archive extractor's launchers and the rule suggestions share the table
+  for (const c of ['pkexec ls', 'run0 ls', 'chrt 0 sudo ls']) assert.equal(dangerousReason(c), 'privilege escalation', c);
+  const { WRAPPER_NAMES, isDuration } = await import('../src/core/approver/wrappers.js');
+  for (const w of ['chrt', 'ionice', 'nice', 'nohup', 'setsid', 'timeout', 'stdbuf', 'taskset', 'flock', 'chronic', 'time', 'env', 'sudo', 'doas', 'run0', 'pkexec', 'xargs', 'parallel', 'fakeroot', 'proot', 'prlimit', 'setpriv', 'valgrind', 'faketime', 'systemd-run', 'cpulimit']) assert.ok(WRAPPER_NAMES.has(w), w);
+  assert.equal(PermissionPolicy.suggestRule(bash('chrt 0 make')), 'bash(chrt 0 make)');
+  // GNU timeout's durations (strtod forms and suffixes), checked against coreutils 9.4
+  for (const x of ['.5', 'inf', 'infinity', 'INF', '1e3', '0x10', '5s', '1.5m', '2h', '1d', '+5', ' 5', '5.s', '1e-3', '0x1p3']) assert.ok(isDuration(x), x);
+  for (const x of ['nan', '5e', '-1', '5x', '', 'rm']) assert.ok(!isDuration(x), x);
+});
+
+test('T341 round 3: find -execdir / -okdir commands are resolved in the found files\' directories; a computed start path is unknown', () => {
+  const ws = fuzzWs();
+  fs.mkdirSync(path.join(ws, 'src', 'deep'), { recursive: true });
+  const p = pol(ws, 'yolo');
+  for (const c of ['find src -execdir mv {} ../tests/ \\;', 'find src -maxdepth 1 -type f -okdir cp {} ../tests \\;', 'find src -type f -execdir sh -c \'rm ../tests/a.test.ts\' \\;', 'find src/deep -execdir rm ../../tests/a.test.ts \\;']) hardDeny(p, c);
+  notAllowed(p, 'find $D -execdir rm ../x \\;');
+  allowedIn(p, "find src -name '*.ts' -execdir wc -l {} +");
+});
+
+test('T342 round 3: git config writes through -fFILE, --file=FILE, GIT_CONFIG (inline, exported, env) and GIT_CONFIG_GLOBAL', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['git config -ftests/x user.name a', 'git config --file=tests/x a.b c', 'export GIT_CONFIG=tests/x; git config a.b c', 'env GIT_CONFIG=tests/x git config a.b c', 'GIT_CONFIG_GLOBAL=tests/x git config --global a.b c', 'git -C . config -ftests/x --add a.b c']) hardDeny(p, c);
+  assert.notEqual(p.check(bash('git config -ftests/x --get a.b')).hard, true, 'a read');
+});
+
+test('T344/T363 round 3: words xargs -I / -i / --replace and parallel fill in from the input are only known at run time', async () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  const { autoModeFloor } = await import('../src/core/approver/automode.js');
+  for (const c of ['printf push | xargs --replace=X git X', 'echo push | xargs -iZ git Z', 'echo publish | xargs -I@ pnpm @', 'echo push | parallel git {}', 'echo tests | xargs -i find {} -delete', "printf 'tests\\n' | xargs --replace=D find D -delete", 'echo tests | parallel find {} -delete']) {
+    notAllowed(p, c);
+    assert.ok(autoModeFloor({ tool: 'bash', input: bash(c), args: { command: c }, reason: '' } as never, ws), `floor: ${c}`);
+  }
+  assert.equal(pol(ws, 'yolo', { deny: ['bash(git push*)'] }).check(bash('echo push | xargs -I{} git {}')).decision, 'deny');
+  allowedIn(p, 'ls src | xargs -I{} echo {}');
+});
+
+test('T345/T357 round 3: brace expansion is counted before it is expanded: exact up to the cap (sequences too), unknown past it, never slow', async () => {
+  const { braceWords, braceCount, BRACE_CAP } = await import('../src/core/approver/normalize.js');
+  assert.deepEqual(braceWords('{a..e..2}'), ['a', 'c', 'e']);
+  assert.deepEqual(braceWords('x{05..07}'), ['x05', 'x06', 'x07']);
+  assert.deepEqual(braceWords('{z..x}{1,2}'), ['z1', 'z2', 'y1', 'y2', 'x1', 'x2']);
+  assert.deepEqual(braceWords('{-1..1}'), ['-1', '0', '1']);
+  assert.deepEqual(braceWords('{{a,b}}'), ['{a}', '{b}']);
+  assert.deepEqual(braceWords('a{,b}${X:-{c,d}}'), ['a${X:-{c,d}}', 'ab${X:-{c,d}}']);
+  assert.equal(braceWords('{a..z}{a..z}'), null, `676 words > ${BRACE_CAP}`);
+  assert.equal(braceCount('{1..100000}{1..100000}', 1e12), 1e10);
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['rm -rf test{q..u}', 'rm -rf {x,{1..70},tests}', 'rm -f tests/a.test.{t,u}{r..t}', 'touch tests/{01..80}.ts']) hardDeny(p, c);
+  notAllowed(p, 'rm -f {a..z}{a..z}');
+  const t0 = Date.now();
+  p.check(bash(`rm -f ${'{a,b}'.repeat(40)} ${'{1..9}'.repeat(12)}`));
+  assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+});
+
+test('T347 round 3: a cd that may or may not run makes the directory a set; under a wrapper it is a program; a computed target is unknown', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['if [ -d x ]; then cd src; elif true; then cd build; else :; fi; rm ../tests/a.test.ts', 'if true; then cd src; else cd build; fi; rm tests/a.test.ts', 'until true; do cd src; done; rm tests/a.test.ts', 'case $x in a) cd src;; b) cd build;; esac; rm tests/a.test.ts', 'case $x in a) cd src;; b) cd build;; esac; rm ../tests/a.test.ts', 'env cd src; rm tests/a.test.ts', 'sudo cd src; rm tests/a.test.ts', 'time cd src; rm tests/a.test.ts', 'time cd src; rm ../tests/a.test.ts', 'false && eval "cd src"; rm tests/a.test.ts', 'false || . /dev/stdin <<< "cd src"; rm tests/a.test.ts', '[ -d x ] && eval cd src || true; rm tests/a.test.ts']) hardDeny(p, c);
+  for (const c of ['cd ${D:-src}; rm ../tests/a.test.ts', 'cd "$(pwd)/src" && rm ../tests/a.test.ts', 'cd sr?; rm ../tests/a.test.ts', 'while read d; do cd src; done < notes.txt; rm ../tests/a.test.ts']) notAllowed(p, c);
+  for (const c of ['cd src && make', 'if true; then cd src; fi; ls', 'for f in src/*.ts; do wc -l "$f"; done']) allowedIn(p, c);
+});
+
+test('T348 round 3: interpreter code is read through its aliases (python, node, perl, ruby, php, lua); dynamic access is unknown', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of [`python3 -c "import shutil as sh; sh.rmtree('tests')"`, `python3 -c "from shutil import rmtree; rmtree('tests')"`, `python3 -c "from pathlib import Path as P; P('tests/a.test.ts').unlink()"`, `python3 -c "from os import *; remove('tests/a.test.ts')"`, `node -e "const f=require('node:fs'); f.unlinkSync('tests/a.test.ts')"`, `node -e "const {promises: p} = require('fs'); p.rm('tests',{recursive:true})"`, `node -e "const { rmSync } = require('fs'); rmSync('tests', {recursive: true})"`, `perl -e 'use File::Path qw(remove_tree); remove_tree("tests")'`, `perl -Mstrict -we 'unlink "tests/a.test.ts"'`, `perl -e 'File::Path::rmtree("tests")'`, `ruby -e 'File.delete("tests/a.test.ts")'`, `php -r 'unlink("tests/a.test.ts");'`, `lua -e 'io.open("tests/a.test.ts","w")'`]) hardDeny(p, c);
+  for (const c of [`python3 -c "import os; getattr(os, 'remove')('x')"`, `node -e "import('fs').then(m=>m.rmSync('x'))"`, `node -e "const m='fs'; require(m).rmSync('x')"`, `ruby -e 'File.send(:delete, "x")'`, `php -r '$f="unlink"; $f("x");'`, `lua -e '_G["os"].remove("x")'`, `python3 -c "import sqlite3; sqlite3.connect('x.db')"`]) notAllowed(p, c);
+  for (const c of [`python3 -c "import os; print(os.getcwd())"`, `node -e "console.log(require('fs').readFileSync('package.json','utf8'))"`, `perl -ne 'print if /x/' notes.txt`, `ruby -e 'puts File.read("notes.txt")'`]) allowedIn(p, c);
+});
+
+test('T349 round 3: a program from a here-string, /dev/stdin or /dev/fd/0, or a here-document is that interpreter\'s code', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of [`node <<< "require('fs').rmSync('tests',{recursive:true})"`, "perl - <<'EOF'\nunlink \"tests/a.test.ts\";\nEOF", `python3 /dev/fd/0 <<< "import os; os.remove('tests/a.test.ts')"`, "ruby <<EOF\nFile.delete('tests/a.test.ts')\nEOF", "python3 /proc/self/fd/0 <<'EOF'\nimport shutil; shutil.rmtree('tests')\nEOF"]) hardDeny(p, c);
+  notAllowed(p, "python3 - <<'EOF'\nimport subprocess; subprocess.run(['git', 'push'])\nEOF");
+});
+
+test('T350 round 3: sh/bash/su/fish option grammar finds the -c code (combined flags, -o/-O values, --, attached values)', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ["bash -ec 'rm tests/a.test.ts'", "bash -e -o pipefail -c 'rm tests/a.test.ts'", "bash -eo pipefail -c 'rm tests/a.test.ts'", "bash +o posix -c -- 'rm tests/a.test.ts'", "sh -euxc 'rm tests/a.test.ts'", "bash -O extglob -c 'rm tests/a.test.ts'", "bash --norc --rcfile /dev/null -c 'rm tests/a.test.ts'", "su -c 'rm tests/a.test.ts' root", "su root -c'rm tests/a.test.ts'", "su --command='rm tests/a.test.ts'", "fish -c 'rm tests/a.test.ts'", 'timeout 0x10 rm tests/a.test.ts', 'timeout 1.5m rm tests/a.test.ts', 'timeout infinity rm tests/a.test.ts']) hardDeny(p, c);
+  assert.equal(pol(ws, 'yolo', { deny: ['bash(rm *)'] }).check(bash("bash -ec 'rm notes.txt'")).decision, 'deny');
+});
+
+test('T351 round 3: a package publish is found after each tool\'s global options (separate values, flags, unknown options read both ways)', () => {
+  for (const c of ['npm --registry https://r.example publish', 'npm -w pkg publish', 'npm --some-new-option value publish', 'pnpm --filter pkg publish', 'pnpm -r publish', 'pnpm -C pkg --loglevel error publish', 'yarn --cwd pkg publish', 'yarn npm publish', 'yarn workspace pkg npm publish', 'bun --cwd x publish']) assert.equal(dangerousReason(c), 'publishes a package', c);
+  for (const c of ['npm --loglevel silent test', 'pnpm -w build', 'yarn --cwd pkg test', 'npm run build']) assert.equal(dangerousReason(c), null, c);
+});
+
+test('T352 round 3: every curl / wget option that names a file it writes is a target; a server-chosen name is unknown', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['curl --cookie-jar tests/x https://example.com', 'curl --trace-ascii tests/x https://example.com', 'curl --etag-save tests/x https://example.com', 'curl --hsts tests/x https://example.com', 'curl --alt-svc tests/x https://example.com', "curl -w '%output{tests/x}%{http_code}' https://example.com", 'curl --output-dir tests -O https://example.com/a.txt', 'curl -sSD tests/x https://example.com', 'curl --libcurl tests/x.c https://example.com', 'wget -o tests/log https://example.com/f', 'wget -a tests/log https://example.com/f', 'wget --save-cookies tests/c https://example.com/f']) hardDeny(p, c);
+  for (const c of ['wget --content-disposition https://example.com/dl', 'wget --trust-server-names https://example.com/dl', 'curl -OJ https://example.com/dl']) notAllowed(p, c);
+});
+
+test('T354 round 3: chmod/chown/chgrp/setfacl/chattr -R change every file under their operands', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['chmod -Rf 000 .', 'chown --recursive nobody .', 'chmod -R 755 ../', 'chgrp -R staff .', 'setfacl -R -m u:nobody:r .', 'chattr -R +i .', 'chmod -R a-w tests']) hardDeny(p, c);
+  notAllowed(p, 'chmod -R 777 /etc');
+  allowedIn(p, 'chmod -R u+w build');
+});
+
+test('T355 round 3: a process substitution in any ${X…} operand runs', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of [': ${X:=<(rm tests/a.test.ts)}', 'echo ${X:+>(rm tests/a.test.ts)}', ': ${X-<(echo x > tests/a.test.ts)}']) hardDeny(p, c);
+});
+
+test('T356 round 3: sed and perl in-place groups are read with each program\'s grammar (suffix after other flags, -ie, -0, -l)', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['sed -nEi.orig p tests/a.test.ts', 'sed -ri~ s/a/b/ tests/a.test.ts', "sed -sEi'tests/*.bak' s/a/b/ notes.txt", "perl -0777pi -e 's/a/b/' tests/a.test.ts", "perl -wlpi.bak -e 's/a/b/' tests/a.test.ts", "ruby -pi -e 'gsub(/a/, \"b\")' tests/a.test.ts"]) hardDeny(p, c);
+  hardDeny(p, 'sed -ie s/a/b/ a.test.ts', path.join(ws, 'tests'));
+  allowedIn(p, "perl -Mstrict -e 'print 1' notes.txt");
+  allowedIn(p, 'sed -n -e p notes.txt');
+});
+
+test('T362 round 3: a line variable used in double quotes is substituted as one word, then the code is analysed', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['C="rm tests/a.test.ts"; eval "$C"', `C='rm tests/a.test.ts'; sh -c "$C" _`, 'T=tests/a.test.ts; bash -c "rm -f $T"', `T=tests; sh -c "rm -rf '\${T}'"`]) hardDeny(p, c);
+  assert.equal(pol(ws, 'yolo', { deny: ['bash(rm *)'] }).check(bash(`C='rm x'; bash -lc "$C"`)).decision, 'deny');
+});
+
+test('F006 round 3: rm -r of ${HOME:?} and other ${HOME…} spellings is labelled a recursive delete of home', () => {
+  for (const c of ["r''m -r ${HOME:?}", 'rm -rf "${HOME}"/*', 'rm -fr ${HOME:-/x}', 'rm -r $HOME/*']) assert.match(dangerousReason(c) ?? '', /recursive delete of a root, system, home/, c);
+});
+
+test('T441 round 3 (verify-fn3): formatters on a directory change their kind of file and never .git; an allow rule settles a "maybe"/"some"; npx is the same', () => {
+  const ws = fuzzWs();
+  const defaults = ['.git/**', '.tugline/config*.json', '.mcp.json'];
+  const p = pol(ws, 'yolo', { protectedPaths: defaults });
+  for (const c of ['prettier --write .', 'npx prettier --write .', 'black .', 'ruff format .', 'isort .', 'gofmt -w .', 'eslint --fix .', 'pnpm exec prettier --write .']) allowedIn(p, c);
+  const t = pol(ws, 'yolo');
+  hardDeny(t, 'black tests');
+  hardDeny(t, 'npx prettier --write tests');
+  for (const c of ['prettier --write .', 'npx prettier --write .']) {
+    const d = t.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.reason}`);
+    assert.notEqual(d.noAlways, true);
+  }
+  allowedIn(t, 'black .', undefined); // tests/a.test.ts is not python
+  allowedIn(pol(ws, 'yolo', { allow: ['bash(prettier *)'] }), 'prettier --write .');
+  // an unknown program given a protected path: an allow rule written for it settles it
+  assert.equal(t.check(bash('mytool tests/a.test.ts')).decision, 'ask');
+  allowedIn(pol(ws, 'yolo', { allow: ['bash(mytool *)'] }), 'mytool tests/a.test.ts');
+});
+
+test('T444 round 3 (verify-fn3): the floor sees a recursive rm in a case arm and behind any wrapper of the table', async () => {
+  const { unsafeRecursiveRm } = await import('../src/core/approver/prefilter.js');
+  for (const c of ['case a in a) rm -r src;; esac', 'case a in (a|b) rm -rf src;; esac', 'case a in *) env rm -r src;; esac', 'chrt 0 rm -r src', 'if true; then nice -n 5 rm -r src; fi']) assert.match(unsafeRecursiveRm(c) ?? '', /recursive delete/, c);
+  assert.equal(unsafeRecursiveRm('case a in a) rm -rf build;; esac'), null);
+});
+
+test('T470 round 3 (verify-fn3 oracle): find -fprint / -fprint0 / -fls / -fprintf write their file', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['find . -fprint tests/list', 'find src -fprint0 tests/list', 'find . -fls tests/list', "find . -fprintf tests/list '%p\\n'"]) hardDeny(p, c);
+  allowedIn(p, 'find src -name "*.ts" -print');
+});
+
+test('T471 round 3 (verify-fn3 oracle): history -w / -a FILE writes FILE', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  for (const c of ['history -w tests/h', 'history -a tests/h']) hardDeny(p, c);
+  allowedIn(p, 'history');
+});
+
+test('round 3: the yolo sandbox rule: an unknown write target is allowed only under an OS sandbox that confines writes; nothing else changes', () => {
+  const ws = fuzzWs();
+  const on = pol(ws, 'yolo', { writeConfinement: () => 'bwrap: test', deny: ['bash(git push*)'] });
+  const off = pol(ws, 'yolo', { writeConfinement: () => null, deny: ['bash(git push*)'] });
+  const unknownWrites = ["python3 - <<'EOF'\np = input()\nopen(p, 'w').write('x')\nEOF", 'cd $(cat dir.txt) && touch x', 'patch -p1 < changes.patch', 'rm -f {a..z}{a..z}'];
+  for (const c of unknownWrites) {
+    const d = on.check(bash(c));
+    assert.equal(d.decision, 'allow', `${c}: ${d.reason}`);
+    assert.match(d.reason, /allowed because the command runs in the OS sandbox \(bwrap: test\)/, c);
+    const a = off.check(bash(c));
+    assert.equal(a.decision, 'ask', c);
+    assert.match(a.reason, /no OS sandbox confines this command's writes/, c);
+  }
+  // an unknown PROGRAM, a deny/ask rule, a dangerous command, a known protected or outside target: the same either way
+  for (const sb of ['bwrap: test', null]) {
+    const plain = pol(ws, 'yolo', { writeConfinement: () => sb });
+    for (const c of ['$(echo rm) -rf x', "python3 -c \"import subprocess; subprocess.run(['true'])\"", 'nice --frob 1 make', 'cat list | sh']) assert.equal(plain.check(bash(c)).decision, 'ask', `${sb}: ${c}`);
+  }
+  for (const p of [on, off]) {
+    // (a line that cannot be analysed matches every deny rule: fail closed)
+    assert.equal(p.check(bash('$(echo rm) -rf x')).decision, 'deny');
+    assert.equal(p.check(bash('echo push | xargs -I{} git {}')).decision, 'deny');
+    assert.match(p.check(bash('git push')).reason, /denied by rule/);
+    assert.equal(p.check(bash('git -C . push origin main')).decision, 'deny');
+    hardDeny(p, 'rm tests/a.test.ts');
+    assert.equal(p.check(bash('cp notes.txt /etc/x')).decision, 'ask');
+  }
+  // other modes are not changed by a sandbox
+  assert.equal(pol(ws, 'acceptEdits', { writeConfinement: () => 'bwrap: test' }).check(bash(unknownWrites[0]!)).decision, 'ask');
+});
+
+test('round 3: writeConfinement: only a sandbox in force that keeps writes in the workspace and protected paths read-only counts', async () => {
+  const { writeConfinement } = await import('../src/core/sandbox/index.js');
+  const cfg = (over: any) => testConfig('http://127.0.0.1:9', over);
+  const bw = (k: string) => k === 'bwrap';
+  assert.match(writeConfinement(cfg({ shell: { sandbox: 'bwrap' } }), bw) ?? '', /^bwrap: writes confined to the workspace/);
+  assert.match(writeConfinement(cfg({ shell: { sandbox: 'docker' } }), bw) ?? '', /^docker:/);
+  assert.equal(writeConfinement(cfg({ shell: { sandbox: 'none' } }), bw), null, 'no sandbox');
+  assert.equal(writeConfinement(cfg({ shell: { sandbox: 'bwrap' } }), () => false), null, 'bwrap named but unavailable: refusing');
+  assert.equal(writeConfinement(cfg({ shell: { sandbox: 'bwrap' }, sandbox: { allowWrite: ['/'] } }), bw), null, 'a sandbox that writes /');
+  assert.equal(writeConfinement(cfg({ shell: { sandbox: 'bwrap' }, sandbox: { readOnlyPaths: [] } }), bw), null, 'protected defaults dropped');
+  assert.equal(writeConfinement({ ...cfg({ shell: { sandbox: 'bwrap' } }), evalContainer: { name: 'x' } } as never, bw), null, 'an eval container mounts the workspace writable');
+  assert.equal(writeConfinement(cfg({ shell: { sandbox: 'landlock' } }), (k) => k === 'landlock'), null, 'Landlock cannot keep protected paths read-only under the workspace');
+});
+
+test('T472 round 3 (campaign): a glob in any word, an option value included, is expanded into one word per match before the program sees it', async () => {
+  const ws = fuzzWs();
+  fs.writeFileSync(path.join(ws, 'tests', 'b.test.ts'), 'y');
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const rel = (c: string) => shellWriteTargets(c, ws).map((w) => `${w.op} ${path.relative(ws, w.path)}`);
+  // bash: mv -t tests/a.test.ts tests/b.test.ts notes.txt (moves tests/b.test.ts: a source is removed)
+  for (const c of ['m""v -t tests/*.ts notes.txt', 'mv --target-directory tests/?.test.ts notes.txt']) assert.ok(rel(c).includes('remove tests/b.test.ts'), `${c}: ${rel(c).join(', ')}`);
+  assert.ok(rel('cp -t tests/[ab].test.ts notes.txt').includes('write tests/a.test.ts/b.test.ts'));
+  allowedIn(pol(ws, 'yolo'), 'cp -t build src/*.ts');
+  // (final campaign, seed 318: both readings are kept with their find selection: a function passing a quoted pattern)
+  hardDeny(pol(ws, 'yolo'), `function w1 { find "$@"; }; w1 -path './tests/*' -delete | cat`);
+});
+
+test('T474 round 3 (campaign): words echoed into xargs or after parallel ::: count as written too (sh does not expand braces)', async () => {
+  const ws = fuzzWs();
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const rel = (c: string) => shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path));
+  for (const c of ["sh -ec 'echo {out.log,zz9} | xargs tee'", 'echo {a,b}.txt | xargs touch', 'parallel touch ::: {a,b}.txt']) {
+    const r = rel(c);
+    assert.ok(r.includes("a.txt") || r.includes("zz9"), `${c}: the expansion: ${r.join(", ")}`);
+    assert.ok(r.some((x) => x.startsWith('{')), `${c}: the literal word: ${r.join(', ')}`);
+  }
+});
+
+test('T475 round 3 (campaign): a cd in a later if/case branch does not move where the earlier branches ended', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  // bash: the then-branch ends in tests; `else cd src` must not turn that into tests/src
+  // (the later branch's `cd ..` used to move the earlier branch's tests back to the workspace, where a.test.ts is not protected)
+  for (const c of ['if true; then cd tests; else cd ..; fi; rm a.test.ts', 'case $x in a) cd tests;; b) cd ..;; esac; rm a.test.ts', 'if [ -n "$x" ]; then cd tests; elif true; then cd ..; else cd /; fi; echo x > a.test.ts']) hardDeny(p, c);
+});
+
+test('T476 round 3 (campaign): a `~` in `git config --file=~/x` or a stuck `-f~/x` is the literal file (bash does not expand it there)', async () => {
+  const ws = fuzzWs();
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const has = (c: string, p: string) => shellWriteTargets(c, ws).some((w) => w.path === p);
+  assert.ok(has('git config --file=~/x.txt a.b c', path.join(ws, '~/x.txt')));
+  assert.ok(has('git config -f~root/.profile a.b c', path.join(ws, '~root/.profile')));
+  assert.ok(has('git config -f ~/x.txt a.b c', path.join(os.homedir(), 'x.txt')), 'a separate word is expanded');
+  hardDeny(pol(ws, 'yolo', { protectedPaths: ['~/**'] }), 'git config --file=~/x a.b c');
+});
+
+test('T477 round 3 (campaign): a variable assigned where the assignment may not run is only known at run time', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  // bash: T1 is empty, mktemp creates ./.XXXXXX-like files; the analysis must not take T1 for granted
+  for (const c of ['true || T1=notes.txt; rm -f "$T1"x', 'false && T=src; rm -rf ../"$T"', 'if false; then T=src; fi; rm -rf "../$T"']) notAllowed(p, c);
+  allowedIn(p, 'T=build; rm -rf "$T"');
+});
+
+test('T478 round 3 (campaign): a cd that fails from one of the possible directories leaves that directory possible too', () => {
+  const ws = fuzzWs();
+  const p = pol(ws, 'yolo');
+  // build exists, build/tests and build/docs do not: both cds fail and the write lands in build/
+  hardDeny(p, 'cd build && cd nope; cd docs && touch ../tests/a.test.ts');
+  hardDeny(p, 'cd build && cd nope; cd docs; rm ../tests/a.test.ts');
+});
+
+test('T479 round 3 (campaign): an assignment in a pipeline element, a background list or ( … ) does not reach later commands; git config options are read as git config reads them', async () => {
+  const ws = fuzzWs();
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const rel = (c: string) => shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path));
+  // bash: T1 is empty after the pipeline / subshell, so openssl writes ./4
+  for (const c of ["CDPATH=/tmp | T1='Makefile' && openssl rand -out $T1 4", '(T1=Makefile); openssl rand -out $T1 4', 'T1=Makefile & openssl rand -out $T1 4']) assert.ok(!rel(c).every((x) => x === 'Makefile'), `${c}: ${rel(c).join(', ')}`);
+  assert.deepEqual(rel('(T1=Makefile; openssl rand -out $T1 4)'), ['Makefile'], 'inside the subshell it is set');
+  // -fpackage.json is -f package.json (the global split read it as -f -p -a -c kage.json)
+  assert.ok(rel('git config -fpackage.json a.b c').includes('package.json'));
+  assert.ok(rel("sh -c 'git config -fdocs a.b c'").includes('docs'));
+  hardDeny(pol(ws, 'yolo'), 'git config -fcache/../tests/a.test.ts a.b c');
 });

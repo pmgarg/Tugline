@@ -22,6 +22,7 @@ import path from 'node:path';
 import picomatch from 'picomatch';
 import { DAEMON_CLIENT, DAEMON_SOCKET, DEFAULT_DENY_READ, expandTilde, runtimeSocketDirs } from '../sandbox/settings.js';
 import { isInside, realResolve, splitCommandSegments } from './policy.js';
+import { WRAPPER_NAMES } from '../approver/wrappers.js';
 
 export interface CredentialQuery {
   command?: string;
@@ -40,7 +41,8 @@ interface Word {
   glob: boolean;
 }
 
-const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'xargs', 'sudo', 'doas', 'timeout', 'stdbuf', 'ionice', 'chroot', 'unbuffer']);
+// T340 round 3: the one wrapper table (wrappers.ts)
+const WRAPPERS = WRAPPER_NAMES;
 const MENTION_ONLY = new Set(['echo', 'printf', 'true', ':', 'false']);
 const RECURSIVE_ALWAYS = new Set(['rg', 'ag', 'ack', 'rgrep', 'tar', 'bsdtar', 'zip', '7z', '7za', 'rsync', 'borg', 'restic', 'duplicity', 'zstd', 'cpio']);
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'rgrep']);

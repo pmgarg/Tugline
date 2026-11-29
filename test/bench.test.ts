@@ -12,6 +12,7 @@ import { fetchSweBench, loadSweBench, loadTerminalBench, runBench, sweTestComman
 import { getCliCommand } from '../src/core/commands.js';
 import { dockerAvailable, dockerExecWrap, resolveIsolation } from '../src/core/eval/isolation.js';
 import { commandWrapperFor } from '../src/core/tools/shell.js';
+import { closeSandboxProxies, writeConfinement } from '../src/core/sandbox/index.js';
 import '../src/core/eval/commands.js';
 
 const ROOT = process.cwd();
@@ -20,6 +21,7 @@ const SWE = path.join(ROOT, 'evals', 'bench', 'swe-bench', 'instances.jsonl');
 const servers: MockServer[] = [];
 after(async () => {
   for (const s of servers) await s.close();
+  closeSandboxProxies();
 });
 
 const SOLUTIONS: [RegExp, string][] = [
@@ -64,11 +66,22 @@ test('I2 AC1: the 2 bundled swe-bench sample instances load (test_patch hidden, 
   assert.equal(sweTestCommand({ instance_id: 'x', repo: 'r', base_commit: 'h', problem_statement: '', test_patch: '', FAIL_TO_PASS: ['a::b'], test_cmd: 'make test' }), 'make test');
 });
 
+/**
+ * Round 3 (the yolo sandbox rule): the bench runs as a real `tug bench --isolation host` run does, with the default OS
+ * sandbox ("auto": bwrap on Linux, Seatbelt once verified on macOS). The SWE-bench solutions write a computed path from
+ * python (`open(p,'w')`): an unknown write target, which yolo allows only because that sandbox confines it. Without one
+ * a real run asks (and a headless one refuses), so there is nothing honest to test here: skipped with the reason.
+ */
+const BENCH_SANDBOX = { shell: { sandbox: 'auto', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' } };
+function needsSandbox(): string | false {
+  return writeConfinement(testConfig('http://127.0.0.1:9', BENCH_SANDBOX)) ? false : 'no OS sandbox that confines writes here (bwrap, or Seatbelt verified): a real bench run would ask for the computed-path writes too';
+}
+
 // The bundled formats score with pytest, as terminal-bench and SWE-bench do: skip with the reason when it is missing (R7).
-test('I2 AC1: tug bench runs both formats end to end through the eval harness (hidden tests score the work)', { skip: needsPytest() }, async () => {
+test('I2 AC1: tug bench runs both formats end to end through the eval harness (hidden tests score the work)', { skip: needsPytest() || needsSandbox() }, async () => {
   const mock = await startMockServer(solver());
   servers.push(mock);
-  const config = testConfig(mock.url);
+  const config = testConfig(mock.url, BENCH_SANDBOX);
   for (const format of ['terminal-bench', 'swe-bench'] as const) {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `oh-bench-out-${format}-`));
     const rows = await runBench({ config, format, data: format === 'terminal-bench' ? TB : SWE, outDir, cacheDir: path.join(config.homeDir, 'bench'), isolation: 'host' });

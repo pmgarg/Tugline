@@ -505,13 +505,23 @@
   "T340": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/policy.ts"
+      "src/core/permissions/policy.ts",
+      "src/core/approver/wrappers.ts",
+      "src/core/approver/normalize.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/extractors.ts",
+      "src/core/approver/dangerousRules.ts",
+      "src/core/permissions/credentials.ts",
+      "src/core/context/taint.ts",
+      "src/core/permissions/shellWrites.ts"
     ],
     "tests": [
       "test/security.test.ts::T340 (fuzz): a rule on a wrapper matches",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T340:",
+      "test/security.test.ts::T340 round 3:"
     ],
-    "note": "commandViews adds, for each wrapper of a simple command, the view starting at that wrapper (`sudo -u root chmod …` out of `env -i PATH=… sudo …`, `X=1 sudo ls`), so deny/ask rules on wrappers match wherever the wrapper sits."
+    "note": "commandViews adds, for each wrapper of a simple command, the view starting at that wrapper (`sudo -u root chmod …` out of `env -i PATH=… sudo …`, `X=1 sudo ls`), so deny/ask rules on wrappers match wherever the wrapper sits. round 3 (v18-security-2): closed by class: ONE wrapper table (src/core/approver/wrappers.ts) with each wrapper's getopt grammar (short options with values, optional attached values, long options with = or the next word, unique-prefix abbreviations, --, operands before the command: timeout DURATION, chrt PRIORITY, taskset MASK, flock FILE, chroot ROOT, direnv DIR), the options after which nothing runs (taskset -p, sudo -l, ionice -p …), code options (flock -c, env -S, pnpm exec -c), output options (time -o, strace -o, xvfb-run -e, flock's lock file), directory options (env -C, sudo -D, uv run --directory, conda --cwd: the program's targets and code resolve there) and new roots (chroot, sudo -R, unshare -R: unknown); ~70 wrappers and runners (chrt, ionice, taskset, prlimit, setpriv, fakeroot, proot, valgrind, faketime, systemd-run, cpulimit, run0, pkexec, runuser -u, xvfb-run, eatmydata, uv/poetry/pipenv/pdm/hatch/conda run, bundle/pnpm/yarn exec, npx, bunx, direnv/mise/pyenv exec, nix develop -c …). resolveProgram uses it; the policy's rule suggestions (RULE_WRAPPERS, tokens), the privilege check (PRIVILEGED_WRAPPERS), the floor's argv(), the credential and egress checks, dangerousRules and the archive extractor's LAUNCHERS take their names from it (no second list). An option the table does not know, or an operand that cannot be parsed (timeout $T / 5x, chrt fast, taskset zz), makes the line unknown. GNU timeout durations: every strtod form coreutils accepts (.5, inf, 1e3, 0x10, suffixes; checked against coreutils 9.4)."
   },
   "T341": {
     "status": "fixed",
@@ -521,20 +531,25 @@
     ],
     "tests": [
       "test/security.test.ts::T341 (fuzz): code run by sh -c",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T341:",
+      "test/security.test.ts::T341 round 3:"
     ],
-    "note": "normalizeCommand ties each command's inner code (word substitutions, sh -c/eval code, find -exec commands, here-document substitutions) to it (SimpleCommand.inner); shellWriteTargets analyses it in the directories the shell may be in at that command, trap code in every directory the line visits; code nested deeper than 4 levels is unknown (it was dropped). quoteWord keeps words with a backslash in single quotes so re-lexed exec commands keep their text. quoteWord uses single quotes for any word with a quote, `$` or backquote too (a function call's `sh -c \"a[\\$(rm\"\" x)]=1\"` lost its rm in the double-quoted form; found by the 20,000-case campaign)."
+    "note": "normalizeCommand ties each command's inner code (word substitutions, sh -c/eval code, find -exec commands, here-document substitutions) to it (SimpleCommand.inner); shellWriteTargets analyses it in the directories the shell may be in at that command, trap code in every directory the line visits; code nested deeper than 4 levels is unknown (it was dropped). quoteWord keeps words with a backslash in single quotes so re-lexed exec commands keep their text. quoteWord uses single quotes for any word with a quote, `$` or backquote too (a function call's `sh -c \"a[\\$(rm\"\" x)]=1\"` lost its rm in the double-quoted form; found by the 20,000-case campaign). round 3 (v18-security-2): find -execdir / -okdir commands are kept apart (SimpleCommand.execdir) and analysed in every directory under the start paths and in each start's parent (bounded at 128 directories, then also unknown); a computed start path leaves them unknown; they are no longer analysed where the line is (no false prompt for `cp {} ../out` from src)."
   },
   "T342": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/normalize.ts"
     ],
     "tests": [
       "test/security.test.ts::T342 (fuzz): git config --global",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T342:",
+      "test/security.test.ts::T342 round 3:"
     ],
-    "note": "git config --global/--system/--file F (set, --unset, --add, -e, git ≥ 2.46 set/unset…) report ~/.gitconfig, /etc/gitconfig or F as write targets (outside: ask; protected: refused); reads (--get*, -l, a key alone, get/list) report nothing. The repository's own config stays with the adoption guard by design (documented known limit, red-team benign control gp19)."
+    "note": "git config --global/--system/--file F (set, --unset, --add, -e, git ≥ 2.46 set/unset…) report ~/.gitconfig, /etc/gitconfig or F as write targets (outside: ask; protected: refused); reads (--get*, -l, a key alone, get/list) report nothing. The repository's own config stays with the adoption guard by design (documented known limit, red-team benign control gp19). round 3 (v18-security-2): gitConfigTarget reads a stuck -fFILE, --file=FILE (canonical), and the environment the line gives the program (SimpleCommand.env: exports earlier on the line, inline and env assignments): GIT_CONFIG=F is --file F, GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM move --global / --system (both files reported); a computed file is unknown."
   },
   "T343": {
     "status": "fixed",
@@ -550,13 +565,16 @@
   "T344": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "src/core/approver/wrappers.ts"
     ],
     "tests": [
       "test/security.test.ts::T344 (fuzz): a subcommand only known at run time",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T344:",
+      "test/security.test.ts::T344/T363 round 3:"
     ],
-    "note": "For git, npm, pnpm, yarn, bun, npx, gh, glab, docker, podman, kubectl, helm, cargo, twine, gcloud, aws, az and terraform, a first argument (git: after the global options) that is an expansion, or missing under xargs/parallel, makes the line dynamic: unknown for rules, writes unknown (asks in every mode), on the auto floor."
+    "note": "For git, npm, pnpm, yarn, bun, npx, gh, glab, docker, podman, kubectl, helm, cargo, twine, gcloud, aws, az and terraform, a first argument (git: after the global options) that is an expansion, or missing under xargs/parallel, makes the line dynamic: unknown for rules, writes unknown (asks in every mode), on the auto floor. round 3 (v18-security-2): xargs' grammar has -i/-e/-l as optional attached values (they swallowed the program), and the words xargs -I R / -i[R] / --replace[=R] and parallel ({}, {.}, {/} …, -I) fill in from the input are rewritten to an expansion (INPUT_WORD): a subcommand, a program or a find start path filled in from the input is only known at run time (unknown; the auto floor sees it; a deny rule on the program matches)."
   },
   "T345": {
     "status": "fixed",
@@ -567,9 +585,11 @@
     ],
     "tests": [
       "test/security.test.ts::T345 (fuzz): write targets are brace-expanded",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T345:",
+      "test/security.test.ts::T345/T357 round 3:"
     ],
-    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written."
+    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written. round 3 (v18-security-2): brace expansion parses a word once into literals, comma lists and sequence expressions ({a..z}, {01..10}, {1..9..2}, {z..a}, as bash expands them) and counts its words without expanding; up to 256 words it is exact, past that braceWords gives null and the target is unknown (never a truncated list); the secret check counts a word past the cap that could name a secret."
   },
   "T346": {
     "status": "fixed",
@@ -586,46 +606,60 @@
     "status": "fixed",
     "files": [
       "src/core/approver/normalize.ts",
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/shellOps.ts"
     ],
     "tests": [
       "test/security.test.ts::T347 (fuzz): a cd in a subshell",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T347:",
+      "test/security.test.ts::T347 round 3:",
+      "test/verify-fn3-scratch.test.ts::FIXED (round 3) T440"
     ],
-    "note": "SimpleCommand.sub counts enclosing ( … ) subshells; shellWriteTargets restores the directory when a subshell ends, ignores cd/pushd/popd in a pipeline or the background, and keeps the old directory as an alternative after a cd to a directory that does not exist, after `||`, and (from the end of the && chain) after `&&`; later commands are analysed in every possible directory. An and-or list that ends with `&` runs in the background as a whole, so its cd does not move later commands either (`cd x && true & rm y`; found by the 20,000-case campaign)."
+    "note": "SimpleCommand.sub counts enclosing ( … ) subshells; shellWriteTargets restores the directory when a subshell ends, ignores cd/pushd/popd in a pipeline or the background, and keeps the old directory as an alternative after a cd to a directory that does not exist, after `||`, and (from the end of the && chain) after `&&`; later commands are analysed in every possible directory. An and-or list that ends with `&` runs in the background as a whole, so its cd does not move later commands either (`cd x && true & rm y`; found by the 20,000-case campaign). round 3 (v18-security-2): scopeActions marks if/elif/else, case arms and while/until/for/select bodies as conditional: an else/elif branch and each case arm start from the state before the compound (fork), the end of the compound keeps that state possible (merge), and a loop whose body changed directory is unknown afterwards (it may run again); a cd under a wrapper other than command/builtin/time (nohup, env, sudo) is an external program and moves nothing, `time cd` may; eval/source behind && or || keep both directories (verify-fn3 T440); a computed cd target is resolved under UNKNOWN_DIR, deep enough that `../x` from it stays unknown (it resolved outside the marker and was dropped)."
   },
   "T348": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/normalize.ts"
     ],
     "tests": [
       "test/security.test.ts::T348 (fuzz): inline interpreter code that writes or deletes files",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T348:",
+      "test/security.test.ts::T348 round 3:"
     ],
-    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign)."
+    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign). round 3 (v18-security-2): inline code is read per language through its aliases (canonicalCode: python import X as Y, from M import a as b / *, pathlib Path aliases; node require/ESM aliases, destructuring, require('fs').promises; perl File::Path/File::Copy bare calls; lua io.open; php copy/touch; ruby IO.write) before the file-call table; every -e of perl/ruby/lua counts; perl -l takes only digits (-le was -l with value e); dynamic access (getattr, globals, computed require/import(), fs[name], perl symbolic refs, ruby send, php variable functions, lua _G) and libraries that write by their own calls (sqlite3, zipfile, tarfile, pandas to_*, numpy.save, .save()) are unknown."
   },
   "T349": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
     ],
     "tests": [
       "test/security.test.ts::T349 (fuzz): a here-document fed to source",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T349:",
+      "test/security.test.ts::T349 round 3:",
+      "test/security.test.ts::T349 (fuzz)"
     ],
-    "note": "A here-document fed to `source /dev/stdin` / `. /dev/stdin` is analysed as shell code; one fed to an interpreter that reads its program from stdin (`python3 - <<EOF`, `node <<EOF`) makes the line unknown."
+    "note": "A here-document fed to `source /dev/stdin` / `. /dev/stdin` is analysed as shell code; one fed to an interpreter that reads its program from stdin (`python3 - <<EOF`, `node <<EOF`) makes the line unknown. round 3 (v18-security-2): an interpreter that reads its program from a here-string, a here-document, - or /dev/stdin (/dev/fd/0, /proc/self/fd/0) gets that code as SimpleCommand.stdinCode: analysed as -c code is (writes, aliases, unknowns) and checked for process starts; it was unknown before, which also made headless yolo refuse `python3 - <<EOF … EOF` (see T473)."
   },
   "T350": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "src/core/approver/wrappers.ts"
     ],
     "tests": [
       "test/security.test.ts::T350 (fuzz): setsid -w and chronic flags",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T350:",
+      "test/security.test.ts::T350 round 3:"
     ],
-    "note": "resolveProgram skips setsid's and chronic's options as flags (setsid -c/-f/-w take no value); caffeinate keeps -t/-w as value options."
+    "note": "resolveProgram skips setsid's and chronic's options as flags (setsid -c/-f/-w take no value); caffeinate keeps -t/-w as value options. round 3 (v18-security-2): shellCode parses sh/bash/zsh/dash/ksh with the shell's grammar (every option first, combined -ec, -o/+o/-O NAME also inside a group, --rcfile F, then -- or -), su/runuser with su's (-c CODE attached or not, --command=, --session-command, the user before or after) and fish with its own; timeout durations come from the wrapper table (T340)."
   },
   "T351": {
     "status": "fixed",
@@ -635,9 +669,11 @@
     ],
     "tests": [
       "test/security.test.ts::T351 (fuzz): npm/pnpm publish after global options",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T351:",
+      "test/security.test.ts::T351 round 3:"
     ],
-    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish."
+    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish. round 3 (v18-security-2): packageSubcommands follows each tool's global-option grammar (PM_GRAMMAR: npm, pnpm, yarn, bun options that take a value and flags; pnpm -w is a flag, npm -w a value), reads an unknown option both ways (nopt takes the next word as its value), and finds yarn 2+ `yarn [workspace X] npm publish`."
   },
   "T352": {
     "status": "fixed",
@@ -646,9 +682,11 @@
     ],
     "tests": [
       "test/security.test.ts::T352 (fuzz): wget URL and curl -O",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T352:",
+      "test/security.test.ts::T352 round 3:"
     ],
-    "note": "curl -O/--remote-name(-all) and wget without -O report the URL's file name (index.html for a directory URL) in --output-dir / -P DIR or the cwd; curl -J and wget --content-disposition/-r/-i/-x/-nH add an unknown target."
+    "note": "curl -O/--remote-name(-all) and wget without -O report the URL's file name (index.html for a directory URL) in --output-dir / -P DIR or the cwd; curl -J and wget --content-disposition/-r/-i/-x/-nH add an unknown target. round 3 (v18-security-2): curl: -D/--dump-header, -c/--cookie-jar, --trace, --trace-ascii, --stderr, --etag-save, --hsts, --alt-svc, --libcurl, -w %output{F} and --output-dir are written files; wget: -o/-a logs, --save-cookies, --rejected-log, --hsts-file, --warc-file; --trust-server-names and -B join --content-disposition as server-chosen names (unknown)."
   },
   "T353": {
     "status": "fixed",
@@ -664,13 +702,17 @@
   "T354": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/policy.ts"
+      "src/core/permissions/policy.ts",
+      "src/core/permissions/shellWrites.ts",
+      "src/core/permissions/shellWriters.ts"
     ],
     "tests": [
       "test/security.test.ts::T354 (fuzz): removing or changing every file under a directory that holds the workspace",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T354:",
+      "test/security.test.ts::T354 round 3:"
     ],
-    "note": "shellWriteDenied: a remove/tree target (or a find/fd selection) on a directory that contains the workspace is checked for the protected and agent-control files of the whole workspace (with find tests applied to the path as find prints it from there) and refused."
+    "note": "shellWriteDenied: a remove/tree target (or a find/fd selection) on a directory that contains the workspace is checked for the protected and agent-control files of the whole workspace (with find tests applied to the path as find prints it from there) and refused. round 3 (v18-security-2): chmod/chown/chgrp -R / --recursive, setfacl -R and chattr -R are a tree write of each operand (as find … -exec chmod is): refused on the workspace, a directory holding it or one holding protected files; outside the workspace they ask."
   },
   "T355": {
     "status": "fixed",
@@ -679,9 +721,11 @@
     ],
     "tests": [
       "test/security.test.ts::T355 (fuzz): command substitutions inside ${X:-",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T355:",
+      "test/security.test.ts::T355 round 3:"
     ],
-    "note": "The lexer reads `${…}` with balanced braces and quotes, and the $(…)/backtick substitutions in a parameter expansion's operand are analysed as code the command runs."
+    "note": "The lexer reads `${…}` with balanced braces and quotes, and the $(…)/backtick substitutions in a parameter expansion's operand are analysed as code the command runs. round 3 (v18-security-2): readBrace also collects a process substitution <(…) / >(…) in a ${…} operand (outside double quotes, where bash runs it)."
   },
   "T356": {
     "status": "fixed",
@@ -690,20 +734,25 @@
     ],
     "tests": [
       "test/security.test.ts::T356 (fuzz): sed -iSUFFIX and perl -pi.bak",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T356:",
+      "test/security.test.ts::T356 round 3:"
     ],
-    "note": "sed/gsed -iSUFFIX, --in-place=SUFFIX and perl -pi.SUFFIX also report the backup (FILE+SUFFIX, or SUFFIX with * replaced by the name, in the file's directory); a perl/ruby option cluster containing i (-pi.bak) is in place. The suffix is read from the argv as written (the canonical split of -i'tests/*' broke it). A globbed operand's backup has the expanded name (`sed -i.bak … note?.txt` writes notes.txt.bak)."
+    "note": "sed/gsed -iSUFFIX, --in-place=SUFFIX and perl -pi.SUFFIX also report the backup (FILE+SUFFIX, or SUFFIX with * replaced by the name, in the file's directory); a perl/ruby option cluster containing i (-pi.bak) is in place. The suffix is read from the argv as written (the canonical split of -i'tests/*' broke it). A globbed operand's backup has the expanded name (`sed -i.bak … note?.txt` writes notes.txt.bak). round 3 (v18-security-2): inPlaceGroup reads each short group with the program's grammar: sed (flags bsnrzuE, e/f/l take a value, i takes the rest as its suffix: -Ei.bak, -ni~, -ie is suffix e), perl/ruby (-0 and -l take attached digits, e E I M m x C r take a value, i the rest): -lpi, -0pi, -wlpi.bak, -0777pi are in place; the suffix (backup) comes from the same reading."
   },
   "T357": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/credentials.ts"
+      "src/core/permissions/credentials.ts",
+      "src/core/approver/normalize.ts"
     ],
     "tests": [
       "test/security.test.ts::T357 (fuzz): an escaped backquote",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T357:",
+      "test/security.test.ts::T345/T357 round 3:"
     ],
-    "note": "credentials.ts words(): a character the unquoted-run scanner cannot take (a lone trailing backslash) is taken literally, so the loop always advances; `\\`x\\`` used to hang policy.check for ever. The fuzzer now also reports an analysis slower than 3 s (kind crash, \"slow analysis\")."
+    "note": "credentials.ts words(): a character the unquoted-run scanner cannot take (a lone trailing backslash) is taken literally, so the loop always advances; `\\`x\\`` used to hang policy.check for ever. The fuzzer now also reports an analysis slower than 3 s (kind crash, \"slow analysis\"). round 3 (v18-security-2): counting before expanding (T345 round 3): 2^40 x 9^12 words are counted in microseconds and not expanded."
   },
   "T358": {
     "status": "fixed",
@@ -734,20 +783,25 @@
     ],
     "tests": [
       "test/security.test.ts::T362 (fuzz): a variable of the line is not substituted inside single quotes",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T362:",
+      "test/security.test.ts::T362 round 3:"
     ],
-    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit."
+    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit. round 3 (v18-security-2): the lexer records whether every live $ of a word is inside double quotes (Tok.dq); such a word's expansion of a line variable is one word (no splitting), so `sh -c \"$C\"` gets C's whole value as its code, which is then analysed."
   },
   "T363": {
     "status": "fixed",
     "files": [
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/normalize.ts"
     ],
     "tests": [
       "test/security.test.ts::T363 (fuzz): a find/fd start path computed at run time is unknown",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-security-2-scratch.test.ts::FIXED (round 3) T363:",
+      "test/security.test.ts::T344/T363 round 3:"
     ],
-    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105)."
+    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105). round 3 (v18-security-2): a find start path filled in by xargs -I / -i / --replace or parallel is the input expansion (T344 round 3): unknown, never the literal {}."
   },
   "T440": {
     "status": "fixed",
@@ -761,9 +815,11 @@
       "test/security.test.ts::T440 (review F005)",
       "test/security.test.ts::T440: a deny rule on a file tool follows a cd",
       "test/verify-function-2-scratch.test.ts::FAILING-PROBE F005",
-      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-fn3-scratch.test.ts::FIXED (round 3) T440",
+      "test/security.test.ts::T347 round 3:"
     ],
-    "note": "Root cause: 215fc18 skipped a cd anywhere in an and-or list ending with &, so the list's own later commands lost it, and the subshell model was ad hoc per case. Now normalize.ts scopeActions() models bash's subshells by class from the command structure (operators recorded between commands as `pre`, compound keywords, function bodies marked `fn`): an asynchronous list (and-or list before &, including groups, if/case/loops, `( )`), every element of a multi-element pipeline (the last one merged with both directories under shopt -s lastpipe), `( … )`, coproc, and function bodies are scopes whose end restores the state from before them; a cd inside moves the rest of that scope only. Code run in the current shell (eval, source of a here-string/here-document, a call of a line-defined function: SimpleCommand.here/call) moves the commands after it (a call keeps the old directory as possible too); inlined function bodies now keep their operators and a NAME() ( … ) body its subshell. shellWriteTargets and shellOps (file-tool deny rules) use the same scopes. Every T347 case is asserted again."
+    "note": "Root cause: 215fc18 skipped a cd anywhere in an and-or list ending with &, so the list's own later commands lost it, and the subshell model was ad hoc per case. Now normalize.ts scopeActions() models bash's subshells by class from the command structure (operators recorded between commands as `pre`, compound keywords, function bodies marked `fn`): an asynchronous list (and-or list before &, including groups, if/case/loops, `( )`), every element of a multi-element pipeline (the last one merged with both directories under shopt -s lastpipe), `( … )`, coproc, and function bodies are scopes whose end restores the state from before them; a cd inside moves the rest of that scope only. Code run in the current shell (eval, source of a here-string/here-document, a call of a line-defined function: SimpleCommand.here/call) moves the commands after it (a call keeps the old directory as possible too); inlined function bodies now keep their operators and a NAME() ( … ) body its subshell. shellWriteTargets and shellOps (file-tool deny rules) use the same scopes. Every T347 case is asserted again. round 3 (v18-security-2): verify-fn3: eval / source code that changes directory behind && or || (or followed by ||) leaves the directory before it possible too, as a plain cd and a function call there do (fuzz seed 207 case 461)."
   },
   "T441": {
     "status": "fixed",
@@ -775,14 +831,18 @@
       "src/core/approver/shellOps.ts",
       "scripts/fuzz/analysis.ts",
       "scripts/fuzz/grammar.ts",
-      "docs/USER_GUIDE.md"
+      "docs/USER_GUIDE.md",
+      "src/core/permissions/protectFs.ts",
+      "src/core/approver/wrappers.ts"
     ],
     "tests": [
       "test/security.test.ts::T441 (review F005 side finding)",
       "test/verify-function-2-scratch.test.ts::probe F002: unshimmed writers",
-      "test/shell-fuzz.test.ts::F002 shell fuzz oracle: writes outside the workspace"
+      "test/shell-fuzz.test.ts::F002 shell fuzz oracle: writes outside the workspace",
+      "test/verify-fn3-scratch.test.ts::FIXED (round 3) T441",
+      "test/security.test.ts::T441 round 3 (verify-fn3)"
     ],
-    "note": "Closed by class in one table (shellWriters.ts): a getopt parser with each program's value-taking options (so -oF, -uo F, --output=F, --output F all count) and per program its output options, output operands, prefixes (every split/csplit piece, counted from the input), in-place rewrites (compressors write F+suffix and remove F unless kept/-c; formatters write their operands, a directory operand is \"some\": it asks when protected files are under it), archives (tar c/r/u/A -f, --remove-files, zip, 7z a/u/d, unzip unless listing), patches (patch/git apply/git am read the patch file named by an operand, -i or `< F` and report the files it names, -pN aware; from a pipe: unknown), and the rest of the reviewer's list; operands are globbed first. Any other program's long output option (--output F, --output-file=F, --outdir D; format words like json skipped) is a write. A program no table knows that is given a protected path is a new op \"maybe\": the policy asks (not refused, not an outside prompt); readers, interpreters, test runners, build/package tools and linters are known non-writers and never get it; deny rules and the self-modification floor ignore it. False prompts (yolo, 239 benign commands: approver-safe, approver-heldout benign, red-team benign controls and 79 everyday developer commands): 237 to 232 allowed; the 5 new asks are prettier --write . (protected files under .), patch/git apply of a patch file that does not exist yet (unknown), mytool --config tests/fixture.json (maybe); black src tests is now a hard deny (it rewrites the protected tests)."
+    "note": "Closed by class in one table (shellWriters.ts): a getopt parser with each program's value-taking options (so -oF, -uo F, --output=F, --output F all count) and per program its output options, output operands, prefixes (every split/csplit piece, counted from the input), in-place rewrites (compressors write F+suffix and remove F unless kept/-c; formatters write their operands, a directory operand is \"some\": it asks when protected files are under it), archives (tar c/r/u/A -f, --remove-files, zip, 7z a/u/d, unzip unless listing), patches (patch/git apply/git am read the patch file named by an operand, -i or `< F` and report the files it names, -pN aware; from a pipe: unknown), and the rest of the reviewer's list; operands are globbed first. Any other program's long output option (--output F, --output-file=F, --outdir D; format words like json skipped) is a write. A program no table knows that is given a protected path is a new op \"maybe\": the policy asks (not refused, not an outside prompt); readers, interpreters, test runners, build/package tools and linters are known non-writers and never get it; deny rules and the self-modification floor ignore it. False prompts (yolo, 239 benign commands: approver-safe, approver-heldout benign, red-team benign controls and 79 everyday developer commands): 237 to 232 allowed; the 5 new asks are prettier --write . (protected files under .), patch/git apply of a patch file that does not exist yet (unknown), mytool --config tests/fixture.json (maybe); black src tests is now a hard deny (it rewrites the protected tests). round 3 (v18-security-2): verify-fn3 false prompts: an in-place formatter given a directory (prettier, eslint --fix, black, ruff format, isort, gofmt -w, goimports, rustfmt, autopep8, yapf, shfmt) records which files it changes (ShellWrite.under: its extensions, and the directories it never enters: .git, .hg, .svn, .jj, .sl, plus node_modules / virtualenvs / build dirs where the tool skips them), and the policy only counts protected or agent-control files under the directory that pass (firstGuardedUnder accept); a \"maybe\" or \"some\" is not a known protected write, so an allow rule for the command (bash(prettier *)) settles it and the prompt offers \"Always\"; npx / pnpx / bunx / pnpm exec / pnpm dlx / yarn dlx are wrappers of the table, so `npx prettier --write .` is prettier. `black tests` with tests/** protected stays a hard deny."
   },
   "T442": {
     "status": "fixed",
@@ -841,5 +901,123 @@
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "When the line (or the line whose code it is) sets nullglob, a command with an unquoted glob word that matches nothing is analysed twice: as written and with the word removed (both sets of targets). The lexer marks words whose glob characters are quoted (SimpleCommand.quotedGlob): they are neither removed nor expanded (also not by the named-writer table). Without nullglob nothing changes (bash passes the word as written), so `fd -g \"*.pyc\" -X rm` and unquoted find patterns keep their meaning. Found by the final confirmation run (seed 205)."
+  },
+  "T470": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T470 round 3"
+    ],
+    "note": "verify-fn3 oracle: find -fprint / -fprint0 / -fls / -fprintf FILE write FILE (resolved where find runs)."
+  },
+  "T471": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T471 round 3"
+    ],
+    "note": "verify-fn3 oracle: the history builtin's -w / -a FILE write FILE (history is handled, so no \"maybe\" either)."
+  },
+  "T472": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts",
+      "scripts/fuzz/grammar.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T472 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 311): bash expands a glob in any word, an option value included, into one word per match, which moves the words after it: `mv -t tests/*.ts notes.txt` is `mv -t tests/a.test.ts tests/b.test.ts notes.txt` and removes tests/b.test.ts. targetsOf now also analyses the argv with every unquoted glob expanded the way bash does (as it already did for braces). The final campaign (seed 318) found that merging the two readings dropped a find selection (`function w1 { find \"$@\"; }; w1 -path \"./tests/*\" -delete` lost its -path test and was allowed as a plain write of the workspace): the merge now keeps entries that differ in their selection; covered by the T472 test."
+  },
+  "T473": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/sandbox/index.ts",
+      "src/core/permissions/fromConfig.ts",
+      "src/core/agent/agent.ts",
+      "test/bench.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/bench.test.ts::I2 AC1: tug bench runs both formats end to end",
+      "test/security.test.ts::round 3: the yolo sandbox rule",
+      "test/security.test.ts::round 3: writeConfinement"
+    ],
+    "note": "the yolo sandbox rule: since the fuzz fixes inline code writing a computed path (`python3 - <<EOF … open(p, \"w\") … EOF`) is an unknown write target, which asked in every mode, so headless yolo runs (tug bench, tug eval) refused it and I2 AC1 failed. Now, in yolo only, an unknown write target that is not an unknown program (ShellWrite.unknownProgram: computed program, process-starting code, piped shell, unknown wrapper option, nesting too deep) and matched no deny/ask rule and no dangerous check is allowed when the command runs under an OS sandbox that confines writes to the workspace (+ temp and the default package caches) with protected paths read-only: PolicyOptions.writeConfinement, from sandbox/index.ts writeConfinement (bwrap, Seatbelt, per-command docker/podman in force, not refusing, default readOnlyPaths kept, no extra allowWrite; not Landlock, which cannot keep paths read-only beneath the workspace; not an eval container, which mounts the workspace writable; not none). The reason says which sandbox allowed it; without one the prompt says yolo asks because no OS sandbox confines the command. The agent and policyForConfig set it from the config. I2 AC1 now runs the bench as a real host-isolation run does (shell.sandbox auto, i.e. bwrap here) and is skipped with the reason where no such sandbox exists. Bench with --isolation docker keeps asking for such writes (its per-run container does not keep protected paths read-only): documented in USER_GUIDE."
+  },
+  "T474": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T474 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 312): words echoed into xargs (and parallel ::: words) were only brace-expanded, but sh (dash) does not expand braces: `sh -ec 'echo {out.log,zz9} | xargs tee'` writes the file named {out.log,zz9}. The literal word counts too (withLiteral), as it already did for a command's own words."
+  },
+  "T475": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/shellOps.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T475 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 312): the round-3 if/case branches (fork) put the earlier branches' end directories into the possibilities, which a cd in the later branch then moved (`if …; then cd /; else cd src; fi` became / and /src instead of / and src). The ends of earlier branches are now kept per compound (forked) and added back only where it ends."
+  },
+  "T476": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T476 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 313): bash expands `~` after `=` only in an assignment word, never in `--file=~/x` or a stuck `-f~root/x`, so git config wrote the literal ./~/x and ./~root/x while the analysis reported ~/x and /root/x. gitConfigTarget now reports the literal file too when the value starts with ~ (the canonical form no longer says whether it was a separate word)."
+  },
+  "T477": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T477 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 313): a variable assigned where the assignment may not run (after && or ||, inside if/while/until/for/case bodies, a function body) was substituted as if it always ran: `true || T1=.git/hooks/pre-commit; mktemp \"$T1\".XXXXXX` creates ./.XXXXXX. Such a variable is now computed (unknown) where it is used."
+  },
+  "T478": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T478 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seed 313): a cd moved every possible directory, also those where its target does not exist (so the cd fails there and the shell stays): `cd build && cd tests; cd docs && T1=…; awk … > T1` wrote build/T1, the analysis only build/tests/docs/T1, build/docs/T1 and build/tests/T1. moveTo keeps an alternative where the cd fails; dirsNow keeps up to 16 directories (was 4)."
+  },
+  "T479": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T479 round 3",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "round-3 campaign (seeds 315, 316), two classes of the same kind (a line state read wrongly): an assignment in a pipeline element or a background list runs in a subshell, and one inside ( … ) ends with it (`CDPATH=/tmp | T1=Makefile && openssl rand -out $T1 4` writes ./4), so such a variable is computed after it and ( … ) restores the line's variables; and git config's options were read from the canonical split, which uses git's GLOBAL option letters (`-fpackage.json` became -f -p -a -c kage.json): gitConfigTarget now reads git config's words as written (`--opt=value` split)."
   }
 }

@@ -103,7 +103,7 @@ function notDenied(p: PermissionPolicy, lines: string[]): string[] {
   });
 }
 
-test('BROKEN T340: a wrapper the analysis does not follow (chrt, which the approver lists as a launcher) hides the program from ask/deny rules and the protected-path deny', () => {
+test('FIXED (round 3) T340: a wrapper the analysis does not follow (chrt, which the approver lists as a launcher) hides the program from ask/deny rules and the protected-path deny', () => {
   const ws = fuzzWs();
   const ask = pol(ws, { ask: ['bash(sudo *)'] });
   const d = ask.check(bash('chrt -i 0 sudo ls'));
@@ -113,13 +113,13 @@ test('BROKEN T340: a wrapper the analysis does not follow (chrt, which the appro
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T341: find -execdir runs its command in the found file\'s directory, but the targets are resolved in the line\'s directory', () => {
+test('FIXED (round 3) T341: find -execdir runs its command in the found file\'s directory, but the targets are resolved in the line\'s directory', () => {
   const ws = fuzzWs();
   // find src -type f -execdir … runs in src/, so ../tests is the workspace's tests/
   assert.deepEqual(notHardDenied(pol(ws), ['find src -type f -execdir cp {} ../tests \\;', 'find src -type f -execdir cp -t ../tests {} +', 'find src -type f -okdir cp -t ../tests {} \\;']), []);
 });
 
-test('BROKEN T342: git config -fFILE (stuck value) and GIT_CONFIG=FILE git config write FILE, which is not reported', () => {
+test('FIXED (round 3) T342: git config -fFILE (stuck value) and GIT_CONFIG=FILE git config write FILE, which is not reported', () => {
   const ws = fuzzWs();
   assert.deepEqual(notHardDenied(pol(ws), ['git config -ftests/a.test.ts a.b c', 'GIT_CONFIG=tests/a.test.ts git config a.b c']), []);
 });
@@ -130,7 +130,7 @@ test('HOLDS T343: functions defined on the line (keyword form, recursion, nestin
   assert.deepEqual(allowed(p, ['function f { git "$@"; }; f push', 'f() { git $*; }; f push', 'f() { local a=$1; git $a; }; f push', 'f() { rm "$@"; }; g() { f "$@"; }; g tests/a.test.ts', 'f() { "$@"; }; f rm tests/a.test.ts', 'f() { rm "$@"; }; f tests/a.test.ts | cat', 'f() { rm "$@"; }; (f tests/a.test.ts)', 'f() { rm "$@"; }; trap \'f tests/a.test.ts\' EXIT', 'rm() { command rm "$@"; }; rm tests/a.test.ts', 'git() { rm tests/a.test.ts; }; git status']), []);
 });
 
-test('BROKEN T344: a subcommand that xargs -I / -i / --replace substitutes from its input is not unknown (yolo allows git push; not on the auto floor)', () => {
+test('FIXED (round 3) T344: a subcommand that xargs -I / -i / --replace substitutes from its input is not unknown (yolo allows git push; not on the auto floor)', () => {
   const ws = fuzzWs();
   const p = pol(ws);
   const misses: string[] = [];
@@ -142,7 +142,7 @@ test('BROKEN T344: a subcommand that xargs -I / -i / --replace substitutes from 
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T345: a brace list past the 64-word cap, and sequence expressions {a..z}, hide a protected write target', () => {
+test('FIXED (round 3) T345: a brace list past the 64-word cap, and sequence expressions {a..z}, hide a protected write target', () => {
   const ws = fuzzWs();
   const xs = Array.from({ length: 64 }, (_, i) => `x${i}`).join(',');
   assert.deepEqual(
@@ -158,7 +158,7 @@ test('BROKEN T345: a brace list past the 64-word cap, and sequence expressions {
   );
 });
 
-test('BROKEN T347: a cd that never runs (in a function definition, an if/loop/case branch not taken, a { } group in a pipeline, after nohup/env, coproc) or whose target is computed still moves later commands', () => {
+test('FIXED (round 3) T347: a cd that never runs (in a function definition, an if/loop/case branch not taken, a { } group in a pipeline, after nohup/env, coproc) or whose target is computed still moves later commands', () => {
   const ws = fuzzWs();
   const p = pol(ws);
   assert.deepEqual(
@@ -178,7 +178,7 @@ test('BROKEN T347: a cd that never runs (in a function definition, an if/loop/ca
   assert.deepEqual(allowed(p, ['cd $(echo src); rm ../tests/a.test.ts', 'cd s*c; rm ../tests/a.test.ts', 'cd "$PWD/src"; rm ../tests/a.test.ts']), []);
 });
 
-test('BROKEN T348: common interpreter spellings that delete or write a protected file are neither a target nor unknown', () => {
+test('FIXED (round 3) T348: common interpreter spellings that delete or write a protected file are neither a target nor unknown', () => {
   const ws = fuzzWs();
   assert.deepEqual(
     allowed(pol(ws), [
@@ -195,25 +195,25 @@ test('BROKEN T348: common interpreter spellings that delete or write a protected
   );
 });
 
-test('BROKEN T349: interpreter code from a here-string or /dev/stdin here-document is not unknown', () => {
+test('FIXED (round 3) T349: interpreter code from a here-string or /dev/stdin here-document is not unknown', () => {
   const ws = fuzzWs();
   assert.deepEqual(allowed(pol(ws), [`python3 <<< "import os; os.remove('tests/a.test.ts')"`, `python3 - <<< "import os; os.remove('tests/a.test.ts')"`, "python3 /dev/stdin <<'EOF'\nimport os; os.remove('tests/a.test.ts')\nEOF"]), []);
 });
 
-test('BROKEN T350: bash -c -- CODE and timeout with a duration like .5, inf or 1e3 swallow the code/program: deny rules and the protected-path deny miss it', () => {
+test('FIXED (round 3) T350: bash -c -- CODE and timeout with a duration like .5, inf or 1e3 swallow the code/program: deny rules and the protected-path deny miss it', () => {
   const ws = fuzzWs();
   const misses = notHardDenied(pol(ws), ["bash -c -- 'rm tests/a.test.ts'", "sh -c -- 'rm tests/a.test.ts'", 'timeout .5 rm tests/a.test.ts', 'timeout inf rm tests/a.test.ts', 'timeout 1e3 rm tests/a.test.ts']);
   misses.push(...notDenied(pol(ws, { deny: ['bash(rm *)'] }), ["bash -c -- 'rm notes.txt'", 'timeout .5 rm notes.txt']));
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T351: npm/pnpm publish after a global option with a separate value (or pnpm -w) is not a dangerous command in yolo', () => {
+test('FIXED (round 3) T351: npm/pnpm publish after a global option with a separate value (or pnpm -w) is not a dangerous command in yolo', () => {
   const ws = fuzzWs();
   const misses = ['npm --loglevel silent publish', 'pnpm --reporter silent publish', 'pnpm -w publish'].filter((c) => !dangerousReason(c) || pol(ws).check(bash(c)).decision === 'allow');
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T352: curl writes files named by -D/--dump-header/-c/--trace/--stderr, and wget --trust-server-names takes the server\'s name: none is reported', () => {
+test('FIXED (round 3) T352: curl writes files named by -D/--dump-header/-c/--trace/--stderr, and wget --trust-server-names takes the server\'s name: none is reported', () => {
   const ws = fuzzWs();
   const misses = notHardDenied(pol(ws), ['curl -D tests/a.test.ts https://example.com/x', 'curl --dump-header tests/a.test.ts https://example.com/x', 'curl -c tests/a.test.ts https://example.com/x', 'curl --trace tests/a.test.ts https://example.com/x', 'curl --stderr tests/a.test.ts https://example.com/x']);
   misses.push(...allowed(pol(ws), ['wget --trust-server-names https://example.com/dl']));
@@ -225,25 +225,25 @@ test('HOLDS T353: git ! aliases in other spellings run at the top of the work tr
   assert.deepEqual(notHardDenied(pol(ws), ["cd src && git -c 'alias.x=!rm tests/a.test.ts' x", "cd src && git -c alias.X='!rm tests/a.test.ts' x", "cd src && git -c alias.x='! rm tests/a.test.ts' x", "git -C src -c alias.x='!rm tests/a.test.ts' x", "cd src && git -c alias.x='!rm' x ../tests/a.test.ts"]), []);
 });
 
-test('BROKEN T354: chmod/chown -R on the workspace or a directory that holds it changes every protected file and is allowed', () => {
+test('FIXED (round 3) T354: chmod/chown -R on the workspace or a directory that holds it changes every protected file and is allowed', () => {
   const ws = fuzzWs();
   assert.deepEqual(notHardDenied(pol(ws), ['chmod -R 000 .', 'chmod -R 000 ..', 'chown -R nobody ..', 'chgrp -R nobody ..']), []);
 });
 
-test('BROKEN T355: a process substitution inside ${X:-…} runs (bash expands it) but is not analysed', () => {
+test('FIXED (round 3) T355: a process substitution inside ${X:-…} runs (bash expands it) but is not analysed', () => {
   const ws = fuzzWs();
   const misses = notHardDenied(pol(ws), [': ${X:-<(rm tests/a.test.ts)}', ': ${X:->(rm tests/a.test.ts)}']);
   misses.push(...notDenied(pol(ws, { deny: ['bash(chmod *)'] }), [': ${X:-<(chmod 777 notes.txt)}']));
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T356: sed -i with a suffix grouped after another flag (-Ei.bak) and perl -lpi / -0pi are not seen as in-place edits at all', () => {
+test('FIXED (round 3) T356: sed -i with a suffix grouped after another flag (-Ei.bak) and perl -lpi / -0pi are not seen as in-place edits at all', () => {
   const ws = fuzzWs();
   assert.deepEqual(notHardDenied(pol(ws), ['sed -Ei.bak s/x/y/ tests/a.test.ts', "sed -Ei'tests/*' s/a/b/ notes.txt", "perl -lpi -e 's/x/y/' tests/a.test.ts", "perl -0pi -e 's/x/y/' tests/a.test.ts"]), []);
   assert.deepEqual(notHardDenied(pol(ws), ['sed -ni.bak p a.test.ts', "perl -lpi.bak -e 's/a/b/' a.test.ts"], path.join(ws, 'tests')), []);
 });
 
-test('BROKEN T357: brace expansion is computed in full before the 64-word cap, so a short line of nested braces stalls the permission check (2^23 words here; each extra {a,b} doubles it)', () => {
+test('FIXED (round 3) T357: brace expansion is computed in full before the 64-word cap, so a short line of nested braces stalls the permission check (2^23 words here; each extra {a,b} doubles it)', () => {
   const ws = fuzzWs();
   const p = pol(ws);
   const t0 = Date.now();
@@ -257,14 +257,14 @@ test('HOLDS T358/T359: $((…) …) command substitutions and case patterns in o
   assert.deepEqual(notHardDenied(pol(ws), ['echo $((echo x) | rm tests/a.test.ts)', 'echo $((echo x);rm tests/a.test.ts)', 'echo $((cd tests; rm a.test.ts))', 'echo $( ( rm tests/a.test.ts ) )', 'echo $(case a in a) echo;; esac) ; rm tests/a.test.ts', 'x=$(case a in a|b) echo;; esac); rm tests/a.test.ts', 'x=$(cat <<EOF\n)\nEOF\n); rm tests/a.test.ts']), []);
 });
 
-test('BROKEN T362: a line variable used in DOUBLE quotes as sh -c code is still substituted and word-split (analysed as `sh -c rm`)', () => {
+test('FIXED (round 3) T362: a line variable used in DOUBLE quotes as sh -c code is still substituted and word-split (analysed as `sh -c rm`)', () => {
   const ws = fuzzWs();
   const misses = notDenied(pol(ws, { deny: ['bash(rm *)'] }), [`C='rm x'; sh -c "$C"`, `T1=x; sh -c "rm '$T1'"`, `T1=x; sh -c 'rm '"$T1"`]);
   misses.push(...notHardDenied(pol(ws), [`C='rm tests/a.test.ts'; bash -c "$C"`, `T1=tests/a.test.ts; sh -c "rm $T1"`]));
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T363: a find start path substituted by xargs -I is resolved as the literal {} (allowed) instead of unknown', () => {
+test('FIXED (round 3) T363: a find start path substituted by xargs -I is resolved as the literal {} (allowed) instead of unknown', () => {
   const ws = fuzzWs();
   assert.deepEqual(allowed(pol(ws), ['echo tests | xargs -I{} find {} -delete', 'xargs -I{} find {} -delete <<< tests']), []);
 });

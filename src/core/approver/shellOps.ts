@@ -53,6 +53,7 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
   let also: string[] = [];
   const scopes = scopeActions(n, command);
   const snaps: { dir: string; stack: string[]; also: string[] }[] = [];
+  const forked = new Map<number, string[]>();
   const reads = (p: string) => {
     for (const d of new Set([dir, ...also])) out.reads.push(path.resolve(d, p));
   };
@@ -61,6 +62,16 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
       const st = snaps[a.to];
       if (!st) continue;
       if (a.kind === 'restore') ({ dir, stack, also } = { dir: st.dir, stack: [...st.stack], also: [...st.also] });
+      else if (a.kind === 'fork') {
+        // T347 round 3: the next branch of an if/case starts where it started; the earlier branches' ends are possible
+        // again after the compound (T475: not moved by a cd in this branch)
+        forked.set(a.to, [...new Set([...(forked.get(a.to) ?? []), dir, ...also])]);
+        also = [...st.also];
+        dir = st.dir;
+      } else if (forked.has(a.to)) {
+        also = [...new Set([...also, ...forked.get(a.to)!, st.dir, ...st.also])].filter((d) => d !== dir);
+        forked.delete(a.to);
+      }
       else also = [...new Set([...also, st.dir, ...st.also])].filter((d) => d !== dir);
     }
     snaps[ci] = { dir, stack: [...stack], also: [...also] };

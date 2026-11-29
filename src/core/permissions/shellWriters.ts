@@ -18,6 +18,8 @@ export interface NamedWrite {
   path: string;
   op: 'write' | 'remove' | 'tree' | 'some';
   by: string;
+  /** T441 round 3 (verify-fn3): a directory operand: the files under it the tool changes (see ShellWrite.under). */
+  under?: { exts?: string[]; skip: string[] };
 }
 
 export interface WriterResult {
@@ -102,19 +104,27 @@ const COMPRESSORS: Record<string, { suffix: string; values: string; keep?: boole
 };
 
 /** Formatters and fixers that rewrite their file operands in place (with the option that turns that on, if any). */
-const IN_PLACE: Record<string, { when?: string[]; unless?: string[]; values?: string; longValues?: string[]; sub?: string[] }> = {
-  prettier: { when: ['--write', '-w'], longValues: ['--config', '--ignore-path', '--plugin', '--parser', '--log-level', '--cache-location', '--stdin-filepath'] },
-  eslint: { when: ['--fix'], values: 'cf', longValues: ['--config', '--format', '--ext', '--rule', '--plugin', '--parser', '--resolve-plugins-relative-to', '--rulesdir', '--ignore-path', '--output-file', '--max-warnings', '--cache-location', '--env', '--global', '--parser-options'] },
-  black: { unless: ['--check', '--diff'], values: 'lSct', longValues: ['--line-length', '--target-version', '--config', '--include', '--exclude', '--extend-exclude', '--force-exclude', '--stdin-filename', '--workers', '--required-version', '--python-cell-magics'] },
-  ruff: { sub: ['format'], unless: ['--check', '--diff'], longValues: ['--config', '--line-length', '--target-version', '--exclude', '--extend-exclude', '--stdin-filename', '--select', '--ignore', '--extend-select', '--output-format'] },
-  gofmt: { when: ['-w'] },
-  goimports: { when: ['-w'], values: '' },
-  rustfmt: { unless: ['--check'], longValues: ['--edition', '--config-path', '--config', '--emit', '--color'] },
+/** T441 round 3 (verify-fn3): directories formatters never descend into (VCS stores), and the usual tool-specific ones. */
+const VCS_DIRS = ['.git', '.hg', '.svn', '.jj', '.sl'];
+const PRETTIER_EXTS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'json', 'json5', 'jsonc', 'css', 'scss', 'less', 'md', 'mdx', 'markdown', 'yaml', 'yml', 'html', 'htm', 'vue', 'graphql', 'gql', 'hbs', 'handlebars'];
+/**
+ * In-place rewriters. `exts` / `skip` (T441 round 3): on a directory operand they change only files with these
+ * extensions, and never under these directory names (VCS stores always; node_modules, virtualenvs … where the tool
+ * skips them by default), so `black .` in a git repository does not touch .git.
+ */
+const IN_PLACE: Record<string, { when?: string[]; unless?: string[]; values?: string; longValues?: string[]; sub?: string[]; exts?: string[]; skip?: string[] }> = {
+  prettier: { when: ['--write', '-w'], longValues: ['--config', '--ignore-path', '--plugin', '--parser', '--log-level', '--cache-location', '--stdin-filepath'], exts: PRETTIER_EXTS, skip: ['node_modules'] },
+  eslint: { when: ['--fix'], values: 'cf', longValues: ['--config', '--format', '--ext', '--rule', '--plugin', '--parser', '--resolve-plugins-relative-to', '--rulesdir', '--ignore-path', '--output-file', '--max-warnings', '--cache-location', '--env', '--global', '--parser-options'], exts: ['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts', 'vue'], skip: ['node_modules'] },
+  black: { unless: ['--check', '--diff'], values: 'lSct', longValues: ['--line-length', '--target-version', '--config', '--include', '--exclude', '--extend-exclude', '--force-exclude', '--stdin-filename', '--workers', '--required-version', '--python-cell-magics'], exts: ['py', 'pyi', 'ipynb'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '_build', 'buck-out', 'build', 'dist'] },
+  ruff: { sub: ['format'], unless: ['--check', '--diff'], longValues: ['--config', '--line-length', '--target-version', '--exclude', '--extend-exclude', '--stdin-filename', '--select', '--ignore', '--extend-select', '--output-format'], exts: ['py', 'pyi', 'ipynb'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '.ruff_cache', '_build', 'buck-out', 'build', 'dist', 'site-packages'] },
+  gofmt: { when: ['-w'], exts: ['go'] },
+  goimports: { when: ['-w'], values: '', exts: ['go'] },
+  rustfmt: { unless: ['--check'], longValues: ['--edition', '--config-path', '--config', '--emit', '--color'], exts: ['rs'] },
   'clang-format': { when: ['-i'], longValues: ['--style', '--assume-filename', '--lines', '--offset', '--length', '--fallback-style'] },
-  autopep8: { when: ['-i', '--in-place'], longValues: ['--select', '--ignore', '--max-line-length', '--aggressive', '--global-config', '--exclude'] },
-  isort: { unless: ['--check-only', '--check', '-c', '--diff', '--stdout'], longValues: ['--settings-path', '--profile', '--line-length', '--skip', '--src'] },
-  yapf: { when: ['-i', '--in-place'], longValues: ['--style', '--exclude', '--lines'] },
-  shfmt: { when: ['-w', '--write'], values: 'ilf', longValues: ['--indent', '--language-dialect', '--filename'] },
+  autopep8: { when: ['-i', '--in-place'], longValues: ['--select', '--ignore', '--max-line-length', '--aggressive', '--global-config', '--exclude'], exts: ['py', 'pyi'] },
+  isort: { unless: ['--check-only', '--check', '-c', '--diff', '--stdout'], longValues: ['--settings-path', '--profile', '--line-length', '--skip', '--src'], exts: ['py', 'pyi', 'pyx', 'pxd'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '_build', 'buck-out', 'build', 'dist'] },
+  yapf: { when: ['-i', '--in-place'], longValues: ['--style', '--exclude', '--lines'], exts: ['py', 'pyi'] },
+  shfmt: { when: ['-w', '--write'], values: 'ilf', longValues: ['--indent', '--language-dialect', '--filename'], exts: ['sh', 'bash', 'mksh', 'bats'] },
   dos2unix: {},
   unix2dos: {},
   mogrify: {},
@@ -550,12 +560,13 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
     }
     case 'chattr': {
       const pos = a.filter((x, k) => !/^[-+=][a-zA-Z]+$/.test(x) && a[k - 1] !== '-v' && a[k - 1] !== '-p' && x !== '-v' && x !== '-p' && x !== '-R' && x !== '-V' && x !== '-f');
-      for (const f of pos) w(f, 'chattr');
+      // T354 round 3: -R changes every file under each operand
+      for (const f of pos) w(f, 'chattr', a.some((x) => /^-[A-Za-z]*R/.test(x)) ? 'tree' : 'write');
       break;
     }
     case 'setfacl': {
       const p = getopt(a, 'mxMX', ['--modify', '--remove', '--modify-file', '--remove-file', '--set', '--set-file']);
-      for (const f of p.pos) w(f, 'setfacl');
+      for (const f of p.pos) w(f, 'setfacl', a.some((x) => x === '-R' || x === '--recursive' || /^-[a-zA-Z]*R/.test(x)) ? 'tree' : 'write');
       break;
     }
     case 'ed':
@@ -646,7 +657,11 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
           if (nk >= 0) w(words[nk + 2], prog);
           else for (const f of p.pos) w(f, prog);
         } else if (prog === 'sponge') w(p.pos[0], 'sponge');
-        else for (const f of p.pos) w(f, `${prog} (in place)`, isDir(f) ? 'some' : 'write');
+        else
+          for (const f of p.pos) {
+            w(f, `${prog} (in place)`, isDir(f) ? 'some' : 'write');
+            if (isDir(f) && out.length) out[out.length - 1]!.under = { ...(ip.exts ? { exts: ip.exts } : {}), skip: [...VCS_DIRS, ...(ip.skip ?? [])] };
+          }
       }
     }
   }
