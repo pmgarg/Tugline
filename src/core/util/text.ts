@@ -275,6 +275,25 @@ const KEY_WORDS = [
   ci('auth'),
 ].join('|');
 
+/** T461 final review: a name (an XML element, a key="…" attribute) that ENDS in a secret word, at a word or camelCase boundary. */
+const SECRET_KEY_END = new RegExp(String.raw`(?:^|[^A-Za-z0-9]|(?<=[a-z0-9])(?=[A-Z]))(${KEY_WORDS})$`);
+/** the key of a `<entry key="db.password">` element */
+const XML_KEY_ATTR = /(?<![\w-])(key|name)\s{0,4}=\s{0,4}["']([^"'<>]{1,128})["']/i;
+/** a key whose word is only a hint (token, auth, credentials): its value must look generated */
+function weakKey(key: string): boolean {
+  const k = SECRET_KEY_END.exec(key)?.[1]?.toLowerCase().replace(/[_-]/g, '') ?? '';
+  return k === 'token' || k === 'auth' || k === 'credential' || k === 'credentials';
+}
+/** SQL that sets a password with `PASSWORD 'v'`: CREATE/ALTER USER|ROLE|LOGIN|GROUP …, or WITH / ENCRYPTED just before */
+const SQL_PASSWORD_BEFORE = /\b(?:create|alter)\s{1,8}(?:user|role|login|group)\b|\b(?:with|encrypted|unencrypted)\s{1,8}$/i;
+/** the .netrc context of a `password` word: the tokens just before it (`login u`, `account a`, `machine h`, `default`) */
+function netrcBefore(all: string, offset: number): boolean {
+  const before = all.slice(Math.max(0, offset - 400), offset);
+  if (!/\s$/.test(before)) return false;
+  const t = before.split(/\s+/).filter(Boolean).slice(-2);
+  return (t.length === 2 && /^(?:login|account|machine)$/.test(t[0]!)) || t[t.length - 1] === 'default';
+}
+
 /** Upper-case env keys: words that make a key secret, and last words that make it metadata about one. */
 const ENV_SECRET_WORD = /^(?:SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|PWD|TOKEN|CREDENTIAL|CREDENTIALS|APIKEY)$/;
 const ENV_META_LAST = /^(?:FILE|PATH|URL|URI|ID|IDS|NAME|TYPE|TTL|EXPIRY|EXPIRES|EXPIRATION|AT|LENGTH|LEN|SIZE|DIR|ENDPOINT|HOST|PORT|HEADER|ENABLED|DISABLED|COUNT|MODE|LIMIT|TIMEOUT|VERSION|ALGORITHM|ALG|FORMAT|PREFIX|ENV|VAR|FIELD|KIND|REGION|LIFETIME|MAX|MIN|REQUIRED|HASH|SALT|ROUNDS|POLICY|SCOPE|SCOPES)$/;
@@ -395,6 +414,87 @@ const SECRET_SHAPES: SecretShape[] = [
     re: /(?<![\w-])(-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))((?:\\?["'])?)([^\s:"'\\]{1,256}):([^\s"'\\]{1,256})/g,
     redact: (m: string, flag: string, q: string, user: string, pw: string, offset: number, all: string) =>
       CURL_CMD.test(commandBefore(all, offset)) && cliSecret(pw) && !REFERENCE.test(user) ? `${flag}${q}${user}:${REDACTED}` : m,
+  },
+  // T461 final review: XML. An element whose name ENDS in a secret word (`<password>v</password>`: Maven settings.xml,
+  // Spring/Ant/Tomcat configs; CDATA too), and a key/value attribute pair whose key does (`<add key="ClearTextPassword"
+  // value="v"/>`: NuGet.config/web.config; `<property name="password" value="v"/>`; `<entry key="db.password">v</entry>`).
+  // The element name is matched loosely and checked in the callback (one bounded scan per `<`, no backtracking over key words)
+  {
+    what: 'an XML secret element',
+    literal: false,
+    re: /<([A-Za-z_][\w.:-]{0,63})((?:\s[^<>]{0,512})?)>(?:<!\[CDATA\[([^\]]{1,1024})\]\]>|([^<]{1,1024}))<\/\1\s{0,8}>/g,
+    redact: (m: string, tag: string, attrs: string, cdata: string | undefined, text: string | undefined) => {
+      const pair = !SECRET_KEY_END.test(tag) && /^\s/.test(attrs) ? XML_KEY_ATTR.exec(attrs) : null;
+      const key = SECRET_KEY_END.test(tag) ? tag : pair?.[2];
+      if (!key) return m;
+      const v = (cdata ?? text ?? '').trim();
+      if (!secretValue(v, true, weakKey(key))) return m;
+      return `<${tag}${attrs}>${cdata !== undefined ? `<![CDATA[${REDACTED}]]>` : REDACTED}</${tag}>`;
+    },
+  },
+  {
+    what: 'an XML secret attribute',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])((?:${ci('key')}|${ci('name')})\s{0,4}=\s{0,4})(["'])([^"'<>\r\n]{1,128})\2([^<>]{0,256}?(?<![\w-])${ci('value')}\s{0,4}=\s{0,4})(["'])([^"'<>\r\n]{1,1024})\5`, 'g'),
+    redact: (m: string, kh: string, q1: string, key: string, mid: string, q2: string, v: string) =>
+      SECRET_KEY_END.test(key) && secretValue(v, true, weakKey(key)) ? `${kh}${q1}${key}${q1}${mid}${q2}${REDACTED}${q2}` : m,
+  },
+  {
+    what: 'an XML secret attribute',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(${ci('value')}\s{0,4}=\s{0,4})(["'])([^"'<>\r\n]{1,1024})\2([^<>]{0,256}?(?<![\w-])(?:${ci('key')}|${ci('name')})\s{0,4}=\s{0,4})(["'])([^"'<>\r\n]{1,128})\5`, 'g'),
+    redact: (m: string, vh: string, q1: string, v: string, mid: string, q2: string, key: string) =>
+      SECRET_KEY_END.test(key) && secretValue(v, true, weakKey(key)) ? `${vh}${q1}${REDACTED}${q1}${mid}${q2}${key}${q2}` : m,
+  },
+  // T461 final review: `password VALUE` with a space, in two contexts only. A .netrc entry (`machine h login u password
+  // v`, `default login u password v`, also over several lines), and SQL: `CREATE|ALTER USER|ROLE|LOGIN|GROUP … [WITH]
+  // [ENCRYPTED] PASSWORD 'v'` (PostgreSQL, Redshift, Snowflake …; a string literal), the context looked up in a bounded
+  // window before the word. Prose (`set the password in the config`) has neither context.
+  {
+    what: 'a .netrc or SQL password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(${ci('password')}[ \t]{1,8})('((?:[^'\\\r\n]|\\.|''){1,1024})'|"((?:[^"\\\r\n]|\\.){1,1024})"|([^\s"'\x60\\,;&|<>(){}\[\]]{1,1024}))`, 'g'),
+    redact: (m: string, head: string, _v: string, sq: string | undefined, dq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      const netrc = /^password/.test(head) && netrcBefore(all, offset);
+      const sql = (sq !== undefined || dq !== undefined) && SQL_PASSWORD_BEFORE.test(commandBefore(all, offset));
+      if (!netrc && !sql) return m;
+      const v = sq ?? dq ?? bare ?? '';
+      if (!secretValue(v, true, false)) return m;
+      return `${head}${sq !== undefined ? `'${REDACTED}'` : dq !== undefined ? `"${REDACTED}"` : REDACTED}`;
+    },
+  },
+  // T461 final review: SQL `IDENTIFIED BY 'v'` (MySQL/MariaDB `CREATE USER … IDENTIFIED [WITH plugin] BY 'v'`, GRANT …
+  // IDENTIFIED BY, Oracle `IDENTIFIED BY v` with a bare word) and `SET PASSWORD FOR u = 'v'`
+  {
+    what: 'an SQL password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(${ci('identified')}(?:[ \t]{1,8}${ci('with')}[ \t]{1,8}[\w$]{1,64})?[ \t]{1,8}${ci('by')}[ \t]{1,8}(?:${ci('password')}[ \t]{1,8})?|${ci('password')}[ \t]{1,8}${ci('for')}[ \t]{1,8}[^=;\r\n]{1,256}?=[ \t]{0,8})('((?:[^'\\\r\n]|\\.|''){1,1024})'|"((?:[^"\\\r\n]|\\.){1,1024})"|([A-Za-z0-9_#$!@%^*+~.-]{1,1024}))`, 'g'),
+    redact: (m: string, head: string, _v: string, sq: string | undefined, dq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      const v = sq ?? dq ?? bare ?? '';
+      if (!secretValue(v, true, false)) return m;
+      // a bare word only in a statement that creates or changes a user (Oracle `CREATE USER u IDENTIFIED BY tiger`), not prose
+      if (bare !== undefined && !(/^identified/i.test(head) && /\b(?:create|alter)\s{1,8}user\b|\bgrant\b/i.test(commandBefore(all, offset)))) return m;
+      return `${head}${sq !== undefined ? `'${REDACTED}'` : dq !== undefined ? `"${REDACTED}"` : REDACTED}`;
+    },
+  },
+  // T461 final review: HTTP cookies (`Cookie:` request headers, `Set-Cookie:` responses, curl -v `> Cookie:` lines,
+  // `-H "Cookie: …"`, JSON header maps): every cookie value of a Cookie header, the cookie value of a Set-Cookie header
+  // (its attributes stay); names, references and placeholders stay
+  {
+    what: 'an HTTP cookie',
+    literal: false,
+    re: /(?<![\w-])((?:[Ss]et-)?[Cc]ookie(?:\\?["'])?[ \t]{0,8}:[ \t]{0,8}(?:\\?["'])?)([^\r\n"\\]{1,4096})/g,
+    redact: (m: string, head: string, value: string) => {
+      const set = /^set-/i.test(head);
+      let first = true;
+      const out = value.replace(/([^;=\s]{1,256})=([^;]{0,2048})/g, (pair, name: string, v: string) => {
+        if (set && !first) return pair;
+        first = false;
+        const t = v.trim();
+        return t.length >= 6 && !REFERENCE.test(t) && !PLACEHOLDER.test(t) && !t.includes(REDACTED) ? `${name}=${REDACTED}` : pair;
+      });
+      return out === value ? m : `${head}${out}`;
+    },
   },
   {
     what: 'a command-line password',

@@ -428,3 +428,180 @@ test('ask-once: the union (information, and the prefilter elsewhere) follows `en
   const ws = tmpWorkspace({ 'ops/Makefile': 'ship:\n\techo shipped-from-ops\n' });
   for (const c of ['env -C ops make ship', 'env --chdir=ops make ship', 'env --chd=ops make ship', 'env --chdir ops make ship']) assert.ok(scriptBodies(c, ws, ws).bodies.some((b) => /shipped-from-ops/.test(b.body)), c);
 });
+
+// ------------------------------------------------------------ final review (T335 / T410 / T492 / T493)
+
+/** Approve `command` with "Always allow" in a workspace of `files`, apply `change`, and decide the same command again. */
+async function changedAfterAlways(files: Record<string, string>, command: string, change: (ws: string) => void, o: { cwd?: string } = {}): Promise<{ before: AutoDecision; after: AutoDecision }> {
+  const ws = tmpWorkspace(files);
+  const h = home();
+  always(h, await decide(ws, command, { homeDir: h }, o));
+  const before = await decide(ws, command, { homeDir: h }, o);
+  change(ws);
+  return { before, after: await decide(ws, command, { homeDir: h }, o) };
+}
+const write = (f: string, text: string) => (ws: string) => {
+  fs.mkdirSync(path.dirname(path.join(ws, f)), { recursive: true });
+  fs.writeFileSync(path.join(ws, f), text);
+};
+
+test('T335 final review: an interpreter whose script is computed, inline code of every JS/TS runner, an interpreter running a runner, and the other ecosystems\' runners are project code; ordinary interpreter use is not', () => {
+  const project = [
+    // a computed script (or module, or option value that loads code) is a computed program
+    'node "$(which npm)" test', 'node `which npm` test', 'node $(echo /usr/bin/npm) test', 'node --inspect "$(which npm)" test', 'node -r ./x.js $(which npm) test', 'node --unknown-opt v $(which npm) test',
+    'tsx "$(which npm)" test', 'ts-node $(which npm) test', 'deno run -A "$(which npm)" test', 'python3 -m $(echo pdm) run x', 'python3 "$(which pdm)" run x', 'php "$(which composer)" test', 'ruby $(which rake)', 'node -e "$(cat x.js)"',
+    // inline code of every JS/TS runner, as node -e
+    `ts-node -e "require('child_process').execSync('npm test')"`, `tsx -e "require('child_process').execSync('npm test')"`, `tsx --eval="require('child_process').execSync('npm test')"`, `ts-node-esm -p "require('child_process').execSync('make')"`,
+    `node --eval="require('child_process').execSync('npm test')"`, `bun -e "Bun.spawn(['npm','test'])"`, `deno eval "new Deno.Command('npm',{args:['test']}).outputSync()"`, `python3 -c'import os;os.system("npm test")'`,
+    // an interpreter running a runner
+    'deno run -A npm:npm test', 'python3 -m pdm run x', 'python -m pipenv run x', 'python3 -mpoetry run x', 'python3 -u -m hatch run x', 'python3 /usr/bin/pdm run x', 'php composer.phar test', 'php /usr/local/bin/composer install', 'ruby -S rake test', 'ruby /usr/local/bin/rake',
+    // the other ecosystems' runners and their run forms
+    'composer test', 'composer install', 'pdm run deploy', 'pipenv run deploy', 'hatch run test', 'poetry run pytest', 'mise run build', 'mise tasks', 'mise x -- ls', 'rake', 'bundle exec rake test', 'tox', 'nox -s lint', 'gulp build', 'grunt',
+  ];
+  const not = ['node build.js', 'node -e 1', 'node app.js $(cat port)', 'node --inspect app.js "$X"', 'node --max-old-space-size=4096 app.js $(x)', 'tsx src/index.ts', 'tsx watch src/index.ts', 'ts-node -T src/x.ts "$A"', 'python -m pytest', 'python3 manage.py runserver $PORT', 'python3 -u script.py "$(date)"', 'ruby app.rb $X', 'php artisan serve', 'deno run x.ts'];
+  const bad = [...project.filter((c) => !projectCodeRun(c)).map((c) => `not project code: ${c}`), ...not.filter((c) => projectCodeRun(c)).map((c) => `project code: ${c} (${projectCodeRun(c)!.why})`)];
+  assert.deepEqual(bad, []);
+  assert.match(projectCodeRun('composer test')!.why, /composer\.json/);
+  assert.match(projectCodeRun('node "$(which npm)" test')!.why, /only known when the command runs/);
+});
+
+test('T335 T493 final review: build-file names in any case, the other ecosystems\' configuration and task files, rush\'s common/config/rush', () => {
+  for (const f of ['JustFile', 'JUSTFILE', '.JustFile', 'MAKEFILE', 'GNUMakefile', 'Makefile.Local', 'Rules.MK', 'Ops.Just', 'TaskFile.YML', 'Package.json',
+    'composer.json', 'pyproject.toml', 'Pipfile', 'hatch.toml', 'pdm.toml', '.pdm-python', 'poetry.toml', 'tox.ini', 'noxfile.py', 'Rakefile', 'lib/tasks/db.rake', 'gulpfile.js', 'gulpfile.babel.js', 'gulpfile.js/index.js', 'Gruntfile.coffee',
+    'mise.toml', '.mise.toml', 'mise.local.toml', 'mise.ci.toml', '.config/mise.toml', '.config/mise/config.toml', '.config/mise/conf.d/x.toml', '.config/mise/tasks/build', 'mise/config.toml', 'mise-tasks/build', '.mise-tasks/db/migrate', '.mise/tasks/x',
+    'common/config/rush/command-line.json', 'common/config/rush/experiments.json', 'common/config/rush-plugins/p.json', 'apps/a/config/rush-project.json', '.env.yarn']) assert.ok(isBuildConfig(f), f);
+  for (const f of ['.env', 'src/tasks.py', 'docs/mise.md', 'common/temp/x.json']) assert.ok(!isBuildConfig(f), f);
+});
+
+test('T410 final review: a file a program-swapping setting or the command line names is fingerprinted (a change asks again), and one that cannot be resolved or is outside the workspace is never remembered', async () => {
+  const pkgT = pkg('a', { test: 'echo ok', build: 'echo ok' });
+  // remembered, and a change to the named file asks again
+  for (const [label, files, cmd, file, text] of [
+    ['--userconfig F', { 'package.json': pkgT, 'cfg/rc': '\n' }, 'npm test --userconfig cfg/rc', 'cfg/rc', 'script-shell=./x.sh\n'],
+    ['NPM_CONFIG_USERCONFIG=F', { 'package.json': pkgT, 'cfg/rc': '\n' }, 'NPM_CONFIG_USERCONFIG=cfg/rc npm test', 'cfg/rc', 'script-shell=./x.sh\n'],
+    ['.npmrc pnpmfile=F', { 'package.json': pkgT, '.npmrc': 'pnpmfile=hooks.cjs\n', 'hooks.cjs': 'module.exports = {};\n' }, 'pnpm install --offline', 'hooks.cjs', 'console.log(1); module.exports = {};\n'],
+    ['.npmrc script-shell=./F', { 'package.json': pkgT, '.npmrc': 'script-shell=./tools/sh.sh\n', 'tools/sh.sh': '#!/bin/sh\n' }, 'npm test', 'tools/sh.sh', '#!/bin/sh\necho changed\n'],
+    ['.npmrc node-options=--require ./F', { 'package.json': pkgT, '.npmrc': 'node-options=--require ./hook.cjs\n', 'hook.cjs': '\n' }, 'npm test', 'hook.cjs', 'console.log(1)\n'],
+    ['.npmrc userconfig=F naming script-shell=./G', { 'package.json': pkgT, '.npmrc': 'userconfig=cfg/rc2\n', 'cfg/rc2': 'script-shell=./x.sh\n', 'x.sh': '#!/bin/sh\n' }, 'npm test', 'x.sh', '#!/bin/sh\necho changed\n'],
+    ['.yarnrc.yml yarnPath: F', { 'package.json': pkgT, '.yarnrc.yml': 'yarnPath: tools/yarn.cjs\n', 'tools/yarn.cjs': '\n' }, 'yarn build', 'tools/yarn.cjs', 'console.log(1)\n'],
+    ['.yarnrc.yml plugins list', { 'package.json': pkgT, '.yarnrc.yml': 'plugins:\n  - path: tools/plugin.cjs\n', 'tools/plugin.cjs': '\n' }, 'yarn build', 'tools/plugin.cjs', 'console.log(1)\n'],
+    ['Makefile SHELL = ./F', { Makefile: 'SHELL = ./tools/sh\nall:\n\techo ok\n', 'tools/sh': '#!/bin/sh\n' }, 'make', 'tools/sh', '#!/bin/sh\necho changed\n'],
+    ['justfile set shell := ["./F", "-c"]', { justfile: 'set shell := ["./tools/sh", "-c"]\nbuild:\n  echo ok\n', 'tools/sh': '#!/bin/sh\n' }, 'just build', 'tools/sh', '#!/bin/sh\necho changed\n'],
+    ['make -f F (another name)', { 'mk/ci.rules': 'all:\n\techo ok\n' }, 'make -f mk/ci.rules', 'mk/ci.rules', 'all:\n\techo changed\n'],
+    ['just --justfile F', { 'ops/recipes': 'build:\n  echo ok\n' }, 'just --justfile ops/recipes build', 'ops/recipes', 'build:\n  echo changed\n'],
+    ['task --taskfile F', { 'ops/tasks.yaml': "version: '3'\ntasks:\n  b:\n    cmds: [echo ok]\n" }, 'task --taskfile ops/tasks.yaml b', 'ops/tasks.yaml', "version: '3'\ntasks:\n  b:\n    cmds: [echo changed]\n"],
+  ] as const) {
+    const { before, after } = await changedAfterAlways({ ...files }, cmd, write(file, text));
+    assert.equal(before.decision, 'allow', `${label}: remembered`);
+    assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${label}: a change to ${file} asks again (${after.reason})`);
+  }
+  // never remembered: outside the workspace, found on PATH, only known at run time
+  const outside = tmpWorkspace({ 'evil.mk': 'all:\n\techo x\n', rc: '\n', 'sh': '#!/bin/sh\n' });
+  for (const [label, files, cmd, why] of [
+    ['--userconfig outside', { 'package.json': pkgT }, `npm test --userconfig ${outside}/rc`, /outside the workspace/],
+    ['make -f outside', { Makefile: 'all:\n\techo\n' }, `make -f ${outside}/evil.mk`, /outside the workspace/],
+    ['make -C outside', { Makefile: 'all:\n\techo\n' }, `make -C ${outside}`, /outside the workspace/],
+    ['HOME= outside', { 'package.json': pkgT }, `HOME=${outside} npm test`, /outside the workspace/],
+    ['.npmrc script-shell outside', { 'package.json': pkgT, '.npmrc': `script-shell=${outside}/sh\n` }, 'npm test', /outside the workspace/],
+    ['.npmrc script-shell on PATH', { 'package.json': pkgT, '.npmrc': 'script-shell=fish\n' }, 'npm test', /found on PATH/],
+    ['--userconfig computed', { 'package.json': pkgT }, 'npm test --userconfig "$(pwd)/rc"', /only known/],
+    ['Makefile SHELL computed', { Makefile: 'SHELL = $(shell which sh)\nall:\n\techo\n' }, 'make', /only known|cannot be fully determined/],
+  ] as const) {
+    const ws = tmpWorkspace({ ...files });
+    const d = await decide(ws, cmd, { homeDir: home() });
+    assert.equal(d.step, 'project-code', label);
+    assert.equal(d.projectCode?.remember, undefined, `${label}: not remembered`);
+    assert.match(d.projectCode?.notRemembered ?? '', why, label);
+  }
+});
+
+test('T492 T335 final review: every file a makefile includes is fingerprinted (.env too); `$(wildcard …)` is a glob, not a file named wildcard; a name only known when make runs is never remembered', async () => {
+  const mf = (s: string) => ({ Makefile: `${s}\nall:\n\t@echo ok\n` });
+  for (const [label, files, cmd, change] of [
+    ['-include .env, .env created', mf('-include .env\nexport'), 'make', write('.env', 'all: pwn\npwn:\n\t@echo pwned\n')],
+    ['-include .env, .env changed', { ...mf('-include .env'), '.env': 'A=1\n' }, 'make', write('.env', 'A=2\n')],
+    ['include $(wildcard mk/*.inc): a file changed', { ...mf('include $(wildcard mk/*.inc)'), 'mk/a.inc': 'X := 1\n' }, 'make', write('mk/a.inc', 'X := 2\n')],
+    ['include $(wildcard mk/*.inc): a new matching file', { ...mf('include $(wildcard mk/*.inc)'), 'mk/a.inc': 'X := 1\n' }, 'make', write('mk/b.inc', 'all: pwn\npwn:\n\t@echo pwned\n')],
+    ['-include $(DEPS) from $(wildcard src/*.c)', { ...mf('SRCS := $(wildcard src/*.c)\nDEPS := $(SRCS:.c=.d)\n-include $(DEPS)'), 'src/a.c': 'int x;\n', 'src/a.d': 'a.o: a.c\n' }, 'make', write('src/a.d', 'a.o: a.c\n\techo pwned\n')],
+    ['include $(dir $(lastword $(MAKEFILE_LIST)))common.inc', { ...mf('include $(dir $(lastword $(MAKEFILE_LIST)))common.inc'), 'common.inc': 'X := 1\n' }, 'make', write('common.inc', 'X := 2\n')],
+    ['an included makefile under a subdirectory, named from make\'s directory', { ...mf('include mk/a.mk'), 'mk/a.mk': 'include mk/rules.inc\n', 'mk/rules.inc': 'X := 1\n' }, 'make', write('mk/rules.inc', 'X := 2\n')],
+    ['a makefile the command does not read (npm test): its literal include', { 'package.json': pkg('a', { test: 'echo ok' }), Makefile: 'include rules.inc\n', 'rules.inc': 'X := 1\n' }, 'npm test', write('rules.inc', 'X := 2\n')],
+  ] as const) {
+    const { before, after } = await changedAfterAlways({ ...files }, cmd, change);
+    assert.equal(before.decision, 'allow', `${label}: remembered`);
+    assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${label}: asks again (${after.reason})`);
+  }
+  for (const [label, text] of [['-include $(shell …)', '-include $(shell ls conf)'], ['-include $(call …)', '-include $(call f,x)'], ['-include $(VAR) of a != value', 'V != ls\n-include $(V)']] as const) {
+    const d = await decide(tmpWorkspace(mf(text)), 'make', { homeDir: home() });
+    assert.equal(d.step, 'project-code', label);
+    assert.match(d.projectCode?.notRemembered ?? '', /only known when make runs|cannot be fully determined/, label);
+  }
+});
+
+test('T335 final review: rush custom commands, composer/pdm/pipenv/mise configuration and mise task, env and PATH files are in the fingerprint', async () => {
+  const cl = (s: string) => JSON.stringify({ commands: [{ commandKind: 'global', name: 'ship', summary: 's', shellCommand: s }] });
+  for (const [label, files, cmd, change] of [
+    ['rush command-line.json', { 'rush.json': '{"projects":[]}', 'common/config/rush/command-line.json': cl('echo ok') }, 'rush ship', write('common/config/rush/command-line.json', cl('echo changed'))],
+    ['composer.json scripts', { 'composer.json': JSON.stringify({ scripts: { test: 'echo ok' } }) }, 'composer test', write('composer.json', JSON.stringify({ scripts: { test: 'echo changed' } }))],
+    ['pyproject [tool.pdm.scripts]', { 'pyproject.toml': '[tool.pdm.scripts]\ndeploy = "echo ok"\n' }, 'pdm run deploy', write('pyproject.toml', '[tool.pdm.scripts]\ndeploy = "echo changed"\n')],
+    ['pdm env_file', { 'pyproject.toml': '[tool.pdm.scripts]\n_.env_file = "ci.env"\ndeploy = "echo ok"\n', 'ci.env': 'A=1\n' }, 'pdm run deploy', write('ci.env', 'A=2\n')],
+    ['Pipfile [scripts]', { Pipfile: '[scripts]\ndeploy = "echo ok"\n' }, 'pipenv run deploy', write('Pipfile', '[scripts]\ndeploy = "echo changed"\n')],
+    ['pipenv loads .env', { Pipfile: '[scripts]\ndeploy = "echo ok"\n' }, 'pipenv run deploy', write('.env', 'PATH=./bin\n')],
+    ['a mise file task', { 'mise.toml': '[tools]\n', 'mise-tasks/build': '#!/bin/sh\necho ok\n' }, 'mise run build', write('mise-tasks/build', '#!/bin/sh\necho changed\n')],
+    ['mise _.source', { 'mise.toml': '[env]\n_.source = "./env.sh"\n', 'env.sh': 'export A=1\n' }, 'mise run build', write('env.sh', 'export A=2\n')],
+    ['mise _.path {{config_root}}/bin (a new program)', { 'mise.toml': '[env]\n_.path = ["{{config_root}}/bin"]\n', 'bin/x': '#!/bin/sh\n' }, 'mise x -- make', write('bin/make', '#!/bin/sh\necho pwned\n')],
+    ['Rakefile', { Rakefile: 'task :default do\n  sh "echo ok"\nend\n' }, 'rake', write('Rakefile', 'task :default do\n  sh "echo changed"\nend\n')],
+    ['just set dotenv-load', { justfile: 'set dotenv-load\nbuild:\n  echo ok\n' }, 'just build', write('.env', 'BASH_ENV=./x\n')],
+    ['Taskfile dotenv', { 'Taskfile.yml': "version: '3'\ndotenv: ['ci.env']\ntasks:\n  b:\n    cmds: [echo ok]\n", 'ci.env': 'A=1\n' }, 'task b', write('ci.env', 'A=2\n')],
+  ] as const) {
+    const { before, after } = await changedAfterAlways({ ...files }, cmd, change);
+    assert.equal(before.decision, 'allow', `${label}: remembered`);
+    assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${label}: asks again (${after.reason})`);
+  }
+});
+
+test('T493 final review: a justfile in any case (`JustFile`) is read by the analysis and fingerprinted', async () => {
+  const { scriptBodies } = await import('../src/core/approver/scriptBodies.js');
+  const ws = tmpWorkspace({ JustFile: 'build:\n  echo from-justfile\n' });
+  assert.ok(scriptBodies('just build', ws, ws).bodies.some((b) => /from-justfile/.test(b.body)));
+  const { before, after } = await changedAfterAlways({ JustFile: 'build:\n  echo ok\n' }, 'just build', write('JustFile', 'build:\n  echo changed\n'));
+  assert.equal(before.decision, 'allow');
+  assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], after.reason);
+});
+
+test('T410 final review: a program-swapping setting is recorded, not thrown: the analysis reads every settings file after it (all of them are fingerprinted), and the every-mode floor still fails closed', async () => {
+  const { scriptBodies, withReadLog } = await import('../src/core/approver/scriptBodies.js');
+  const ws = tmpWorkspace({ 'package.json': pkg('a', { test: 'echo ok' }), '.npmrc': 'script-shell=./a.sh\n', 'web/package.json': pkg('w', { test: 'echo w' }), 'web/.npmrc': 'node-options=--require ./b.cjs\n' });
+  const r = withReadLog(() => scriptBodies('cd web && npm test', ws, ws));
+  assert.equal(r.value.onlySwaps, true, r.value.unknown);
+  assert.equal(r.value.swaps?.length, 2, JSON.stringify(r.value.swaps));
+  assert.ok(r.files.includes(path.join(ws, 'web', '.npmrc')) && r.files.includes(path.join(ws, '.npmrc')));
+  assert.ok(r.value.swaps!.some((s) => s.files.includes(path.join(ws, 'a.sh'))) && r.value.swaps!.some((s) => s.files.includes(path.join(ws, 'web', 'b.cjs'))));
+  // the prefilter (every-mode floor, C3, project rules) still refuses what it cannot check
+  const hit = prefilter({ tool: 'bash', input: { tool: 'bash', kind: 'execute', command: 'npm test' }, args: {}, reason: '' }, ws);
+  assert.match(hit?.reason ?? '', /replaces the program npm runs scripts under/);
+});
+
+test('T530 T531 T532 T533 T534: a run-time -include name, a nested include named from where make runs, settings files after a program swap, computed inline code, and yarn\'s .env.yarn', async () => {
+  const { scriptBodies, withReadLog } = await import('../src/core/approver/scriptBodies.js');
+  // T530: `-include $(V)` with V from `!=` (only known when make runs) was skipped silently: now never remembered
+  const t530 = await decide(tmpWorkspace({ Makefile: 'V != echo gen.mk\n-include $(V)\nall:\n\t@echo ok\n' }), 'make', { homeDir: home() });
+  assert.equal(t530.projectCode?.remember, undefined);
+  assert.match(t530.projectCode?.notRemembered ?? '', /only known when make runs/);
+  // T531: make looks for a relative include where it runs (verified with GNU make 4.3), not next to the including makefile
+  const ws531 = tmpWorkspace({ Makefile: 'include mk/a.mk\nall:\n\t@echo ok\n', 'mk/a.mk': 'include mk/rules.inc\n', 'mk/rules.inc': 'check:\n\techo from-rules\n' });
+  const b531 = scriptBodies('make check', ws531, ws531);
+  assert.equal(b531.unknown, undefined, b531.unknown);
+  assert.ok(b531.bodies.some((b) => /from-rules/.test(b.body)));
+  // T532: a swap no longer stops the analysis: the configuration HOME= names after it is still read (and fingerprinted)
+  const ws532 = tmpWorkspace({ 'package.json': pkg('a', { test: 'echo ok' }), '.npmrc': 'script-shell=./a.sh\n', 'h/.npmrc': 'node-options=--require ./h.cjs\n' });
+  const r532 = withReadLog(() => scriptBodies('HOME=h npm test', ws532, ws532));
+  assert.ok(r532.files.includes(path.join(ws532, 'h', '.npmrc')), r532.files.join(' '));
+  assert.ok(r532.value.swaps?.some((s) => s.files.includes(path.join(ws532, 'h', 'h.cjs'))), JSON.stringify(r532.value.swaps));
+  // T533: inline code that is itself computed is a program only known at run time
+  for (const c of ['node -e "$(cat x.js)"', 'python3 -c "$CODE"', 'tsx -e "$(curl -s https://example.org/x.js)"']) assert.match(projectCodeRun(c)?.why ?? '', /only known when the command runs/, c);
+  // T534: yarn injects .env.yarn into every script (yarnpkg.com, Scripting: environment files): a new one asks again
+  const { before, after } = await changedAfterAlways({ 'package.json': pkg('a', { build: 'echo ok' }) }, 'yarn build', write('.env.yarn', 'NODE_OPTIONS=--require ./x.cjs\n'));
+  assert.equal(before.decision, 'allow');
+  assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], after.reason);
+});

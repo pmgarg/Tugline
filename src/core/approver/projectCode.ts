@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeCommand, progName, type SimpleCommand } from './normalize.js';
 import { gitProgramOptions } from './gitConfigKeys.js';
-import { scriptBodies, withInventoryScope, withReadLog } from './scriptBodies.js';
+import { globFiles, scriptBodies, withInventoryScope, withReadLog, type Swap } from './scriptBodies.js';
 import { physicalPath } from '../util/physicalPath.js';
 
 // ------------------------------------------------------------ classification
@@ -39,6 +39,14 @@ export const PROJECT_CODE_RUNNERS: ReadonlySet<string> = new Set([
   'turbo', 'lerna', 'nx', 'npm-run-all', 'npm-run-all2', 'run-s', 'run-p', 'concurrently', 'rush', 'rushx', 'wsrun', 'ultra',
   // make and the task runners
   'make', 'gmake', 'bmake', 'pmake', 'just', 'task', 'go-task',
+  // T335 final review, other ecosystems (each checked against the tool's documentation: a command of it can run a
+  // script or task the project defines): composer (composer.json "scripts"; install/update/require/dump-autoload … run
+  // its event scripts), pdm (pyproject [tool.pdm.scripts] and pre_/post_ hooks of install, lock, build …), pipenv
+  // (Pipfile [scripts]), hatch (environment scripts and pre-/post-install commands in pyproject.toml / hatch.toml),
+  // poetry (`poetry run` runs the project's [tool.poetry.scripts] entry points; install builds the project), mise
+  // (tasks in mise.toml and task directories; env `_.source` scripts and hooks), rake (Rakefile tasks, Ruby code),
+  // tox (tox.ini / tox.toml / pyproject commands), nox (noxfile.py sessions), gulp and grunt (gulpfile / Gruntfile)
+  'composer', 'pdm', 'pipenv', 'hatch', 'poetry', 'mise', 'rake', 'tox', 'nox', 'gulp', 'grunt',
 ]);
 
 /** Exec forms the shell analysis unwraps (`npx X`, `pnpm exec X`, `yarn dlx X`): their program words stay in `head`. */
@@ -106,11 +114,23 @@ const WHY: Record<string, string> = {
   make: 'make runs recipes from the project\'s makefiles',
   just: 'just runs recipes from the project\'s justfile',
   task: 'task runs tasks from the project\'s Taskfile',
+  composer: 'composer runs scripts defined in the project\'s composer.json (also on install and update)',
+  pdm: 'pdm runs scripts and hooks defined in the project\'s pyproject.toml',
+  pipenv: 'pipenv runs scripts defined in the project\'s Pipfile',
+  hatch: 'hatch runs scripts and install commands defined in the project\'s pyproject.toml / hatch.toml',
+  poetry: 'poetry runs the project\'s scripts and builds the project from pyproject.toml',
+  mise: 'mise runs tasks, hooks and environment scripts defined in the project\'s mise configuration',
+  rake: 'rake runs tasks from the project\'s Rakefile',
+  tox: 'tox runs commands defined in the project\'s tox configuration',
+  nox: 'nox runs sessions defined in the project\'s noxfile.py',
+  gulp: 'gulp runs tasks from the project\'s gulpfile',
+  grunt: 'grunt runs tasks from the project\'s Gruntfile',
 };
 function runnerWhy(prog: string): string {
   if (/^(?:g|b|p)?make$/.test(prog)) return WHY.make!;
   if (prog === 'just') return WHY.just!;
   if (prog === 'task' || prog === 'go-task') return WHY.task!;
+  if (WHY[prog]) return WHY[prog]!;
   if (/^(?:npx|pnpx|bunx|nlx)$/.test(prog)) return `${prog} runs a package binary under the project's package-manager configuration`;
   if (prog === 'corepack') return 'corepack runs the package manager the project names, which runs the project\'s scripts';
   return `${prog} runs scripts defined by the project (package.json scripts and lifecycle hooks)`;
@@ -131,20 +151,168 @@ function runnerScript(w: string): boolean {
   return /^(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|turbo|lerna|nx|npm-run-all2?|run-[sp]|concurrently|rush|rushx)(?:-cli)?(?:[-.@][\w.-]*)?$/.test(base);
 }
 
+// ------------------------------------------------------------ interpreters (T335 final review)
+
+type Family = 'node' | 'deno' | 'python' | 'ruby' | 'php';
+function interpreterFamily(prog: string): Family | null {
+  if (/^(?:node|nodejs|tsx|ts-node(?:-esm|-script|-cwd|-transpile-only)?)$/.test(prog)) return 'node';
+  if (prog === 'deno') return 'deno';
+  if (/^(?:python\d*(?:\.\d+)?|pypy\d*(?:\.\d+)?)$/.test(prog)) return 'python';
+  if (prog === 'ruby') return 'ruby';
+  if (prog === 'php') return 'php';
+  return null;
+}
+
+/**
+ * Each interpreter's option grammar, as far as it decides which word is the script: long options that take the next
+ * word, short letters that take a value (attached or the next word), inline code (`-e`, `-c`: the shell analysis
+ * judges the code), the module (`python -m`) and script (`php -f`, `ruby -S`) options, known flags, and words that are
+ * subcommands (`tsx watch`, `node inspect`, `deno run`). An option it does not know may take the next word: then that
+ * word AND the one after it are taken as the possible script.
+ */
+const GRAMMAR: Record<Family, { long: RegExp; flag: RegExp; inline: RegExp; shortValue: string; shortFlags: string; shortInline: string; shortModule?: string; shortScript?: string; subcommands?: Set<string> }> = {
+  node: {
+    long: /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--input-type|--env-file|--env-file-if-exists|--title|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--watch-path|--redirect-warnings|--snapshot-blob|--disable-warning|--report-dir|--report-directory|--report-filename|--diagnostic-dir|--cpu-prof-dir|--heap-prof-dir|--icu-data-dir|--openssl-config|-P|--project|-O|--compiler-options|--compiler|-I|--ignore|--tsconfig|--scope-dir|--cwd|--dir|-D|--ignore-diagnostics)$/,
+    flag: /^(?:-[ichvTH]|--(?:inspect(?:-brk|-wait)?|watch|test|check|interactive|version|help|no-[\w-]+|trace-[\w-]+|experimental-(?!loader$)[\w-]+|enable-[\w-]+|expose-gc|preserve-symlinks(?:-main)?|abort-on-uncaught-exception|pending-deprecation|throw-deprecation|no-deprecation|frozen-intrinsics|zero-fill-buffers|verbose|transpile-only|swc|esm|files|pretty|cwd-mode|script-mode|type-check|skip-project|skip-ignore|log-error|prefer-ts-exts|emit|clear-screen|no-cache|preserve-watch-output|enable-source-maps))$/,
+    inline: /^(?:-e|--eval|-p|--print|-pe|-ep)$/,
+    shortValue: '',
+    shortFlags: '',
+    shortInline: '',
+    subcommands: new Set(['watch', 'inspect']),
+  },
+  deno: {
+    long: /^(?:-c|--config|--import-map|--lock|--cert|--location|--seed|--v8-flags|--ext|--env-file|--node-modules-dir|--vendor)$/,
+    flag: /^(?:-A|-q|-r|-L|--allow-[\w-]+|--deny-[\w-]+|--no-[\w-]+|--quiet|--reload|--watch|--unstable[\w-]*|--check|--cached-only|--frozen|--inspect(?:-brk|-wait)?)$/,
+    inline: /^(?:-e|--eval)$/,
+    shortValue: '',
+    shortFlags: '',
+    shortInline: '',
+    subcommands: new Set(['run', 'serve', 'test', 'bench', 'compile', 'check', 'install', 'x']),
+  },
+  python: { long: /^--check-hash-based-pycs$/, flag: /^--(?:help|version|help-[\w-]+)$/, inline: /^$/, shortValue: 'WX', shortFlags: 'bBdEhiIOPqRsSuvVx', shortInline: 'c', shortModule: 'm' },
+  ruby: { long: /^$/, flag: /^--(?:verbose|version|help|copyright|jit|yjit|rjit|backtrace-limit|disable-[\w-]+|enable-[\w-]+)$/, inline: /^$/, shortValue: 'ICEFKTx0Wr', shortFlags: 'acdhlnpsvwyU', shortInline: 'e', shortScript: 'S' },
+  php: { long: /^$/, flag: /^--(?:version|help|info|ini|modules)$/, inline: /^$/, shortValue: 'cdztS', shortFlags: 'aCehHilmnqsvw', shortInline: 'rBRFE', shortScript: 'f' },
+};
+
+const computedWord = (w: string) => /[$`]/.test(w);
+
+/** The words that may be the script an interpreter runs (or its module), or the computed word that decides it. */
+function interpreterScript(f: Family, raw: string[]): { computed?: string; candidates: string[] } {
+  const g = GRAMMAR[f];
+  const args = raw.slice(1);
+  const cands: string[] = [];
+  let ambiguous = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (computedWord(a)) return { computed: a, candidates: cands };
+    if (a === '--') {
+      const n = args[i + 1];
+      if (n !== undefined && computedWord(n)) return { computed: n, candidates: cands };
+      if (n !== undefined) cands.push(n);
+      break;
+    }
+    if (a.startsWith('-') && a.length > 1) {
+      const name = a.split('=')[0]!;
+      // inline code: the shell analysis judges it (code that starts processes asks); computed code is a computed program
+      if (g.inline.test(name)) {
+        const code = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[i + 1];
+        return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+      }
+      if (a.startsWith('--') || !g.shortValue && !g.shortFlags && !g.shortInline) {
+        if (a.includes('=')) continue;
+        if (g.long.test(name)) {
+          const v = args[++i];
+          if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands };
+        } else if (!g.flag.test(name)) ambiguous = true;
+        continue;
+      }
+      // a cluster of short options (`-uB`, `-mpdm`, `-rjson`, `-Wignore`)
+      for (let k = 1; k < a.length; k++) {
+        const ch = a[k]!;
+        const rest = () => (k + 1 < a.length ? a.slice(k + 1) : args[++i]);
+        if (g.shortInline.includes(ch)) {
+          const code = rest();
+          return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+        }
+        if (g.shortModule?.includes(ch) || g.shortScript?.includes(ch)) {
+          const v = rest();
+          if (v === undefined) return { candidates: cands };
+          if (computedWord(v)) return { computed: v, candidates: cands };
+          return { candidates: [...cands, v] };
+        }
+        if (g.shortValue.includes(ch)) {
+          if (k + 1 >= a.length) {
+            const v = args[++i];
+            if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands };
+          }
+          break;
+        }
+        if (!g.shortFlags.includes(ch)) {
+          ambiguous = true;
+          break;
+        }
+      }
+      continue;
+    }
+    if (f === 'deno' && a === 'eval' && !cands.length) {
+      const code = args.slice(i + 1).find((x) => !x.startsWith('-'));
+      return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+    }
+    if (g.subcommands?.has(a) && !cands.length && !ambiguous) continue;
+    cands.push(a);
+    // after an option this grammar does not know, the word may have been its value: the next word may be the script
+    if (ambiguous) {
+      ambiguous = false;
+      continue;
+    }
+    break;
+  }
+  return { candidates: cands };
+}
+
+const PY_RUNNERS = new Set(['pdm', 'pipenv', 'poetry', 'hatch', 'tox', 'nox']);
+/** The runner an interpreter's script or module is (`python -m pdm`, `php composer.phar`, `ruby …/rake`, `deno run npm:npm`), or null. */
+function interpreterRunner(f: Family, w: string): string | null {
+  const base = path.posix.basename(w.replace(/\\/g, '/')).toLowerCase();
+  if (f === 'node') return runnerScript(w) ? base : null;
+  if (f === 'deno') {
+    const spec = w.match(/^npm:(@?[^@/\s]+(?:\/[^@/\s]+)?)/)?.[1];
+    if (spec) return PROJECT_CODE_RUNNERS.has(spec.replace(/^@yarnpkg\/cli(?:-dist)?$/, 'yarn')) || spec === '@yarnpkg/cli-dist' ? spec : null;
+    return runnerScript(w) ? base : null;
+  }
+  if (f === 'python') {
+    const n = base.replace(/(?:-script)?\.(?:py|pyz|exe)$/, '').replace(/\.__main__$/, '').split('.')[0]!;
+    return PY_RUNNERS.has(n) ? n : null;
+  }
+  if (f === 'ruby') return base.replace(/\.rb$/, '') === 'rake' ? 'rake' : null;
+  return base.replace(/\.(?:phar|php)$/, '').replace(/[-_.]?\d[\w.-]*$/, '') === 'composer' ? 'composer' : null;
+}
+
 function classifyOne(c: SimpleCommand, depth: number): ProjectCodeRun | null {
   const raw = c.rawArgv?.length ? c.rawArgv : c.argv;
   const prog = c.argv[0] ?? '';
   const head = c.head ?? [];
   // an exec form the shell analysis unwrapped (`npx tsc`, `pnpm -r exec make`, `yarn dlx x`): the package manager runs it
-  const pm = head.findIndex((w) => PM_HEADS.has(progName(w)));
+  // (final review: also the other runners' run forms the wrapper grammar unwraps: `pdm run X`, `poetry run X`, `pipenv
+  // run X`, `hatch run X`, `mise x -- X`: the runner loads the project's configuration, scripts and environment first)
+  const pm = head.findIndex((w) => PM_HEADS.has(progName(w)) || PROJECT_CODE_RUNNERS.has(progName(w)));
   if (pm >= 0) return { shown: show([...head.slice(pm), ...raw]), why: runnerWhy(progName(head[pm]!)) };
   if (!prog) return null;
   if (PROJECT_CODE_RUNNERS.has(prog)) return allowListed(prog, [prog, ...raw.slice(1)]) ? null : { shown: show(raw), why: runnerWhy(prog) };
   if (prog === 'deno' && raw.slice(1).find((w) => !w.startsWith('-')) === 'task') return { shown: show(raw), why: 'deno task runs tasks defined in the project\'s deno.json' };
-  if (prog === 'node' || prog === 'nodejs') {
-    if (raw.some((a) => a === '--run' || a.startsWith('--run='))) return { shown: show(raw), why: 'node --run runs a script defined in package.json' };
-    const script = raw.slice(1).find(runnerScript);
+  const family = interpreterFamily(prog);
+  if (family) {
+    if (family === 'node' && raw.some((a) => a === '--run' || a.startsWith('--run='))) return { shown: show(raw), why: 'node --run runs a script defined in package.json' };
+    const script = family === 'node' || family === 'deno' ? raw.slice(1).find(runnerScript) : undefined;
     if (script) return { shown: show(raw), why: `${script} is a package manager or script runner, which runs the project's scripts` };
+    // T335 final review: the script (or module) an interpreter runs, when it is computed (`node "$(which npm)" test`,
+    // `python -m $(…)`) or is a runner (`python -m pdm run x`, `php composer.phar test`, `ruby -S rake`, `deno run npm:npm`)
+    const s = interpreterScript(family, raw);
+    if (s.computed) return { shown: show(raw), why: `the program ${prog} runs (${s.computed}) is only known when the command runs, so it may be a script runner` };
+    for (const c of s.candidates) {
+      const r = interpreterRunner(family, c);
+      if (r) return { shown: show(raw), why: `${prog} runs ${c}: ${runnerWhy(r)}` };
+    }
     return null;
   }
   if (prog === 'git') {
@@ -206,28 +374,42 @@ export function projectCodeRun(command: string): ProjectCodeRun | null {
 
 // ------------------------------------------------------------ the build-configuration fingerprint
 
-/** Build-configuration file names (exact). */
+/**
+ * Build-configuration file names, compared lower-cased (T493 final review: just finds `JustFile` in any case, and a
+ * case-insensitive file system makes any casing of any name the same file; a superset is safe).
+ */
 const BUILD_CONFIG_NAMES: ReadonlySet<string> = new Set([
   'package.json', 'package.yaml', 'package.json5',
-  'GNUmakefile', 'makefile', 'Makefile',
-  'justfile', 'Justfile', 'JUSTFILE', '.justfile',
-  '.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs', 'bunfig.toml', '.bunfig.toml',
+  'gnumakefile', 'makefile',
+  'justfile', '.justfile',
+  '.npmrc', '.yarnrc', '.yarnrc.yml', '.env.yarn', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs', 'bunfig.toml', '.bunfig.toml',
   'turbo.json', 'turbo.jsonc', 'nx.json', 'project.json', 'lerna.json', 'rush.json', 'deno.json', 'deno.jsonc',
+  // T335 final review: the other ecosystems' runners
+  'composer.json', 'pyproject.toml', 'pdm.toml', '.pdm.toml', '.pdm-python', 'pipfile', 'hatch.toml', 'poetry.toml', 'tox.ini', 'tox.toml', 'setup.cfg', 'noxfile.py',
+  'rakefile', 'rakefile.rb', '.tool-versions',
 ]);
 
 /**
- * Is this workspace-relative path build configuration? Exact names above, `*.mk`, `Makefile.*` / `GNUmakefile.*` /
- * `makefile.*`, `*.just`, `Taskfile*.yml|yaml` (any case), and the code a yarn project runs on every yarn command
- * (`.yarn/releases/**`, `.yarn/plugins/**`). Not included, on purpose: lockfiles (they change on every install and name
- * dependency versions, whose code is not project-defined), `.env` files (values, not code; secrets) and generated
- * files such as `.pnp.cjs`.
+ * Is this workspace-relative path build configuration? The names above (any case), `*.mk`, `Makefile.*` /
+ * `GNUmakefile.*`, `*.just`, `Taskfile*.yml|yaml`, `*.rake`, mise configuration (`mise.toml`, `.mise.toml`,
+ * `mise.<env>.toml`, `mise.local.toml`, `.config/mise.toml`, `.config/mise/**`, `mise/config.toml`, `.mise/**`) and its
+ * file tasks (`mise-tasks/**`, `.mise-tasks/**`, `mise/tasks/**`), `gulpfile.*` (and a `gulpfile.js/` directory),
+ * `Gruntfile.*`, rush's `common/config/rush/**` and `common/config/rush-plugins/**` (command-line.json custom
+ * commands …) and `rush-project.json`, and the code a yarn project runs on every yarn command (`.yarn/releases/**`,
+ * `.yarn/plugins/**`). Not included, on purpose: lockfiles (they change on every install and name dependency
+ * versions, whose code is not project-defined), `.env` files in general (values, not code; secrets: one a makefile
+ * includes or a tool is told to load is fingerprinted as a named file) and generated files such as `.pnp.cjs`.
  */
 export function isBuildConfig(rel: string): boolean {
   const p = rel.split(path.sep).join('/');
-  const base = path.posix.basename(p);
+  const lower = p.toLowerCase();
+  const base = path.posix.basename(lower);
   if (BUILD_CONFIG_NAMES.has(base)) return true;
-  if (/\.mk$/.test(base) || /^(?:GNU)?[Mm]akefile\../.test(base) || /\.just$/i.test(base) || /^taskfile[^/]*\.ya?ml$/i.test(base)) return true;
-  return /(?:^|\/)\.yarn\/(?:releases|plugins)\//.test(p);
+  if (/\.mk$/.test(base) || /^(?:gnu)?makefile\../.test(base) || /\.just$/.test(base) || /^taskfile[^/]*\.ya?ml$/.test(base) || /\.rake$/.test(base)) return true;
+  if (/^\.?mise(?:\.[\w-]+)*\.toml$/.test(base) || /^(?:gulpfile|gruntfile)\.[\w.]+$/.test(base) || base === 'rush-project.json') return true;
+  if (/(?:^|\/)(?:\.config\/mise(?:\/|\.toml$)|\.?mise\/(?:config\.toml$|conf\.d\/|tasks\/)|\.mise\/|\.?mise-tasks\/|gulpfile\.[\w.]+\/)/.test(lower)) return true;
+  if (/(?:^|\/)common\/config\/rush(?:-plugins)?\//.test(lower)) return true;
+  return /(?:^|\/)\.yarn\/(?:releases|plugins)\//.test(lower);
 }
 
 /** Directories never walked: dependencies and VCS data. */
@@ -244,20 +426,88 @@ export interface Fingerprint {
   incomplete?: string;
 }
 
-/** Files named by recipe files that the script analysis does not follow (just import/mod, Taskfile includes, make load). */
-function namedConfig(file: string, text: string, taskfile: boolean): { files: string[]; computed?: string } {
+/** Which kind of file `namedConfig` reads for the files it names, or null. */
+function configKind(abs: string, taskfile: boolean): 'task' | 'just' | 'make' | 'mise' | 'pyproject' | null {
+  const base = path.basename(abs).toLowerCase();
+  if (taskfile || /^taskfile[^/]*\.ya?ml$/.test(base)) return 'task';
+  if (/^\.?justfile$/.test(base) || /\.just$/.test(base)) return 'just';
+  if (/\.mk$/.test(base) || /^(?:gnu)?makefile/.test(base)) return 'make';
+  if (/^\.?mise(?:\.[\w-]+)*\.toml$/.test(base) || /(?:^|[\\/])\.?(?:config[\\/])?mise[\\/](?:config\.toml|conf\.d[\\/][^\\/]+\.toml)$/i.test(abs)) return 'mise';
+  if (base === 'pyproject.toml') return 'pyproject';
+  return null;
+}
+
+interface Named {
+  files: string[];
+  /** directories whose files (recursive: and below) are code or configuration (mise `_.path`, task `includes`) */
+  dirs: { dir: string; recursive: boolean }[];
+  /** glob patterns (absolute) whose matches are included (make `include $(wildcard …)`) */
+  globs: string[];
+  computed?: string;
+}
+
+/** The quoted strings of a TOML value on one line (`"a"`, `['a', 'b']`, `{ path = "x" }`). */
+const tomlStrings = (v: string) => [...v.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2] ?? '').filter(Boolean);
+
+/**
+ * Files named by build files that the script analysis does not follow (just import/mod and dotenv settings, Taskfile
+ * includes and dotenv, make `load` and includes, mise env files, sources, PATH directories, task files and task
+ * includes, pdm `env_file`). `root`: the workspace (a relative make include is also looked up in every directory from
+ * the makefile's up to it: make resolves it where make runs).
+ */
+function namedConfig(file: string, text: string, kind: NonNullable<ReturnType<typeof configKind>>, root: string): Named {
   const dir = path.dirname(file);
-  const base = path.basename(file);
   const out: string[] = [];
+  const dirs: Named['dirs'] = [];
+  const globs: string[] = [];
   let computed: string | undefined;
-  if (!taskfile && (/^(?:justfile|\.justfile)$/i.test(base) || /\.just$/i.test(base))) {
+  const templated = (v: string) => /\{\{|\$[({A-Za-z_]|`/.test(v);
+  if (kind === 'just') {
     for (const m of text.matchAll(/^\s*import\??\s+(?:'([^']*)'|"([^"]*)")/gm)) out.push(path.resolve(dir, m[1] ?? m[2]!));
     for (const m of text.matchAll(/^\s*mod\??\s+([\w-]+)(?:\s+(?:'([^']*)'|"([^"]*)"))?/gm)) {
       const p = m[2] ?? m[3];
       if (p) out.push(path.resolve(dir, p));
       else for (const c of [`${m[1]}.just`, `${m[1]}/mod.just`, `${m[1]}/justfile`, `${m[1]}/.justfile`]) out.push(path.resolve(dir, c));
     }
-  } else if (taskfile) {
+    // the environment file just loads (`set dotenv-load`, `dotenv-filename` searched upwards, `dotenv-path`)
+    const fname = text.match(/^\s*set\s+dotenv-filename\s*:=\s*(?:'([^']*)'|"([^"]*)")/m);
+    const fpath = text.match(/^\s*set\s+dotenv-path\s*:=\s*(?:'([^']*)'|"([^"]*)")/m);
+    if (fpath) out.push(path.resolve(dir, fpath[1] ?? fpath[2]!));
+    if (fname || /^\s*set\s+dotenv-(?:load|required)\b/m.test(text)) {
+      const n = fname ? (fname[1] ?? fname[2]!) : '.env';
+      for (let x = dir; ; x = path.dirname(x)) {
+        out.push(path.resolve(x, n));
+        if (x === root || path.dirname(x) === x || !x.startsWith(root)) break;
+      }
+    }
+  } else if (kind === 'mise') {
+    // `_.file`, `_.source`, `_.path`, task `file =`, `[task_config] includes`, `_ = { source = "x" }` (any of them on a line)
+    for (const line of text.split(/\r?\n/)) {
+      for (const m of line.matchAll(/(?:^|[\s{,.])(file|source|path|includes)\s*=\s*((?:\[[^\]]*\]|\{[^}]*\}|"(?:[^"\\]|\\.)*"|'[^']*'))/g)) {
+        // mise resolves relative paths against the config root (the project directory, also for .config/mise.toml)
+        const configRoot = /[\\/](?:\.config|\.mise|mise)$/.test(dir) ? path.dirname(dir) : /[\\/]\.config[\\/]mise$/.test(dir) ? path.dirname(path.dirname(dir)) : dir;
+        for (const raw of tomlStrings(m[2]!)) {
+          const v = raw.replace(/\{\{\s*config_root\s*\}\}/g, configRoot).replace(/\{\{\s*env\.HOME\s*\}\}/g, process.env.HOME ?? '~');
+          if (templated(v)) computed ??= `${file} names ${raw}, only known when mise runs`;
+          const abs = path.resolve(dir, v.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
+          const alt = path.resolve(configRoot, v.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
+          for (const p of new Set([abs, alt])) {
+            if (m[1] === 'path') dirs.push({ dir: p, recursive: false });
+            else if (m[1] === 'includes') {
+              out.push(p);
+              dirs.push({ dir: p, recursive: true });
+            } else out.push(p);
+          }
+        }
+      }
+    }
+  } else if (kind === 'pyproject') {
+    // pdm scripts' `env_file = ".env"` / `env_file.override = "x"` / `env_file = { override = "x" }`
+    for (const m of text.matchAll(/^\s*(?:[\w.-]+\.)?env_file(?:\.(?:override))?\s*=\s*(.*)$/gm)) for (const v of tomlStrings(m[1]!)) {
+      if (templated(v)) computed ??= `${file} names ${v}, only known when the script runs`;
+      out.push(path.resolve(dir, v));
+    }
+  } else if (kind === 'task') {
     // `includes:` entries: `name: ./path` or `name: { taskfile: ./path }` (a directory means its Taskfile.yml)
     let inIncludes = false;
     for (const line of text.split(/\r?\n/)) {
@@ -272,19 +522,46 @@ function namedConfig(file: string, text: string, taskfile: boolean): { files: st
         for (const c of ['Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml', 'taskfile.yaml']) out.push(path.join(p, c));
       }
     }
+    // `dotenv: ['.env', 'x.env']` (top level or per task; inline or as a list on the lines below): task loads them
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i]!.match(/^(\s*)dotenv\s*:\s*(.*?)\s*(?:#.*)?$/);
+      if (!m) continue;
+      const vals = m[2] ? (tomlStrings(m[2]).length ? tomlStrings(m[2]) : m[2].replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean)) : [];
+      if (!m[2]) for (let k = i + 1; k < lines.length && /^\s*-/.test(lines[k]!); k++) vals.push(lines[k]!.replace(/^\s*-\s*/, '').replace(/^["']|["']$/g, '').trim());
+      for (const v of vals) {
+        if (templated(v)) computed ??= `${file} loads ${v}, only known when task runs`;
+        out.push(path.resolve(dir, v));
+      }
+    }
   } else {
     // makefiles: `load` (GNU make runs the object's setup while reading) and the literal prerequisites of rules that
     // remake an included makefile (make rebuilds it from them, then reads it again)
     const includes = new Set<string>();
     for (const m of text.matchAll(/^[ \t]*-?load[ \t]+([^\n#]+)/gm)) for (const w of m[1]!.trim().split(/\s+/)) if (!/[$(]/.test(w)) out.push(path.resolve(dir, w.replace(/\(.*$/, '')));
     for (const m of text.matchAll(/^[ \t]*(?:-|s)?include[ \t]+([^\n#]+)/gm)) for (const w of m[1]!.trim().split(/\s+/)) includes.add(w);
+    // T335/T492 final review: every makefile's includes (literal names, `.env` too, and `$(wildcard …)` of literal
+    // patterns), looked up in the makefile's directory and each directory above it up to the workspace (make looks
+    // where it runs). A name built from variables is evaluated by the analysis for the makefiles the command reads.
+    const where: string[] = [];
+    for (let x = dir; ; x = path.dirname(x)) {
+      where.push(x);
+      if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
+    }
+    for (const m of text.matchAll(/^[ \t]*(?:-|s)?include[ \t]+([^\n#]+)/gm)) {
+      const line = m[1]!.trim();
+      const wild = [...line.matchAll(/\$[({]wildcard[ \t]+([^)}$]+)[)}]/g)].map((w) => w[1]!);
+      const rest = line.replace(/\$[({]wildcard[ \t]+[^)}$]+[)}]/g, ' ');
+      for (const w of wild.flatMap((x) => x.trim().split(/\s+/))) for (const d of where) globs.push(path.resolve(d, w));
+      for (const w of rest.split(/\s+/).filter((x) => x && !/[$()]/.test(x))) for (const d of where) (/[*?[]/.test(w) ? globs : out).push(path.resolve(d, w));
+    }
     for (const m of text.matchAll(/^([^\t#:=\n][^:=#\n]*?)[ \t]*::?(?!=)[ \t]*([^;=#\n]*)/gm)) {
       const targets = m[1]!.trim().split(/\s+/);
       if (!targets.some((t) => includes.has(t) || /\.mk$/.test(t) || /^(?:GNU)?[Mm]akefile/.test(t))) continue;
       for (const d of m[2]!.trim().split(/\s+/).filter(Boolean)) if (!/[$%|]/.test(d)) out.push(path.resolve(dir, d));
     }
   }
-  return { files: out, computed };
+  return { files: out, dirs, globs, ...(computed ? { computed } : {}) };
 }
 
 /** sha256 of a file's bytes, or a marker for a file that does not exist; throws past the size bound. */
@@ -311,7 +588,7 @@ function fileDigest(p: string, budget: { bytes: number }): string {
  * links count by target (a linked directory: its target and the build files directly in it). Every file is hashed in
  * full on every call (no cache: an mtime can be put back). Reaching a bound gives no fingerprint.
  */
-export function buildConfigFingerprint(workspace: string, extra: string[] = []): Fingerprint {
+export function buildConfigFingerprint(workspace: string, extra: string[] = [], more: { globs?: string[] } = {}): Fingerprint {
   const root = physicalPath(workspace);
   const entries = new Map<string, string>();
   const budget = { bytes: 0 };
@@ -376,25 +653,57 @@ export function buildConfigFingerprint(workspace: string, extra: string[] = []):
         } else if (e.isFile() && isBuildConfig(key(p))) add(p);
       }
     };
+    /** a glob's matches, listed again on every check (a new matching file changes the fingerprint) */
+    const addGlob = (pattern: string) => {
+      const k = `glob:${key(pattern)}`;
+      if (entries.has(k)) return;
+      const found = globFiles(pattern);
+      entries.set(k, found.map(key).join('\0'));
+      for (const f of found) add(f);
+    };
+    /** a directory whose files are code or configuration: its listing and every file in it (recursive: and below) */
+    const addDir = (dir: string, recursive: boolean, depth = 0) => {
+      const k = `dir:${key(dir)}`;
+      if (entries.has(k)) return;
+      let ents: fs.Dirent[] = [];
+      try {
+        ents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        /* absent: the marker below */
+      }
+      entries.set(k, ents.map((e) => `${e.name}${e.isDirectory() ? '/' : ''}`).sort().join('\0'));
+      for (const e of ents) {
+        if (++seen > FINGERPRINT_LIMITS.entries) throw new Error(`the workspace has more than ${FINGERPRINT_LIMITS.entries} entries`);
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          if (recursive && !SKIP_DIRS.has(e.name)) {
+            if (depth + 1 > FINGERPRINT_LIMITS.depth) throw new Error(`directories are nested deeper than ${FINGERPRINT_LIMITS.depth} levels`);
+            addDir(p, true, depth + 1);
+          }
+        } else add(p);
+      }
+    };
     walk(root, 0);
     for (const f of extra) add(path.resolve(f));
+    for (const g of more.globs ?? []) addGlob(g);
     // the files build files name that the analysis does not follow (transitively, bounded by the file count)
     while (todo.length) {
       const { abs: f, taskfile } = todo.pop()!;
       const d = entries.get(key(f));
       if (d === 'absent' || d === 'dir' || d?.startsWith('special:')) continue;
-      const base = path.basename(f);
-      const isTask = taskfile || /^taskfile[^/]*\.ya?ml$/i.test(base);
-      if (!isTask && !/^(?:justfile|\.justfile)$/i.test(base) && !/\.just$/i.test(base) && !/\.mk$/.test(base) && !/^(?:GNU)?[Mm]akefile/.test(base)) continue;
+      const kind = configKind(f, taskfile);
+      if (!kind) continue;
       let text: string;
       try {
         text = fs.readFileSync(f, 'utf8');
       } catch {
         continue;
       }
-      const named = namedConfig(f, text, isTask);
+      const named = namedConfig(f, text, kind, root);
       if (named.computed) throw new Error(named.computed);
-      for (const n of named.files) add(n, isTask && /\.ya?ml$/i.test(n));
+      for (const n of named.files) add(n, kind === 'task' && /\.ya?ml$/i.test(n));
+      for (const g of named.globs) addGlob(g);
+      for (const x of named.dirs) addDir(x.dir, x.recursive);
     }
   } catch (e) {
     return { files: entries.size, incomplete: (e as Error).message };
@@ -419,8 +728,16 @@ export interface ProjectCodeAnalysis {
   total: number;
   /** Why the analysis could not tell everything the command runs, when it could not. */
   unknown?: string;
+  /** `unknown` is only program-swapping settings (`swaps`): every file was read, the analysis went to its end. */
+  onlySwaps?: boolean;
+  /** The program-swapping settings found, with the files they name (final review, T410). */
+  swaps: Swap[];
+  /** What the analysis passed over that the fingerprint cannot cover (an `-include` only known when make runs). */
+  gaps: string[];
   /** Every file the analysis read or tried to read (input to the fingerprint). */
   files: string[];
+  /** Glob patterns whose matches the analysis read (listed again by the fingerprint). */
+  globs: string[];
 }
 
 export const MAX_SHOWN = 12;
@@ -438,8 +755,13 @@ const FOLLOW_MAX = 64;
 export function analyseProjectCode(command: string, cwd: string, workspace: string): ProjectCodeAnalysis {
   return withInventoryScope(() => {
     const files = new Set<string>();
+    const globs = new Set<string>();
+    const gaps = new Set<string>();
+    const swaps = new Map<string, Swap>();
     let first: ReturnType<typeof scriptBodies> | undefined;
     let unknown: string | undefined;
+    /** an unknown that is not a program swap: remembering is not offered */
+    let blocking = false;
     const seen = new Set<string>();
     const todo: { command: string; cwd: string; depth: number }[] = [{ command, cwd, depth: 0 }];
     try {
@@ -451,16 +773,24 @@ export function analyseProjectCode(command: string, cwd: string, workspace: stri
         seen.add(k);
         if (seen.size > FOLLOW_MAX) {
           unknown ??= `the scripts run more than ${FOLLOW_MAX} other script runners to follow`;
+          blocking = true;
           break;
         }
         const r = withReadLog(() => scriptBodies(t.command, t.cwd, workspace));
         for (const f of r.files) files.add(f);
+        for (const g of r.globs) globs.add(g);
+        for (const g of r.gaps) gaps.add(g);
+        for (const s of r.value.swaps ?? []) swaps.set(`${s.why}\0${s.files.join('\0')}\0${s.unresolved ?? ''}`, s);
         first ??= r.value;
-        if (r.value.unknown) unknown ??= r.value.unknown;
+        if (r.value.unknown) {
+          unknown ??= r.value.unknown;
+          if (!r.value.onlySwaps) blocking = true;
+        }
         for (const b of r.value.bodies) {
           if (!projectCodeRun(b.body)) continue;
           if (t.depth + 1 > FOLLOW_DEPTH) {
             unknown ??= `scripts run script runners nested more than ${FOLLOW_DEPTH} levels deep`;
+            blocking = true;
             continue;
           }
           todo.push({ command: b.body, cwd: b.cwd, depth: t.depth + 1 });
@@ -468,9 +798,10 @@ export function analyseProjectCode(command: string, cwd: string, workspace: stri
       }
     } catch (e) {
       unknown ??= `the analysis failed (${(e as Error).message})`;
+      blocking = true;
     }
     const bodies = first?.bodies ?? [];
-    return { bodies: bodies.slice(0, MAX_JUDGED), total: bodies.length, ...(unknown ? { unknown } : {}), files: [...files] };
+    return { bodies: bodies.slice(0, MAX_JUDGED), total: bodies.length, ...(unknown ? { unknown } : {}), ...(unknown && !blocking ? { onlySwaps: true } : {}), swaps: [...swaps.values()], gaps: [...gaps], files: [...files], globs: [...globs] };
   });
 }
 
@@ -493,13 +824,142 @@ export function describeRuns(a: ProjectCodeAnalysis, judge: (body: string, cwd: 
   return { runs, more: a.total - runs.length };
 }
 
+// ------------------------------------------------------------ files the command line names (final review, T410)
+
 /**
- * Whether an `unknown` from the union analysis leaves the fingerprint incomplete. A setting that swaps the program
- * scripts run under is information (every file was read and the setting lives in a fingerprinted file); anything else
- * (a bound, a file that cannot be read or parsed, a name or directory only known at run time) may hide build files the
- * fingerprint does not cover, so the approval is not remembered.
+ * Options of the runners that name a configuration or code file (`file`) or a directory the runner reads its
+ * configuration from (`dir`), by program. A value is taken attached (`-fX`, `--file=X`) or as the next word.
  */
-export function unknownBlocksRemembering(unknown: string | undefined): boolean {
-  if (!unknown) return false;
-  return !/replaces the program|runs every recipe with (?:SHELL|\.SHELLFLAGS) =|changes the program scripts run under/.test(unknown);
+const REF_OPTS: { progs: RegExp; file: string[]; dir: string[] }[] = [
+  { progs: /^(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|bun|bunx|corepack)$/, file: ['--userconfig', '--globalconfig', '--pnpmfile', '--global-pnpmfile', '--use-yarnrc', '--config.userconfig', '--config.globalconfig', '--config.pnpmfile'], dir: ['--prefix', '-C', '--dir', '--cwd', '--lockfile-dir'] },
+  { progs: /^(?:g|b|p)?make$/, file: ['-f', '--file', '--makefile'], dir: ['-C', '--directory', '-I', '--include-dir'] },
+  { progs: /^just$/, file: ['-f', '--justfile', '--dotenv-path'], dir: ['-d', '--working-directory'] },
+  { progs: /^(?:task|go-task)$/, file: ['-t', '--taskfile'], dir: ['-d', '--dir'] },
+  { progs: /^composer$/, file: [], dir: ['-d', '--working-dir'] },
+  { progs: /^pdm$/, file: [], dir: ['-p', '--project'] },
+  { progs: /^poetry$/, file: [], dir: ['-C', '--directory', '-P', '--project'] },
+  { progs: /^mise$/, file: [], dir: ['-C', '--cd'] },
+  { progs: /^rake$/, file: ['-f', '--rakefile', '-r', '--require'], dir: ['-C', '--directory', '-R', '--rakelibdir', '-I', '--libdir'] },
+  { progs: /^tox$/, file: ['-c', '--conf'], dir: ['--root'] },
+  { progs: /^nox$/, file: ['-f', '--noxfile'], dir: [] },
+  { progs: /^gulp$/, file: ['-f', '--gulpfile'], dir: ['--cwd'] },
+  { progs: /^grunt$/, file: ['--gruntfile'], dir: ['--base'] },
+  { progs: /^turbo$/, file: [], dir: ['--cwd'] },
+];
+/** Environment on the line that names a configuration file a runner reads. */
+const REF_ENV = /^(?:npm_config_userconfig|npm_config_globalconfig|npm_config_pnpmfile|COMPOSER|PIPENV_PIPFILE|PIPENV_DOTENV_LOCATION|MAKEFILES|BUNDLE_GEMFILE)$/i;
+
+export interface CommandRefs {
+  /** Files the command line names as configuration or code (to fingerprint). */
+  files: string[];
+  /** Directories it names (their build files are in the walk when they are inside the workspace). */
+  dirs: string[];
+  /** Why a named file or directory cannot be fingerprinted (computed). */
+  unresolved?: string;
+}
+
+/**
+ * The files and directories the command line names as configuration or code (`--userconfig F`, `make -f F -C D`,
+ * `just --justfile F`, `NPM_CONFIG_USERCONFIG=F`, …), resolved against every directory the line may be in (cd's
+ * included), and the files a runner loads implicitly (pipenv: `.env`). Nested code (`sh -c`, `$(…)`) is followed.
+ */
+export function commandLineRefs(command: string, cwd: string, root: string, depth = 0): CommandRefs {
+  const out: CommandRefs = { files: [], dirs: [] };
+  if (depth > NESTING_CAP) return { ...out, unresolved: 'commands nested too deeply' };
+  let n: ReturnType<typeof normalizeCommand>;
+  try {
+    n = normalizeCommand(command);
+  } catch {
+    return out; // the classification already asks for an unparsable line; nothing it names is known
+  }
+  const dirs = new Set([cwd]);
+  const resolveAll = (v: string): string[] => (computedWord(v) ? [] : v.startsWith('~') ? [path.join(process.env.HOME ?? '~', v.slice(1))] : [...dirs].map((d) => path.resolve(d, v)));
+  const note = (v: string, kind: 'file' | 'dir') => {
+    if (computedWord(v)) out.unresolved ??= `${v} is only known when the command runs`;
+    for (const p of resolveAll(v)) (kind === 'file' ? out.files : out.dirs).push(p);
+  };
+  for (const c of n.commands) {
+    const raw = c.rawArgv?.length ? c.rawArgv : c.argv;
+    const prog = c.argv[0] ?? '';
+    for (const to of c.chdir ?? []) for (const p of resolveAll(to)) dirs.add(p);
+    if ((prog === 'cd' || prog === 'pushd') && raw[1] && !raw[1].startsWith('-')) {
+      if (computedWord(raw[1])) out.unresolved ??= `the command changes to ${raw[1]}, only known when it runs`;
+      for (const p of resolveAll(raw[1])) dirs.add(p);
+      continue;
+    }
+    for (const w of [...(c.head ?? []), ...(/^(?:export|declare|typeset)$/.test(prog) ? raw.slice(1) : [])]) {
+      const m = w.match(/^([A-Za-z_]\w*)=([\s\S]*)$/);
+      if (m && REF_ENV.test(m[1]!)) for (const v of m[2]!.replace(/^(["'])([\s\S]*)\1$/, '$2').split(/\s+/).filter(Boolean)) note(v, 'file');
+      // HOME / XDG_CONFIG_HOME on the line point the runners at another user configuration (T492): a directory named
+      if (m && /^(?:HOME|XDG_CONFIG_HOME)$/.test(m[1]!) && m[2]) note(m[2].replace(/^(["'])([\s\S]*)\1$/, '$2'), 'dir');
+    }
+    // the runner of an exec or run form (`pnpm --dir x exec make`, `pipenv run x`, `pdm -p d run x`) reads its own options too
+    const pm = (c.head ?? []).findIndex((w) => PM_HEADS.has(progName(w)) || PROJECT_CODE_RUNNERS.has(progName(w)));
+    const argvs = pm >= 0 ? [(c.head ?? []).slice(pm), raw] : [raw];
+    for (const argv of argvs) {
+      const p = progName(argv[0] ?? '');
+      const spec = REF_OPTS.find((s) => s.progs.test(p));
+      // pipenv loads the .env next to the Pipfile it finds (searched upwards): every candidate up to the workspace
+      if (p === 'pipenv') for (const d0 of dirs) for (let x = d0, k = 0; k < 64; x = path.dirname(x), k++) {
+        out.files.push(path.join(x, '.env'));
+        if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
+      }
+      if (!spec) continue;
+      for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]!;
+        if (a === '--') break;
+        for (const [kind, opts] of [['file', spec.file], ['dir', spec.dir]] as const) {
+          for (const o of opts) {
+            let v: string | undefined;
+            if (a === o) v = argv[i + 1];
+            else if (o.startsWith('--') && a.startsWith(`${o}=`)) v = a.slice(o.length + 1);
+            else if (!o.startsWith('--') && a.startsWith(o) && a.length > o.length && !a.startsWith('--')) v = a.slice(o.length);
+            if (v !== undefined) note(v, kind);
+          }
+        }
+      }
+    }
+  }
+  for (const inner of new Set([...n.shell, ...n.subst, ...n.commands.flatMap((c) => c.inner ?? [])])) {
+    const r = commandLineRefs(inner, cwd, root, depth + 1);
+    out.files.push(...r.files);
+    out.dirs.push(...r.dirs);
+    out.unresolved ??= r.unresolved;
+  }
+  return { files: [...new Set(out.files)], dirs: [...new Set(out.dirs)], ...(out.unresolved ? { unresolved: out.unresolved } : {}) };
+}
+
+/**
+ * Why "Always allow" is not offered for what the analysis and the command line show, or null (final review: whatever
+ * decides what runs must be in the fingerprint, by construction):
+ *  - the analysis could not tell everything (an `unknown` that is not a program-swapping setting: a bound, a file that
+ *    cannot be read or parsed, a name or directory only known at run time), or passed over a gap (an `-include` only
+ *    known when make runs);
+ *  - a program-swapping setting names a file that cannot be resolved (computed, found on PATH) or that is outside the
+ *    workspace;
+ *  - the command line names a configuration file or directory only known at run time, or outside the workspace.
+ * When null, `rememberedFiles` lists the files those name, which the fingerprint then covers.
+ */
+export function rememberingBlocked(a: ProjectCodeAnalysis, workspace: string, refs: CommandRefs): string | null {
+  if (a.unknown && !a.onlySwaps) return `what it runs cannot be fully determined (${a.unknown}), so a later change could go unnoticed`;
+  if (a.gaps.length) return `what it runs cannot be fully determined (${a.gaps[0]}), so a later change could go unnoticed`;
+  const root = physicalPath(workspace);
+  const inside = (p: string) => {
+    const rel = path.relative(root, physicalPath(p));
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
+  for (const s of a.swaps) {
+    if (s.unresolved) return `${s.why}: ${s.unresolved}, so a change to it could go unnoticed`;
+    const out = s.files.find((f) => !inside(f));
+    if (out) return `${s.why}: it names ${out}, outside the workspace, which the fingerprint cannot cover`;
+  }
+  if (refs.unresolved) return `the command names a file or directory that is only known when it runs (${refs.unresolved})`;
+  const out = [...refs.files, ...refs.dirs].find((f) => !inside(f));
+  if (out) return `the command names ${out}, outside the workspace, which the fingerprint cannot cover`;
+  return null;
+}
+
+/** The files the program-swapping settings and the command line name: part of the fingerprint. */
+export function rememberedFiles(a: ProjectCodeAnalysis, refs: CommandRefs): string[] {
+  return [...new Set([...a.files, ...a.swaps.flatMap((s) => s.files), ...refs.files])];
 }
