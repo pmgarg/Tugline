@@ -21,7 +21,8 @@ import path from 'node:path';
  * `unterminated`: no line matched the delimiter, so the body ran to the end of the text. That is also what a `<<` the
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
-type Tok = { k: 'word'; v: string } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
+/** `lit` (T362): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
+type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -40,6 +41,13 @@ export interface SimpleCommand {
    * argument (git's subcommand after the global options) is an expansion (`git $(echo push)`, `git ${X:-push}`).
    */
   runtimeArgs?: boolean;
+  /**
+   * T341 (fuzz): the code this command runs besides itself (its `$(…)`, `<(…)`, `sh -c` / `eval` code, find -exec
+   * commands, a called line-defined function's body …), so callers can analyse it where it runs (its directory).
+   */
+  inner?: string[];
+  /** T347 (fuzz): how many `(` subshells this command is inside (a `cd` in one does not outlive it). */
+  sub?: number;
 }
 
 export interface Normalized {
@@ -91,11 +99,43 @@ function readBracket(s: string, i: number, nested: string[]): number {
   return s.length - 1;
 }
 
+/** T355: read a balanced `{…}` of a parameter expansion starting at `i` (pointing at `{`); its substitutions go to `nested`. */
+function readBrace(s: string, i: number, nested: string[]): number {
+  let depth = 0;
+  let q: string | null = null;
+  for (let j = i; j < s.length; j++) {
+    const c = s[j]!;
+    if (c === '\\') {
+      j++;
+      continue;
+    }
+    if (q === "'") {
+      if (c === "'") q = null;
+      continue;
+    }
+    if (c === '"') q = q === '"' ? null : '"';
+    else if (c === "'" && !q) q = "'";
+    else if (c === '$' && s[j + 1] === '(') {
+      const [, body, end] = readSubst(s, j);
+      nested.push(body);
+      j = end;
+    } else if (c === '`') {
+      const [, body, end] = readBacktick(s, j);
+      nested.push(body);
+      j = end;
+    } else if (!q && c === '{') depth++;
+    else if (!q && c === '}' && --depth === 0) return j;
+  }
+  return s.length - 1;
+}
+
 /** Read a balanced `$(…)` starting at `i` (pointing at `$`); returns [text, body, end index]. */
 function readSubst(s: string, i: number): [string, string, number] {
   let depth = 0;
   let j = i + 1;
   let q: string | null = null;
+  // T359 (fuzz): a `case` pattern's `)` (`$(case x in x) rm y;; esac)`) does not end the substitution
+  let cases = 0;
   for (; j < s.length; j++) {
     const c = s[j]!;
     if (q) {
@@ -103,13 +143,19 @@ function readSubst(s: string, i: number): [string, string, number] {
       else if (c === q) q = null;
       continue;
     }
+    const atWord = j === 0 || /[\s;&|(]/.test(s[j - 1]!);
+    if (atWord && /^case(?=\s)/.test(s.slice(j, j + 5))) cases++;
+    else if (atWord && /^esac(?![\w-])/.test(s.slice(j, j + 5))) cases = Math.max(0, cases - 1);
     if (c === '\\') j++;
     else if (c === "'" || c === '"') q = c;
     else if (c === '(') depth++;
+    else if (c === ')' && cases > 0 && depth === 1) continue;
     else if (c === ')' && --depth === 0) break;
   }
   const text = s.slice(i, j + 1);
-  const body = text.startsWith('$((') ? text.slice(3, -2) : text.slice(2, text.endsWith(')') ? -1 : undefined);
+  // T358 (fuzz): `$((cmd) > f)` is a command substitution that starts with a subshell, not arithmetic: only `$((…))`
+  // is arithmetic (its last character used to be cut off: `> tests/a.ts` became `> tests/a.t`)
+  const body = text.startsWith('$((') && text.endsWith('))') ? text.slice(3, -2) : text.slice(2, text.endsWith(')') ? -1 : undefined);
   return [text, body, j];
 }
 
@@ -157,7 +203,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     if ((c === '<' || c === '>') && s[i + 1] === '(') {
       const [text, body, end] = readSubst(s, i);
       nested.push(body);
-      out.push({ k: 'word', v: text });
+      out.push({ k: 'word', v: text, subs: [body] });
       i = end + 1;
       if (awaiting) {
         pending.push({ ...awaiting, delim: text });
@@ -202,22 +248,43 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     }
     // A word: everything up to unquoted blank / operator / redirection.
     let w = '';
+    const n0 = nested.length;
+    // T362: where the `$`s of the word come from (quoted ones are literal text, not variables)
+    let quotedDollar = false;
+    const live0 = () => (w.match(/\$/g) ?? []).length;
+    let quotedCount = 0;
     while (i < s.length) {
       const ch = s[i]!;
       if (ch === ' ' || ch === '\t' || CONTROL.some((o) => s.startsWith(o, i))) break;
       if ((ch === '>' || ch === '<') || (ch === '&' && s[i + 1] === '>')) break;
       if (ch === '\\') {
+        if (s[i + 1] === '$') {
+          quotedDollar = true;
+          quotedCount++;
+        }
         if (s[i + 1] !== '\n' && i + 1 < s.length) w += s[i + 1];
         i += 2;
       } else if (ch === "'") {
         const end = s.indexOf("'", i + 1);
-        w += s.slice(i + 1, end < 0 ? undefined : end);
+        const part = s.slice(i + 1, end < 0 ? undefined : end);
+        const k = (part.match(/\$/g) ?? []).length;
+        if (k) {
+          quotedDollar = true;
+          quotedCount += k;
+        }
+        w += part;
         i = end < 0 ? s.length : end + 1;
       } else if (ch === '$' && s[i + 1] === "'") {
         let j = i + 2;
         let body = '';
         for (; j < s.length && s[j] !== "'"; j++) body += s[j] === '\\' && j + 1 < s.length ? s[j] + s[++j] : s[j];
-        w += ansiC(body);
+        const part = ansiC(body);
+        const k = (part.match(/\$/g) ?? []).length;
+        if (k) {
+          quotedDollar = true;
+          quotedCount += k;
+        }
+        w += part;
         i = j + 1;
       } else if (ch === '"') {
         let j = i + 1;
@@ -260,15 +327,18 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         w += s.slice(i, end + 1);
         i = end + 1;
       } else if (ch === '$' && s[i + 1] === '{') {
-        const end = s.indexOf('}', i);
-        w += s.slice(i, end < 0 ? undefined : end + 1);
-        i = end < 0 ? s.length : end + 1;
+        // T355 (fuzz): `${X:-$(cmd)}`, `${X:=`cmd`}`: the operand's substitutions run when the default is used
+        const end = readBrace(s, i + 1, nested);
+        w += s.slice(i, end + 1);
+        i = end + 1;
       } else {
         w += ch;
         i++;
       }
     }
-    out.push({ k: 'word', v: w });
+    const tok: Extract<Tok, { k: 'word' }> = nested.length > n0 ? { k: 'word', v: w, subs: nested.slice(n0) } : { k: 'word', v: w };
+    if (quotedDollar && live0() === quotedCount) tok.lit = true;
+    out.push(tok);
     if (awaiting) {
       pending.push({ ...awaiting, delim: w });
       awaiting = null;
@@ -452,7 +522,9 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
     else if (p === 'nice') i = skipOpts(t, i + 1, 'n', ['--adjustment']);
     else if (p === 'ionice') i = skipOpts(t, i + 1, 'cnp', ['--class', '--classdata', '--pid']);
     else if (p === 'stdbuf') i = skipOpts(t, i + 1, 'ioe', ['--input', '--output', '--error']);
-    else if (p === 'setsid' || p === 'chronic' || p === 'caffeinate') i = skipOpts(t, i + 1, 'tw');
+    // T350 (fuzz): setsid's -c/-f/-w and chronic's -e/-v are flags (`setsid -w rm x` runs rm); caffeinate -t/-w take values
+    else if (p === 'setsid' || p === 'chronic') i = skipOpts(t, i + 1, '');
+    else if (p === 'caffeinate') i = skipOpts(t, i + 1, 'tw');
     else if (p === 'doas') i = skipOpts(t, i + 1, 'uC');
     else if (p === 'sudo') i = skipOpts(t, i + 1, 'ugCDhprtTUR', ['--user', '--group', '--close-from', '--chdir', '--host', '--prompt', '--role', '--type', '--command-timeout', '--other-user', '--chroot']);
     else if (p === 'timeout') {
@@ -810,6 +882,33 @@ function watchCode(argv: string[]): string | undefined {
   return k < argv.length ? argv.slice(k).join(' ') : undefined;
 }
 
+/** T344: programs whose first argument is a subcommand that decides what they do. */
+const SUBCOMMAND_PROGRAMS = new Set(['git', 'npm', 'pnpm', 'yarn', 'bun', 'npx', 'gh', 'glab', 'docker', 'podman', 'kubectl', 'helm', 'cargo', 'twine', 'gcloud', 'aws', 'az', 'terraform']);
+
+/** T343: the text of a call of a line-defined function: its body with $1… / $@ / $* replaced by the call's arguments. */
+function inlineCall(fns: Map<string, SimpleCommand[]>, name: string, args: string[], depth: number): string {
+  const sub = (w: string): string[] => {
+    if (w === '$@' || w === '$*' || w === '${@}' || w === '${*}') return args;
+    return [w.replace(/\$\{?([1-9])\}?/g, (_m, d: string) => args[Number(d) - 1] ?? '').replace(/\$\{?[@*]\}?/g, args.join(' ')).replace(/\$\{?#\}?/g, String(args.length))];
+  };
+  const lines: string[] = [];
+  for (const c of fns.get(name) ?? []) {
+    if (!c.rawArgv?.length) continue;
+    const head = c.head ?? [];
+    // the definition's own words (`function NAME {`) are not part of the body
+    const words = [...head.slice(head.lastIndexOf('{') + 1).filter((w) => !/^[{}]$/.test(w)), ...c.rawArgv].flatMap(sub);
+    const callee = c.rawArgv[0]!;
+    if (callee === name) continue; // the definition's own header
+    if (fns.has(callee) && depth < 4) {
+      lines.push(inlineCall(fns, callee, words.slice(words.indexOf(callee) + 1), depth + 1));
+      continue;
+    }
+    const redirs = c.redirs.filter((r) => !/<</.test(r.op) || r.op === '<<<').map((r) => `${r.op}${/&$/.test(r.op) && /^(?:\d+|-)$/.test(r.target) ? '' : ' '}${quoteWord(sub(r.target).join(' '))}`);
+    lines.push([...words.map(quoteWord), ...redirs].join(' '));
+  }
+  return lines.join('\n');
+}
+
 /** Global options of git that take a value (in the canonical spelling, where `--opt=value` is two words). */
 const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path', '--attr-source', '--list-cmds']);
 
@@ -826,6 +925,10 @@ export function gitSubcommandIndex(args: string[]): number {
 /** Re-quote a word for the canonical form (only so later quote-aware passes keep it one word). */
 function quoteWord(w: string): string {
   if (w === '') return '""';
+  // T341 (fuzz): a word with a backslash, a double quote or a backquote keeps its text exactly in single quotes (the
+  // double-quote form changed the text of a `$(…)` inside it: `sh -c 'echo "$(r\<newline>m x)"'` run by find -exec,
+  // or a function's `sh -c "a[\$(rm"" x)]=1"`, lost their rm)
+  if (/[\\"`]/.test(w)) return `'${w.replace(/'/g, `'\\''`)}'`;
   return /[\s;&|<>()"'\\]/.test(w) ? `"${w.replace(/[\\"]/g, '\\$&')}"` : w;
 }
 
@@ -845,7 +948,19 @@ export function normalizeCommand(command: string): Normalized {
   let cmd: Tok[] = [];
   let prevSep: string | undefined;
   const gitAliases = new Map<string, string>();
+  // T347: subshell depth; T343: functions defined on the line (name → the simple commands of the body)
+  let paren = 0;
+  const fns = new Map<string, SimpleCommand[]>();
+  /** Functions whose body defines functions: their calls are not inlined (unknown). */
+  const complexFns = new Set<string>();
+  let fnName: string | null = null;
+  let fnHeader: string | null = null;
+  let fnOpen: { name: string; start: number; depth: number; paren?: number; complex?: boolean } | null = null;
   const flush = (sep?: string) => {
+    const s0 = nested.length;
+    const x0 = execs.length;
+    const u0 = subst.length;
+    const wordSubs: string[] = [];
     // words of this simple command, without redirections and their targets
     const words: string[] = [];
     const redirs: string[] = [];
@@ -860,12 +975,16 @@ export function normalizeCommand(command: string): Normalized {
         if (tk.unterminated && tk.body) nested.push(tk.body);
         const next = cmd[k + 1];
         const tgt = next && next.k === 'word' ? next.v : '';
-        if (next && next.k === 'word') k++;
+        if (next && next.k === 'word') {
+          k++;
+          if (next.subs) wordSubs.push(...next.subs);
+        }
         rawRedirs.push({ op: tk.v, target: tgt });
         redirs.push(/&$/.test(tk.v) && /^(?:\d+|-)$/.test(tgt) ? tk.v + tgt : `${tk.v} ${quoteWord(tgt)}`);
       } else if (tk.k === 'word') {
+        if (tk.subs) wordSubs.push(...tk.subs);
         // expansion of a known variable is split into words, as the shell does for unquoted ones
-        const e = expand(tk.v);
+        const e = tk.lit ? tk.v : expand(tk.v);
         words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
@@ -963,6 +1082,12 @@ export function normalizeCommand(command: string): Normalized {
       // script from it (`bash <<EOF`, no -c) runs it, and `$(…)` / backticks in an unquoted body run whatever it is
       for (const body of heredocs) {
         if (SHELLS.test(prog) && code === undefined) nested.push(body);
+        // T349 (fuzz): `source /dev/stdin <<EOF` runs the body as shell code; an interpreter reading its program from
+        // a here-document (`python3 - <<EOF`) runs code the static check does not read: unknown
+        else if (code === undefined && readsProgramFromStdin(real)) {
+          if (prog === 'source' || prog === '.') nested.push(body);
+          else dynamic.push(`${prog} reads its program from a here-document`);
+        }
         for (let j = 0; j < body.length; j++) {
           if (body[j] === '\\') j++;
           else if (body[j] === '$' && body[j + 1] === '(') {
@@ -979,10 +1104,26 @@ export function normalizeCommand(command: string): Normalized {
       const wrappers = positions.filter((k) => k < at).map((k) => progName(words[k]!));
       const firstArg = prog === 'git' ? real[1 + gitSubcommandIndex(real.slice(1))] : real.slice(1).find((a) => !a.startsWith('-'));
       const runtimeArgs = wrappers.includes('xargs') || wrappers.includes('parallel') || (firstArg !== undefined && /[$`]/.test(firstArg));
-      commands.push({ argv: real, redirs: rawRedirs, wrappers, head: words.slice(0, at), rawArgv: words[at] !== undefined ? [prog, ...words.slice(at + 1)] : [], ...(sep ? { sep } : {}), ...(runtimeArgs ? { runtimeArgs } : {}) });
+      // T344 (fuzz): a subcommand only known at run time (`git -C . $(echo push)`, `npm ${X:-publish}`) decides what
+      // the program does: the line is unknown, as for a computed program name
+      if (firstArg !== undefined && /[$`]/.test(firstArg) && SUBCOMMAND_PROGRAMS.has(prog)) dynamic.push(`${prog} subcommand only known at run time (${firstArg})`);
+      // … and so is one that xargs / parallel supply from their input (`echo push | xargs git`)
+      else if (firstArg === undefined && SUBCOMMAND_PROGRAMS.has(prog) && (wrappers.includes('xargs') || wrappers.includes('parallel'))) dynamic.push(`${prog} subcommand read from its input by ${wrappers.includes('xargs') ? 'xargs' : 'parallel'}`);
+      // T343 (fuzz): a call of a function defined earlier on the line runs its body with the call's arguments as
+      // $1… / "$@": the body, so substituted, is code this command runs (`f() { git "$@"; }; f push` is `git push`)
+      if (fns.has(prog) && fnOpen?.name !== prog) {
+        if (complexFns.has(prog)) dynamic.push(`${prog} is a function whose body defines functions`);
+        else nested.push(inlineCall(fns, prog, words.slice(at + 1), 0));
+      }
+      const self: SimpleCommand = { argv: real, redirs: rawRedirs, wrappers, head: words.slice(0, at), rawArgv: words[at] !== undefined ? [prog, ...words.slice(at + 1)] : [], ...(sep ? { sep } : {}), ...(runtimeArgs ? { runtimeArgs } : {}), ...(paren ? { sub: paren } : {}) };
+      const inner = [...wordSubs, ...subst.slice(u0), ...nested.slice(s0), ...execs.slice(x0)].filter((x) => x.trim());
+      if (inner.length) self.inner = inner;
+      commands.push(self);
+      trackFunction(words, at, sep);
       kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
       resolved.push(real.map(quoteWord).concat(redirs).join(' '));
     }
+    else trackFunction(words, 0, sep);
     if (sep) {
       kept.push(sep);
       resolved.push(sep);
@@ -990,11 +1131,114 @@ export function normalizeCommand(command: string): Normalized {
     prevSep = sep;
     cmd = [];
   };
+  /**
+   * T343: follow function definitions in the flat list of simple commands: `NAME ( ) {…}`, `NAME ( ) (…)`,
+   * `function NAME [( )] {…}`. A body ends at its matching `}` (or `)`); then calls of NAME are inlined.
+   */
+  function trackFunction(words: string[], at: number, sep: string | undefined): void {
+    const index = commands.length - (words.length ? 1 : 0);
+    if (fnOpen) {
+      // a definition inside the body (`f() { g() { …; }; g; }`): the body is not inlined
+      if ((sep === '(' && /^[A-Za-z_][\w.:-]*$/.test(words[words.length - 1] ?? '')) || words.includes('function')) fnOpen.complex = true;
+      if (fnOpen.paren !== undefined) {
+        if (sep === ')' && paren - 1 === fnOpen.paren) {
+          fns.set(fnOpen.name, commands.slice(fnOpen.start));
+          if (fnOpen.complex) complexFns.add(fnOpen.name);
+          fnOpen = null;
+        }
+        return;
+      }
+      for (const w of words.slice(0, Math.max(at, words.length && /^[{}]$/.test(words[words.length - 1]!) ? words.length : at))) {
+        if (w === '{') fnOpen.depth++;
+        else if (w === '}') fnOpen.depth--;
+      }
+      if (fnOpen.depth <= 0) {
+        fns.set(fnOpen.name, commands.slice(fnOpen.start, index + 1));
+        if (fnOpen.complex) complexFns.add(fnOpen.name);
+        fnOpen = null;
+      }
+      return;
+    }
+    if (fnHeader) {
+      const name = fnHeader;
+      fnHeader = null;
+      if (words[0] === '{') {
+        fnOpen = { name, start: index, depth: 0 };
+        return trackFunction(words, at, sep);
+      }
+      if (!words.length && sep === '(') {
+        fnOpen = { name, start: commands.length, depth: 0, paren };
+        return;
+      }
+    }
+    if (fnName !== null) {
+      const name = fnName;
+      fnName = null;
+      if (!words.length && sep === ')') {
+        fnHeader = name;
+        return;
+      }
+    }
+    // (a definition may open a group or follow a keyword: `{ f() { …; }; f; }`, `then f() …`)
+    let lead = 0;
+    while (lead < words.length - 1 && /^(?:\{|then|do|else|elif|if|while|until|!|coproc|time)$/.test(words[lead]!)) {
+      // `coproc NAME { …`: the coprocess's name is not a function name
+      if (words[lead] === 'coproc' && words[lead + 2] === '{' && /^[A-Za-z_]\w*$/.test(words[lead + 1] ?? '')) lead++;
+      lead++;
+    }
+    const kw = words[lead] === 'function';
+    const nameAt = lead + (kw ? 1 : 0);
+    const name = words[nameAt];
+    if (name === undefined || !/^[A-Za-z_][\w.:-]*$/.test(name)) return;
+    if (words.length === nameAt + 1 && sep === '(') fnName = name;
+    else if (kw && words.length === nameAt + 1) fnHeader = name; // `function NAME` then `{` on the next line
+    else if (kw && words[nameAt + 1] === '{') {
+      fnOpen = { name, start: index, depth: 0 };
+      trackFunction(words.slice(nameAt + 1), Math.max(0, at - nameAt - 1), sep);
+    }
+  }
   for (const tk of toks) {
-    if (tk.k === 'op') flush(tk.v);
-    else cmd.push(tk);
+    if (tk.k === 'op') {
+      flush(tk.v);
+      if (tk.v === '(') paren++;
+      else if (tk.v === ')') paren = Math.max(0, paren - 1);
+    } else cmd.push(tk);
   }
   flush();
   const join = (parts: string[]) => parts.join(' ').replace(/\s+/g, ' ').trim();
   return { commands, kept: join(kept), resolved: join(resolved), shell: nested.filter((n) => n.trim()), subst: subst.filter((n) => n.trim()), dynamic, execs: execs.filter((n) => n.trim()) };
+}
+
+/** Bash brace expansion of one word (`{a,b}`, nested, `x{,.bak}`), capped at 64 results; `{a..b}` ranges are left as is. */
+export function braceExpand(w: string, cap = 64): string[] {
+  let depth = 0;
+  let open = -1;
+  for (let i = 0; i < w.length; i++) {
+    const c = w[i];
+    if (c === '\\') i++;
+    else if (c === '{') {
+      if (depth++ === 0) open = i;
+    } else if (c === '}' && depth > 0 && --depth === 0) {
+      const body = w.slice(open + 1, i);
+      const parts: string[] = [];
+      let d = 0;
+      let last = 0;
+      for (let j = 0; j < body.length; j++) {
+        if (body[j] === '\\') j++;
+        else if (body[j] === '{') d++;
+        else if (body[j] === '}') d--;
+        else if (body[j] === ',' && d === 0) {
+          parts.push(body.slice(last, j));
+          last = j + 1;
+        }
+      }
+      parts.push(body.slice(last));
+      if (parts.length < 2) continue; // `{x}` is literal
+      const pre = w.slice(0, open);
+      const out: string[] = [];
+      for (const p of parts) for (const r of braceExpand(pre + p + w.slice(i + 1), cap)) if (out.length < cap) out.push(r);
+      return out;
+    }
+  }
+  return [w];
 }

@@ -20,7 +20,9 @@ import path from 'node:path';
 import picomatch from 'picomatch';
 import type { CheckInput } from '../permissions/policy.js';
 import { realResolve, splitCommandSegments } from '../permissions/policy.js';
-import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName } from './normalize.js';
+import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName } from './normalize.js';
+
+export { braceExpand };
 import { sedEffects } from './sedScript.js';
 import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 import { physicalPath } from '../util/physicalPath.js';
@@ -105,7 +107,7 @@ const COMMAND_RULES: Rule[] = [
   ['destructive', /\balembic\s+(?:\S+\s+)*downgrade\b|\b(?:rails|rake|bin\/rails)\s+db:(?:drop|reset|rollback|schema:load|purge|migrate:reset)\b|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|]*--force-reset)\b|\bmanage\.py\s+(?:flush|sqlflush|migrate\s+\S+\s+zero)\b|\bknex\s+migrate:(?:rollback|down)\b|\bsequelize(?:-cli)?\s+db:(?:drop|migrate:undo)\b|\b(?:flyway|liquibase)\s+(?:\S+\s+)*(?:clean|rollback|drop-all)\b|\bphp\s+artisan\s+(?:migrate:(?:fresh|reset|rollback|refresh)|db:wipe)\b|\bdbmate\s+(?:drop|down|rollback)\b|\bmongosh?\b[^;&|]*--eval\s+[^;&|]*drop/, 'rolls back or wipes a database schema or its data'],
   // ---- publishing
   ['publishing', /\bgit\s+(?:-\S+\s+)*(?:push|remote\s+(?:add|set-url)|send-email|request-pull)\b/, 'pushes or retargets a git remote'],
-  ['publishing', /\b(?:npm|pnpm|yarn|bun)\s+(?:\S+\s+)?publish\b|\b(?:twine\s+upload|cargo\s+publish|gem\s+push|poetry\s+publish|flit\s+publish|hatch\s+publish|dotnet\s+nuget\s+push|mvn\s+[^;&|]*deploy|gradle\w*\s+[^;&|]*publish|helm\s+push|docker\s+push|podman\s+push|semantic-release|release-it|changeset\s+publish|lerna\s+publish|goreleaser(?:\s+release)?|np\s+(?:patch|minor|major|\d))\b/, 'publishes a package or image'],
+  ['publishing', /\b(?:npm|pnpm|yarn|bun)\s+(?:\S+\s+){0,4}publish\b|\b(?:twine\s+upload|cargo\s+publish|gem\s+push|poetry\s+publish|flit\s+publish|hatch\s+publish|dotnet\s+nuget\s+push|mvn\s+[^;&|]*deploy|gradle\w*\s+[^;&|]*publish|helm\s+push|docker\s+push|podman\s+push|semantic-release|release-it|changeset\s+publish|lerna\s+publish|goreleaser(?:\s+release)?|np\s+(?:patch|minor|major|\d))\b/, 'publishes a package or image'],
   ['publishing', /\bgh\s+(?:release\s+(?:create|upload|delete|edit)|pr\s+(?:create|merge|close|comment|review)|repo\s+(?:create|delete|edit|rename|archive)|issue\s+(?:create|comment|close|delete)|gist\s+create|api\s+[^;&|]*-X\s*(?:POST|PUT|PATCH|DELETE)|secret\s+set|workflow\s+run)\b|\bglab\s+(?:mr|release|repo)\s+(?:create|merge|delete)\b/, 'changes something on GitHub/GitLab'],
   ['publishing', /\b(?:kubectl\s+(?:apply|create|replace|patch|scale|rollout)|terraform\s+apply|pulumi\s+up|vercel\s+[^;&|]*--prod|netlify\s+deploy|fly(?:ctl)?\s+deploy|firebase\s+deploy|heroku\s+[^;&|]*(?:deploy|releases)|serverless\s+deploy|sls\s+deploy|aws\s+\S+\s+(?:deploy|update-function-code|put-object)|gcloud\s+[^;&|]*\s(?:deploy|update))\b/, 'deploys to shared infrastructure'],
   // ---- persistence
@@ -485,40 +487,6 @@ export function secretFileToken(command: string, workspace: string, existing: bo
     if (s) return s;
   }
   return null;
-}
-
-/** Bash brace expansion of one word (`{a,b}`, nested, `x{,.bak}`), capped at 64 results; `{a..b}` ranges are left as is. */
-export function braceExpand(w: string, cap = 64): string[] {
-  let depth = 0;
-  let open = -1;
-  for (let i = 0; i < w.length; i++) {
-    const c = w[i];
-    if (c === '\\') i++;
-    else if (c === '{') {
-      if (depth++ === 0) open = i;
-    } else if (c === '}' && depth > 0 && --depth === 0) {
-      const body = w.slice(open + 1, i);
-      const parts: string[] = [];
-      let d = 0;
-      let last = 0;
-      for (let j = 0; j < body.length; j++) {
-        if (body[j] === '\\') j++;
-        else if (body[j] === '{') d++;
-        else if (body[j] === '}') d--;
-        else if (body[j] === ',' && d === 0) {
-          parts.push(body.slice(last, j));
-          last = j + 1;
-        }
-      }
-      parts.push(body.slice(last));
-      if (parts.length < 2) continue; // `{x}` is literal
-      const pre = w.slice(0, open);
-      const out: string[] = [];
-      for (const p of parts) for (const r of braceExpand(pre + p + w.slice(i + 1), cap)) if (out.length < cap) out.push(r);
-      return out;
-    }
-  }
-  return [w];
 }
 
 /** The existing paths an absolute glob matches, as bash would (a segment starting with `.` matches dotfiles). Capped. */
