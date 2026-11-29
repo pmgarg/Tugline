@@ -27,6 +27,7 @@ import { docsConfig } from './config.js';
 import { langOf } from './inventory.js';
 import { docsProfileName } from './llm.js';
 import { hardenedGitSync, hardenedPushArgs, PUSH_FLAGS } from '../context/worktreeGit.js';
+import { livePlaceholders, placeholderPathspec } from '../permissions/protect.js';
 
 export interface SyncCandidate extends DocFinding {
   /** what in the code changed */
@@ -216,10 +217,11 @@ export async function docsSync(o: DocsSyncOptions): Promise<DocsSyncResult> {
     const res = await agent.run(`Code changed between ${o.base} and HEAD (files: ${changed.join(', ') || 'none'}). These documentation lines are candidates for being stale:\n${list}\n\n${wrapUntrusted('diff', { base: o.base }, shownDiff)}\n\nUpdate the documentation (only ${writeOnly.join(', ')}).`);
     summary = res.finalText;
     await agent.dispose();
-    const status = git(wt.root, ['status', '--porcelain']).split('\n').filter(Boolean).map((l) => l.slice(3).trim());
+    const live = new Set(livePlaceholders(wt.root).flatMap((p) => [p, `${p}/`]));
+    const status = git(wt.root, ['status', '--porcelain']).split('\n').filter(Boolean).map((l) => l.slice(3).trim()).filter((f) => !live.has(f));
     const nonDoc = status.filter((f) => !isDoc(f));
     if (nonDoc.length) throw new Error(`doc-sync aborted: non-documentation files changed (${nonDoc.join(', ')})`);
-    git(wt.root, ['add', '-A']);
+    git(wt.root, ['add', '-A', ...placeholderPathspec(wt.root)]);
     const patch = git(wt.root, ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv']);
     const edited = git(wt.root, ['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
     const out: DocsSyncResult = { candidates, edited, patch, summary, refusals };

@@ -56,7 +56,7 @@ const realOr = (p: string): string => {
 };
 
 /** User-scope LSP settings that loosen safety (never from a project config). */
-function userLsp(cfg: HarnessConfig): { allowWorkspaceBinaries?: boolean; allowUnsandboxed?: boolean } {
+function userLsp(cfg: HarnessConfig): { allowWorkspaceBinaries?: boolean; allowUnsandboxed?: boolean; allowWorkspaceWrites?: boolean } {
   return readUserConfigFile(cfg.homeDir)?.lsp ?? {};
 }
 
@@ -157,7 +157,13 @@ export function withExternalTypeScript(cfg: HarnessConfig, workspace: string, s:
  */
 export function lspSandboxConfig(cfg: HarnessConfig): { config: HarnessConfig; refused?: string; runner: string } {
   const sh = (cfg as { shell?: { sandbox?: string } }).shell ?? {};
-  const forced = !sh.sandbox || sh.sandbox === 'none' || sh.sandbox === 'docker' ? ({ ...cfg, shell: { ...(cfg as any).shell, sandbox: 'auto' } } as HarnessConfig) : cfg;
+  // T381: a language server reads the project and answers questions; it never needs to write the workspace. It runs
+  // with the workspace READ-ONLY inside the sandbox (its caches go to the sandbox's private temp), so a server, its
+  // plugins or a workspace config it loads cannot change files. rust-analyzer's `cargo check` (target/) and clangd's
+  // on-disk index (.cache/clangd) need writes: the user can allow them at user scope (`lsp.allowWorkspaceWrites`).
+  const filesystem = userLsp(cfg).allowWorkspaceWrites === true ? ((cfg.sandbox as { filesystem?: string } | undefined)?.filesystem ?? 'workspace-write') : 'read-only';
+  const ro = { ...cfg, sandbox: { ...(cfg.sandbox ?? {}), filesystem } } as HarnessConfig;
+  const forced = !sh.sandbox || sh.sandbox === 'none' || sh.sandbox === 'docker' ? ({ ...ro, shell: { ...(ro as any).shell, sandbox: 'auto' } } as HarnessConfig) : ro;
   const st = sandboxStatus(forced);
   if (st.runner !== 'none' && st.runner !== 'docker') return { config: forced, runner: st.runner };
   // a required sandbox (shell.requireSandbox, managed forceSandbox) cannot be waived for language servers either

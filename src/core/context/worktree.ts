@@ -21,6 +21,7 @@ import { commandWrapperFor, type CommandWrap } from '../tools/shell.js';
 import { safeGit } from './worktreeGit.js';
 import { noteHarnessWrite } from '../permissions/harnessWrites.js';
 import { describeQueue, mergeQueueFor } from './mergeQueue.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 
 /** F18 (v1.2): git metadata the harness itself changes when it collects or removes a worktree; the R1 guard adopts it. */
 function noteGitMetadata(repoRoot: string): void {
@@ -129,7 +130,7 @@ export async function finishWorktree(wt: Worktree, message: string): Promise<Wor
   // pinned git dir and work tree: the child's files are data to git, never configuration
   const pin = wt.gitDir ? [`--git-dir=${wt.gitDir}`, `--work-tree=${wt.root}`] : [];
   try {
-    await git(wt.root, [...pin, 'add', '-A']);
+    await git(wt.root, [...pin, 'add', '-A', ...placeholderPathspec(wt.root)]);
     const staged = (await git(wt.root, [...pin, 'diff', '--cached', '--name-only'])).trim();
     if (staged) {
       await git(wt.root, [...pin, ...IDENT, 'commit', '--no-verify', '-q', '-m', message.slice(0, 200) || 'Tugline subagent work']);

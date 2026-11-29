@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { codeApplyTool, codeCallsTool, codeDefinitionTool, codeDiagnosticsTool, codeHoverTool, codeReferencesTool, codeRenamePreviewTool, codeSymbolsTool, applyNavEdits } from '../src/core/nav/tools.js';
-import { binaryRefusal, clientFor, restartServers, sessionClients, stopAllServers, whichBin } from '../src/core/nav/servers.js';
+import { binaryRefusal, clientFor, lspSandboxConfig, restartServers, sessionClients, stopAllServers, whichBin } from '../src/core/nav/servers.js';
 import { pyrightSettings } from '../src/core/nav/pyright.js';
 import { resolvedServers } from '../src/core/nav/config.js';
 import { lspStatusText } from '../src/core/nav/commands.js';
@@ -268,8 +268,10 @@ test('N46 AC4: a language server crash restarts without losing the session (docu
 
 test('N46 SAC1: language servers run through the sandbox wrappers with a scrubbed env; project config and workspace binaries need trust; a server cannot write files', { timeout: 180_000 }, async () => {
   const ws = tmpWorkspace({ 'a.fk': 'hello\n' });
-  // inside the workspace: the server runs in the OS sandbox (review F3), where only the workspace is writable
-  const logf = path.join(ws, '.fake-lsp-log.jsonl');
+  // T381: the server runs in the OS sandbox (review F3) with the workspace READ-ONLY, so its log goes to a directory
+  // outside the workspace that the sandbox allows writing (sandbox.allowWrite)
+  const logDir = tmpWorkspace({});
+  const logf = path.join(logDir, 'fake-lsp-log.jsonl');
   const spawned: string[] = [];
   registerCommandWrapper('test-n46-sac1', () => (spec) => {
     spawned.push([spec.file, ...spec.args].join(' '));
@@ -278,7 +280,7 @@ test('N46 SAC1: language servers run through the sandbox wrappers with a scrubbe
   process.env.TUG_API_KEY = 'sk-must-not-reach-the-server-123456';
   try {
     const servers = { fake: { command: ['node', FAKE], extensions: ['.fk'], env: { FAKE_LSP_LOG: logf, FAKE_LSP_FLAG: 'on' }, settings: { fake: { opt: 42 } } } };
-    const ctx = ctxFor(ws, { servers }, { shell: { scrubEnv: ['TUG_API_KEY'] } });
+    const ctx = ctxFor(ws, { servers }, { shell: { scrubEnv: ['TUG_API_KEY'] }, sandbox: { allowWrite: [logDir] } });
     const c = await clientFor({ config: ctx.config, workspace: ws, sessionId: ctx.sessionId }, resolvedServers(ctx.config, ws)[0]);
     assert.ok(spawned.some((s) => s.includes('fake-lsp.mjs')), 'spawned through the command wrappers (the OS sandbox seam)');
     c.sync(path.join(ws, 'a.fk'));
@@ -308,10 +310,11 @@ test('N46 SAC1: language servers run through the sandbox wrappers with a scrubbe
   // a server binary inside the workspace (agent-writable) is refused unless allowed at user scope
   const ws3 = tmpWorkspace({ 'c.fk': 'y\n' });
   const bin = path.join(ws3, 'node_modules', '.bin', 'fake-ls');
-  const marker = path.join(ws3, 'ran.marker');
+  const markerDir = tmpWorkspace({}); // T381: outside the workspace, which is read-only for the server
+  const marker = path.join(markerDir, 'ran.marker');
   fs.mkdirSync(path.dirname(bin), { recursive: true });
   fs.writeFileSync(bin, `#!/bin/sh\nexec node ${FAKE}\n`, { mode: 0o755 });
-  const ctx3 = ctxFor(ws3, { servers: { local: { command: [bin], extensions: ['.fk'], env: { FAKE_LSP_MARKER: marker } } } });
+  const ctx3 = ctxFor(ws3, { servers: { local: { command: [bin], extensions: ['.fk'], env: { FAKE_LSP_MARKER: marker } } } }, { sandbox: { allowWrite: [markerDir] } });
   await assert.rejects(clientFor({ config: ctx3.config, workspace: ws3, sessionId: ctx3.sessionId }, resolvedServers(ctx3.config, ws3)[0]), /inside the workspace, where the agent can write/);
   assert.ok(!fs.existsSync(marker), 'the planted binary never ran');
   fs.writeFileSync(path.join(ctx3.config.homeDir, 'config.json'), JSON.stringify({ lsp: { allowWorkspaceBinaries: true } }));
@@ -624,7 +627,8 @@ test('F027: pyright runs through the sandbox wrappers with a scrubbed, offline e
   // a stand-in named like pyright (so pyright's rules apply) that logs what it sees and asks the client to write a file
   const fake = FAKE_PYRIGHT;
   const ws = tmpWorkspace({ 'a.py': 'x = 1\n' });
-  const logf = path.join(ws, '.fake-lsp-log.jsonl');
+  const logDir = tmpWorkspace({}); // T381: the workspace is read-only for the server
+  const logf = path.join(logDir, 'fake-lsp-log.jsonl');
   const spawned: { argv: string; env: NodeJS.ProcessEnv }[] = [];
   registerCommandWrapper('test-f027', () => (spec) => {
     spawned.push({ argv: [spec.file, ...spec.args].join(' '), env: spec.env });
@@ -632,7 +636,8 @@ test('F027: pyright runs through the sandbox wrappers with a scrubbed, offline e
   });
   process.env.TUG_API_KEY = 'sk-must-not-reach-pyright-123456';
   try {
-    const ctx = ctxFor(ws, { servers: { python: { command: ['node', fake], extensions: ['.py'], env: { FAKE_LSP_LOG: logf } } } }, { shell: { scrubEnv: ['TUG_API_KEY'] } });
+    const ctx = ctxFor(ws, { servers: { python: { command: ['node', fake], extensions: ['.py'], env: { FAKE_LSP_LOG: logf } } } }, { shell: { scrubEnv: ['TUG_API_KEY'] }, sandbox: { allowWrite: [logDir] } });
+    assert.equal((lspSandboxConfig(ctx.config).config.sandbox as { filesystem?: string }).filesystem, 'read-only', 'T381: the workspace is read-only for the server');
     const c = await clientFor({ config: ctx.config, workspace: ws, sessionId: ctx.sessionId }, resolvedServers(ctx.config, ws)[0]);
     assert.equal(spawned.length, 1);
     assert.match(spawned[0].argv, /fake-pyright-langserver\.mjs/, 'spawned through the command wrappers (the OS sandbox seam), never directly');

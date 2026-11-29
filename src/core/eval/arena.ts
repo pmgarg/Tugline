@@ -31,6 +31,7 @@ import { parseJsonLenient } from '../util/json.js';
 import { wrapUntrusted } from '../util/untrusted.js';
 import { EXTERNAL_PRESETS, resolveExternal, runExternal, type ExternalArm } from './external.js';
 import type { RawRunRecord } from './scorer.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 
 /** Most contestants in one arena (Qwen Code: 5). Each runs an agent, so more is rarely useful on one GPU. */
 export const ARENA_MAX_CONTESTANTS = 8;
@@ -288,7 +289,7 @@ async function runCandidate(o: ArenaOptions, who: Contestant, i: number, runTag:
     }
     // Scorer side, outside the agent: measure the diff, then the harness check. The candidate's work is staged
     // first, so files the check creates (__pycache__, build output) are cleaned away afterwards.
-    await safeGit(dir, ['add', '-A']);
+    await safeGit(dir, ['add', '-A', ...placeholderPathspec(dir)]);
     entry.diff = (await safeGit(dir, ['diff', ...NO_EXEC_DIFF, '--cached', '--no-color', base])).slice(0, 100_000);
     for (const l of (await safeGit(dir, ['diff', ...NO_EXEC_DIFF, '--cached', '--numstat', base])).split('\n').filter(Boolean)) {
       const [a, d] = l.split('\t');

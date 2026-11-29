@@ -46,6 +46,7 @@ import { wrapUntrusted } from '../util/untrusted.js';
 import { runTreeCheck, type TreeCheckResult } from './worktreeCheck.js';
 import { withMergeLock } from './mergeQueue.js';
 import { makeIsolation, withIsolation } from '../sandbox/isolation.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 import {
   assertContained,
   assertNoLocalProgramConfig,
@@ -379,7 +380,7 @@ export class Board extends EventEmitter {
         fs.copyFileSync(src, dst);
       }
     }
-    await this.git(wt, ['add', '-A']);
+    await this.git(wt, ['add', '-A', ...placeholderPathspec(wt)]);
     await this.git(wt, [...IDENT, 'commit', '--no-verify', '-q', '-m', 'baseline (dirty state overlay)']);
     return (await this.git(wt, ['rev-parse', 'HEAD'])).trim();
   }
@@ -422,7 +423,7 @@ export class Board extends EventEmitter {
   private async treeOf(wt: string): Promise<string> {
     const idx = path.join(os.tmpdir(), `oh-idx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     try {
-      await this.git(wt, ['add', '-A'], { env: { GIT_INDEX_FILE: idx } });
+      await this.git(wt, ['add', '-A', ...placeholderPathspec(wt)], { env: { GIT_INDEX_FILE: idx } });
       return (await this.git(wt, ['write-tree'], { env: { GIT_INDEX_FILE: idx } })).trim();
     } finally {
       fs.rmSync(idx, { force: true });
@@ -433,7 +434,7 @@ export class Board extends EventEmitter {
   async commit(id: string, message?: string): Promise<boolean> {
     const c = this.get(id);
     if (!c.worktree || !fs.existsSync(c.worktree)) return false;
-    await this.git(c.worktree, ['add', '-A']);
+    await this.git(c.worktree, ['add', '-A', ...placeholderPathspec(c.worktree)]);
     if (!(await this.git(c.worktree, ['diff', '--cached', '--name-only'])).trim()) return false;
     await this.git(c.worktree, [...IDENT, 'commit', '--no-verify', '-q', '-m', (message ?? `card ${c.id}: ${c.title}`).slice(0, 200)]);
     return true;

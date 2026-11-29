@@ -258,6 +258,32 @@ let placeholderBusy: ((paths: string[]) => Set<string>) | undefined;
 export function setPlaceholderBusyHook(f: typeof placeholderBusy): void {
   placeholderBusy = f;
 }
+/**
+ * T382: git pathspec arguments for `git add -A` that leave out the sandbox placeholders under `root` that are still
+ * in place (an empty file or directory a long-lived sandboxed process, such as a language server or a background
+ * command, still has mounted). Without them a card's or a subagent's commit picked up an empty `.mcp.json`, `.envrc`
+ * or `.vscode`, and the merge was then refused because it touches a protected file. Returns [] when there are none.
+ */
+export function placeholderPathspec(root: string): string[] {
+  const out = livePlaceholders(root).map((rel) => `:(exclude,literal)${rel}`);
+  return out.length ? ['--', '.', ...out] : [];
+}
+/** T382: the sandbox placeholders still in place under `root`, as git-style paths relative to it. */
+export function livePlaceholders(root: string): string[] {
+  const out: string[] = [];
+  for (const abs of sandboxPlaceholders) {
+    if (!abs.startsWith(root + path.sep)) continue;
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(abs);
+    } catch {
+      continue;
+    }
+    const empty = st.isFile() ? st.size === 0 || (path.basename(abs) === 'commondir' && looksLikePlaceholder(abs)) : st.isDirectory() && fs.readdirSync(abs).length === 0;
+    if (empty) out.push(path.relative(root, abs).split(path.sep).join('/'));
+  }
+  return out;
+}
 export function reapSandboxPlaceholders(ws: string): void {
   const mine = [...sandboxPlaceholders].filter((abs) => abs.startsWith(ws + path.sep));
   if (!mine.length) return;

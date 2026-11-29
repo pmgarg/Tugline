@@ -607,7 +607,11 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
   // .envrc, .vscode/, .git/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null for a
   // file, an empty read-only tmpfs for a directory (and a missing .git, see placeholderTargets). bwrap leaves the
   // empty mount point behind in the workspace; the sandbox wrapper removes it when the command ends.
-  const placeholders = placeholderTargets(opts.workspace, opts.readOnly);
+  // T380: with a read-only workspace a missing protected path cannot be created anyway, and bwrap cannot create its
+  // mount point there either ("Can't create file … Read-only file system": every command failed). Placeholders are
+  // only needed inside the directories this command can write: a member's own worktree and temp (N48).
+  const writableInside = opts.filesystem === 'read-only' ? [iso?.tmp, iso && iso.root !== opts.workspace ? iso.root : undefined].filter((d): d is string => !!d) : undefined;
+  const placeholders = new Map([...placeholderTargets(opts.workspace, opts.readOnly)].filter(([abs]) => !writableInside || writableInside.some((w) => within(abs, w))));
   for (const [abs, kind] of placeholders) {
     noteSandboxPlaceholder(abs); // the guard and the wrapper remove the empty mount point bwrap leaves
     if (kind === 'file' && path.basename(abs) === 'commondir') {
