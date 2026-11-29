@@ -143,5 +143,19 @@
       "test/verify-security-2-scratch.test.ts::FIXED (T463) F031"
     ],
     "note": "web.ts parses an IPv6 address to 16 bytes (ipv6Bytes: any spelling, a dotted tail, brackets, a zone id) and embeddedIPv4 extracts the IPv4 of every form that carries one: compatible, mapped, translated, NAT64 64:ff9b::/96, local-use 64:ff9b:1::/48 (every RFC 6052 position), 6to4 2002::/16, Teredo 2001::/32 (server and inverted client). isPrivateAddress (web_fetch, the sandbox proxy, the browser egress guard) checks those as IPv4, refuses the local-use NAT64 prefix outright and anything it cannot parse, and classifies fc00::/7, fe80::/10, fec0::/10, ff00::/8 by bits (the old string test missed uncompressed spellings such as 0:0:0:0:0:ffff:a9fe:a9fe and 64:ff9b:0:0:0:0:a9fe:a9fe and refused NAT64 of every public address, which broke web_fetch on DNS64 networks). The test fails on the old code (6to4, Teredo, local-use NAT64, uncompressed forms accepted; 64:ff9b::808:808 refused). Not done here: the telemetry collector guard (exporter.ts forbiddenCollectorAddress, file owned by another change) still has its own regex; the probe \"BROKEN F031\" stays red until it calls embeddedIPv4 (a two-line change). The telemetry collector guard (forbiddenCollectorAddress in exporter.ts) now uses the same ipv6Bytes/embeddedIPv4 parsing (applied at merge time): NAT64 64:ff9b::a9fe:a9fe is refused as a collector."
+  },
+  "T510": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/text.ts",
+      "test/units.test.ts",
+      "test/core-context.test.ts"
+    ],
+    "tests": [
+      "test/units.test.ts::T510: a secret REFERENCE",
+      "test/browser-agent.test.ts::E8 AC1: a secret value never appears in LLM requests or the journal",
+      "test/desktop-agent.test.ts::security: desktop secrets never reach the model or the recordings"
+    ],
+    "note": "REFERENCE now covers secret:// (Tugline's secret references) and op:// (1Password references), and the assignment rule does not read `secret://x` as `secret:` assigned `//x`. Real values after the same keys are still redacted. Also D6's fake key in core-context is key-shaped (letters and digits), since T461 round 3 no longer treats sk- plus letters only as a key."
   }
 }

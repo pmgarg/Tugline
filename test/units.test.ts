@@ -530,3 +530,10 @@ test('T463: the SSRF guard checks the IPv4 address every IPv6 form embeds (NAT64
   assert.deepEqual(embeddedIPv4('2606:4700::1111'), []);
   assert.equal(isPrivateAddress('not-an-address'), true, 'what cannot be parsed is refused');
 });
+
+test('T510: a secret REFERENCE (secret://…, op://…) is not redacted: it names a secret and is what the audit trail must keep', async () => {
+  const { redactSecrets } = await import('../src/core/util/text.js');
+  for (const s of ['{"secret":"secret://site/pw"}', 'secret: secret://site/pw', 'typed secret://site/pw into the field', 'password: op://vault/item/pw']) assert.equal(redactSecrets(s), s, s);
+  // a real value after the same keys is still redacted
+  for (const s of ['secret=hunter22x', 'secret:hunter22x9', 'password: hunter22x9']) assert.ok(redactSecrets(s).includes('[REDACTED]'), s);
+});

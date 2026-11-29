@@ -179,7 +179,8 @@ test('D6 AC1+AC2: remember writes a typed, keyed line; a same-key memory superse
   assert.equal(parseMemoryLine('- ~~[fact] test-command: x (2026-10-01)~~ (superseded 2026-10-27)')?.superseded, true);
   assert.doesNotMatch(activeMemoryText(body), /make test/);
   assert.equal(deriveKey('Deploy target: staging cluster'), 'deploy-target');
-  assert.throws(() => addMemory(f, { kind: 'fact', key: 'k', text: 'token sk-abcdefghijklmnopqrstuvwx' }), /credential/);
+  // a key-shaped fake (letters and digits; T461: letters and dashes alone are CSS classes and package names), built at run time
+  assert.throws(() => addMemory(f, { kind: 'fact', key: 'k', text: `token ${'sk-'}${'abc123DEF456ghi789JKL0'}` }), /credential/);
 });
 
 test('T309-T311: records carry a source and taint; untrusted ones reach the prompt as data; a less trusted write never replaces a trusted record', () => {

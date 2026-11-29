@@ -118,7 +118,8 @@ function ci(word: string): string {
 }
 
 /** A variable reference or template, not a value: $X, ${X}, $(cmd), %X%, {{x}}, <x>, process.env.X, os.environ[…]. */
-const REFERENCE = /^\$|\$\{|\$\(|\{\{|^<[^>]*>?$|^%[\w.]+%$|^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|getenv|env\.|secrets\.|vars\.)/i;
+// secret://… is Tugline's own secret reference (and op://… 1Password's): a name for a secret, never the secret itself
+const REFERENCE = /^\$|\$\{|\$\(|\{\{|^<[^>]*>?$|^%[\w.]+%$|^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|getenv|env\.|secrets\.|vars\.)|^(?:secret|op):\/\//i;
 const PLACEHOLDER = /^(?:x{3,}|\*{3,}.*|\.{3}|…|null|nil|none|undefined|true|false|yes|no|on|off|empty|required|optional|changeme|change[_-]?me|password|passwd|secret|token|redacted|example|placeholder|dummy|your[\w-]*|my[_-]?(?:password|secret|token|key)|\[.*)$/i;
 const TYPE_NAME = /^(?:str|string|int|integer|number|float|double|bool|boolean|bytes|any|object|unknown|never|void|char|secretstr|optional|buffer|string\[\])$/i;
 const MEMBER_CHAIN = /^[A-Za-z_$][\w$]*(?:(?:\.|->|::)[A-Za-z_$][\w$]*)+$/;
@@ -299,7 +300,9 @@ const SECRET_SHAPES: SecretShape[] = [
       const valueEnd = offset + m.length - (more?.length ?? 0);
       const after = all.slice(valueEnd, valueEnd + 1);
       // `pwd: /home/me/project` is the working directory; `auth: oauth2-client-credentials` names a scheme
-      const ok = (v: string, quoted: boolean) => !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak) && !(weak && schemeWords(v));
+      // `secret://site/pw` is a URL scheme followed by its path, not `secret:` assigned `//site/pw`
+      const scheme = sep === ':' && all.startsWith('//', offset + key.length + sep.length);
+      const ok = (v: string, quoted: boolean) => !scheme && !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak) && !(weak && schemeWords(v));
       // T461 round 3: a password that is a passphrase (`password: correct horse battery staple`) is the rest of the
       // line (or of the quoted string): after `password:` or on a `password = …` line of its own, when its first word
       // is not code (a type, a reference, a placeholder, a member chain)
