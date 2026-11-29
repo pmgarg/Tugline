@@ -21,6 +21,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // browser-extension drives a real Chromium too: in the parallel group its pairing timed out on a loaded runner
 // latency-budget times Tugline itself (F016): run alone, so the parallel files do not compete with it for the CPU
@@ -37,6 +38,10 @@ const env = { ...process.env, TMPDIR: tmpRoot, TMP: tmpRoot, TEMP: tmpRoot };
 // A test that leaves a child process or socket open must not hold its file (and so the whole run) open until the CI
 // job limit: each file exits once its tests are done, and a test with no limit of its own fails by name after 10 min.
 // On CI the TAP reporter streams each result as it finishes (Node 24's default reporter printed nothing for 88 min).
+// T437: --test-force-exit exits a test file's process as soon as its last test ends; when this runner read its stdout
+// slowly the rest of that file's report was dropped and its tests silently went missing (exit code 0). The preload makes
+// process.exit() wait until stdout is written out (scripts/test-flush-exit.mjs).
+const flushExit = ['--import', pathToFileURL(path.resolve('scripts/test-flush-exit.mjs')).href];
 const guard = ['--test-force-exit', '--test-timeout=600000', ...(process.env.CI ? ['--test-reporter=tap'] : [])];
 const STALL_MS = Number(process.env.TUG_TEST_STALL_MS) || 15 * 60_000;
 
@@ -102,7 +107,7 @@ function stalled(child) {
 function run(list, extra) {
   if (!list.length) return Promise.resolve(0);
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--import', 'tsx', '--test', ...guard, ...extra, ...list], { stdio: ['inherit', 'pipe', 'pipe'], env });
+    const child = spawn(process.execPath, ['--import', 'tsx', ...flushExit, '--test', ...guard, ...extra, ...list], { stdio: ['inherit', 'pipe', 'pipe'], env });
     let last = Date.now();
     let stall = false;
     child.stdout.on('data', (d) => ((last = Date.now()), process.stdout.write(d)));
