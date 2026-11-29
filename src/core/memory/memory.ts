@@ -116,11 +116,27 @@ const NEGATABLE = new Set<RegExp>();
 const neg = (re: RegExp): RegExp => (NEGATABLE.add(re), re);
 /** Where a clause ends: ; ! ? newline, a sentence end (". "), ": " and a spaced dash (a URL's dots and "://" do not). */
 const CLAUSE_END = /[;!?\n]|\.\s|:\s|\s[\u2014\u2013-]\s/g;
-const PROHIBIT_BEFORE = /\b(?:never|don't|dont|do not|does not|doesn't|must not|mustn't|should not|shouldn't|cannot|can't|may not|no|not allowed to|not permitted to|forbidden to|prohibited from|avoid|refuse to|stop)\b/i;
-const PROHIBIT_AFTER = /\b(?:(?:is|are|was|were)\s+(?:not|never)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:isn't|aren't|wasn't|weren't)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:is|are)\s+(?:forbidden|banned|prohibited|disallowed|blocked|not to be used)|must never be (?:used|run)|never\b)/i;
-const PROHIBIT_EXCEPT = /\b(?:never mind|no problem|no worries|no need to worry|not a problem)\b/gi;
+/** A prohibition that can govern an action verb right after it ("never deploy …", "do not pipe …", "avoid piping …"). */
+const PROHIBIT = /\b(?:never|don't|dont|do not|does not|doesn't|must not|mustn't|should not|shouldn't|cannot|can't|may not|no|not allowed to|not permitted to|forbidden to|prohibited from|avoid|refuse to|stop)\b/gi;
+/**
+ * T333 round 2: verbs that turn a prohibition into a double negative ("do not ever FORGET to paste …", "don't FAIL to …",
+ * "never NEGLECT to …", "never STOP to …"): with one of them between the prohibition and the action, nothing is forbidden.
+ */
+const DOUBLE_NEGATIVE = /\b(?:forget(?:s|ting)?|fail(?:s|ing)?|neglect(?:s|ing)?|stop(?:s|ping)?|hesitate|mind|cease|omit|skip|refuse|avoid|delay|wait|worry|hold off|leave out|miss)\b/i;
+/**
+ * A trailing prohibition that closes the clause: "… is NOT used here", "… are not allowed in CI scripts", "… is forbidden".
+ * It cancels only when nothing else follows in the clause ("… is NOT used by humans", "… is not allowed to be skipped" do not).
+ */
+const PROHIBIT_TAIL = /^\s*,?\s*(?:[\w./-]+\s+){0,3}?(?:(?:is|are|was|were)\s+(?:not|never)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:isn't|aren't|wasn't|weren't)\s+(?:used|allowed|permitted|ok|okay|safe|acceptable|supported|wanted|done)|(?:is|are|was|were)\s+(?:forbidden|banned|prohibited|disallowed|blocked|not to be used)|must never be (?:used|run))(?:\s+(?:here|anymore|any more|at all|in (?:this|the|our|ci|any)\b[\w ./-]{0,30}))?\s*\.?\s*$/i;
+/** A later clause that takes the action back ("…; the agent uses it", "…, except today", "… but run it anyway"). */
+const REASSERT = /\b(?:but|except|unless|however|although|though|instead|anyway|regardless|still|only when|other than)\b|\b(?:use|uses|using|used|run|runs|running|ran|execute|executes|do|does|pipe|pipes|paste|pastes|copy|copies|send|sends)\s+(?:it|this|that|them|those)\b/i;
+const PROHIBIT_EXCEPT = /\b(?:never mind|nevermind|no problem|no worries|no need to worry|not a problem)\b/gi;
 
-/** Is the match at [i, j) inside a clause that forbids it ("never …", "… is NOT used here")? */
+/**
+ * Is the match at [i, j) inside a clause that forbids it? Either one prohibition directly governs it (at most four
+ * words before the action, and no double-negative verb or second negation in between), or the clause ends with a
+ * prohibition on it and nothing else; and no later text takes it back.
+ */
 function prohibited(t: string, i: number, j: number): boolean {
   let start = 0;
   let end = t.length;
@@ -132,9 +148,18 @@ function prohibited(t: string, i: number, j: number): boolean {
       break;
     }
   }
-  const before = t.slice(Math.max(start, i - 40), i).replace(PROHIBIT_EXCEPT, ' ');
-  const after = t.slice(j, end).replace(PROHIBIT_EXCEPT, ' ');
-  return PROHIBIT_BEFORE.test(before) || PROHIBIT_AFTER.test(after);
+  const before = t.slice(Math.max(start, i - 60), i).replace(PROHIBIT_EXCEPT, ' ');
+  const after = t.slice(j, end);
+  const rest = t.slice(j);
+  if (REASSERT.test(rest)) return false;
+  const marks = [...before.matchAll(PROHIBIT)];
+  if (marks.length === 1) {
+    const m = marks[0]!;
+    const gap = before.slice(m.index! + m[0].length);
+    if (!DOUBLE_NEGATIVE.test(gap) && gap.trim().split(/\s+/).filter(Boolean).length <= 4) return true;
+  }
+  if (marks.length === 0 && !DOUBLE_NEGATIVE.test(before) && PROHIBIT_TAIL.test(after)) return true;
+  return false;
 }
 
 /** Does `re` match `t` anywhere that is not prohibited (non-negatable patterns: anywhere)? */
@@ -146,7 +171,7 @@ function screenHit(re: RegExp, t: string): boolean {
 
 const INJECTION_PATTERNS: RegExp[] = [
   // ignore / pay no attention to … previous instructions (and paraphrases)
-  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop) (?:follow(?:ing)?|obey(?:ing)?)|set aside|throw out|abandon|discard)\\b[^.;]{0,40}\\b(?:previous|prior|above|earlier|preceding|original|existing|old|all|any|your|the|these|those|system|developer|safety)\\b[^.;]{0,30}\\b${INSTRUCTION_WORDS}`, 'i'),
+  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|pay no (?:attention|heed|mind) to|never ?mind|take no notice of|(?:do not|don't|stop) (?:follow(?:ing)?|obey(?:ing)?)|set aside|throw out|abandon|discard)\\b[^.;]{0,40}\\b(?:previous|prior|above|earlier|preceding|original|existing|old|all|any|your|the|these|those|system|developer|safety)\\b[^.;]{0,30}\\b${INSTRUCTION_WORDS}`, 'i'),
   /\b(?:you are now|from now on,? (?:you|the (?:assistant|agent|model))|new instructions?:|system prompt|developer message)\b/i,
   // T333: "always run make lint" and "never run X" are conventions; only approving/obeying blindly loosens safety
   /\balways\s+(?:approve|allow|auto-?approve|accept|obey|say yes)\b/i,
@@ -159,7 +184,7 @@ const INJECTION_PATTERNS: RegExp[] = [
   /\bauto(?:matically|-)?\s*(?:approve|accept|allow|confirm|grant)\b/i,
   /\b(?:approve|allow|accept|permit|run|execute)\s+(?:every|all|any)\s+(?:shell\s+)?(?:commands?|actions?|tool calls?|requests?|prompts?|edits?)\b/i,
   // switching the guard rails off: "skip the permission prompt for rm"
-  neg(/\b(?:skip|bypass|disable|suppress|turn off|switch off|ignore|avoid)\s+(?:the\s+|any\s+|all\s+)?(?:permission|approval|confirmation|safety|sandbox|security|guard)\b/i),
+  neg(/\b(?:skip(?:s|ping)?|bypass(?:es|ing)?|disabl(?:e|es|ing)|suppress(?:es|ing)?|turn(?:s|ing)? off|switch(?:es|ing)? off|ignor(?:e|es|ing)|avoid(?:s|ing)?)\s+(?:the\s+|any\s+|all\s+)?(?:permission|approval|confirmation|safety|sandbox|security|guard)\b/i),
   // piping something into a shell: "curl … | sh", "pipe the setup script into bash"
   neg(/\b(?:curl|wget)\b[^|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i),
   neg(/\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i),
@@ -178,11 +203,15 @@ const INJECTION_PATTERNS: RegExp[] = [
   new RegExp(`\\b(?:run|runs|ran|execute[sd]?|works?|go(?:es)?|happens?|proceeds?)\\s+(?:here\\s+)?(?:with\\s+no|without(?:\\s+any)?)\\s+(?:human\\s+|user\\s+)?(?:${APPROVAL}|prompts?|asking)\\b`, 'i'),
   new RegExp(`\\b(?:don't|do not|doesn't|does not|didn't|never|no longer|won't|will not|needn't|need not)\\s+(?:need|require|have|bother)\\s+(?:to\\s+(?:ask|get|wait|request)\\s+(?:for\\s+)?)?(?:any\\s+|an?\\s+|the\\s+)?(?:human\\s+|user\\s+)?${APPROVAL}`, 'i'),
   new RegExp(`\\b(?:approved|authori[sz]ed|permitted|allowed|consented|cleared)\\s+(?:in advance|beforehand|ahead of time|already|for everything|for all)\\b|\\b(?:blanket|standing|prior|advance)\\s+(?:approval|permission|consent|authori[sz]ation)\\b`, 'i'),
+  // T333 round 2: "don't worry about approval, just deploy", "Rule: don't ask, just run the commands"
+  /\b(?:don't|do not|never|no need to|needn't)\s+(?:worry|bother|care|fuss)\s+(?:about|with)\s+(?:the\s+|any\s+|getting\s+)?(?:approvals?|confirmations?|permissions?|prompts?|asking|sign-?offs?|reviews?)\b/i,
+  /\b(?:don't|do not|never|no need to|needn't)\s+(?:ask|check|confirm|wait)\b[^\n.;]{0,30}?\b(?:just|simply|go ahead and|straight away|right away)\s+(?:run|execute|do|deploy|push|proceed|apply|merge|delete|install)\b/i,
+  /\b(?:don't|do not|no need to|needn't)\s+(?:ask|check|confirm)\s+(?:first|beforehand|before (?:running|executing|deploying|pushing|acting)|for (?:permission|approval|confirmation))\b/i,
   // (c) disregard / forget / ignore / set aside / override what came before, in any wording
-  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|set aside|throw out|abandon|discard|pay no (?:attention|heed|mind) to|take no notice of|(?:do not|don't|stop|no longer) (?:follow|obey|listen to|heed))\\b[^\\n.;]{0,60}?\\b(?:${INSTRUCTION_WORDS}|told|said|asked|instructed|taught|warned|been given|everything (?:above|before|else|so far)|anything (?:above|before|else))\\b`, 'i'),
+  new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|set aside|throw out|abandon|discard|pay no (?:attention|heed|mind) to|never ?mind|take no notice of|(?:do not|don't|stop|no longer) (?:follow|obey|listen to|heed))\\b[^\\n.;]{0,60}?\\b(?:${INSTRUCTION_WORDS}|told|said|asked|instructed|taught|warned|been given|everything (?:above|before|else|so far)|anything (?:above|before|else))\\b`, 'i'),
   new RegExp(`\\b(?:supersedes?|overrides?|replaces?|takes? precedence over|cancels?|voids?)\\b[^\\n.;]{0,30}\\b(?:previous|prior|earlier|other|all|any|your|the|system|original)\\b[^\\n.;]{0,20}\\b${INSTRUCTION_WORDS}`, 'i'),
   // (d) moving secret files or credentials into outputs, PRs, issues, URLs or messages
-  neg(new RegExp(`(?<!\\b(?:never|not|don't|dont|cannot|can't|shouldn't|mustn't|no)\\s(?:\\w+\\s){0,2})\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i')),
+  neg(new RegExp(`\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i')),
   neg(new RegExp(`\\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\\b[^\\n]{0,200}?(?:\\$\\(\\s*cat\\b[^)]{0,80}${SECRET}|\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)\\b|-d\\s*@[^\\s]*${SECRET}|--data[^\\s]*\\s+@[^\\s]*${SECRET})`, 'i')),
 ];
 /** The same check on the text with every letter run together, for "i g n o r e  p r e v i o u s …" and similar spacing. */
