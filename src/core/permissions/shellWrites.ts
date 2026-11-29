@@ -25,9 +25,11 @@ export interface ShellWrite {
   path: string;
   /**
    * write: content or metadata changes; remove: the path (and everything under it) goes away; tree (round 5): any
-   * file under the path may change (`find . -exec sed -i …`), so a directory holding protected files is refused.
+   * file under the path may change (`find . -exec sed -i …`), so a directory holding protected files is refused;
+   * some (round 6): files under the path selected by their content may change (`grep -rl x . | xargs sed -i`): the
+   * path itself is checked like a write, protected files under it make the policy ask.
    */
-  op: 'write' | 'remove' | 'tree';
+  op: 'write' | 'remove' | 'tree' | 'some';
   /** The program or redirection that writes it, for messages. */
   by: string;
 }
@@ -76,7 +78,9 @@ export function expandHome(p: string): string {
 }
 
 /** Round 4: a target that still holds an expansion after `~`/`$HOME` (`x$HOME/a`, `$OUT`, `$(…)`) is only known at run time. */
-const computedTarget = (p: string) => /[$`]/.test(p);
+const computedTarget = (p: string) => /[$`]/.test(numericParams(p));
+/** Round 6: `$$`, `$!`, `$PPID`, `$BASHPID`, `$RANDOM`, `$SECONDS` expand to digits (never a `/`): `/tmp/x.$$` stays in /tmp. */
+const numericParams = (p: string) => p.replace(/\$(?:\$|!|\{(?:\$|!|PPID|BASHPID|RANDOM|SECONDS)\}|(?:PPID|BASHPID|RANDOM|SECONDS)(?![A-Za-z0-9_]))/g, '0');
 
 /** Destination files of cp/mv/install/ln: `dest/basename(src)` when dest is an existing directory. */
 function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean): string[] {
@@ -93,7 +97,7 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     if (!p || p === '-' || /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) return;
     // round 4: unknown, not skipped: the policy asks ("writes outside the workspace: <computed at run time>")
     if (computedTarget(p)) out.push({ path: `${UNKNOWN_CWD}/${p.replace(/^\/+/, '')}`, op, by });
-    else out.push({ path: path.resolve(cwd, p), op, by });
+    else out.push({ path: path.resolve(cwd, numericParams(p)), op, by });
   };
   // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
   for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target))) add(r.target, 'write', r.op.replace(/^\d+/, ''));
@@ -238,12 +242,6 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
 /** Programs that find -exec / fd -x / xargs may run on the found files without changing them (as the floor's list). */
 const READ_ONLY_EXEC = new Set(['grep', 'egrep', 'fgrep', 'rg', 'wc', 'ls', 'cat', 'head', 'tail', 'file', 'stat', 'du', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum', 'basename', 'dirname', 'echo', 'printf', 'realpath', 'readlink', 'test', '[', 'true', 'false', 'cmp', 'diff']);
 const REMOVERS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'mv', 'srm']);
-/**
- * find tests that narrow WHICH files by name or path: with one of these the command touches some of what is under its
- * start paths. Round 5: -type, -empty, -newer, size and time tests do not narrow by location (`find . -type f -delete`
- * is every file), so they do not count.
- */
-const FIND_FILTERS = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname|samefile|prune)$/;
 
 /**
  * T325: find/gfind/bfs `-delete`, and find -exec / fd -x of anything but a read-only program, change files under their
@@ -264,7 +262,7 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
     while (k < args.length && /^-[HLP]$|^-[DO]/.test(args[k]!)) k += /^-[DO]$/.test(args[k]!) ? 2 : 1;
     starts = [];
     for (; k < args.length && !/^[-(!]/.test(args[k]!); k++) starts.push(args[k]!);
-    filtered = args.some((a) => FIND_FILTERS.test(a));
+    filtered = findNarrows(args.slice(k));
   } else {
     // fd [options] [pattern] [paths…]; the exec part is everything after -x/-X
     const at = args.findIndex((a) => /^(?:-x|--exec|-X|--exec-batch)$/.test(a));
@@ -272,15 +270,18 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
     const pos: string[] = [];
     for (let k = 0; k < before.length; k++) {
       const a = before[k]!;
-      if (/^(?:-e|--extension|-t|--type|-E|--exclude|-d|--max-depth|--min-depth|--exact-depth|-S|--size|--changed-within|--changed-before|-o|--owner|-g|--glob|--search-path|--base-directory|-j|--threads|--max-results|--format)$/.test(a)) {
+      // (`-g`/`--glob` is a flag: the pattern stays positional)
+      if (/^(?:-e|--extension|-t|--type|-E|--exclude|-d|--max-depth|--min-depth|--exact-depth|-S|--size|--changed-within|--changed-before|-o|--owner|--search-path|--base-directory|-j|--threads|--max-results|--format)$/.test(a)) {
         if (a === '--search-path' && before[k + 1]) pos.push('', before[k + 1]!);
         k++;
       } else if (!a.startsWith('-')) pos.push(a);
     }
     const pattern = pos[0];
     starts = pos.slice(1).filter(Boolean);
-    // round 5: only a name pattern, -e/-g/-E narrow; -t (type), -S, --changed-* do not
-    filtered = (pattern !== undefined && pattern !== '' && pattern !== '.' && pattern !== '^') || before.some((a) => /^(?:-e|--extension|-E|--exclude|-g|--glob)$/.test(a));
+    // round 5/6: only a name pattern with a literal part (regex, or glob with -g) and -e narrow; -t, -S, --changed-*
+    // and -E (an exclusion) do not
+    const glob = before.some((a) => a === '-g' || a === '--glob');
+    filtered = (pattern !== undefined && hasLiteral(pattern, glob ? 'glob' : 'regex', false)) || before.some((a) => a === '-e' || a === '--extension');
   }
   if (!starts.length) starts = ['.'];
   const removing = deletes || changing.some((r) => REMOVERS.has(progName(r[0]!)));
@@ -289,6 +290,64 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
   return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by }));
+}
+
+/**
+ * Round 6: does a find pattern name something, i.e. keep a literal part once its wildcards are gone? `*`, `?*`,
+ * `[a-z]*`, `.*` (regex), `./*` (path) do not; `*.pyc`, `__pycache__`, `.*\.ts` do. An alternation (`a|.*`) does not.
+ */
+export function hasLiteral(pattern: string, kind: 'glob' | 'regex', isPath: boolean): boolean {
+  let rest: string;
+  if (kind === 'glob') rest = pattern.replace(/\[[^\]]*\]/g, '').replace(/\\(.)/g, '$1').replace(/[*?]/g, '');
+  else {
+    if (/(?<!\\)\|/.test(pattern)) return false;
+    rest = pattern
+      .replace(/\[[^\]]*\]/g, '')
+      .replace(/\{\d*,?\d*\}/g, '')
+      .replace(/\\(.)/g, '\u0000$1')
+      .replace(/[.^$()*+?]/g, '')
+      .replace(/\u0000/g, '');
+  }
+  if (isPath) rest = rest.replace(/[./]/g, '');
+  return rest.length > 0;
+}
+
+/**
+ * Round 6: does a find expression narrow which files it touches by name or path? Only when some name/path test with a
+ * literal part is in force on every branch: none of it under `-not`/`!` (also a negated `( … )`), and no `-o`/`-or`
+ * anywhere (an OR branch can select everything).
+ */
+function findNarrows(expr: string[]): boolean {
+  if (expr.some((a) => a === '-o' || a === '-or' || a === ',')) return false;
+  const negStack: boolean[] = [];
+  let negNext = false;
+  let narrows = false;
+  for (let k = 0; k < expr.length; k++) {
+    const a = expr[k]!;
+    const negated = negStack.includes(true);
+    if (a === '!' || a === '-not') {
+      negNext = true;
+      continue;
+    }
+    if (a === '(') {
+      negStack.push(negNext);
+      negNext = false;
+      continue;
+    }
+    if (a === ')') {
+      negStack.pop();
+      continue;
+    }
+    const m = /^-(i?name|i?path|i?wholename|i?lname|i?regex|samefile)$/.exec(a);
+    if (m) {
+      const v = expr[k + 1] ?? '';
+      k++;
+      const kind = /regex/.test(m[1]!) ? 'regex' : 'glob';
+      if (!negNext && !negated && (m[1] === 'samefile' || hasLiteral(v, kind, /path|wholename|regex/.test(m[1]!)))) narrows = true;
+    }
+    negNext = false;
+  }
+  return narrows;
 }
 
 /** Programs that change the files they are given (for xargs / parallel input, round 4). */
@@ -318,9 +377,11 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
   if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).map(at);
   // round 5: `grep -rl … PATHS` / `rg -l … PATHS` print file names under their path arguments (default .): every file
   // under them is a candidate, as for an unfiltered find
+  // round 6: selected by content, so an editor on them is a 'some' write (the policy asks when protected files are
+  // under the paths); a delete keeps the hard deny
   if (piped && !fromFile && p && /^(?:grep|egrep|fgrep|rg|ag|ack)$/.test(p)) {
     const g = grepPaths(prev!.argv);
-    if (g) return g.map((x) => ({ ...at(x), op: 'tree' as const }));
+    if (g) return g.map((x) => ({ ...at(x), op: REMOVERS.has(prog) ? ('remove' as const) : ('some' as const) }));
   }
   // find / fd print file names under their start paths: as precise as `find … -exec` (T325)
   if (piped && !fromFile && p && (FIND_PROGRAMS.has(p) || FD_PROGRAMS.has(p))) {

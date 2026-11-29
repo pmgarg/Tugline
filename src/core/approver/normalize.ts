@@ -554,7 +554,7 @@ function shellCode(argv: string[]): string | undefined {
   return undefined;
 }
 
-const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|Rscript|osascript)$/;
+const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
 
 /**
  * Round 4: why a simple command runs code only known at run time, or undefined: a shell or interpreter that reads
@@ -572,7 +572,7 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
     if (/^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+|-)$/.test(f) && (prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op)))) return `${p} runs its input`;
     return undefined;
   }
-  if (p === 'git' && argv.some((a, k) => (argv[k - 1] === '-c' || argv[k - 1] === '--config-env') && /^alias\./i.test(a))) return 'a git alias set on the command line';
+  // (git -c alias.* is analysed by gitCommandSettings, round 6)
   const shell = SHELLS.test(p);
   if (!shell && !INTERPRETER.test(p)) return undefined;
   if (code !== undefined) return undefined;
@@ -603,23 +603,50 @@ const CMD_ENV = /^(GIT_PAGER|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EDITO
 /** git config keys whose value is a command (or decides which program runs). */
 const GIT_CMD_KEY = /^(?:core\.(?:pager|sshcommand|fsmonitor|editor|hookspath|askpass|gitproxy)|sequence\.editor|diff\.external|diff\.[^=]+\.(?:command|textconv)|filter\.[^=]+|merge\.[^=]+\.driver|credential\.(?:[^=]+\.)?helper|alias\.[^=]+|pager\.[^=]+|gpg\.(?:[^=]+\.)?program|gpg\.ssh\.defaultkeycommand|trailer\.[^=]+\.(?:command|cmd)|sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd)|remote\.[^=]+\.(?:uploadpack|receivepack|vcs)|core\.(?:alternaterefscommand|gitproxy)|uploadpack\.packobjectshook|interactive\.difffilter|ssh\.variant|web\.browser|browser\.[^=]+\.(?:cmd|path)|man\.[^=]+\.(?:cmd|path)|include\.path|includeif\..+)$/i;
 
+/** Round 6: a setting's value is static (no expansion left after quoting): then it is analysed as the command it names. */
+const isStatic = (v: string) => !/[$`]/.test(v) && !/^[<>]\(/.test(v);
+
+/** What a command-valued setting runs: `code` to analyse as commands, or `why` it is only known at run time. */
+interface SettingEffect {
+  why?: string;
+  code: string[];
+}
+
+/** git config keys whose value names a file or a whole configuration (not a command): always unknown. */
+const GIT_FILE_KEY = /^(?:core\.hookspath|include\.path|includeif\..+|core\.worktree)$/i;
+
+/** The command a git setting runs, for KEY=VALUE (round 6: a static value is checked as that command). */
+function gitSettingEffect(key: string, value: string, out: SettingEffect, how: string): void {
+  if (!GIT_CMD_KEY.test(key)) return;
+  if (GIT_FILE_KEY.test(key) || !isStatic(value)) {
+    out.why ??= `${how} ${key} names a program to run`;
+    return;
+  }
+  const v = value.trim();
+  if (!v) return;
+  if (/^alias\./i.test(key)) out.code.push(v.startsWith('!') ? v.slice(1) : `git ${v}`);
+  else if (/^credential\./i.test(key)) {
+    if (v.startsWith('!')) out.code.push(v.slice(1));
+  } else out.code.push(v.replace(/^!/, ''));
+}
+
 /**
- * Round 5: `git -c KEY=VALUE …` / `git --config-env KEY=ENV` and `git config [opts] KEY VALUE` with a command-valued
- * key: the value is code (analysed), and the line is unknown (a later git command in it may run that code).
+ * Round 5/6: `git -c KEY=VALUE …` / `git --config-env KEY=ENV`, `git config [opts] KEY VALUE` with a command-valued key,
+ * and `ext::` remote URLs. A static value is analysed as the command it names (`core.pager=cat` is `cat`,
+ * `core.pager="rm -rf x"` is `rm -rf x`, `alias.p=push` is `git push`); a computed value, a key naming a file
+ * (core.hooksPath, include.path) and `--config-env` are unknown.
  */
-function gitCommandSettings(argv: string[]): { why: string; code: string[] } | undefined {
+function gitCommandSettings(argv: string[]): SettingEffect | undefined {
   if (argv[0] !== 'git') return undefined;
-  const code: string[] = [];
-  let hit: string | undefined;
+  const out: SettingEffect = { code: [] };
   const sub = 1 + gitSubcommandIndex(argv.slice(1));
   for (let k = 1; k < sub; k++) {
-    if ((argv[k] === '-c' || argv[k] === '--config-env') && argv[k + 1]) {
+    if (argv[k] === '-c' && argv[k + 1]) {
       const [key, ...v] = argv[k + 1]!.split('=');
-      if (GIT_CMD_KEY.test(key!)) {
-        hit ??= `git -c ${key} names a program to run`;
-        const val = v.join('=').replace(/^!/, '');
-        if (val) code.push(val);
-      }
+      gitSettingEffect(key!, v.join('='), out, 'git -c');
+    } else if (argv[k] === '--config-env' && argv[k + 1]) {
+      const [key] = argv[k + 1]!.split('=');
+      if (GIT_CMD_KEY.test(key!)) out.why ??= `git --config-env ${key} names a program to run`;
     }
   }
   if (argv[sub] === 'config') {
@@ -627,39 +654,76 @@ function gitCommandSettings(argv: string[]): { why: string; code: string[] } | u
     const fileAt = rest.findIndex((a) => a === '-f' || a === '--file' || a === '--blob');
     const words = fileAt >= 0 ? rest.filter((_, k) => k !== fileAt && k !== fileAt + 1) : rest;
     const key = words[0] && !words[0].startsWith('-') ? words[0] : undefined;
-    if (key && GIT_CMD_KEY.test(key) && words.length > 1) {
-      hit ??= `git config ${key} names a program to run`;
-      code.push(words.slice(1).join(' ').replace(/^!/, ''));
-    }
+    if (key && words.length > 1) gitSettingEffect(key, words.slice(1).join(' '), out, 'git config');
   }
-  return hit ? { why: hit, code: code.filter((c) => c.trim()) } : undefined;
+  // `ext::CMD` URLs run CMD (when protocol.ext.allow lets them)
+  for (const a of argv.slice(1)) if (/^ext::/.test(a)) out.why ??= 'git ext:: URL runs a command';
+  return out.why || out.code.length ? { ...out, code: out.code.filter((c) => c.trim()) } : undefined;
 }
+
+/** vim ex commands that run a shell or a scripting language. */
+const VIM_RUNS = /!|\b(?:sh(?:ell)?|term(?:inal)?|system|systemlist|py(?:thon)?3?|pyx|pydo|lua|luado|perl|perldo|ruby|rubydo|tcl|mzscheme|call|exe(?:cute)?|so(?:urce)?|runtime|r(?:ead)?|w(?:rite)?\s*!|make|grep|lgrep|cscope)\b/i;
 
 /**
- * Round 5 (cheap cases of programs whose options run commands): tar --to-command / --checkpoint-action / -I /
- * --use-compress-program / --info-script, rsync -e / --rsh / --rsync-path, zip -TT / --unzip-command, make SHELL= /
- * -f - / --eval, vim/ex -c / --cmd / +cmd / -S, less +cmd, gdb -ex / -x / --command, expect -c, ssh ProxyCommand /
- * LocalCommand. Unknown: the OS sandbox is what holds there.
+ * Round 5/6 (cheap cases of programs whose options run commands): the command a static option value names is analysed
+ * (`rsync -e ssh` is `ssh`, `tar --to-command=cat` is `cat`); a computed value, `make --eval` / `-f -`, gdb and expect
+ * scripts, and vim/less commands that reach a shell are unknown. vim ex commands such as `-c wq` are fine.
  */
-function optionRunsCommand(argv: string[], raw: string[]): string | undefined {
+function optionRunsCommand(argv: string[], raw: string[] = argv.slice(1)): SettingEffect | undefined {
   const p = argv[0];
   if (!p) return undefined;
-  const all = [...argv.slice(1), ...raw];
-  const has = (re: RegExp) => all.some((a) => re.test(a));
-  const why = (o: string) => `${p} ${o} runs a command`;
-  if (/^(?:g|bsd)?tar$/.test(p) && has(/^--(?:to-command|checkpoint-action|use-compress-program|info-script|new-volume-script|rsh-command)(?:=|$)|^-I$|^-F$/)) return why('option');
-  if (p === 'rsync' && has(/^(?:-e|--rsh|--rsync-path)(?:=|$)|^-[A-Za-z]*e$/)) return why('-e / --rsync-path');
-  if (p === 'zip' && has(/^(?:-TT|--unzip-command)(?:=|$)/)) return why('-TT');
-  if (/^g?make$/.test(p) && (has(/^SHELL=/) || has(/^--eval(?:=|$)/) || all.some((a, k) => (a === '-f' || a === '--file' || a === '--makefile') && all[k + 1] === '-'))) return why('SHELL= / --eval / -f -');
-  if (/^(?:n?vim?|view|ex|vimdiff|gvim)$/.test(p) && has(/^(?:-c|--cmd|-S|-s|-u)$|^\+./)) return why('command option');
-  if (p === 'less' && has(/^\+/)) return why('+command');
-  if (p === 'gdb' && has(/^(?:-ex|-x|--command|-eval-command|--eval-command|-iex|-ix)(?:=|$)/)) return why('-ex');
-  if (p === 'expect' && has(/^-[cf]$/)) return why('-c');
-  if ((p === 'ssh' || p === 'scp' || p === 'sftp') && has(/^(?:ProxyCommand|LocalCommand|PermitLocalCommand|KnownHostsCommand)=|^-oProxyCommand|^-oLocalCommand/i)) return why('-o ProxyCommand');
-  return undefined;
+  const out: SettingEffect = { code: [] };
+  // zip's short options are not split the canonical way (`-TT` is one option)
+  const args = p === 'zip' ? raw : argv.slice(1);
+  const value = (names: RegExp, o: string, map: (v: string) => string | undefined = (v) => v) => {
+    for (let k = 0; k < args.length; k++) {
+      let v: string | undefined;
+      const m = /^([^=]+)=([\s\S]*)$/.exec(args[k]!);
+      if (m && names.test(m[1]!)) v = m[2];
+      else if (names.test(args[k]!)) v = args[k + 1];
+      if (v === undefined) continue;
+      if (!isStatic(v)) out.why ??= `${p} ${o} runs a command only known at run time`;
+      else {
+        const c = map(v);
+        if (c) out.code.push(c);
+      }
+    }
+  };
+  if (/^(?:g|bsd)?tar$/.test(p)) {
+    value(/^(?:--to-command|--use-compress-program|--info-script|--new-volume-script|--rsh-command|-I|-F)$/, 'option');
+    value(/^--checkpoint-action$/, '--checkpoint-action', (v) => (/^(?:exec|sleep)=/.test(v) ? v.replace(/^\w+=/, '') : undefined));
+  } else if (p === 'rsync') value(/^(?:-e|--rsh|--rsync-path)$/, '-e');
+  else if (p === 'zip') value(/^(?:-TT|--unzip-command)$/, '-TT');
+  else if (/^g?make$/.test(p)) {
+    for (const a of args) {
+      const m = /^SHELL=([\s\S]*)$/.exec(a);
+      if (m) isStatic(m[1]!) ? out.code.push(m[1]!) : (out.why ??= 'make SHELL= runs a program only known at run time');
+    }
+    if (args.some((a) => /^--eval(?:=|$)/.test(a)) || args.some((a, k) => (a === '-f' || a === '--file' || a === '--makefile') && args[k + 1] === '-')) out.why ??= 'make --eval / -f - runs code from the line or input';
+  } else if (/^(?:n?vim?|view|ex|vimdiff|gvim)$/.test(p)) {
+    for (let k = 0; k < args.length; k++) {
+      const a = args[k]!;
+      const v = a === '-c' || a === '--cmd' ? args[k + 1] : /^\+./.test(a) ? a.slice(1) : undefined;
+      if (/^(?:-S|-s|-u|-U)$/.test(a)) out.why ??= `${p} ${a} runs a script file`;
+      if (v !== undefined && (!isStatic(v) || VIM_RUNS.test(v))) out.why ??= `${p} command option runs a shell or script`;
+    }
+  } else if (p === 'less') {
+    if (args.some((a) => /^\+.*[!|]/.test(a))) out.why ??= 'less +! runs a shell command';
+  } else if (p === 'gdb') {
+    if (args.some((a) => /^(?:-ex|-x|--command|-eval-command|--eval-command|-iex|-ix)(?:=|$)/.test(a))) out.why ??= 'gdb -ex runs debugger commands (shell included)';
+  } else if (p === 'expect') {
+    if (args.some((a) => /^-[cf]$/.test(a))) out.why ??= 'expect -c runs a script';
+  } else if (p === 'ssh' || p === 'scp' || p === 'sftp') {
+    for (let k = 0; k < args.length; k++) {
+      const o = args[k] === '-o' ? args[k + 1] : /^-o./.test(args[k]!) ? args[k]!.slice(2) : undefined;
+      const m = o ? /^(ProxyCommand|LocalCommand|KnownHostsCommand)[=\s]+([\s\S]*)$/i.exec(o) : null;
+      if (m) isStatic(m[2]!) ? out.code.push(m[2]!.replace(/%[a-zA-Z%]/g, 'x')) : (out.why ??= `${p} -o ${m[1]} runs a command only known at run time`);
+    }
+  }
+  return out.why || out.code.length ? out : undefined;
 }
 
-const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\b|\bsubprocess\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\b|\bimportlib\b|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|\bcompile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
+const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\s*\(|\bsubprocess\s*\.\s*\w+\s*\(|\bfrom\s+subprocess\s+import\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\s*\(|\bimportlib\s*\.\s*\w+\s*\(|\bprocess\.(?:binding|_linkedBinding|dlopen)\s*\(|(?<![\w.$])(?:system2|shell)\s*\(|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|\bcompile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
 /** awk also runs commands through `print | "cmd"`, `|&` and `"cmd" | getline`. */
 const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline/;
 
@@ -820,8 +884,15 @@ export function normalizeCommand(command: string): Normalized {
       for (const w of /^(?:export|declare|typeset|readonly|local)$/.test(prog) ? words : words.slice(0, at)) {
         const m = CMD_ENV.exec(w);
         if (!m) continue;
-        if (m[2]) nested.push(m[2]);
-        dynamic.push(`${m[1]} names a program to run`);
+        const [, name, value = ''] = m;
+        // round 6: a static value is analysed as the command it names (`GIT_PAGER=cat`, `EDITOR=true`); a computed one,
+        // and the variables that name files or whole configurations, are unknown
+        if (!isStatic(value) || /^(?:GIT_CONFIG_|BASH_ENV$|ENV$)/.test(name!)) {
+          if (value) nested.push(value);
+          dynamic.push(`${name} names a program to run`);
+        } else if (name === 'BROWSER') nested.push(...value.split(':').filter(Boolean));
+        else if (/^LESS(?:OPEN|CLOSE)$/.test(name!)) nested.push(value.replace(/^\|+-?/, '').replace(/%s/g, 'x'));
+        else if (value.trim()) nested.push(value);
       }
       const head = words.slice(0, at).map((w, k) => (progAt.has(k) ? progName(w) : w));
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
@@ -839,13 +910,11 @@ export function normalizeCommand(command: string): Normalized {
         nested.push(...spawned);
       }
       // round 5: git settings and options whose value is a command (core.pager, core.sshCommand, alias.*, …)
-      const gitCode = gitCommandSettings(real);
-      if (gitCode) {
-        dynamic.push(gitCode.why);
-        nested.push(...gitCode.code);
+      for (const fx of [gitCommandSettings(real), optionRunsCommand(real, words.slice(at + 1))]) {
+        if (!fx) continue;
+        if (fx.why) dynamic.push(fx.why);
+        nested.push(...fx.code);
       }
-      const opt = optionRunsCommand(real, words.slice(at + 1));
-      if (opt) dynamic.push(opt);
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));
       const watched = watchCode(real);

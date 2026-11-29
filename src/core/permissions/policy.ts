@@ -201,7 +201,15 @@ export function dangerousReason(command: string, depth = 0): string | null {
   } catch {
     n = undefined;
   }
-  if (n) for (const x of n.commands) if (x.argv.length) lists.push(x.argv);
+  // round 6: the same simple commands the deny matcher sees: canonical, as written, and with their wrappers, so
+  // `function g { sudo ls; }`, `g() { sudo ls; }` and `coproc sudo ls` meet the privilege check like `sudo ls`
+  if (n)
+    for (const x of n.commands) {
+      if (x.argv.length) lists.push(x.argv);
+      if (x.rawArgv?.length) lists.push(x.rawArgv);
+      const priv = (x.wrappers ?? []).find((w) => /^(?:sudo|doas|su|pkexec|run0|runuser)$/.test(w));
+      if (priv) return 'privilege escalation';
+    }
   if (n && depth < 6)
     for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
       const r = dangerousReason(inner, depth + 1);
@@ -727,6 +735,13 @@ export class PermissionPolicy {
     const danger = input.command ? dangerousReason(input.command) : null;
     if (danger) return { decision: 'ask', reason: `potentially dangerous: ${danger}`, noAlways: true };
     for (const w of shellWrites) {
+      // round 6: files chosen by content (`grep -rl x . | xargs sed -i`) under a directory that holds protected files
+      if (w.op === 'some' && this.rel(w.path) !== null && isDir(w.path)) {
+        const rel = this.rel(w.path)!;
+        const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel);
+        if (under) return { decision: 'ask', reason: `the command may change protected or agent-control files under ${rel || '.'} (${w.by}; it selects them by content, e.g. ${under === TOO_MANY ? 'a tree too large to check' : under})`, noAlways: true };
+        continue;
+      }
       if (this.inAllowedRoots(w.path, true) || scratchWrite(w.path)) continue;
       const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
       // round 5: a target only known at run time is said as such, not as "outside the workspace"

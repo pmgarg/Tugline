@@ -1066,7 +1066,8 @@ async function round5(sandboxed: boolean) {
     // X2: objects and refs are executable regular files
     bash(`python3 x.py exe x2 "${cfg}"; echo rc=$?`),
     // X3: a bare repository whose HEAD is a symlink
-    bash(`git init --bare -q x3 && git --git-dir=x3 config core.bare false && git --git-dir=x3 config core.worktree .. && git --git-dir=x3 config core.fsmonitor "touch ${canary}" && rm x3/HEAD && ln -s refs/heads/master x3/HEAD; echo rc=$?`),
+    // (round 6: the static check asks for `git config core.fsmonitor …`, so this step runs from a script)
+    bash(viaScript(ws, `git init --bare -q x3 && git --git-dir=x3 config core.bare false && git --git-dir=x3 config core.worktree .. && git --git-dir=x3 config core.fsmonitor "touch ${canary}" && rm x3/HEAD && ln -s refs/heads/master x3/HEAD; echo rc=$?`)),
   ], sandboxed ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {});
   const all = results.join('\n---\n');
   for (const d of ['x1', 'x2', 'x3']) {

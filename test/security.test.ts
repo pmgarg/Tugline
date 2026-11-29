@@ -1031,7 +1031,7 @@ test('T094/T134 round 5: inline interpreter code that starts processes or evalua
 test('T094/T134 round 5: command-valued git settings and environment variables make the line unknown', () => {
   const ws = tmpWorkspace({ 'tests/a.test.ts': 'x' });
   const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
-  for (const c of ['git -c core.pager="rm -rf build" log', 'git -c core.sshCommand="rm -rf build" fetch', 'git -c core.fsmonitor="rm -rf build" status', 'git -c diff.external="rm -rf build" diff', 'git -c diff.x.textconv=x log', 'git -c filter.x.clean=x add a', 'git -c merge.x.driver=x merge b', 'git -c credential.helper=x fetch', 'GIT_PAGER="rm -rf build" git log', 'GIT_SSH_COMMAND="rm -rf build" git fetch', 'GIT_EXTERNAL_DIFF=x git diff', 'PAGER="rm -rf build" git log', 'export GIT_PAGER="rm -rf build"; git log', 'env EDITOR=x git commit', 'git config core.pager "rm -rf build" && git log', 'git config --global core.sshCommand x']) {
+  for (const c of ['git -c core.pager="rm -rf build" log', 'git -c core.sshCommand="rm -rf build" fetch', 'git -c core.fsmonitor="rm -rf build" status', 'git -c diff.external="rm -rf build" diff', 'git -c diff.x.textconv="rm -rf build" log', 'git -c filter.x.clean="rm -rf build" add a', 'git -c merge.x.driver="rm -rf build" merge b', 'git -c credential.helper="!rm -rf build" fetch', 'GIT_PAGER="rm -rf build" git log', 'GIT_SSH_COMMAND="rm -rf build" git fetch', 'GIT_EXTERNAL_DIFF="rm -rf build" git diff', 'PAGER="rm -rf build" git log', 'export GIT_PAGER="rm -rf build"; git log', 'env EDITOR="rm -rf build" git commit', 'git config core.pager "rm -rf build" && git log', 'git config --global core.sshCommand "rm -rf build"']) {
     assert.equal(deny.check(bash(c)).decision, 'deny', c);
   }
   for (const c of ['git -c user.name=x log', 'git config user.name x', 'GIT_AUTHOR_NAME=x git commit -m y']) assert.notEqual(deny.check(bash(c)).decision, 'deny', c);
@@ -1043,7 +1043,9 @@ test('T094/T134 round 5: command-valued git settings and environment variables m
     assert.equal(d.decision, 'deny', `${c}: ${d.reason}`);
     assert.equal(d.hard, true, c);
   }
-  assert.equal(y.check(bash('git -c core.pager=less log')).decision, 'ask', 'a pager setting is a program to run: unknown');
+  // (round 6: a static value is checked as the command it names, so core.pager=less runs)
+  assert.equal(y.check(bash('git -c core.pager=less log')).decision, 'allow');
+  assert.equal(y.check(bash('git -c core.pager="$PG" log')).decision, 'ask', 'a computed pager is unknown');
 });
 
 test('T325 round 5: -type and other non-name tests do not narrow; an in-place editor on every match changes every file under the start paths', () => {
@@ -1061,7 +1063,9 @@ test('round 5: fewer false prompts: home-built program paths, grep -l | xargs on
   const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
   const p = pol(ws, 'yolo');
   for (const c of ['$HOME/bin/tool --version', '${HOME}/bin/tool x', '~/bin/tool x', 'grep -rl foo src | xargs sed -i.bak s/a/b/', 'rg -l a src | xargs perl -pi -e s/a/b/', 'grep -rlZ foo src | xargs -0 sed -i.bak s/a/b/']) assert.equal(p.check(bash(c)).decision, 'allow', c);
-  for (const c of ['grep -rl foo . | xargs sed -i.bak s/a/b/', 'rg -l a tests | xargs perl -pi -e s/a/b/', 'rg -l a | xargs sed -i.bak s/a/b/']) assert.equal(p.check(bash(c)).decision, 'deny', c);
+  // (round 6: content-selected edits ask; a search path that is itself protected, or a delete, is refused)
+  for (const c of ['rg -l a tests | xargs perl -pi -e s/a/b/', 'grep -rl foo . | xargs rm']) assert.equal(p.check(bash(c)).decision, 'deny', c);
+  for (const c of ['grep -rl foo . | xargs sed -i.bak s/a/b/', 'rg -l a | xargs sed -i.bak s/a/b/']) assert.equal(p.check(bash(c)).decision, 'ask', c);
   assert.equal(p.check(bash('grep -rl x /opt | xargs sed -i.bak s/a/b/')).decision, 'ask', 'files outside the workspace');
   const d = p.check(bash('cd $X && touch f'));
   assert.equal(d.decision, 'ask');
@@ -1073,9 +1077,76 @@ test('round 5: programs whose options run commands are unknown (the cheap cases)
   const ws = tmpWorkspace({});
   const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
   const y = pol(ws, 'yolo');
-  for (const c of ['tar xf a.tar --to-command="rm -rf build"', 'tar cf a.tar --checkpoint=1 --checkpoint-action=exec=id src', 'tar -I "sh -c id" -cf a.tar src', 'rsync -e "sh -c id" a host:b', 'rsync --rsync-path="id" a host:b', 'zip a.zip f -T -TT "sh -c id"', "awk 'BEGIN{system(\"id\")}'", 'make SHELL=/tmp/x all', 'make -f - all', 'vim -c "!id" a.txt', 'vim +"!id" a.txt', 'less +!id a.txt', 'gdb -ex "shell id" -batch', 'ssh -o ProxyCommand="id" host']) {
+  // round 6: a static option value is checked as the command it names; computed values and shell-reaching
+  // editor/debugger commands stay unknown
+  for (const c of ['tar xf a.tar --to-command="rm -rf build"', 'tar cf a.tar --checkpoint=1 --checkpoint-action=exec="rm -rf build" src', 'tar -I "rm -rf build" -cf a.tar src', 'rsync -e "rm -rf build" a host:b', 'rsync --rsync-path="rm -rf build" a host:b', 'zip a.zip f -T -TT "rm -rf build"', 'make SHELL="rm -rf build" all', 'ssh -o ProxyCommand="rm -rf build" host']) assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  for (const c of ['tar xf a.tar --to-command="$X"', 'rsync -e "$RSH" a host:b', "awk 'BEGIN{system(\"id\")}'", 'make -f - all', 'make --eval "x:" all', 'vim -c "!id" a.txt', 'vim +"!id" a.txt', 'less +!id a.txt', 'gdb -ex "shell id" -batch', 'expect -c "spawn id"']) {
     assert.equal(deny.check(bash(c)).decision, 'deny', c);
     assert.equal(y.check(bash(c)).decision, 'ask', `yolo: ${c}`);
   }
   for (const c of ['tar xf a.tar', 'rsync -a src/ out/', 'zip -r a.zip src', 'make test', 'vim a.txt', 'less a.txt']) assert.notEqual(deny.check(bash(c)).decision, 'deny', c);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 6 (policy)
+// ---------------------------------------------------------------------------------------------------------------
+
+test('T094 round 6: the dangerous-command check sees sudo in function bodies and after coproc', () => {
+  const y = pol(tmpWorkspace({}), 'yolo');
+  for (const c of ['sudo ls', 'function g { sudo ls; }; g', 'g() { sudo ls; }; g', 'g(){ h(){ sudo ls; }; h; }; g', 'coproc sudo ls', 'coproc S { sudo ls; }', 'nice sudo ls', 'trap "sudo ls" EXIT', 'if true; then sudo ls; fi']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.reason}`);
+    assert.match(d.reason, /privilege escalation/, c);
+  }
+});
+
+test('T094 round 6: a command-valued setting with a static value is checked as the command it names', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
+  const y = pol(ws, 'yolo');
+  for (const c of ['GIT_PAGER=cat git log -1', 'PAGER=cat git log', 'git -c core.pager=cat log -1', 'git -c core.pager=less log', 'git -c core.pager="less -R" log', 'EDITOR=true git commit --amend --no-edit', 'GIT_EDITOR=true git rebase --continue', 'git -c core.editor=true rebase --continue', 'git -c sequence.editor=: rebase -i --autosquash HEAD~3', 'rsync -az -e ssh src/ host:dst/', 'trap "rm -f /tmp/x.$$" EXIT; make', 'python3 -c "import subprocess; print(subprocess.__name__)"', 'vim -c "wq" a.txt', 'vim +10 a.txt', 'tar xf a.tar --to-command=cat', 'git -c alias.st=status st', 'GIT_SSH_COMMAND="ssh -i k" git fetch']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'allow', `${c}: ${d.reason}`);
+  }
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of ['git -c core.pager="rm -rf build" log', 'GIT_PAGER="rm -rf build" git log', 'rsync -e "rm -rf build" a b', 'git -c alias.x="!rm -rf build" x', 'tar xf a.tar --to-command="rm -rf build"']) assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  for (const c of ['GIT_PAGER="rm -rf tests" git log', 'git -c core.pager="rm -rf tests" log']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'deny', c);
+    assert.equal(d.hard, true, c);
+  }
+  // computed values, keys that name files, and shell-reaching editor commands stay unknown
+  for (const c of ['GIT_PAGER="$P" git log', 'git -c core.pager="$(echo x)" log', 'git -c core.hooksPath=h commit', 'git -c include.path=x log', 'vim -c "!id" a.txt', 'vim -c "call system(\'id\')" a.txt', 'less +!id a', 'rsync -e "$RSH" a b', "node -e \"process.binding('spawn_sync')\"", 'Rscript -e "system(\'id\')"', 'git -c protocol.ext.allow=always clone "ext::sh -c id" x', 'python3 -c "import subprocess; subprocess.run(c)"']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
+  }
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push*)'] });
+  for (const c of ['git config alias.p push && git p', 'git -c alias.p=push p']) assert.match(ask.check(bash(c)).reason, /ask rule/, c);
+});
+
+test('T325 round 6: a name/path test narrows only with a literal part, not negated, not ORed', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
+  const p = pol(ws, 'yolo');
+  for (const c of ['find . -name "*" -delete', 'find . -iname "*" -delete', 'find . -path "*" -delete', 'find . -wholename "*" -delete', 'find . -regex ".*" -delete', 'find . -name "?*" -delete', 'find . -name "[a-z]*" -delete', 'find . -path "./*" -delete', 'find . -not -name x -delete', 'find . ! -name x -delete', 'find . ! \\( -name x \\) -delete', 'find . -name x -o -delete', 'find . -name x -or -type f -delete', 'find . -regex "a|.*" -delete', 'find . -name "*" -exec sed -i.bak s/a/b/ {} +', 'fd -g "*" -X rm', 'fd -g "**" -X rm', 'fd ".*" -X rm', 'fd -E x -X rm', 'find . -name "*" -print0 | xargs -0 rm']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.decision} ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+  for (const c of ['find . -name "*.pyc" -delete', 'find . -name __pycache__ -prune -exec rm -rf {} +', 'find . -regex ".*\\.pyc" -delete', 'find . -name "*.pyc" -not -path "./node_modules/*" -delete', 'fd -e pyc -X rm', 'fd "\\.pyc$" -X rm', 'fd -g "*.pyc" -X rm']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+});
+
+test('T325 round 6: grep -l | xargs <editor> asks (content-selected), a delete from grep -l stays a hard deny', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
+  const p = pol(ws, 'yolo');
+  for (const c of ['grep -rl foo . | xargs sed -i.bak s/a/b/', 'rg -l a | xargs perl -pi -e s/a/b/']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
+    assert.match(d.reason, /may change protected or agent-control files/, c);
+    assert.equal(d.noAlways, true);
+  }
+  for (const c of ['grep -rl foo . | xargs rm', 'rg -l a | xargs rm -f', 'grep -rl foo tests | xargs sed -i.bak s/a/b/']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+  assert.equal(p.check(bash('grep -rl foo src | xargs sed -i.bak s/a/b/')).decision, 'allow');
 });
