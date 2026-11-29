@@ -4,7 +4,7 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -379,21 +379,30 @@ test('N1 AC4: every tug bench run records its exact command; scripts/bench-publi
   const mock = await startMockServer(() => ({ content: 'I did nothing.' }));
   servers.push(mock);
   const outDir = path.join(tmp('oh-pub-'), 'bench-swe');
-  const SWE = path.join(ROOT, 'evals', 'bench', 'swe-bench', 'instances.jsonl');
+  // T025: bench-publish.sh --rerun resolves --data under the repository's evals/bench and forces docker isolation,
+  // so the recorded command uses the repository-relative data path (the bench run resolves it from the workspace, ROOT).
+  const SWE = 'evals/bench/swe-bench/instances.jsonl';
   const out: string[] = [];
   const code = await getCliCommand('bench')!.run(['swe-bench', '--data', SWE, '--subset', '1', '--isolation', 'host', '--out', outDir], { config: testConfig(mock.url), workspace: ROOT, write: (t) => out.push(t) });
   assert.equal(code, 0, out.join('\n'));
   assert.equal(fs.readFileSync(path.join(outDir, 'command.txt'), 'utf8'), `tug bench swe-bench --data ${SWE} --subset 1 --isolation host --out ${outDir}\n`);
   const evidence = tmp('oh-evidence-');
-  const env = { ...process.env, BENCH_EVIDENCE_DIR: evidence };
+  const env = { ...process.env, BENCH_EVIDENCE_DIR: evidence, TUG_BENCH_ISOLATION: '' };
   execFileSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), outDir], { env });
   const readme = fs.readFileSync(path.join(evidence, 'README.md'), 'utf8');
   assert.match(readme, /\| \d{4}-\d\d-\d\d \| \[bench-swe\]\(.*\/bench-swe\/\) \| swe-bench \| default \| 0\/1 \| mock-model \| `tug bench swe-bench --data .* --subset 1 --isolation host --out .*` \|/);
   const day = fs.readdirSync(evidence).find((d) => /^\d{4}-/.test(d))!;
   const pub = path.join(evidence, day, 'bench-swe');
   assert.ok(['report.md', 'compare.md', 'scores.json', 'command.txt', 'manifest-summary.json'].every((f) => fs.existsSync(path.join(pub, f))));
+  // a row recorded with host isolation is refused on replay (fail closed): the command never runs
+  const refused = spawnSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), '--rerun', pub], { env: { ...env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /only `--isolation docker` is accepted/);
+  assert.doesNotMatch(refused.stdout, /^bench swe-bench/m);
+  // a docker row replays its recorded arguments, from the repository, with --data resolved under evals/bench
+  fs.writeFileSync(path.join(pub, 'command.txt'), `tug bench swe-bench --data ${SWE} --subset 1 --isolation docker --out ${outDir}\n`);
   const rerun = execFileSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), '--rerun', pub], { env: { ...env, TUG_BIN: 'echo' } }).toString();
-  assert.match(rerun, /^re-running: tug bench swe-bench[\s\S]*\nbench swe-bench --data .* --subset 1 --isolation host --out /);
+  assert.match(rerun, /^re-running: tug bench swe-bench[\s\S]*\nbench swe-bench --data \S*evals\/bench\/swe-bench\/instances\.jsonl --subset 1 --isolation docker --out /);
 });
 
 test('live 31 Oct: an arm the suite does not define (`--arm default,cline` on evals/…) runs the external agent from the bench definitions, never Tugline under its name', async () => {
