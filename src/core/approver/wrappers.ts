@@ -117,7 +117,6 @@ export const WRAPPERS: Readonly<Record<string, WrapperSpec>> = {
   proot: { short: 'rbmqwkvRSip', flags: '0VhL', long: ['--rootfs', '--bind', '--mount', '--qemu', '--cwd', '--kernel-release', '--verbose', '--root-id', '--kill-on-exit'], longFlags: ['--link2symlink', '--help', '--version'], chdir: ['-w', '--cwd'], root: ['-r', '-R', '-S', '--rootfs'] },
   prlimit: { short: 'po', optShort: 'cdefilmnqrstuvxy', long: ['--pid', '--output'], optLong: ['--core', '--data', '--nice', '--fsize', '--sigpending', '--memlock', '--rss', '--nofile', '--msgqueue', '--rtprio', '--stack', '--cpu', '--nproc', '--as', '--locks', '--rttime'], longFlags: ['--noheadings', '--raw', '--verbose', '--help', '--version'], noRun: ['-p', '--pid'], optionalCommand: true },
   setpriv: { flags: 'dhV', long: ['--reuid', '--regid', '--ruid', '--rgid', '--euid', '--egid', '--groups', '--inh-caps', '--ambient-caps', '--bounding-set', '--securebits', '--pdeathsig', '--selinux-label', '--apparmor-profile', '--landlock-access', '--landlock-rule', '--ptracer'], longFlags: ['--nnp', '--no-new-privs', '--clear-groups', '--keep-groups', '--init-groups', '--reset-env', '--dump', '--list-caps', '--help', '--version'], noRun: ['-d', '--dump', '--list-caps'] },
-  valgrind: { freeform: true },
   faketime: { flags: 'mf', long: ['--date-prog'], longFlags: ['--exclude-monotonic', '--help', '--version'], before: ['any'] },
   'systemd-run': { short: 'upEHM', flags: 'rdtPqGSh', long: SYSTEMD_RUN_LONG, longFlags: SYSTEMD_RUN_FLAGS, chdir: ['--working-directory'] },
   cpulimit: { short: 'lpePc', flags: 'zikqrvh', long: ['--limit', '--pid', '--exe', '--path', '--cpu', '--signal'], longFlags: ['--lazy', '--include-children', '--kill', '--restore', '--verbose', '--quiet', '--help'], noRun: ['-p', '-e', '-P', '--pid', '--exe', '--path'] },
@@ -149,7 +148,20 @@ export const WRAPPERS: Readonly<Record<string, WrapperSpec>> = {
   asdf: { sub: ['exec'], flags: '' },
   mise: { sub: ['exec', 'x'], short: 'C', flags: 'q', long: ['--cd', '--jobs'], longFlags: ['--raw', '--quiet', '--verbose'], chdir: ['-C', '--cd'] },
   nix: { sub: ['develop', 'shell'], freeform: true, code: [] },
+  // final review (T340): perf stat / record / trace run their command (record -o writes the profile, --pre/--post are
+  // shell commands); parse-options' grammar (prefixes, clusters), the options of perf 6.x
+  perf: { sub: ['stat', 'record', 'trace', 'sched', 'mem', 'c2c', 'kmem', 'kvm', 'lock', 'timechart', 'ftrace', 'iostat'], short: 'epGtCrxoIMDuFmjk', flags: 'aAbBdgnNqsvRiPWHlUfK', long: ['--event', '--pid', '--tid', '--cgroup', '--cpu', '--repeat', '--field-separator', '--output', '--interval-print', '--metrics', '--delay', '--log-fd', '--pre', '--post', '--freq', '--count', '--mmap-pages', '--call-graph', '--uid', '--branch-filter', '--switch-output', '--filter', '--clockid', '--affinity', '--max-size', '--aux-sample', '--duration', '--expr', '--sort', '--time', '--input', '--for-each-cgroup', '--td-level', '--topdown', '--iostat', '--control', '--user-regs', '--intr-regs'], longFlags: ['--all-cpus', '--no-aggr', '--big-num', '--scale', '--detailed', '--null', '--sync', '--verbose', '--quiet', '--no-inherit', '--per-socket', '--per-die', '--per-core', '--per-thread', '--per-node', '--metric-only', '--raw-counts', '--append', '--realtime', '--no-buffering', '--stat', '--data', '--timestamp', '--period', '--sample-cpu', '--no-samples', '--force', '--no-bpf-event', '--all-user', '--all-kernel', '--no-buildid', '--no-buildid-cache', '--overwrite', '--help', '--version'], outputs: ['-o', '--output'], code: ['--pre', '--post'] },
+  // final review (T340): valgrind runs its program; --log-file=F / --xml-file=F write F
+  valgrind: { freeform: true, optLong: ['--log-file', '--xml-file'], outputs: ['--log-file', '--xml-file'] },
+  // final review (T340): entr runs its utility on every change (-s: the first argument through $SHELL)
+  entr: { flags: 'acdnprz', shellFlag: ['-s'] },
+  setarch: { short: '', flags: 'vRFZLXBIST3h', longFlags: ['--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero', '--addr-compat-layout', '--read-implies-exec', '--32bit', '--short-inode', '--whole-seconds', '--sticky-timeouts', '--3gb', '--4gb', '--uname-2.6', '--list', '--show', '--help', '--version'], before: ['any'] },
+  linux32: { flags: 'vRFZLXBIST3h', longFlags: ['--verbose', '--addr-no-randomize', '--3gb', '--4gb', '--uname-2.6', '--help', '--version'] },
+  linux64: { flags: 'vRFZLXBIST3h', longFlags: ['--verbose', '--addr-no-randomize', '--3gb', '--4gb', '--uname-2.6', '--help', '--version'] },
 };
+
+// final review (T340): Homebrew's g-prefixed GNU tools (macOS) are the same programs with the same grammar
+for (const n of ['timeout', 'nice', 'nohup', 'stdbuf', 'env', 'xargs', 'time', 'chroot']) (WRAPPERS as Record<string, WrapperSpec>)[`g${n}`] = WRAPPERS[n]!;
 
 /** Every wrapper's name (for the layers that only need to know a word is one). */
 export const WRAPPER_NAMES: ReadonlySet<string> = new Set(Object.keys(WRAPPERS));

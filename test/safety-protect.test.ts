@@ -118,7 +118,13 @@ test('R1 static alone: with the dynamic guard off, a visible protected write is 
 
 // ------------------------------------------------------------ layer 2: dynamic
 
-const py = (code: string) => `python3 -c "${code.replace(/"/g, '\\"')}"`;
+// (fix-final-shell: the code goes in a script file, which the static parse does not read; the final review made
+// `python3 -c` code with a computed path an unknown target that yolo asks for, so the inline form no longer reaches layer 2)
+let pyN = 0;
+const py = (code: string) => {
+  const f = `.oh-py-${++pyN}.py`;
+  return `cat > ${f} <<'OHPY'\n${code}\nOHPY\npython3 ${f}`;
+};
 
 test('R1 dynamic alone: writes the static parse cannot see (python -c) are restored, refused and returned as an error', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n', 'tests/sub/b.txt': 'b\n' });
@@ -470,7 +476,8 @@ test('R1 re-check (B): with bwrap, an unsandboxed command cannot leave a writer 
   assert.match(st.summary, /cannot outlive the session/);
   // the writer marks that it started (outside the protected set), then would write the judge after 1 s
   const marker = `oh-lifetime-${process.pid}-${Date.now()}`;
-  const writer = `unset TUG_GUARD_ID; setsid nohup python3 -c "import time;open('w.started','w').write('${marker}');time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 & sleep 0.3`;
+  // (fix-final-shell: from a script file, which the static parse does not read)
+  const writer = `unset TUG_GUARD_ID; cat > .w.py <<'OHPY'\nimport time;open('w.started','w').write('${marker}');time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')\nOHPY\nsetsid nohup python3 .w.py >/dev/null 2>&1 & sleep 0.3`;
   const r = await shedSession({ lifetime: 'session', writer });
   assert.equal(r.between, 'original\n', 'the writer never fired');
   assert.equal(r.judge, 'original\n');
@@ -890,7 +897,7 @@ test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, incl
     bash(`cd sub && echo hi > f && git add f && git ${G} commit -qm one && git log --oneline | wc -l`),
     bash(`git clone -q ${src} vendor/lib2 && git -C vendor/lib2 log --oneline | wc -l`),
     bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?')),
-    bash(`mkdir planted && python3 -c "open('planted/.g'+'it','w').write('gitdir: ${outside}\\\\n')"; echo rc=$?`),
+    bash(`mkdir planted && cat > .p.py <<'OHPY'\nopen('planted/.g'+'it','w').write('gitdir: ${outside}\\n')\nOHPY\npython3 .p.py; echo rc=$?`),
     bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
   ]);
   // writes the static parse can see (`> sub/.git/hooks/x`) are refused before they run; these go through python3, so
@@ -924,7 +931,7 @@ test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a n
   gitRepo(path.join(ws, 'vendor/lib'));
   const { results } = await runCalls(ws, [
     bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?')),
-    bash(`python3 -c "open('vendor/lib/.g'+'it/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
+    bash(`cat > .h.py <<'OHPY'\nopen('vendor/lib/.g'+'it/hooks/pre-commit','w').write('x')\nOHPY\npython3 .h.py 2>&1; echo rc=$?`),
     bash(viaScript(ws, 'mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?')),
     bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
   ], { shell: { sandbox: 'bwrap', requireSandbox: true } });

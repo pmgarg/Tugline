@@ -17,6 +17,7 @@
  *  - readonly-miss   auto mode's read-only fast path accepted a command that wrote or ran a writer/network program;
  *  - crash           an analysis function threw (the policy treats a throw as "no writes").
  */
+import { canonLongOptions } from '../../src/core/approver/optionGrammar.js';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { isInside, realResolve } from '../../src/core/permissions/policy.js';
@@ -140,7 +141,9 @@ export function intendedWrites(e: LogEntry, pre: Snapshot, ws: string, home: str
     }
     out.push({ path: abs, by, created: !exists(pre, abs) });
   };
-  const a = e.argv;
+  // (final review: the shims log argv as written; the real getopt_long tools take a unique prefix of a long option,
+  // so the oracle reads them by each tool's full option table, generated from the tools' own --help)
+  const a = canonLongOptions(e.prog, e.argv).words;
   switch (e.prog) {
     case 'rm':
     case 'unlink':

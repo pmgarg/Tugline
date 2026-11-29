@@ -10,6 +10,8 @@ export interface SedEffects {
   exec: string | null;
   /** Files written by `w`/`W` (as written in the script). */
   writes: string[];
+  /** Final review: the shell commands of `e COMMAND` (as written), checked as command lines too. */
+  commands?: string[];
 }
 
 const SIMPLE = new Set(['=', 'd', 'D', 'g', 'G', 'h', 'H', 'n', 'N', 'p', 'P', 'x', 'z', 'F']);
@@ -71,7 +73,11 @@ export function sedScriptEffects(script: string): SedEffects {
       continue;
     }
     if (SIMPLE.has(c)) continue;
-    if (c === 'e') return fail('the sed `e` command runs a shell command');
+    if (c === 'e') {
+      // (final review: `e COMMAND` runs COMMAND, which is checked as a command line; a bare `e` runs the pattern space)
+      const [cmd] = restOfLine(s, i);
+      return { exec: 'the sed `e` command runs a shell command', writes, ...(cmd ? { commands: [cmd] } : {}) };
+    }
     if (c === 'w' || c === 'W') {
       const [f, end] = restOfLine(s, i);
       writes.push(f);
@@ -151,7 +157,7 @@ export function sedEffects(args: string[]): SedEffects {
   for (const sc of scripts) {
     const e = sedScriptEffects(sc);
     writes.push(...e.writes);
-    if (e.exec) return { exec: e.exec, writes };
+    if (e.exec) return { exec: e.exec, writes, ...(e.commands ? { commands: e.commands } : {}) };
   }
   return { exec: null, writes };
 }

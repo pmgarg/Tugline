@@ -13,6 +13,7 @@ import { getCliCommand } from '../src/core/commands.js';
 import { dockerAvailable, dockerExecWrap, resolveIsolation } from '../src/core/eval/isolation.js';
 import { commandWrapperFor } from '../src/core/tools/shell.js';
 import { closeSandboxProxies, writeConfinement } from '../src/core/sandbox/index.js';
+import { AGENT_CONTROL_FILES, unconfinedGuard } from '../src/core/permissions/policy.js';
 import '../src/core/eval/commands.js';
 
 const ROOT = process.cwd();
@@ -71,10 +72,16 @@ test('I2 AC1: the 2 bundled swe-bench sample instances load (test_patch hidden, 
  * sandbox ("auto": bwrap on Linux, Seatbelt once verified on macOS). The SWE-bench solutions write a computed path from
  * python (`open(p,'w')`): an unknown write target, which yolo allows only because that sandbox confines it. Without one
  * a real run asks (and a headless one refuses), so there is nothing honest to test here: skipped with the reason.
+ * Final review (T473): the rule also needs every guarded pattern confined, and no runner confines a glob such as
+ * Tugline's own `**\/AGENTS.md` for files that do not exist yet: then a real run asks as well, and the test is skipped
+ * with that reason.
  */
 const BENCH_SANDBOX = { shell: { sandbox: 'auto', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' } };
 function needsSandbox(): string | false {
-  return writeConfinement(testConfig('http://127.0.0.1:9', BENCH_SANDBOX)) ? false : 'no OS sandbox that confines writes here (bwrap, or Seatbelt verified): a real bench run would ask for the computed-path writes too';
+  const cfg = testConfig('http://127.0.0.1:9', BENCH_SANDBOX);
+  if (!writeConfinement(cfg)) return 'no OS sandbox that confines writes here (bwrap, or Seatbelt verified): a real bench run would ask for the computed-path writes too';
+  const open = unconfinedGuard([...cfg.permissions.protectedPaths, ...AGENT_CONTROL_FILES]);
+  return open ? `the yolo sandbox rule does not apply: no runner keeps a new file matching '${open}' read-only, so a real bench run asks for the computed-path writes (final review, T473)` : false;
 }
 
 // The bundled formats score with pytest, as terminal-bench and SWE-bench do: skip with the reason when it is missing (R7).

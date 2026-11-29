@@ -1018,7 +1018,12 @@ setContainerReadOnlyHook((cfg, root) => {
   const rel = [...sb.readOnlyPaths.map((r) => path.resolve(ws, r)).filter((p) => fs.existsSync(p)), ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))];
   // v1.8 T432: a write scope: the workspace is mounted read-only and only the scope's paths writable inside it
   const scope = commandWriteScope(cfg, ws, sb);
-  return { readOnly: [...new Set(rel)], readOnlyWorkspace: sb.filesystem === 'read-only' || !!scope, ...(scope ? { writable: [...scope.dirs, ...scope.files] } : {}) };
+  // final review (T473): the read-only paths missing at spawn get read-only placeholders in the container too (bwrap's
+  // placeholderTargets; the empty mount points the engine leaves are registered with the guard, which removes them)
+  const readOnlyWs = sb.filesystem === 'read-only' || !!scope;
+  const placeholders = readOnlyWs ? [] : [...placeholderTargets(ws, sb.readOnlyPaths)].map(([p, kind]) => ({ path: p, kind }));
+  for (const p of placeholders) noteSandboxPlaceholder(p.path);
+  return { readOnly: [...new Set([...rel, ...placeholders.map((p) => p.path)])], readOnlyWorkspace: readOnlyWs, ...(scope ? { writable: [...scope.dirs, ...scope.files] } : {}), ...(placeholders.length ? { placeholders } : {}) };
 });
 
 // ------------------------------------------------------------ agent extension
