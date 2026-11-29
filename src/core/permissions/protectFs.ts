@@ -531,7 +531,7 @@ let walkCap = 100_000;
 export function setWalkCapForTests(n: number | undefined): void {
   walkCap = n ?? 100_000;
 }
-export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: string): string | null | typeof TOO_MANY {
+export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: string, accept?: (rel: string, type: string) => boolean): string | null | typeof TOO_MANY {
   const dir = relDir.replace(/^\.\/?/, '').replace(/\/$/, '');
   // Only bases that overlap the directory can match under it.
   const bases = set.bases.filter((b) => b === '' || dir === '' || b === dir || b.startsWith(dir + '/') || dir.startsWith(b + '/'));
@@ -543,6 +543,6 @@ export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: 
     return nb;
   });
   const { fp, truncated } = fingerprintProtected(workspace, { ...set, bases: [...new Set(sub)], wild }, walkCap);
-  for (const rel of fp.keys()) if (dir === '' || rel === dir || rel.startsWith(dir + '/')) return rel;
+  for (const [rel, e] of fp) if ((dir === '' || rel === dir || rel.startsWith(dir + '/')) && (!accept || accept(rel, e.type))) return rel;
   return truncated ? TOO_MANY : null;
 }

@@ -1202,6 +1202,11 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
     for (const c of n.commands) {
       let raw = c.rawArgv?.length ? c.rawArgv : c.argv;
       const head = c.head ?? [];
+      // the shell analysis unwraps package-manager exec forms (`pnpm -r exec`, `npx`, `yarn dlx`, `bunx` …) into the
+      // command they run, keeping the wrapper words in `head`; their workspace options (-r, --filter, -ws …) make the
+      // command run in every package directory, so judge the whole exec form again
+      const pm = head.findIndex((w) => /^(?:npm|npx|pnpm|pnpx|yarn|bun|bunx|corepack)$/.test(path.basename(w)));
+      if (pm >= 0) raw = [...head.slice(pm), ...raw];
       for (let k = 0; k < head.length; k++) {
         if (head[k] === '-C' || head[k] === '--chdir') addTo(head[k + 1], new Set(dirs));
         else if (/^--chdir=/.test(head[k]!)) addTo(head[k]!.slice(8), new Set(dirs));

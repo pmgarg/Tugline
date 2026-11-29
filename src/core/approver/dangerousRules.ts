@@ -13,6 +13,7 @@
  * Used by policy.ts: a dangerous rule is IGNORED while the mode is `auto`
  * (never deleted), so it cannot let code run without the classifier.
  */
+import { WRAPPER_NAMES } from './wrappers.js';
 
 /**
  * Programs that, as the leading command of a shell allow rule, run arbitrary code
@@ -29,7 +30,8 @@ export const DANGEROUS_INTERPRETERS: readonly string[] = Object.freeze([
   // package runners that fetch and execute packages by name
   'npx', 'bunx', 'pnpx', 'uvx', 'pipx', 'dlx',
   // remote shells, privilege and eval-like wrappers
-  'ssh', 'sudo', 'doas', 'eval', 'exec', 'source', 'env', 'xargs', 'nohup', 'timeout', 'watch',
+  // (T340 round 3: every wrapper of the one wrapper table runs any command after it)
+  'ssh', 'eval', 'source', 'watch', ...WRAPPER_NAMES,
 ]);
 
 /**

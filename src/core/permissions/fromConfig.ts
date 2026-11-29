@@ -9,6 +9,13 @@ import path from 'node:path';
 import { readUserConfigFile, type HarnessConfig } from '../config.js';
 import { denyReadPaths } from '../sandbox/settings.js';
 import { PermissionPolicy } from './policy.js';
+import { writeConfinement } from '../sandbox/index.js';
+
+/** Round 3: the config's write confinement, computed once (sandboxStatus probes the runners). */
+export function confinementOf(cfg: HarnessConfig): () => string | null {
+  let v: string | null | undefined;
+  return () => (v === undefined ? (v = writeConfinement(cfg)) : v);
+}
 
 export function policyForConfig(cfg: HarnessConfig, workspace: string, o: { readOnlyRoots?: string[]; mode?: HarnessConfig['permissionMode'] } = {}): PermissionPolicy {
   return new PermissionPolicy({
@@ -27,5 +34,7 @@ export function policyForConfig(cfg: HarnessConfig, workspace: string, o: { read
     // N36: the same credential list the sandbox hides (sandbox.denyRead), plus the harness home
     credentialPaths: denyReadPaths({ homeDir: cfg.homeDir, sandbox: cfg.sandbox as { denyRead?: unknown; allowRead?: unknown } | undefined }),
     credentialAllowRead: (cfg.sandbox as { allowRead?: string[] } | undefined)?.allowRead,
+    // round 3: the yolo sandbox rule, as the agent has it
+    writeConfinement: confinementOf(cfg),
   });
 }

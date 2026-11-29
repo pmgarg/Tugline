@@ -20,7 +20,7 @@ import path from 'node:path';
 import picomatch from 'picomatch';
 import type { CheckInput } from '../permissions/policy.js';
 import { realResolve, splitCommandSegments } from '../permissions/policy.js';
-import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName } from './normalize.js';
+import { BRACE_CAP, braceExpand, braceWords, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, resolveProgram } from './normalize.js';
 
 export { braceExpand };
 import { sedEffects } from './sedScript.js';
@@ -185,15 +185,8 @@ function argv(seg: string): string[] {
   }
   while (t.length && /^[)}]+$/.test(t[t.length - 1]!)) t.pop();
   if (t.length > 1 && /[^)]\)+$/.test(t[t.length - 1]!)) t[t.length - 1] = t[t.length - 1]!.replace(/\)+$/, '');
-  for (;;) {
-    if (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
-    else if (t.length && ['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'stdbuf', 'unbuffer'].includes(path.basename(t[0]!))) t.shift();
-    else if (t.length && path.basename(t[0]!) === 'timeout') t.splice(0, t[1] && /^\d/.test(t[1]) ? 2 : 1);
-    else if (t.length && path.basename(t[0]!) === 'xargs') {
-      t.shift();
-      while (t.length && t[0]!.startsWith('-')) t.splice(0, ['-I', '-n', '-P', '-L', '-d', '-s', '-E'].includes(t[0]!) ? 2 : 1);
-    } else break;
-  }
+  // T340 round 3: assignments and wrappers (with their option grammar) by the one wrapper table
+  t.splice(0, resolveProgram(t));
   return t;
 }
 
@@ -201,9 +194,23 @@ function argv(seg: string): string[] {
 const RM_SAFE_TARGET = /^(?:\.\/)?(?:dist|build|out|target|coverage|node_modules|\.cache|tmp|\.tmp|temp|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.next|\.nuxt|\.svelte-kit|\.turbo|\.parcel-cache|\.angular|\.gradle|bin|obj|\.venv|venv|\.tox|\.nox|htmlcov|\.nyc_output|[\w.-]+\.egg-info|\.eggs|storybook-static|\.docusaurus)(?:\/[\w.@+-]+)*\/?$/;
 
 /** A recursive rm (flags combined or split, also via xargs) of anything but build/cache dirs. */
-export function unsafeRecursiveRm(command: string): string | null {
-  for (const seg of splitCommandSegments(command)) {
-    const t = argv(seg);
+export function unsafeRecursiveRm(command: string, depth = 0): string | null {
+  // T444 round 3 (verify-fn3): the simple commands as the shell runs them (the normalizer: case arms `a) rm -r x`,
+  // `(a) …`, keywords, wrappers of the one wrapper table, nested code), besides the old per-segment reading
+  const lists: { t: string[]; input: boolean }[] = splitCommandSegments(command).map((seg) => ({ t: argv(seg), input: seg !== seg.replace(/^\s*xargs\b/, '') }));
+  let n: ReturnType<typeof normalizeCommand> | undefined;
+  try {
+    n = normalizeCommand(command);
+  } catch {
+    n = undefined;
+  }
+  for (const c of n?.commands ?? []) if (c.rawArgv?.length) lists.push({ t: c.rawArgv, input: !!c.wrappers?.some((w) => w === 'xargs' || w === 'parallel') });
+  if (n && depth < 4)
+    for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
+      const r = unsafeRecursiveRm(inner, depth + 1);
+      if (r) return r;
+    }
+  for (const { t, input } of lists) {
     if (path.basename(t[0] ?? '') !== 'rm') continue;
     let recursive = false;
     let endOpts = false;
@@ -215,7 +222,7 @@ export function unsafeRecursiveRm(command: string): string | null {
       else targets.push(a);
     }
     if (!recursive) continue;
-    if (!targets.length || seg !== seg.replace(/^\s*xargs\b/, '')) return 'recursive delete of paths read from input';
+    if (!targets.length || input) return 'recursive delete of paths read from input';
     const bad = targets.find((x) => x.includes('..') || !RM_SAFE_TARGET.test(x));
     if (bad) return `recursive delete of ${bad} (only build/cache directories are routine)`;
   }
@@ -462,6 +469,8 @@ export function secretFileToken(command: string, workspace: string, existing: bo
     for (const w of new Set([word, ...word.split(/[@=;:,"'<]+/)])) {
       if (!w || w === '-' || /^-/.test(w) || /:\/\//.test(w) || /^\/\//.test(w) || w.length > 4096) continue;
       // round 4: brace expansion ({.env,} and curl's own -T "{a,b}") and globs (.en?, .e*, .[e]nv), as bash does
+      // T345 round 3: past the cap the expansion is not computed: it may name anything
+      if (braceWords(w) === null && couldNameSecret(w.replace(/[{},]/g, ''))) return `${w} (a brace expansion of more than ${BRACE_CAP} words, too many to check)`;
       for (const e of braceExpand(w)) {
         const abs = path.resolve(ws, e.replace(/^~(?=\/|$)/, os.homedir()));
         if (!/[*?[]/.test(e)) {

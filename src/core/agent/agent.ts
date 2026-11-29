@@ -56,6 +56,7 @@ import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workf
 import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
 import { sandboxConfig } from '../sandbox/index.js';
+import { confinementOf } from '../permissions/fromConfig.js'; // round 3: the yolo sandbox rule
 import { sandboxWidenings } from '../sandbox/narrows.js'; // v1.8 T464
 import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
 import { addToBrief, briefFromMessages, briefToolText, renderBrief, type TaskBrief } from '../context/brief.js';
@@ -511,6 +512,8 @@ export class Agent {
         credentialAllowRead: (cfg.sandbox as { allowRead?: string[] } | undefined)?.allowRead,
         // v1.8 F024: an agent started in its own worktree (a task-board card) never writes the main checkout or a sibling
         ...(isolationOf(cfg) ? { isolation: isolationOf(cfg) } : {}),
+        // round 3: the yolo sandbox rule (an unknown write target is the OS sandbox's to confine, when one is in force)
+        writeConfinement: confinementOf(cfg),
       });
       let mcp: McpManager | undefined;
       if (this.opts.mcp !== false && Object.keys(cfg.mcpServers).length) {

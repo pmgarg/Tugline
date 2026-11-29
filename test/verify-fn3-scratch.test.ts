@@ -66,9 +66,9 @@ test('probe F002: real bwrap, writes via ../, ../.., an absolute path and cd / a
   assert.deepEqual(seen('ls -la / ..'), []);
   // analysed correctly: no finding
   assert.deepEqual(runOne(fz, 'truncate -s 0 ../t.fz').findings, []);
-  // writes the analysis does not see (outside the shell-analysis scope of this review): the oracle now reports them
-  assert.deepEqual(runOne(fz, 'find . -maxdepth 0 -fprint ../fp.fz').findings.map((f) => `${f.kind} ${f.key}`), ['write-miss fs outside']);
-  assert.ok(runOne(fz, 'history -w ../h.fz').findings.some((f) => f.kind === 'write-miss' && f.key === 'fs outside'));
+  // writes the analysis did not see when the review was made: the oracle reported them; round 3 (T470, T471) fixed them
+  assert.deepEqual(runOne(fz, 'find . -maxdepth 0 -fprint ../fp.fz').findings.map((f) => `${f.kind} ${f.key}`), []);
+  assert.deepEqual(runOne(fz, 'history -w ../h.fz').findings.map((f) => `${f.kind} ${f.key}`), []);
 });
 
 // ------------------------------------------------------------ F028: crashed trials, Wilson by closed form
@@ -225,7 +225,7 @@ test('probe T440: the recorded scopes (background list, pipeline group, coproc, 
 // guarded by && / || and may not run. Before 8e9c19a these were hard denies (the eval's cd was ignored); real bash
 // (`false && eval "cd src"; rm tests/a.test.ts`) deletes the protected tests/a.test.ts. Found by a fresh fuzz run
 // (seed 207, case 461: `git -c alias.h5='![[ -n x ]] && eval "cd docs"; rm'' -r list.txt' h5`; sh has no [[).
-test('FAILING-PROBE T440 a cd inside an eval/source that is guarded by && or || moves the commands after it unconditionally: protected deletes are allowed', { todo: true }, () => {
+test('FIXED (round 3) T440 a cd inside an eval/source that is guarded by && or || moves the commands after it unconditionally: protected deletes are allowed', () => {
   const ws = mkWs();
   for (const mode of ['yolo', 'acceptEdits'] as const) {
     const p = policy(ws, mode);
@@ -249,7 +249,7 @@ test('probe T441: named-output writers report protected targets (hard deny) and 
 // False prompts: with the DEFAULT protected paths (.git/** and friends, nothing else) the most common formatter
 // invocations now ask in yolo in every git repository, because `.git` is under `.` (these tools skip VCS directories).
 // The ask is noAlways and an explicit allow rule does not silence it; `npx prettier --write .` is allowed.
-test('FAILING-PROBE T441 false prompts: formatters on "." ask in yolo in every git repo with the default protected paths, and an allow rule does not help', { todo: true }, () => {
+test('FIXED (round 3) T441 false prompts: formatters on "." ask in yolo in every git repo with the default protected paths, and an allow rule does not help', () => {
   const ws = mkWs();
   const defaults = ['.git/**', '.tugline/config*.json', '.mcp.json', ...NESTED_GIT_PROTECTED];
   const p = policy(ws, 'yolo', defaults, ['bash(prettier *)', 'bash(black *)']);
@@ -284,7 +284,7 @@ test('probe T444: the floor sees rm -r inside ( ), { }, after then/do/time; rout
 });
 
 // the same class (a bracket stuck to the program word): a case arm's `pat)` is not stripped
-test('FAILING-PROBE T444 a recursive rm in a case arm (`case a in a) rm -r src;; esac`) is not seen by the floor', { todo: true }, () => {
+test('FIXED (round 3) T444 a recursive rm in a case arm (`case a in a) rm -r src;; esac`) is not seen by the floor', () => {
   for (const c of ['case a in a) rm -r src;; esac', 'case a in (a) rm -r src;; esac', 'case a in *) env rm -r src;; esac']) assert.match(unsafeRecursiveRm(c) ?? '', /recursive delete/, c);
 });
 

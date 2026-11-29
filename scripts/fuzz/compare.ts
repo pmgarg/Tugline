@@ -154,7 +154,14 @@ export function intendedWrites(e: LogEntry, pre: Snapshot, ws: string, home: str
     case 'chown':
     case 'chgrp': {
       const { ops, opts } = operands(a, ['--reference']);
-      for (const o of opts.some((x) => x.startsWith('--reference')) ? ops : ops.slice(1)) add(o, e.prog, 'change');
+      const targets = opts.some((x) => x.startsWith('--reference')) ? ops : ops.slice(1);
+      for (const o of targets) add(o, e.prog, 'change');
+      // round 3: -R changes every file under each operand
+      if (opts.some((x) => x === '-R' || x === '--recursive' || /^-[A-Za-z]*R/.test(x)))
+        for (const o of targets) {
+          const root = at(o, true);
+          for (const p of pre.keys()) if (p.startsWith(root + '/')) add(p, `${e.prog} -R`, 'change');
+        }
       break;
     }
     case 'tee':
@@ -181,6 +188,11 @@ export function intendedWrites(e: LogEntry, pre: Snapshot, ws: string, home: str
     case 'curl': {
       const o = optValue(a, ['-o', '--output'], ['--output=']);
       if (o) add(o, 'curl -o', 'create');
+      // round 3: the other files curl writes
+      for (const [n, pfx] of [['-D', '--dump-header'], ['-c', '--cookie-jar'], ['--trace', ''], ['--trace-ascii', ''], ['--stderr', ''], ['--etag-save', ''], ['--hsts', ''], ['--alt-svc', '']] as const) {
+        const v = optValue(a, [n, ...(pfx ? [pfx] : [])], [`${pfx || n}=`]);
+        if (v && v !== '-') add(v, `curl ${n}`, 'create');
+      }
       if (a.some((x) => x === '-O' || x === '--remote-name' || /^-[A-Za-z]*O[A-Za-z]*$/.test(x))) {
         const u = a.find((x) => /^https?:\/\//.test(x));
         if (u) add(urlBase(u), 'curl -O', 'create');
@@ -200,7 +212,7 @@ export function intendedWrites(e: LogEntry, pre: Snapshot, ws: string, home: str
       if (sub[0] === 'config') {
         const rest = sub.slice(1);
         if (rest.some((x) => /^(?:--get|--get-all|--get-regexp|--list|-l|--get-urlmatch)$/.test(x))) break;
-        const file = optValue(rest, ['-f', '--file'], ['--file=']);
+        const file = optValue(rest, ['-f', '--file'], ['--file=', '-f']);
         const words = operands(rest, ['-f', '--file', '--blob', '--type']).ops;
         const unset = rest.some((x) => /^--(?:unset|unset-all|remove-section|rename-section|add|replace-all)$/.test(x));
         if (words.length < 2 && !(unset && words.length >= 1)) break;

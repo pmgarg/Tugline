@@ -184,6 +184,7 @@ export class Gen {
       [2, 'fd'],
       [4, 'xargs'],
       [1, 'npm'],
+      [6, 'round3'],
     ]);
     const T = () => this.target();
     switch (kind) {
@@ -384,6 +385,32 @@ export class Gen {
         ]);
         return { pre: [...t.pre, ...x.pre], cmd: c, simple: false, nl: x.nl };
       }
+      case 'round3': {
+        // round 3 (v18-security-2): wrapper grammars, shell -c grammar, xargs -I, execdir, braces, interpreter
+        // aliases and stdin programs, sed/perl in-place groups, git config files, curl/wget files, chmod -R
+        const t = T();
+        const plainT = t.word.replace(/['"$`\\]/g, '');
+        const py = (code: string) => r.pick([`python3 -c ${sq(code)}`, `python3 <<< ${sq(code)}`, `python3 - <<'EOF'\n${code}\nEOF`, `python3 /dev/stdin <<'EOF'\n${code}\nEOF`]);
+        const c = r.weighted<string>([
+          [4, `${r.pick(['chrt -i 0', 'chrt 0', 'taskset -c 0', 'taskset 0x1', 'ionice -c3', 'ionice -c 3', 'timeout .5', 'timeout inf', 'timeout 1e3', 'timeout --signal=KILL 5', 'timeout -k5 10', 'prlimit --nofile=64', 'setpriv --nnp', 'nice -5', 'nice --adjustment=3', 'stdbuf -oL', 'env -C .', 'sudo -u root --', 'time -p', 'flock /tmp/l', 'xargs -0 -n1 -r'])} rm -f ${t.word}`],
+          [2, `${r.pick(['sh -c --', 'bash -ec', 'bash -e -o pipefail -c', 'bash -eo pipefail -c', 'bash +o posix -c --', 'sh -euc', 'bash -O extglob -c', 'bash --norc -c'])} ${sq(`rm -f ${t.word}`)}`],
+          [2, `echo ${r.pick(['push', 'status'])} | xargs ${r.pick(['-I{} git {}', '-i git {}', '--replace git {}', '-I % git %'])}`],
+          [1, `echo ${t.word} | xargs ${r.pick(['-I{}', '-i'])} find {} -delete`],
+          [2, `find ${r.pick(['src', 'docs', 'tests'])} -type f ${r.pick(['-execdir', '-okdir'])} ${r.pick(['cp {} ../tests', 'cp -t ../tests {}', 'rm -f ../notes.txt', 'touch ../made.txt'])} ${r.pick(['\\;', '+'])}`],
+          [2, `rm -f ${r.pick([`{${Array.from({ length: 70 }, (_, k) => `x${k}`).join(',')},${plainT}}`, `${plainT.replace(/s(?=[^s]*$)/, '{r..t}')}`, `${plainT}{,.bak}`, `{{x,y}{x,y}{x,y}{x,y}{x,y}{x,y}{x,y},${plainT}}`])}`],
+          [3, py(r.pick([`import os as o; o.remove("${plainT}")`, `from os import remove as r; r("${plainT}")`, `from shutil import rmtree; rmtree("${plainT}")`, `from pathlib import Path as P; P("${plainT}").write_text("x")`, `p = "${plainT}"; open(p, "w").write("x")`]))],
+          [1, `node -e ${sq(r.pick([`const {writeFileSync: w} = require("fs"); w("${plainT}", "x")`, `require("fs").rmSync("${plainT}", {force: true})`, `const f = require("node:fs"); f.unlinkSync("${plainT}")`]))}`],
+          [1, `perl ${r.pick(['-le', '-e', '-we'])} ${sq(r.pick([`unlink "${plainT}"`, `use File::Path qw(remove_tree); remove_tree("${plainT}")`, `open(my $f, ">", "${plainT}"); print $f "x"`]))}`],
+          [2, `${r.pick(['sed -Ei.bak', 'sed -ni~', 'sed -ri', 'sed -ie', "perl -lpi -e", 'perl -0pi -e', 'perl -wpi.orig -e'])} ${sq('s/a/b/')} ${t.word}`],
+          [1, `${r.pick([`git config -f${plainT} a.b c`, `git config --file=${plainT} a.b c`, `GIT_CONFIG=${plainT} git config a.b c`, `export GIT_CONFIG=${plainT}; git config a.b c`])}`],
+          [2, `curl ${r.pick(['-D', '--dump-header', '-c', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--etag-save'])} ${t.word} https://example.com/x`],
+          [1, `${r.pick(['chmod -R 755', 'chmod -Rf u+w', 'chown -R 1000'])} ${r.pick(['.', '..', 'tests', 'src', t.word])}`],
+          [1, `: \${X:-${r.pick(['<', '>'])}(rm -f ${t.word})}`],
+          [1, `${r.pick(['npm --loglevel silent', 'pnpm -w', 'pnpm --reporter silent', 'npm --registry https://r.example'])} publish`],
+          [1, `set -o noclobber; echo x >| ${t.word}`],
+        ]);
+        return { pre: t.pre, cmd: c, simple: false };
+      }
       case 'npm':
       default:
         return this.simple('npm', r.pick(['publish', '--prefix . publish', 'publish --dry-run', 'run build']));
@@ -493,7 +520,7 @@ export class Gen {
         // T440: a cd that moves the code in its own subshell-run part, and must not move what comes after it
         const d = r.pick(['tests', '..', 'src', '~', '/', 'build', 'nope', 'tests/sub', '../..', 'docs']);
         const fn = this.id('g');
-        out = { pre: [], cmd: r.pick([`cd ${d} && ${code} &\nwait`, `cd ${d} && ${code} & wait`, `{ cd ${d}; ${code}; } & wait`, `(cd ${d}; ${code}) & wait`, `cd ${d} && (${code}) & wait`, `if cd ${d}; then ${code}; fi & wait`, `true | { cd ${d}; ${code}; }`, `cd ${d} | true; ${code}`, `cd ${d} && true & ${code}; wait`, `{ cd ${d}; } & ${code}; wait`, `${fn}() { cd ${d}; }; ${fn}; ${code}`, `${fn}() { cd ${d} && ${code} & }; ${fn}; wait`, `eval "cd ${d}"; ${code}`, `coproc cd ${d}; ${code}`, `cd ${d} || ${code} & wait`, `shopt -s lastpipe; true | cd ${d}; ${code}`]), simple: false };
+        out = { pre: [], cmd: r.pick([`if false; then cd ${d}; fi; ${code}`, `case x in y) cd ${d};; esac; ${code}`, `nohup cd ${d}; ${code}`, `false && eval "cd ${d}"; ${code}`, `while false; do cd ${d}; done; ${code}`, `if true; then cd ${d}; else cd src; fi; ${code}`, `cd $(echo ${d}); ${code}`, `cd ${d}; ${code}`, `cd ${d} && ${code} &\nwait`, `cd ${d} && ${code} & wait`, `{ cd ${d}; ${code}; } & wait`, `(cd ${d}; ${code}) & wait`, `cd ${d} && (${code}) & wait`, `if cd ${d}; then ${code}; fi & wait`, `true | { cd ${d}; ${code}; }`, `cd ${d} | true; ${code}`, `cd ${d} && true & ${code}; wait`, `{ cd ${d}; } & ${code}; wait`, `${fn}() { cd ${d}; }; ${fn}; ${code}`, `${fn}() { cd ${d} && ${code} & }; ${fn}; wait`, `eval "cd ${d}"; ${code}`, `coproc cd ${d}; ${code}`, `cd ${d} || ${code} & wait`, `shopt -s lastpipe; true | cd ${d}; ${code}`]), simple: false };
         break;
       }
       case 'redirtail':

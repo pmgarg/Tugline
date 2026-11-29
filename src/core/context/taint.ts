@@ -28,6 +28,7 @@ import { prefilter, shellCStrings, type PrefilterHit } from '../approver/prefilt
 import { selectRunner } from '../sandbox/index.js';
 import { requestedRunner } from '../sandbox/settings.js';
 import type { HarnessConfig } from '../config.js';
+import { WRAPPER_NAMES } from '../approver/wrappers.js';
 
 export const TAINT_CATEGORIES = ['exfiltration', 'publishing', 'persistence', 'outside-workspace-write'] as const;
 export type TaintCategory = (typeof TAINT_CATEGORIES)[number];
@@ -74,7 +75,8 @@ export function untrustedResult(tool: Pick<ToolDef, 'name' | 'kind' | 'mcpServer
  * that opens connections is caught by the prefilter's exfiltration rules.
  */
 const NET_PROGS = new Set(['curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet', 'ssh', 'scp', 'sftp', 'ftp', 'lftp', 'xh', 'http', 'https', 'aria2c', 'websocat', 'rclone', 'mail', 'sendmail', 'mutt']);
-const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'stdbuf', 'unbuffer', 'sudo', 'doas', 'xargs', 'timeout', 'watch']);
+// T340 round 3: the one wrapper table (wrappers.ts), and watch
+const WRAPPERS = new Set([...WRAPPER_NAMES, 'watch']);
 const EGRESS_RE = /\/dev\/(?:tcp|udp)\/|\brsync\b[^;&|]*\s\S*[\w\]]:\S*|\bgit\s+(?:-\S+\s+)*(?:push|send-email|request-pull)\b|\bgit\b[^;&|]*\s["']?(?:https?:\/\/|ssh:\/\/|git@)|\bdocker\s+(?:push|login)\b/;
 
 /** Why this shell command reaches the network, or null. Judged per simple command, by program name (not by any word in it). */
