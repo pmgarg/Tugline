@@ -37,12 +37,17 @@ export interface SessionEnv {
   model?: string;
 }
 
+/** Replay cap, per minute (the live cap is cfg.actionsPerMinute). */
+const REPLAY_ACTIONS_PER_MINUTE = 1000;
+
 export class BrowserSession {
   readonly cfg: BrowserConfig;
   readonly driver: PlaywrightBrowserDriver;
   readonly vault: SecretVault;
   readonly fence: FenceTracker;
   readonly limiter: ActionLimiter;
+  /** Replays have their own, higher per-minute cap: a recording is not a model acting blind (the live 60/min cap would break a long one). */
+  readonly replayLimiter: ActionLimiter;
   readonly mask: (s: string) => string;
   recorder?: TrajectoryRecorder;
   /** Consent for attached mode, asked once per session (E6 AC3). */
@@ -62,6 +67,7 @@ export class BrowserSession {
     this.mask = makeMasker(() => this.vault.usedValues());
     this.fence = new FenceTracker(this.cfg.maxActionsPerTurn);
     this.limiter = new ActionLimiter(this.cfg.actionsPerMinute, this.cfg.maxIdenticalActions);
+    this.replayLimiter = new ActionLimiter(REPLAY_ACTIONS_PER_MINUTE, this.cfg.maxIdenticalActions);
     const allowHosts = env.config.web.allowHosts ?? [];
     this.driver = new PlaywrightBrowserDriver({
       homeDir: env.config.homeDir,
@@ -165,7 +171,7 @@ export class BrowserSession {
       if (!h.ok) return h;
       return this.limiter.take(`${kind}:${action}:${++this.passiveActions}`);
     }
-    const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : kind === 'key' ? /Enter/.test(action) && facts.cardFields : false;
+    const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : kind === 'key' ? /Enter|Return/.test(action) && (facts.cardFields || facts.otpField) : false;
     const h = handoffCheck({ kind, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
     if (!h.ok) return h;
     if (kind === 'act') {
@@ -198,14 +204,16 @@ export class BrowserSession {
     if (stopFileExists(stop)) return { ok: false, code: 'killed', message: `the STOP file ${stop} exists: all automation is stopped until a human removes it` };
     const facts = await this.driver.pageFacts();
     const k = kind;
-    const submit = k === 'act' ? !!t?.info?.submit && action === 'click' : k === 'type' ? action === 'submit' : false;
+    const submit = k === 'act' ? !!t?.info?.submit && action === 'click' : k === 'type' ? action === 'submit' : k === 'key' ? /Enter|Return/.test(action) && (facts.cardFields || facts.otpField) : false;
     const h = handoffCheck({ kind: k, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
     if (!h.ok) return h;
     if (k === 'act') {
       const d = destructiveCheck({ name: t?.node.name, action, hasExpect: !!this.currentExpect }, this.cfg.requireExpectForDestructive);
       if (!d.ok) return d;
     }
-    return this.limiter.take(`${kind}:${action}:${t?.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t?.ref ?? ''}`);
+    // same signature scheme as the live guard: scrolling and answering a dialog carry a counter (repeating them is normal)
+    const passive = kind === 'scroll' || kind === 'dialog' || /^(scroll_|dialog_)/.test(action);
+    return this.replayLimiter.take(passive ? `${kind}:${action}:${++this.passiveActions}` : `${kind}:${action}:${t?.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t?.ref ?? ''}`);
   };
 
   /** Run an act-like call with the destructive-check context set. */

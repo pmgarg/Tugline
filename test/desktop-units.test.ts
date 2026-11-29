@@ -235,7 +235,7 @@ test('B23-lead: the destructive check covers key chords (any modifier + w/q/F4/d
   const key = (action: string) => desktopDestructiveCheck({ kind: 'key', action, hasExpect: false }, true).ok;
   for (const chord of ['ctrl+w', 'ctrl+shift+w', 'Ctrl+Shift+W', 'cmd+q', 'command+q', 'cmd+shift+q', 'alt+f4', 'ctrl+f4', 'cmd+Delete', 'cmd+shift+delete', 'ctrl+alt+Delete', 'shift+Delete', 'cmd+option+Escape', 'ctrl+a ctrl+Backspace'])
     assert.equal(key(chord), false, `${chord} needs an expect`);
-  for (const chord of ['cmd+c', 'ctrl+s', 'cmd+shift+t', '7', 'Enter', 'Delete', 'BackSpace', 'ctrl++', 'f4'])
+  for (const chord of ['cmd+c', 'ctrl+s', 'cmd+shift+t', '7', 'Enter', 'BackSpace', 'ctrl++', 'f4', '^c', '%{TAB}'])
     assert.equal(key(chord), true, `${chord} is fine`);
   const press = (name: string) => desktopDestructiveCheck({ kind: 'act', action: 'press', name, hasExpect: false }, true).ok;
   for (const name of ['Proceed', 'Confirm', 'Continue', 'Continue to checkout', 'Pay now', 'Confirm and pay', 'Submit', 'Yes, delete', 'Remove from list', "Don't save", 'Don’t Save', 'Place order', 'Send', 'Log out', 'Install', 'Overwrite'])
@@ -245,6 +245,32 @@ test('B23-lead: the destructive check covers key chords (any modifier + w/q/F4/d
   assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'toggle', name: 'Delete all', hasExpect: false }, true).ok, false, 'toggle/select/expand are not exempt');
   assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'focus', name: 'Delete all', hasExpect: false }, true).ok, true, 'focus never presses');
   assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'press', name: 'Proceed', hasExpect: true }, true).ok, true, 'an explicit expect allows it');
+});
+
+test('T267 round 2: raw X keysyms, SendKeys notation, bare Delete, focus-then-Enter and more labels', async () => {
+  const key = (action: string, focusedName?: string) => desktopDestructiveCheck({ kind: 'key', action, hasExpect: false, focusedName }, true).ok;
+  for (const chord of ['Control_L+w', 'Control_R+q', 'Alt_L+F4', 'Super_L+q', 'Meta_L+w', 'ctrl+Shift_L+w', '^w', '^ w', '%{F4}', '% f4', '+^w', '^(w)', '^q', '^{F4}', 'Delete', 'ctrl+a Delete', 'KP_Delete', '{DELETE}', '^a{DEL}', 'Bogus_Mod+w', 'Hyper_L+q'])
+    assert.equal(key(chord), false, `${chord} needs an expect`);
+  for (const chord of ['^c', '%{TAB}', 'Control_L+c', 'Shift_L+Tab', 'ctrl+a', 'Return'])
+    assert.equal(key(chord), true, `${chord} is fine`);
+  assert.equal(key('Return', 'Delete'), false, 'Return on a focused Delete button');
+  assert.equal(key('space', 'Empty Trash'), false);
+  assert.equal(key('Return', 'Cancel'), true);
+  assert.equal(key('Return'), true);
+  const press = (name: string) => desktopDestructiveCheck({ kind: 'act', action: 'press', name, hasExpect: false }, true).ok;
+  for (const name of ['OK', 'Done', 'Empty', 'Move to Bin', 'Move to Trash', 'Clear history', 'Clear data', 'Leave', 'End call', 'Sign out', 'Discard', 'Erase', 'Reset'])
+    assert.equal(press(name), false, `"${name}" needs an expect`);
+  // the session tracks the focused control across actions
+  const s = new DesktopSession({ sessionId: `fo-${Date.now()}`, workspace: tmpWorkspace(), config: testConfig('http://x/v1', { desktop: { enabled: true, record: false, maxActionsPerTurn: 100 } }) });
+  try {
+    const win = { windowId: '1', app: 'Notes', title: 'n', pid: 999_992 };
+    assert.equal((await s.replayGuard({ window: win, ref: 'e1', node: { role: 'button', name: 'Delete' } } as any, 'act', 'focus')).ok, true, 'focus never presses');
+    const v = await s.replayGuard({ window: win } as any, 'key', 'Return');
+    assert.equal(v.ok, false);
+    assert.equal(v.code, 'policy_denied');
+  } finally {
+    await s.close();
+  }
 });
 
 test('B23-lead: the desktop rate limiter allows repeated identical typing but still stops repeated identical clicks', () => {
@@ -301,7 +327,8 @@ m.LAUNCHED[q.pid] = q
 print("quit", m.quit_app({"pid": q.pid, "wait_s": 3})["effect"])
 `;
   const r = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8', timeout: 30_000 });
-  if (r.status !== 0) return; // no usable python3 here
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return; // no python3 here: the only reason to skip
+  assert.equal(r.status, 0, `the sidecar script must not crash (a raised launch_failed is the 1.6.1 bug): ${r.stderr}`);
   assert.equal(r.stdout.trim(), 'handoff confirmed 4242\nfailed launch_failed\npending quit_pending\nquit confirmed');
 });
 

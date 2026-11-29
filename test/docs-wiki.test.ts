@@ -288,6 +288,9 @@ test('T201: the wiki server serves only what git would track: a git-ignored file
   assert.equal((await fetch(`${s.url}__source/local-notes.ts`)).status, 404, 'git-ignored file');
   assert.equal((await fetch(`${s.url}__source/src/shown.ts`)).status, 200, 'a tracked file is served');
   assert.equal((await fetch(`${s.url}%E0%A4%A`)).status, 400, 'a malformed escape is a 400, not a crash');
+  // round 2: an in-workspace symlink to the ignored file is not a way around it
+  fs.symlinkSync('../local-notes.ts', path.join(ws, 'src', 'link.ts'));
+  assert.equal((await fetch(`${s.url}__source/src/link.ts`)).status, 404, 'symlink to a git-ignored file');
 });
 
 test('T202: the note for a removed diagram keeps the reason (unbalanced bracket) instead of cutting it', () => {

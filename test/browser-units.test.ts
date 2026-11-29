@@ -572,6 +572,19 @@ test('B24-ch02: handoffCheck reads otpField, and a pay/checkout control needs th
   assert.ok(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, none, { allowPayments: true }).ok);
 });
 
+test('T281 round 2: purchase intents match by meaning and word order; on an OTP page OK / Done / Enter need the human', () => {
+  const none = { cardFields: false, otpField: false };
+  const off = { allowPayments: false };
+  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase'])
+    assert.equal(handoffCheck({ kind: 'act', name }, none, off).code, 'needs_human', name);
+  for (const name of ['Show help', 'Open the menu', 'Read the book review'])
+    assert.ok(handoffCheck({ kind: 'act', name }, none, off).ok, name);
+  const otp = { cardFields: false, otpField: true };
+  for (const name of ['OK', 'Done', 'Continue', 'Verify', 'Proceed'])
+    assert.equal(handoffCheck({ kind: 'act', name }, otp, { allowPayments: true }).code, 'needs_human', `OTP page: ${name}`);
+  assert.equal(handoffCheck({ kind: 'key', submit: true }, otp, { allowPayments: true }).code, 'needs_human', 'Enter on an OTP page');
+});
+
 test('B24-ch02: decodePng caps the inflated size and checks every chunk CRC', () => {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const chunk = (t: string, d: Buffer, goodCrc = true) => {

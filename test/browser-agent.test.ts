@@ -814,3 +814,15 @@ test('G4: attached mode checks every request and redirect hop of our tab via CDP
     await chrome.stop();
   }
 });
+
+test('T266 round 2: the replay guard does not rate-limit a legitimate replay (scroll steps, more than 60 actions a minute)', async () => {
+  const { BrowserSession } = await import('../src/core/automation/browser/session.js');
+  const cfg = testConfig('http://127.0.0.1:9/v1');
+  const s = new BrowserSession({ sessionId: `rg2-${Date.now()}`, workspace: tmpWorkspace(), config: { ...cfg, browser: { enabled: true, record: false, allowPayments: true } } as any });
+  (s.driver as any).pageFacts = async () => ({ cardFields: false, otpField: false, iframes: [], title: '', text: '', passwords: [] });
+  for (let i = 0; i < 6; i++) assert.equal((await s.replayGuard(undefined, 'act', 'scroll_down')).ok, true, `scroll step ${i}`);
+  for (let i = 0; i < 150; i++) {
+    const v = await s.replayGuard({ ref: `e${i}`, key: { role: 'link', name: `l${i}`, nth: 0 }, node: { role: 'link', name: `l${i}` }, info: {} } as any, 'act', 'click');
+    assert.equal(v.ok, true, `action ${i}: ${JSON.stringify(v)}`);
+  }
+});

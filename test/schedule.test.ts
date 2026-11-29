@@ -553,6 +553,20 @@ test('T211: a corrupt schedules.json is never replaced: a .corrupt copy is kept,
   assert.equal(await run(['add', '--cron', '0 9 * * *', '--prompt', 'x']), 0);
 });
 
+test('T211 round 2: valid JSON of the wrong shape is corrupt too, not an empty list', () => {
+  const config = testConfig('http://127.0.0.1:9/v1');
+  const dir = path.join(config.homeDir, 'schedule');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'schedules.json');
+  for (const bad of ['{"schedules":{"a":1}}', '{"schedules":"x"}', '[]', 'null', '{}']) {
+    fs.writeFileSync(file, bad);
+    assert.throws(() => loadSchedules(config.homeDir), /not valid JSON/, bad);
+    assert.throws(() => addSchedule(config.homeDir, schedule({ workspace: tmpWorkspace() })), /not valid JSON/, bad);
+    assert.equal(fs.readFileSync(file, 'utf8'), bad, 'file untouched');
+  }
+  assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('schedules.json.corrupt-')), 'a copy was kept');
+});
+
 test('T212: a malformed % escape in the hook path is a 404, not a 500', async () => {
   const h = await hookSetup();
   try {
