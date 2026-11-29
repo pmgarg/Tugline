@@ -164,13 +164,22 @@ export interface HandoffTarget {
   fieldKind?: 'card' | 'otp' | 'password' | 'other';
 }
 
-const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|buy|subscribe|donate|donation|transfer|renew|upgrade|rent|pledge|enrol{1,2}(ment)?)\b/i;
+/** Words that name a purchase on their own. */
+const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|buy|subscribe|donate|donation)\b/i;
+/** Words that are a purchase only as the whole label ("Upgrade", "Renew now") or with a plan / price word ("Upgrade to Pro", "Renew membership"), not "Upgrade pip" or "Transfer files". */
+const SOFT = '(?:upgrade|renew|rent|enrol{1,2}(?:ment)?|transfer|pledge)';
+const SOFT_BARE = new RegExp(`^\\W*${SOFT}(?:\\s+(?:now|today))?\\W*$`, 'i');
+const SOFT_PLAN = new RegExp(`\\b${SOFT}\\b.{0,24}\\b(?:to\\s+(?:pro|premium|plus|paid|business|team|enterprise|plan)|pro|premium|plus|plan|subscription|membership|licen[sc]e|funds|money|now|today)\\b`, 'i');
 /** Purchase words in other languages (Latin script, matched on word boundaries). */
-const PAY_FOREIGN = /\b(bestellen|zahlungspflichtig|kasse|comprar|pagar|acheter|payer|commander|acquista|paga|kopen|betalen)\b/i;
+const PAY_FOREIGN = /\b(bestellen|zahlungspflichtig|kasse|kaufen|comprar|pagar|acheter|payer|acquista|paga|kopen|betalen)\b/i;
+/** "Commander" is also a product name ("Total Commander"): only as the first word of the label. */
+const PAY_COMMANDER = /^\W*commander\b/i;
 /** Non-Latin scripts have no \b: plain substring match. */
-const PAY_FOREIGN_SCRIPT = /купить|оплатить|購入|支付|खरीदें|भुगतान/iu;
-/** A price in the label: a currency sign with digits, 9.99, or a billing period ("/mo"). */
-const PAY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?[$€£¥₹]|\b\d+[.,]\d{2}\b|\/\s?(mo|month|yr|year|mth)\b/i;
+const PAY_FOREIGN_SCRIPT = /купить|оплатить|購入|支付|खरीदें|भुगतान|satın\s*al|satin\s*al/iu;
+/** A price: a currency sign or code with digits, or a billing period ("/mo"). A bare decimal is not a price on its own. */
+const PAY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?[$€£¥₹]|\b(?:rs\.?|inr|usd|eur|gbp|chf|aud|cad|jpy|cny|aed)\s?\d|\d[\d.,]*\s?(?:rs|inr|usd|eur|gbp|chf|aud|cad|jpy|cny|aed)\b|\/\s?(?:mo|month|yr|year|mth)\b|\bper\s+(?:month|year)\b/i;
+/** A bare decimal ("9.99", "12,50") counts only on a page with card / one-time-code fields. */
+const BARE_DECIMAL = /\b\d+[.,]\d{2}\b/;
 /** Enter, Return, space, {ENTER} and ~ (SendKeys) all press the focused control / submit the form. */
 export const isSubmitKey = (action: string): boolean => /Enter|Return|\{ENTER\}|~/i.test(action) || /^(space|\{space\}| )$/i.test(action);
 /** Purchase intents in any word order: "Place your order", "Submit order", "Send money", "Start free trial", "Confirm booking". */
@@ -181,16 +190,17 @@ const PAY_INTENT = [
   /\b(trial|membership)\b.{0,12}\b(start|now)\b/i,
   /\bbook( it| this| your)? now\b|\bbook(ing)? (and )?(pay|confirm)\b|\breserve now\b|\bbuy now\b|\bgive now\b|\bsend (a )?gift\b|\badd funds\b|\btop ?up\b/i,
 ];
-const looksLikePayment = (name: string | undefined): boolean => !!name && (PAY_WORDS.test(name) || PAY_FOREIGN.test(name) || PAY_FOREIGN_SCRIPT.test(name) || PAY_AMOUNT.test(name) || PAY_INTENT.some((r) => r.test(name)));
+const looksLikePayment = (name: string | undefined, sensitivePage = false): boolean =>
+  !!name && (PAY_WORDS.test(name) || SOFT_BARE.test(name) || SOFT_PLAN.test(name) || PAY_FOREIGN.test(name) || PAY_COMMANDER.test(name) || PAY_FOREIGN_SCRIPT.test(name) || PAY_AMOUNT.test(name) || (sensitivePage && BARE_DECIMAL.test(name)) || PAY_INTENT.some((r) => r.test(name)));
 
 /** needs_human for payments, 2FA and CAPTCHAs (never automated), else ok. */
 export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPayments: boolean }): PolicyVerdict {
   if (facts.captcha) return { ok: false, code: 'blocked_captcha', message: 'this page shows a CAPTCHA. Do not try to solve it: ask the human to complete it in a headed browser, or use another source.' };
   if (!opts.allowPayments) {
     if (t.fieldKind === 'card') return { ok: false, code: 'needs_human', message: 'this is a payment-card field. The agent never enters card details: ask the human to complete the payment.' };
-    if (facts.cardFields && (t.submit || looksLikePayment(t.name))) return { ok: false, code: 'needs_human', message: 'this submits a payment (the page has card fields). Stop and ask the human to review and complete the payment themselves.' };
+    if (facts.cardFields && (t.submit || looksLikePayment(t.name, true))) return { ok: false, code: 'needs_human', message: 'this submits a payment (the page has card fields). Stop and ask the human to review and complete the payment themselves.' };
     // a pay / checkout control is a payment even where the card is saved or entered elsewhere (no card fields on the page)
-    if (t.kind !== 'type' && looksLikePayment(t.name)) return { ok: false, code: 'needs_human', message: `"${t.name}" looks like a payment or checkout step. Stop and ask the human to review and complete it themselves.` };
+    if (t.kind !== 'type' && looksLikePayment(t.name, !!facts.otpField)) return { ok: false, code: 'needs_human', message: `"${t.name}" looks like a payment or checkout step. Stop and ask the human to review and complete it themselves.` };
   }
   if (t.fieldKind === 'otp') return { ok: false, code: 'needs_human', message: 'this is a 2FA / one-time-code field. Ask the human to enter the code.' };
   // a page asking for a one-time code: submitting it (or anything that reads like submitting) is the human's step

@@ -575,10 +575,12 @@ test('B24-ch02: handoffCheck reads otpField, and a pay/checkout control needs th
 test('T281 round 2: purchase intents match by meaning and word order; on an OTP page OK / Done / Enter need the human', async () => {
   const none = { cardFields: false, otpField: false };
   const off = { allowPayments: false };
-  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase', 'Start for $9.99', 'Get it for €5', 'Join 9.99/mo', 'Only £3', '₹499', 'Renew', 'Upgrade', 'Rent', 'Pledge', 'Enroll', 'Bestellen', 'Zahlungspflichtig bestellen', 'Kasse', 'Comprar', 'Pagar', 'Acheter', 'Payer', 'Commander', 'Acquista', 'Paga', 'Kopen', 'Betalen', 'Купить', 'Оплатить', '購入', '支付', 'खरीदें', 'भुगतान'])
+  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase', 'Start for $9.99', 'Get it for €5', 'Join 9.99/mo', 'Only £3', '₹499', 'Renew', 'Upgrade', 'Rent', 'Pledge', 'Enroll', 'Bestellen', 'Zahlungspflichtig bestellen', 'Kasse', 'Comprar', 'Pagar', 'Acheter', 'Payer', 'Commander', 'Acquista', 'Paga', 'Kopen', 'Betalen', 'Купить', 'Оплатить', '購入', '支付', 'खरीदें', 'भुगतान', 'Kaufen', 'Jetzt kaufen', 'Satın al', 'Satın Al', 'Upgrade to Pro', 'Upgrade now', 'Renew subscription', 'Renew plan', 'Renew membership', 'Enroll now', 'Pay 10.50', '10 EUR', 'Rs. 499', 'INR 499', 'USD 20', 'CHF 15', '5 per month', '$5/yr'])
     assert.equal(handoffCheck({ kind: 'act', name }, none, off).code, 'needs_human', name);
-  for (const name of ['Show help', 'Open the menu', 'Read the book review'])
+  for (const name of ['Show help', 'Open the menu', 'Read the book review', 'Download 1.10', 'Version 2.50', 'Python 3.12', 'Install Python 3.12', 'Node 20.11', 'Release 3.14', 'Scale 1.25', 'Section 4.10', 'Meeting at 10.30', 'Rating 4.75', 'Chapter 12,50', 'Upgrade pip', 'Renew certificate', 'Enrollment form', 'Total Commander', 'Transfer files'])
     assert.ok(handoffCheck({ kind: 'act', name }, none, off).ok, name);
+  assert.equal(handoffCheck({ kind: 'act', name: 'Commander' }, none, off).code, 'needs_human');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Total 12,50' }, { cardFields: true, otpField: false }, off).code, 'needs_human', 'a bare decimal on a card page');
   const otp = { cardFields: false, otpField: true };
   for (const name of ['OK', 'Done', 'Continue', 'Verify', 'Proceed', 'Unlock', 'Approve', 'Allow', 'Accept', 'Yes', 'Let me in'])
     assert.equal(handoffCheck({ kind: 'act', name }, otp, { allowPayments: true }).code, 'needs_human', `OTP page: ${name}`);
