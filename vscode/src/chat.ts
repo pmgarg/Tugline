@@ -49,6 +49,7 @@ import { sandboxStatus } from '../../src/core/sandbox/index.js';
 import { sandboxBadge, type SandboxBadge } from './sandboxBadge.js';
 import type { Worktree } from './worktreeSession.js';
 import { addMcpServer, applyMcpToggles, configFile, localServerName, MCP_REGISTRY_URL, mcpToggleKey, parseRegistry, readConfigFile, removeMcpServer, rulesFile, setHooks, setMcpToggle, setPermissionMode, setPermissionRules, setProtectedPaths, setSkillEnabled, type ConfigScope } from './configEdit.js';
+import { hardenedGitArgs, hardenedGitEnv, noExecDiffArgs } from '../../src/core/context/worktreeGit.js';
 
 export const SECRET_KEY = 'tugline.apiKey';
 export const PROPOSED_SCHEME = 'tugline-proposed';
@@ -844,7 +845,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
       terminalOutput: () => this.terminals.lastOutput(),
       git: async (args) => {
-        const r = await execCommand({ argv: ['git', ...args], cwd: ws, timeoutMs: 15_000, env: scrubbedEnv(agent.config.shell.scrubEnv), wrap: commandWrapperFor(agent.config) });
+        const r = await execCommand({ argv: ['git', ...hardenedGitArgs(ws), ...noExecDiffArgs(args)], cwd: ws, timeoutMs: 15_000, env: hardenedGitEnv(scrubbedEnv(agent.config.shell.scrubEnv)), wrap: commandWrapperFor(agent.config) });
         return { code: r.exitCode, output: r.output };
       },
       fetchUrl: async (url) => {

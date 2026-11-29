@@ -408,6 +408,28 @@ test('T025: bench-publish --rerun never evaluates command.txt: injected shell sy
     assert.match(r.stderr, /refusing to run command\.txt/, flags);
     assert.ok(!/^bench /m.test(r.stdout), `${flags} must not run`);
   }
+  // strict semver, a data symlink out of evals/bench, and the environment of a re-run
+  const link = path.join(ROOT, 'evals', 'bench', 'zz-link-out');
+  fs.symlinkSync(os.tmpdir(), link);
+  try {
+    for (const flags of ['swe-bench --harbor --agent-version 1.6.1-evil', 'swe-bench --harbor --agent-version latest', 'swe-bench --data evals/bench/zz-link-out', 'swe-bench --data=evals/bench/zz-link-out/x']) {
+      fs.writeFileSync(path.join(dir, 'command.txt'), `tug bench ${flags}\n`);
+      const r = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+      assert.notEqual(r.status, 0, flags);
+      assert.match(r.stderr, /refusing to run command\.txt/, flags);
+    }
+  } finally {
+    fs.rmSync(link, { force: true });
+  }
+  const probe = path.join(dir, 'probe.sh');
+  fs.writeFileSync(probe, '#!/bin/sh\necho "cwd=$(pwd) iso=${TUG_BENCH_ISOLATION:-unset} args=$*"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench terminal-bench --data evals/bench/terminal-bench\n');
+  const pr = spawnSync('bash', [script, '--rerun', dir], { cwd: os.tmpdir(), env: { ...process.env, TUG_BIN: probe, TUG_BENCH_ISOLATION: 'host' }, encoding: 'utf8' });
+  assert.equal(pr.status, 0, pr.stderr);
+  assert.ok(pr.stdout.includes(`cwd=${fs.realpathSync(ROOT)}`), pr.stdout);
+  assert.ok(pr.stdout.includes('iso=unset'), pr.stdout);
+  assert.match(pr.stdout, /--isolation docker/);
+  assert.match(pr.stdout, new RegExp(`--data ${fs.realpathSync(path.join(ROOT, 'evals', 'bench', 'terminal-bench')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   fs.writeFileSync(path.join(dir, 'command.txt'), 'tug bench terminal-bench --isolation docker --data evals/bench/terminal-bench --image python:3.12-slim --harbor --agent-version 1.6.1\n');
   const known = spawnSync('bash', [script, '--rerun', dir], { env: { ...process.env, TUG_BIN: 'echo' }, encoding: 'utf8' });
   assert.equal(known.status, 0, known.stderr);

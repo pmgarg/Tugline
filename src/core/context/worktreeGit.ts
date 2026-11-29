@@ -211,14 +211,28 @@ export function hardenedGitSync(cwd: string, args: string[], o: ExecFileSyncOpti
  * `-c` prefix for `git push` (T331): hooks (pre-push) point at an empty directory, and core.sshCommand is whatever the
  * user's own global or system config says (or plain `ssh`), never the repository's, so a hostile repo runs nothing.
  */
-export function hardenedPushArgs(): string[] {
-  const fromUser = (scope: string): string | undefined => {
-    const r = spawnSync('git', ['config', scope, '--get', 'core.sshCommand'], { encoding: 'utf8', timeout: 10_000, cwd: os.tmpdir() });
+export function hardenedPushArgs(_cwd?: string): string[] {
+  const fromUser = (scope: string, key: string): string | undefined => {
+    const r = spawnSync('git', ['config', scope, '--get', key], { encoding: 'utf8', timeout: 10_000, cwd: os.tmpdir() });
     return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined;
   };
-  const ssh = fromUser('--global') ?? fromUser('--system') ?? 'ssh';
+  const userValue = (key: string): string | undefined => fromUser('--global', key) ?? fromUser('--system', key);
   const emptyHooks = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-nohooks-'));
-  return ['-c', `core.hooksPath=${emptyHooks}`, ...NO_EXEC_CONFIG, '-c', `core.sshCommand=${ssh}`];
+  const out = ['-c', `core.hooksPath=${emptyHooks}`, ...NO_EXEC_CONFIG, '-c', `core.sshCommand=${userValue('core.sshCommand') ?? 'ssh'}`];
+  // credential.helper comes from user/system scope only; the repository's remote.<n>.receivepack is overridden on the command line (PUSH_FLAGS)
+  out.push('-c', 'credential.helper=');
+  for (const h of [userValue('credential.helper')].filter(Boolean)) out.push('-c', `credential.helper=${h}`);
+  return out;
+}
+
+/** Flags after `push`: the receive-pack program is git's own, whatever remote.<name>.receivepack says in the repository. */
+export const PUSH_FLAGS = ['--receive-pack=git-receive-pack'];
+
+/** Insert `--no-ext-diff --no-textconv` after a diff-producing subcommand (a repository can name programs for both). */
+export function noExecDiffArgs(args: string[]): string[] {
+  const i = args.findIndex((a) => !a.startsWith('-'));
+  if (i < 0 || !['diff', 'show', 'log', 'stash', 'format-patch', 'whatchanged'].includes(args[i]!)) return args;
+  return [...args.slice(0, i + 1), ...NO_EXEC_DIFF, ...args.slice(i + 1)];
 }
 
 export async function safeGit(cwd: string, args: string[], o: GitOptions = {}): Promise<string> {
