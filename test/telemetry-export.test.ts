@@ -615,7 +615,7 @@ test('F031 bounded queue: when full the oldest span is dropped and counted (stat
   await e.shutdown(10);
 });
 
-test('F031 offline then recovery: batches are spooled (0600 in a 0700 directory) while the collector is down and sent first when it is back', async () => {
+test('F031 offline then recovery: batches are spooled (0600 in a 0700 directory) while the collector is down and, when it is back, sent first, oldest first, before the newer batch', async () => {
   const probe = await startCollector();
   const port = probe.port;
   await probe.close();
@@ -637,13 +637,57 @@ test('F031 offline then recovery: batches are spooled (0600 in a 0700 directory)
   servers.push(c);
   span('online');
   await e.flush();
-  assert.deepEqual(spansOf(c).map((s) => s.name).sort(), ['offline-1', 'offline-2', 'online']);
+  // F031 re-review: the ARRIVAL order is the order the spans were made in (the spool first, then the queue)
+  assert.deepEqual(tracesOf(c).map((r) => spansOf({ requests: [r] } as Collector).map((s) => s.name)), [['offline-1'], ['offline-2'], ['online']]);
   assert.equal(listSpool(home).length, 0, 'the spool drained');
   assert.equal(e.stats.drainedBatches, 2);
   // a new process (another exporter on the same home) also sends what an earlier one spooled
   const st = telemetryStatus({ homeDir: home, telemetry: { enabled: true, endpoint: c.url } } as any, {});
   assert.equal(st.spool.files, 0);
   assert.ok(st.lastExportAt);
+  await e.shutdown(10);
+});
+
+// F031 re-review (verify-function-2, FAILING-PROBE F031): doFlush sent the queue and the CURRENT cumulative metrics
+// snapshot first and drained the spool after, so the collector got the older snapshot last: a counter went down.
+test('F031 offline then recovery: cumulative metrics arrive in the order they were taken (spooled snapshots first, the current one last), so no counter ever decreases at the collector', async () => {
+  const tokenTotal = (r: Req) => r.body.resourceMetrics.flatMap((rm: any) => rm.scopeMetrics.flatMap((sm: any) => sm.metrics)).filter((m: any) => m.name === 'tugline.token.usage').flatMap((m: any) => m.sum.dataPoints).reduce((n: number, p: any) => n + Number(p.asInt), 0);
+  setTelemetryTestHooks({ allowInsecureLoopback: true, sleep: async () => undefined });
+  const probe = await startCollector();
+  const port = probe.port;
+  await probe.close();
+  const { e, span, home } = exporterFor({ url: `http://127.0.0.1:${port}` } as Collector, { retry: { maxAttempts: 1 } });
+  // two snapshots and a span taken while the collector is down: all spooled, in that order
+  e.metrics.modelCall({ role: 'main', model: 'm', inputTokens: 10, outputTokens: 5, costUsd: 0 });
+  await e.flush({ metrics: true });
+  span('offline');
+  e.metrics.modelCall({ role: 'main', model: 'm', inputTokens: 20, outputTokens: 5, costUsd: 0 });
+  await e.flush({ metrics: true });
+  assert.deepEqual(listSpool(home).map((f) => f.signal), ['metrics', 'traces', 'metrics'], 'spooled in the order they were made (also across signals)');
+  const c = await startCollector(() => ({}), port);
+  servers.push(c);
+  span('online');
+  e.metrics.modelCall({ role: 'main', model: 'm', inputTokens: 100, outputTokens: 50, costUsd: 0 });
+  await e.flush({ metrics: true });
+  // arrival order: spooled metrics (15), the spooled span, spooled metrics (40), the queued span, the current snapshot (190)
+  assert.deepEqual(c.requests.map((r) => (r.path === '/v1/metrics' ? `metrics ${tokenTotal(r)}` : `traces ${spansOf({ requests: [r] } as Collector).map((x) => x.name).join(',')}`)), ['metrics 15', 'traces offline', 'metrics 40', 'traces online', 'metrics 190']);
+  const seen = metricsOf(c).map(tokenTotal);
+  assert.ok(seen.every((v, i) => i === 0 || v >= seen[i - 1]!), `cumulative values in arrival order: ${seen.join(' then ')}`);
+  assert.equal(listSpool(home).length, 0);
+  // while it is still down, nothing newer overtakes the spool: the queue and the snapshot go behind it
+  await c.close();
+  e.metrics.modelCall({ role: 'main', model: 'm', inputTokens: 1, outputTokens: 1, costUsd: 0 });
+  span('later');
+  await e.flush({ metrics: true });
+  e.metrics.modelCall({ role: 'main', model: 'm', inputTokens: 1, outputTokens: 1, costUsd: 0 });
+  await e.flush({ metrics: true });
+  // (the first flush stopped at the failed span batch; the second took one snapshot, spooled behind it)
+  assert.deepEqual(listSpool(home).map((f) => f.signal), ['traces', 'metrics']);
+  const c2 = await startCollector(() => ({}), port);
+  servers.push(c2);
+  await e.flush({ metrics: true });
+  assert.deepEqual(metricsOf(c2).map(tokenTotal), [194]);
+  assert.deepEqual(c2.requests.map((r) => r.path), ['/v1/traces', '/v1/metrics']);
   await e.shutdown(10);
 });
 

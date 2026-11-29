@@ -30,6 +30,8 @@ import { Agent } from '../agent/agent.js';
 import { deepMerge, resolveProfile, type HarnessConfig } from '../config.js';
 import { Board, type BoardUI, type MergeOutcome } from '../context/worktreeBoard.js';
 import { runTreeCheck } from '../context/worktreeCheck.js';
+import { planChecks } from '../context/harnessCheck.js';
+import { coreSettings } from '../context/settings.js';
 import { assertContained, containedPath, IDENT, NO_EXEC_DIFF, repoKey, repoTop, safeGit, worktreesRoot } from '../context/worktreeGit.js';
 import { costOf, LLMClient } from '../llm/client.js';
 import type { AgentEvent, ChatMessage, ModelProfile, PermissionMode, RunStats } from '../types.js';
@@ -353,6 +355,16 @@ function externalGate(o: ArenaOptions, sessionId: string, role: string, profile:
   return { gate, usage };
 }
 
+/** Does the arena have a check (an explicit --check, or one planned from the user's tree like runTreeCheck does)? */
+export function arenaHasCheck(o: Pick<ArenaOptions, 'check' | 'workspace' | 'config'>): boolean {
+  if (o.check) return true;
+  try {
+    return planChecks(o.workspace, { verifyCommands: coreSettings(o.config).verifyCommands }).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** One trial of one contestant: its own worktree under the contained root, its own session, budget, sandbox and protected paths. */
 async function runCandidate(o: ArenaOptions, who: Contestant, run: RunSlot, trials: number, runTag: string, repo: string, base: string, slot: Slot): Promise<{ entry: ArenaEntry; record?: RawRunRecord }> {
   const { label, c: i } = run;
@@ -498,6 +510,12 @@ async function runCandidate(o: ArenaOptions, who: Contestant, run: RunSlot, tria
   } catch (e) {
     entry.error = (e as Error).message;
     slot.state = 'error';
+    // F028 re-review: a trial that crashed before the check could judge it is a failure when the arena has a check
+    // (it counts in N, not in the passes); only an arena without any check leaves it "unchecked"
+    if (entry.outcome === 'unchecked' && arenaHasCheck(o)) {
+      entry.outcome = 'fail';
+      entry.checkNote = `the trial crashed before the check could judge it, so it counts as a failure (${entry.error.slice(0, 200)})`;
+    }
   } finally {
     if (created) {
       await safeGit(repo, ['worktree', 'remove', '--force', dir]).catch(() => undefined);
@@ -757,7 +775,7 @@ export async function runArena(o: ArenaOptions): Promise<ArenaResult> {
     }
   }
   const ranking = rank(entries);
-  const arms = armStats(entries);
+  const arms = armStats(entries, { measured: entries.some((e) => e.outcome !== 'unchecked') || arenaHasCheck(o) });
   const pairs = pairwise(arms);
   // bench-compatible records: `tug bench --compare <outDir>` gives per-contestant pass rates with Wilson intervals
   const outDir = o.outDir ?? path.join(o.config.homeDir, 'arena', runTag);

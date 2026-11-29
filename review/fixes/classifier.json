@@ -204,5 +204,16 @@
       "test/safety-floor-r2.test.ts::T411: git run in, or pointed at, another repository is judged by that repository"
     ],
     "note": "git run in another repository (a nested repo or vendored bare repo in the workspace, or one outside it) runs that repository's configured programs (core.fsmonitor, diff textconv, …) and hooks, which no command-line check sees. gitRepoHit follows every directory a git command may run in (cd/pushd, -C per git's grammar, --git-dir, GIT_DIR on the command or exported on the line; a computed directory checks every repository under the workspace, bounded, failing closed past the bound) and judges the found repository's config with the T338 predicate (remote URLs excluded) and any non-sample hook; the repository the workspace belongs to (and its other worktrees) is skipped. --exec-path=DIR and GIT_EXEC_PATH (git runs its subcommands from DIR) are hits, and GIT_EXEC_PATH/GIT_TEMPLATE_DIR joined the command-valued environment rule."
+  },
+  "T444": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T444 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "prefilter argv() (shared by the floor's per-segment checks) strips a subshell or group bracket stuck to the first or last word and leading keywords (!, then, do, else, if, while, until, time), so `(env rm -r x)` is rm; `(rm -rf build)` stays routine (exploration seed 7001)."
   }
 }

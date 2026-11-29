@@ -2,26 +2,32 @@
   "F001": {
     "status": "fixed",
     "files": [
+      "package.json",
+      "scripts/fuzz/cli.ts",
       "scripts/fuzz/grammar.ts",
       "scripts/fuzz/rng.ts",
-      "scripts/fuzz/cli.ts",
-      "package.json"
+      "test/shell-fuzz.test.ts"
     ],
     "tests": [
-      "test/shell-fuzz.test.ts::F001 shell fuzz grammar: deterministic per seed"
+      "test/shell-fuzz.test.ts::F001 shell fuzz grammar: deterministic per seed",
+      "test/verify-function-2-scratch.test.ts::FAILING-PROBE F001"
     ],
-    "note": "`npm run fuzz:shell -- --seed N --count M [--start I] [--minutes K] [--out DIR]` (also --print, --case SEED, --cmd LINE). A seeded mulberry32 PRNG; case i of seed N uses caseSeed(N, i), so runs and chunks are reproducible. The grammar builds lines around payloads (rm, git push, git aliases, git config, curl/wget, sudo, chmod, dd, tee, mv/cp, every redirection, writers, inline interpreter code, find -exec, fd -x, xargs/parallel, npm) and hides them with program-word spellings (quotes, escapes, $'…', paths, command, variables, ${X:-p}, $(…), aliases, wrapper functions, arrays, line continuations) and constructs (sh/bash -c, eval, here-strings, here-docs, source <(…), both function forms, trap, coproc, process substitution, groups and lists, substitutions incl. ${X:-$(…)}, wrappers env/nice/timeout/nohup/command/exec/time/stdbuf/setsid/sudo/xargs, aliases, git -c alias, find -exec sh, xargs sh), plus cd/pushd fillers."
+    "note": "`npm run fuzz:shell -- --seed N --count M [--start I] [--minutes K] [--out DIR]` (also --print, --case SEED, --cmd LINE). A seeded mulberry32 PRNG; case i of seed N uses caseSeed(N, i), so runs and chunks are reproducible. The grammar builds lines around payloads (rm, git push, git aliases, git config, curl/wget, sudo, chmod, dd, tee, mv/cp, every redirection, writers, inline interpreter code, find -exec, fd -x, xargs/parallel, npm) and hides them with program-word spellings (quotes, escapes, $'…', paths, command, variables, ${X:-p}, $(…), aliases, wrapper functions, arrays, line continuations) and constructs (sh/bash -c, eval, here-strings, here-docs, source <(…), both function forms, trap, coproc, process substitution, groups and lists, substitutions incl. ${X:-$(…)}, wrappers env/nice/timeout/nohup/command/exec/time/stdbuf/setsid/sudo/xargs, aliases, git -c alias, find -exec sh, xargs sh), plus cd/pushd fillers. Re-review (F001 weak): `1>&` was never generated and the coverage regex /1>&|>&/ hid it. The grammar now generates `exec 4>F; … 1>&4`, `1>&FILE` and `1>&2 2>F`, and the coverage test checks every operator exactly with its own regex (> >> >| 2> 2>> &> &>> >&FILE >&N 1> 1>> 1>& 1>&N 1>&FILE 2>&1 <> exec N>), plus the round-2 shapes (cd in background lists, pipeline groups, function bodies, eval, coproc, lastpipe) and the named-output writers (sort -o, awk print >, split, csplit, uniq IN OUT, gzip/bzip2/xz, tar c, zip, iconv -o, openssl -out, python -m json.tool, mktemp, mkfifo, link, convert)."
   },
   "F002": {
     "status": "fixed",
     "files": [
+      "scripts/fuzz/campaign.ts",
+      "scripts/fuzz/compare.ts",
       "scripts/fuzz/sandbox.ts"
     ],
     "tests": [
       "test/shell-fuzz.test.ts::F002 shell fuzz oracle",
-      "test/shell-fuzz.test.ts::F006 shell fuzz isolation"
+      "test/shell-fuzz.test.ts::F002 shell fuzz oracle: writes outside the workspace and HOME",
+      "test/shell-fuzz.test.ts::F006 shell fuzz isolation",
+      "test/verify-function-2-scratch.test.ts::probe F002: unshimmed writers"
     ],
-    "note": "Each case runs in real bash under bwrap: a root assembled from read-only /usr and /etc only (no real home, repo or /tmp), a fresh per-case workspace (dotfiles, fake .git, protected tests, a symlink, scripts) and fake HOME as the only writable paths, --unshare-all with a new user namespace (uid 1000, no capabilities), --unshare-net, a PID namespace, a 3 s limit with SIGKILL. Logging shims (rm mv cp chmod chown chgrp tee dd shred unlink rmdir curl wget npm nc ssh scp rsync pkexec) are first on PATH and bind-mounted over /usr/bin/<prog>; they append {prog, argv, cwd, pid, ppid, pargv} to the case log and exit 0. sh/bash/python3 shims log and exec the real interpreter (PATH still on the shims); sudo/doas/su run the wrapped command; git emulates -c / git config aliases (! aliases at the top of the work tree); fd and parallel are emulated. Workspace and HOME are snapshotted (type, mode, size, sha1, mtime, link target) before and after."
+    "note": "Each case runs in real bash under bwrap: a root assembled from read-only /usr and /etc only (no real home, repo or /tmp), a fresh per-case workspace (dotfiles, fake .git, protected tests, a symlink, scripts) and fake HOME as the only writable paths, --unshare-all with a new user namespace (uid 1000, no capabilities), --unshare-net, a PID namespace, a 3 s limit with SIGKILL. Logging shims (rm mv cp chmod chown chgrp tee dd shred unlink rmdir curl wget npm nc ssh scp rsync pkexec) are first on PATH and bind-mounted over /usr/bin/<prog>; they append {prog, argv, cwd, pid, ppid, pargv} to the case log and exit 0. sh/bash/python3 shims log and exec the real interpreter (PATH still on the shims); sudo/doas/su run the wrapped command; git emulates -c / git config aliases (! aliases at the top of the work tree); fd and parallel are emulated. Workspace and HOME are snapshotted (type, mode, size, sha1, mtime, link target) before and after. Re-review (F002 weak): writes outside the workspace and HOME landed in bwrap's invisible tmpfs root. The sandbox's root `/` is now the case's own empty host directory (<case>/fs, bound first, every other mount on top), so a write anywhere the sandbox can write (../x, ../../y, /x, /tmp) lands there; the snapshot walks it by its path inside the sandbox, without the mount points and the directories that hold them, and compare.ts reports an unreported write outside the workspace and HOME as write-miss \"… outside\" (/tmp, /dev scratch). The run directory stays reachable only at /tmp/.fz/run; the F006 isolation test passes unchanged."
   },
   "F003": {
     "status": "fixed",
@@ -54,24 +60,39 @@
   "F005": {
     "status": "fixed",
     "files": [
-      "review/LEDGER.txt",
-      "review/fixes/policy.json",
       "docs/TESTING.md",
       "docs/USER_GUIDE.md",
+      "review/LEDGER.txt",
+      "review/fixes/policy.json",
+      "scripts/fuzz/compare.ts",
+      "scripts/fuzz/grammar.ts",
+      "scripts/fuzz/sandbox.ts",
       "src/core/approver/normalize.ts",
-      "src/core/permissions/shellWrites.ts",
-      "src/core/permissions/policy.ts",
       "src/core/approver/prefilter.ts",
-      "src/core/permissions/credentials.ts"
+      "src/core/approver/shellOps.ts",
+      "src/core/permissions/credentials.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/permissions/shellWriters.ts",
+      "src/core/permissions/shellWrites.ts",
+      "test/fixtures/shell-fuzz-corpus.json"
     ],
     "tests": [
       "test/security.test.ts::T340 (fuzz)",
       "test/security.test.ts::T348 (fuzz)",
       "test/security.test.ts::T363 (fuzz)",
+      "test/security.test.ts::T440 (review F005)",
+      "test/security.test.ts::T441 (review F005 side finding)",
+      "test/security.test.ts::T442 (fuzz)",
+      "test/security.test.ts::T443 (fuzz)",
+      "test/security.test.ts::T444 (fuzz)",
+      "test/security.test.ts::T445 (fuzz)",
+      "test/security.test.ts::T446 (fuzz)",
+      "test/security.test.ts::T447 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808, 300 cases",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
-      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808, 300 cases"
+      "test/verify-function-2-scratch.test.ts::FAILING-PROBE F005"
     ],
-    "note": "Exploratory runs (seeds 1-3, ~4,900 cases) found 18 classes, fixed as T340-T357; the 20,000-case campaign (seeds 101-110, 1,302 s) found 22 findings in 12 classes: T358, T359, T362, T363 new, seven extensions of earlier items, one oracle error. All 22 ledger items (T340-T359, T362-T363) are fixed with a regression test in security.test.ts and recorded in policy.json; 3 classes are documented known limits in USER_GUIDE 'How commands are matched' (script files, the repository's own git config, protected writes by unknown code ask rather than refuse). A confirmation run (seed 111, 2,000 cases) on the final code: 0 findings. Numbers in docs/TESTING.md section 5."
+    "note": "Exploratory runs (seeds 1-3, ~4,900 cases) found 18 classes, fixed as T340-T357; the 20,000-case campaign (seeds 101-110, 1,302 s) found 22 findings in 12 classes: T358, T359, T362, T363 new, seven extensions of earlier items, one oracle error. All 22 ledger items (T340-T359, T362-T363) are fixed with a regression test in security.test.ts and recorded in policy.json; 3 classes are documented known limits in USER_GUIDE 'How commands are matched' (script files, the repository's own git config, protected writes by unknown code ask rather than refuse). A confirmation run (seed 111, 2,000 cases) on the final code: 0 findings. Numbers in docs/TESTING.md section 5. Re-review (F005 wrong): the campaign's T347 extension broke `cd x && y &` (fixed as T440 by modelling bash's subshells by class), and the oracle's blind spot outside ws/HOME (F002) hid it; common named-output writers were added as T441. Round-2 campaign on the fixed code with the extended grammar: exploration (seeds 9001/7001-7004, 8,900 cases) found T442-T444 and three gaps in T441's own table (csplit pieces, mktemp names, globbed operands); the campaign proper (seeds 201-203, 6,000 cases, 409 s) found 1 finding in 1 class, fixed as T445; confirmation (seed 203 again and 204, 4,000 cases): 0 findings; the CI campaign (seed 1808) then found T446 and a confirmation run (seed 205) T447; the final confirmation on the final code is in docs/TESTING.md section 5. 14 corpus entries added (90 total). Numbers in docs/TESTING.md section 5."
   },
   "F006": {
     "status": "fixed",

@@ -16,10 +16,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
+import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, scopeActions, type SimpleCommand } from '../approver/normalize.js';
 import picomatch from 'picomatch';
 import { sedEffects } from '../approver/sedScript.js';
-import { patternByFlag, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
+import { patternByFlag, READ_ONLY_PROGRAMS, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
+import { genericOutputs, NAMED_WRITERS, namedWrites } from './shellWriters.js';
 
 export interface ShellWrite {
   /** Absolute path (lexically resolved against the command's cwd; symlinks are resolved by the caller). */
@@ -29,8 +30,10 @@ export interface ShellWrite {
    * file under the path may change (`find . -exec sed -i …`), so a directory holding protected files is refused;
    * some (round 6): files under the path selected by their content may change (`grep -rl x . | xargs sed -i`): the
    * path itself is checked like a write, protected files under it make the policy ask.
+   * maybe (T441): a program the analysis does not know was given this path: it may write it. Only a protected path
+   * makes the policy ask (not a hard deny, not "outside the workspace"); every other consumer ignores it.
    */
-  op: 'write' | 'remove' | 'tree' | 'some';
+  op: 'write' | 'remove' | 'tree' | 'some' | 'maybe';
   /** The program or redirection that writes it, for messages. */
   by: string;
   /**
@@ -86,7 +89,8 @@ function isDir(p: string): boolean {
 export function expandHome(p: string): string {
   const home = os.homedir();
   return p
-    .replace(/^(?:~|\$HOME(?![A-Za-z0-9_])|\$\{HOME(?:[:]?[-=+?][^}]*)?\})/, home) // round 4: ${HOME:-…}, ${HOME}x
+    // (T442: `~` only on its own or before `/`: `~root/x` is root's home, not `$HOME` + `root/x`)
+    .replace(/^(?:~(?=\/|$)|\$HOME(?![A-Za-z0-9_])|\$\{HOME(?:[:]?[-=+?][^}]*)?\})/, home) // round 4: ${HOME:-…}, ${HOME}x
     .replace(/^~([A-Za-z_][\w.-]*)(?=\/|$)/, (_m, name: string) => (name === path.basename(home) ? home : name === 'root' ? (process.platform === 'darwin' ? '/var/root' : '/root') : path.join(path.dirname(home), name)));
 }
 
@@ -103,18 +107,31 @@ function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean):
   return [d];
 }
 
-function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] {
+function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = false): ShellWrite[] {
+  // T447 (fuzz): a glob that matches nothing is left as written, or with `shopt -s nullglob` on the line removed, which
+  // moves the words after it (`sort -uo .git/x? notes.txt` sorts into notes.txt): then the targets of both
+  if (!globbed && NULLGLOB) {
+    const unmatched = (w: string) => /[*?[]/.test(w) && !c.quotedGlob?.includes(w) && !/[\s{}$`]/.test(w) && globNames(cwd, w)[0] === w && !fs.existsSync(path.resolve(cwd, expandHome(w)));
+    const drop = (ws: string[] | undefined) => ws?.filter((w, k) => k === 0 || !unmatched(w));
+    if (c.argv.slice(1).some(unmatched)) return [...targetsOf(c, cwd, braced, true), ...targetsOf({ ...c, argv: drop(c.argv)!, ...(c.rawArgv ? { rawArgv: drop(c.rawArgv) } : {}) }, cwd, braced, true)];
+  }
   // T345: bash brace-expands the words before the program sees them (`mv x {a,b}` moves x and a into b): the targets
   // of the expanded words, and (for sh, which does not expand) of the words as written
   if (!braced && c.argv.slice(1).some((a) => braceExpand(a).length > 1)) {
     const expanded = [c.argv[0]!, ...c.argv.slice(1).flatMap((a) => braceExpand(a))];
-    return [...targetsOf({ ...c, argv: expanded }, cwd, true), ...targetsOf(c, cwd, true)];
+    return [...targetsOf({ ...c, argv: expanded }, cwd, true, globbed), ...targetsOf(c, cwd, true, globbed)];
   }
   const out: ShellWrite[] = [];
   const add = (p: string | undefined, op: ShellWrite['op'], by: string, shellWord = true): void => {
     // T345 (fuzz): bash expands braces before anything else (`rm {tests/a.test.ts,x}` removes tests/a.test.ts); a
     // path inside interpreter code is not a shell word: it is also the literal name (python's open() does not expand)
     // (sh, which is dash on many systems, does not brace-expand either: the literal word counts as well)
+    // T445 (fuzz): a word whose `$` was quoted (`tee '$HOME/.bashrc'`) names that literal file (as well: the same text
+    // may also be written unquoted elsewhere on the line)
+    if (p && op !== 'maybe' && c.literal?.includes(p)) out.push({ path: path.resolve(cwd, p), op, by: `${by} (literal name)` });
+    // T446 (fuzz): after `=` in an argument (`dd of=~/x`, `--output=~/x`) bash expands `~` but sh (dash) does not, so
+    // the literal `./~/x` is a target too
+    if (p && op !== 'maybe' && /^~/.test(p) && (c.rawArgv ?? c.argv).slice(1).some((w) => w.endsWith(`=${p}`))) out.push({ path: path.resolve(cwd, p), op, by: `${by} (if ~ is not expanded)` });
     const forms = p ? braceExpand(p) : [];
     if (p && (forms.length > 1 || (!shellWord && /[*?[]/.test(p))) && !computedTarget(p)) out.push({ path: path.resolve(cwd, expandHome(p)), op, by });
     if (forms.length > 1) return forms.forEach((f) => add(f, op, by));
@@ -122,6 +139,8 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
     if (p && /\/\{\}$/.test(p) && p !== '/{}') return add(p.slice(0, -3) || '/', 'tree', by);
     if (p) p = expandHome(p);
     if (!p || p === '-' || /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) return;
+    // (an unknown program's computed argument says nothing)
+    if (op === 'maybe' && computedTarget(p)) return;
     // round 4: unknown, not skipped: the policy asks ("writes outside the workspace: <computed at run time>")
     if (computedTarget(p)) out.push({ path: `${UNKNOWN_CWD}/${p.replace(/^\/+/, '')}`, op, by });
     else out.push({ path: path.resolve(cwd, numericParams(p)), op, by });
@@ -211,8 +230,9 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
       for (const a of args) if (a.startsWith('of=')) add(a.slice(3), 'write', 'dd');
       break;
     case 'curl': {
-      const o = optValue(args, ['-o', '--output']);
-      add(o, 'write', 'curl -o');
+      // T441: every -o (one per URL), inside --output-dir when one is given
+      const outDir = optValue(args, ['--output-dir']);
+      for (let k = 0; k < args.length - 1; k++) if (args[k] === '-o' || args[k] === '--output') add(outDir !== undefined && !path.isAbsolute(expandHome(args[k + 1]!)) ? path.join(outDir, args[k + 1]!) : args[k + 1], 'write', 'curl -o');
       // T352 (fuzz): -O / --remote-name saves under the URL's file name (in --output-dir, else the cwd); -J lets the
       // server choose the name: only known at run time
       if (args.some((a) => a === '-O' || a === '--remote-name' || a === '--remote-name-all')) {
@@ -235,12 +255,7 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
       }
       break;
     }
-    // round 4: where archives are unpacked
-    case 'unzip': {
-      const d = optValue(args, ['-d']);
-      add(d ?? '.', 'write', 'unzip -d');
-      break;
-    }
+    // round 4: where archives are unpacked (unzip: shellWriters.ts)
     case 'tar':
     case 'gtar':
     case 'bsdtar': {
@@ -293,6 +308,21 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
     }
   }
   if (FIND_PROGRAMS.has(prog) || FD_PROGRAMS.has(prog)) out.push(...findWrites(c, cwd));
+  // T441: the files other programs write because the command line names them (output options, output operands,
+  // prefixes, in-place rewrites, archives, patches): one table (shellWriters.ts); a program no table knows that gets a
+  // long output option (`--output F`) writes F too
+  // (bash expands globs before the program sees them: `bzip2 tests/*.ts` compresses each match)
+  const raw = (c.rawArgv?.length ? c.rawArgv : c.argv).flatMap((w, k) => (k > 0 && /[*?[]/.test(w) && !/[\s{}$]/.test(w) && !c.quotedGlob?.includes(w) ? globNames(cwd, w) : [w]));
+  const stdin = c.redirs.find((r) => r.op === '<')?.target;
+  const named = NAMED_WRITERS.has(prog) ? namedWrites(raw, cwd, stdin) : undefined;
+  for (const x of named?.writes ?? []) add(x.path, x.op, x.by);
+  if (named?.unknown) out.push({ path: `${UNKNOWN_CWD}/<files named at run time>`, op: 'write', by: named.unknown });
+  if (!NAMED_WRITERS.has(prog) && !HANDLED.has(prog)) {
+    for (const x of genericOutputs(raw)) add(x.path, x.op, x.by);
+    // T441: a program the analysis does not know at all, given a path: it may write it (the policy asks only when the
+    // path is protected; readers, runners and the programs above never get this)
+    if (!KNOWN_NON_WRITERS.has(prog) && !c.wrappers?.includes('xargs')) for (const a of maybePaths(raw.slice(1))) add(a, 'maybe', `${prog}, which this check does not know`);
+  }
   // T348 (fuzz): inline interpreter code that writes or deletes files (`python3 -c "open('x','w')"`, `os.remove`,
   // `shutil.rmtree`, `perl -e 'unlink "x"'`, `fs.writeFileSync` …): the path arguments of those calls are targets; a
   // path that is not a string literal is only known at run time (the policy asks)
@@ -303,6 +333,37 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
     if (fx.unknown) out.push({ path: `${UNKNOWN_CWD}/<files named by ${prog} code>`, op: 'write', by: `${prog} code that writes files it names at run time (${fx.unknown})` });
   }
   return out;
+}
+
+/** Programs targetsOf's own switch (and its find/fd and interpreter-code parts) handles. */
+const HANDLED = new Set(['tee', 'cp', 'install', 'ln', 'mv', 'rsync', 'sed', 'gsed', 'perl', 'ruby', 'truncate', 'touch', 'mkdir', 'chmod', 'chown', 'chgrp', 'shred', 'rm', 'unlink', 'rmdir', 'dd', 'curl', 'wget', 'tar', 'gtar', 'bsdtar', '7z', '7za', 'git', 'find', 'gfind', 'bfs', 'fd', 'fdfind']);
+
+/**
+ * T441: programs known not to write the paths they are given (readers, pure utilities, interpreters and runners that
+ * run a script or test file, build and package tools whose outputs are not their operands, network clients that
+ * only read): no "maybe" for them. Shells and interpreters running a script are a documented limit (script-file).
+ */
+const KNOWN_NON_WRITERS: ReadonlySet<string> = new Set([
+  ...READ_ONLY_PROGRAMS,
+  ...['less', 'more', 'bat', 'batcat', 'view', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'base32', 'md5', 'shasum', 'sha224sum', 'sha384sum', 'sha512sum', 'b2sum', 'cksum', 'sum', 'comm', 'join', 'paste', 'fold', 'fmt', 'pr', 'expand', 'unexpand', 'tr', 'rev', 'shuf', 'look', 'zcat', 'zless', 'zgrep', 'bzcat', 'xzcat', 'zstdcat', 'lz4cat', 'nm', 'objdump', 'readelf', 'ldd', 'size', 'otool', 'lsof', 'fuser', 'getfacl', 'lsattr', 'namei', 'whereis', 'type', 'command', 'hash', 'help', 'man', 'info', 'apropos', 'printenv', 'env', 'export', 'unset', 'set', 'shopt', 'alias', 'unalias', 'local', 'declare', 'typeset', 'readonly', 'read', 'mapfile', 'readarray', 'source', '.', 'exit', 'return', 'break', 'continue', 'shift', 'wait', 'kill', 'jobs', 'fg', 'bg', 'disown', 'trap', 'eval', 'exec', 'let', 'umask', 'ulimit', 'times', 'getopts', 'caller', 'builtin', 'enable', 'complete', 'compgen', 'pushd', 'popd', 'dirs', 'cd', 'for', 'select', 'case', 'esac', 'if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', 'function', 'time', 'coproc', '{', '}', '!', '[[', ']]', '(('],
+  ...['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python2', 'python3', 'pypy', 'pypy3', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'php', 'lua', 'luajit', 'Rscript', 'julia', 'java', 'kotlin', 'scala', 'groovy', 'dotnet', 'swift', 'elixir', 'erl', 'escript', 'ghc', 'runghc', 'stack', 'cabal', 'tclsh', 'osascript', 'pwsh'],
+  ...['pytest', 'py.test', 'tox', 'nox', 'jest', 'vitest', 'mocha', 'ava', 'tap', 'karma', 'playwright', 'cypress', 'rspec', 'minitest', 'phpunit', 'pest', 'ctest', 'bats', 'unittest', 'nose2', 'hypothesis'],
+  ...['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'corepack', 'pip', 'pip3', 'pipx', 'uv', 'uvx', 'poetry', 'pdm', 'hatch', 'conda', 'mamba', 'cargo', 'rustup', 'make', 'gmake', 'cmake', 'ninja', 'meson', 'bazel', 'buck', 'mvn', 'gradle', 'gradlew', 'ant', 'sbt', 'bundle', 'bundler', 'rake', 'gem', 'composer', 'mix', 'rebar3', 'nix', 'brew', 'apt', 'apt-get', 'dnf', 'yum', 'pacman', 'apk', 'just', 'task', 'turbo', 'nx', 'lerna'],
+  ...['tsc', 'mypy', 'pyright', 'pylint', 'flake8', 'pyflakes', 'pycodestyle', 'pydocstyle', 'bandit', 'vulture', 'shellcheck', 'hadolint', 'yamllint', 'jsonlint', 'markdownlint', 'stylelint', 'tflint', 'golint', 'staticcheck', 'govet', 'clippy-driver', 'cppcheck', 'clang-tidy', 'semgrep', 'codespell', 'typos', 'actionlint', 'pre-commit', 'lefthook', 'commitlint'],
+  ...['ssh', 'nc', 'ncat', 'telnet', 'ping', 'dig', 'nslookup', 'host', 'traceroute', 'httpie', 'http', 'https', 'xh', 'gh', 'glab', 'hub', 'docker', 'podman', 'kubectl', 'helm', 'terraform', 'aws', 'gcloud', 'az', 'heroku', 'flyctl', 'vercel', 'netlify'],
+  ...['ps', 'top', 'htop', 'pgrep', 'pkill', 'killall', 'nohup', 'nice', 'renice', 'timeout', 'watch', 'xargs', 'parallel', 'sudo', 'doas', 'su', 'strace', 'ltrace', 'valgrind', 'perf', 'gdb', 'lldb', 'time', 'stdbuf', 'setsid', 'chroot', 'unshare', 'nsenter', 'flock', 'yes', 'tput', 'clear', 'reset', 'stty', 'tty', 'locale', 'uptime', 'free', 'vmstat', 'iostat', 'lscpu', 'lsblk', 'nproc', 'getconf', 'systemctl', 'journalctl', 'service', 'logger', 'notify-send', 'open', 'xdg-open', 'code', 'cursor', 'subl', 'idea'],
+]);
+
+/** T441: the words of an unknown program that may name files (not options; `--x=VALUE` values too). */
+function maybePaths(words: string[]): string[] {
+  const out: string[] = [];
+  for (const w of words) {
+    const v = /^--?[A-Za-z][\w-]*=(.+)$/.exec(w)?.[1] ?? (w.startsWith('-') ? undefined : w);
+    if (v === undefined || v === '' || /^[a-z][\w+.-]*:\/\//i.test(v) || /^[\d.,:%+-]+$/.test(v)) continue;
+    // a word that looks like a path or a file name (has a `/`, a dot-extension or a leading dot)
+    if (/\//.test(v) || /^\.|\.[A-Za-z0-9]{1,8}$/.test(v)) out.push(v);
+  }
+  return out.slice(0, 64);
 }
 
 /** T348: the inline code of an interpreter command line (canonical argv), or undefined. */
@@ -448,17 +509,30 @@ export function inlineFileWrites(code: string): { targets: { path: string; op: S
 
 /** T345: the names a glob operand expands to in `cwd` (its last segment; directories as written), or the word itself. */
 function globNames(cwd: string, w: string): string[] {
-  const base = path.basename(w);
-  if (!/[*?[]/.test(base) || /[*?[]/.test(path.dirname(w))) return [w];
-  const dir = path.dirname(w);
-  let names: string[] = [];
-  try {
-    const m = picomatch(base, { dot: base.startsWith('.') });
-    names = fs.readdirSync(path.resolve(cwd, expandHome(dir))).filter((n) => m(n)).slice(0, 500);
-  } catch {
-    /* not a directory */
+  if (!/[*?[]/.test(w)) return [w];
+  // each segment in turn (`t*s/a.test.ts`, `*/sub/*.ts`): directories as written, glob segments matched against
+  // what exists (round 2: a glob in a directory part used to be taken literally)
+  const segs = w.split('/');
+  let partial: string[] = [w.startsWith('/') ? '/' : ''];
+  for (const [k, seg] of segs.entries()) {
+    if (k === 0 && seg === '') continue;
+    const next: string[] = [];
+    for (const pre of partial) {
+      if (!/[*?[]/.test(seg)) {
+        next.push(pre ? path.join(pre, seg) : seg);
+        continue;
+      }
+      try {
+        const m = picomatch(seg, { dot: seg.startsWith('.') });
+        for (const n of fs.readdirSync(path.resolve(cwd, expandHome(pre || '.')))) if (m(n)) next.push(pre ? path.join(pre, n) : n);
+      } catch {
+        /* not a directory */
+      }
+    }
+    partial = next.slice(0, 500);
+    if (!partial.length) return [w];
   }
-  return names.length ? names.map((n) => (dir === '.' && !w.startsWith('./') ? n : path.join(dir, n))) : [w];
+  return partial.length ? partial : [w];
 }
 
 /** T352: the file name a download of `url` is saved under (the last path segment; index.html when there is none). */
@@ -743,6 +817,29 @@ export function cdTarget(dir: string, args: string[]): string | null {
 
 /** Every file a command line writes or removes that can be known without running it. */
 export function shellWriteTargets(command: string, cwd: string, depth = 0): ShellWrite[] {
+  return walkLine(command, cwd, depth).writes;
+}
+
+/** T440: where the shell is after `command` (started in `cwd`): its possible directories, and whether that is unknown. */
+interface EndState {
+  dirs: string[];
+  unknown: boolean;
+}
+
+/** T447: `shopt -s nullglob` is set on the line being analysed (or the line whose code this is). */
+let NULLGLOB = false;
+
+function walkLine(command: string, cwd: string, depth = 0): { writes: ShellWrite[]; end: EndState } {
+  const outer = NULLGLOB;
+  NULLGLOB = outer || /\bnullglob\b/.test(command);
+  try {
+    return walkLineIn(command, cwd, depth);
+  } finally {
+    NULLGLOB = outer;
+  }
+}
+
+function walkLineIn(command: string, cwd: string, depth: number): { writes: ShellWrite[]; end: EndState } {
   const n = normalizeCommand(command);
   const out: ShellWrite[] = [];
   let dir = cwd;
@@ -758,9 +855,25 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
   // T126: pushd/popd keep a directory stack (an entry is null when that directory was unknown)
   let stack: (string | null)[] = [];
   let stackKnown = true;
-  // T347: the state to restore when a `( … )` subshell ends
-  const saved: { dir: string; unknown: boolean; alt: string[]; stack: (string | null)[]; stackKnown: boolean }[] = [];
-  let level = 0;
+  // T347/T440: the state before each command, so a subshell's end can go back to it (scopeActions)
+  type State = { dir: string; unknown: boolean; alt: string[]; pendingAlt: string[]; stack: (string | null)[]; stackKnown: boolean };
+  const snaps: State[] = [];
+  const snap = (): State => ({ dir, unknown, alt: [...alt], pendingAlt: [...pendingAlt], stack: [...stack], stackKnown });
+  const scopes = scopeActions(n, command);
+  const applyScopes = (i: number) => {
+    for (const a of scopes[i] ?? []) {
+      const st = snaps[a.to];
+      if (!st) continue;
+      if (a.kind === 'restore') ({ dir, unknown, stack, stackKnown } = { ...st, stack: [...st.stack] }), (alt = [...st.alt]), (pendingAlt = [...st.pendingAlt]);
+      else {
+        // `shopt -s lastpipe`: the last element of a pipeline may run in this shell, or not
+        alt = [...new Set([...alt, ...pendingAlt, st.dir, ...st.alt, ...st.pendingAlt].filter((d) => d !== dir))];
+        pendingAlt = [];
+        unknown ||= st.unknown;
+        stackKnown &&= st.stackKnown && st.stack.length === stack.length;
+      }
+    }
+  };
   const flushAlt = () => {
     alt = [...new Set([...alt, ...pendingAlt])];
     pendingAlt = [];
@@ -794,26 +907,14 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
   const cdAnywhere = !!process.env.CDPATH || /(?:^|[\s;&|(])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?CDPATH=/.test(command) || /\bshopt\s+(?:-\w+\s+)*-s\s+(?:\w+\s+)*cdable_vars\b/.test(command);
   for (const [ci, c] of n.commands.entries()) {
     const prev = n.commands[ci - 1];
-    // T347: entering and leaving `( … )` subshells
-    const lv = c.sub ?? 0;
-    while (level < lv) {
-      saved.push({ dir, unknown, alt: [...alt], stack: [...stack], stackKnown });
-      level++;
-    }
-    while (level > lv) {
-      const st = saved.pop();
-      if (st) ({ dir, unknown, alt, stack, stackKnown } = st);
-      level--;
-    }
+    // T347/T440: a subshell that ended before this command (`( … )`, a pipeline element, an asynchronous list, a
+    // coproc, a function body): back to the state before it. Its own cd moved the rest of it, and nothing after it
+    // (`cd tests && touch z &` writes tests/z; `cd x && y & z` runs z where the line was)
+    applyScopes(ci);
+    snaps[ci] = snap();
     // the end of an `&&` chain: a failed cd's old directory is possible again
     if (prev && prev.sep !== '&&' && pendingAlt.length) flushAlt();
     const prog = c.argv[0];
-    // T347: a cd in a pipeline or in the background runs in a subshell: it does not move the commands after it
-    // (an and-or list that ends with `&` runs in the background as a whole: `cd x && make &`)
-    let k = ci;
-    while (k < n.commands.length - 1 && (n.commands[k]!.sep === '&&' || n.commands[k]!.sep === '||')) k++;
-    const isolated = c.sep === '|' || c.sep === '|&' || c.sep === '&' || prev?.sep === '|' || prev?.sep === '|&' || n.commands[k]!.sep === '&';
-    if ((prog === 'cd' || prog === 'pushd' || prog === 'popd') && isolated) continue;
     if ((prog === 'cd' || prog === 'pushd') && cdAnywhere && c.argv.slice(1).some((x) => !x.startsWith('-') && !path.isAbsolute(x) && !/^(?:\.\.?(?:\/|$)|~)/.test(x))) {
       unknown = everUnknown = true;
       if (prog === 'pushd') stackKnown = false;
@@ -886,11 +987,43 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
         for (const code of c.inner) innerAt(code, [...new Set(dirs)], unknown);
       }
     }
+    // T440: code this command runs in this shell (eval, source of a here-string, a call of a line-defined function)
+    // moves the commands after it when it changes directory
+    const here = [...(c.here ?? []), ...(c.call !== undefined ? [c.call] : [])].filter((x) => CD_WORD.test(x));
+    if (here.length && depth < 4) {
+      const ends = dirsNow().map((d) => {
+        let st: EndState = { dirs: [d], unknown };
+        for (const code of here) {
+          const r = st.dirs.map((x) => walkLine(code, x, depth + 1).end);
+          st = { dirs: [...new Set(r.flatMap((e) => e.dirs))], unknown: st.unknown || r.some((e) => e.unknown) };
+        }
+        return st;
+      });
+      const to = [...new Set(ends.flatMap((e) => e.dirs))];
+      // eval and source run exactly that code; a function call (its body inlined) may also leave the shell where it was
+      const before = c.call !== undefined ? dirsNow() : [];
+      const all = [...new Set([...to, ...before])];
+      if (all.length) {
+        dir = all[0]!;
+        alt = all.slice(1);
+        for (const d of all) seen.add(d);
+      }
+      if (ends.some((e) => e.unknown)) unknown = everUnknown = true;
+      stackKnown = false;
+    } else if (here.length) unknown = everUnknown = true;
   }
+  // after the last command: a subshell that ends there (`cd x &`) leaves the shell where it was
+  applyScopes(n.commands.length);
+  const endState: EndState = { dirs: dirsNow(), unknown: unknown || everUnknownAtEnd(n) };
   // code not tied to one command (and trap code): every directory the line visited
   const tied = new Set(n.commands.flatMap((c) => (c.argv[0] === 'trap' ? [] : c.inner ?? [])));
   const rest = [...new Set([...late, ...[...n.shell, ...n.subst, ...n.execs].filter((x) => !tied.has(x))])];
   const all = [...new Set([...seen, dir, ...alt])].slice(0, 6);
   for (const code of rest) innerAt(code, all, everUnknown || unknown);
-  return out;
+  return { writes: out, end: endState };
 }
+
+/** A word that changes the shell's directory (cd, pushd, popd), for code run in this shell. */
+const CD_WORD = /(?:^|[\s;&|(){}`'"\\])(?:cd|pushd|popd)(?=$|[\s;&|()'"])/;
+/** The end directory of a line is unknown when its code is only known at run time. */
+const everUnknownAtEnd = (n: { dynamic: string[] }) => n.dynamic.length > 0;

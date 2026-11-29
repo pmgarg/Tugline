@@ -172,10 +172,12 @@ test('F028 significance marking: non-overlapping intervals are significant, over
   // touching intervals count as overlapping
   assert.equal(intervalsOverlap([0, 0.5], [0.5, 1]), true);
   assert.equal(intervalsOverlap([0, 0.49], [0.51, 1]), false);
-  // no check: not measured, never significant
-  const none = pairwise(armStats([...trialsOf('A', 4, 'unchecked'), ...trialsOf('B', 4, 'pass')]));
+  // no check (nothing in the arena was decided): not measured, never significant
+  const none = pairwise(armStats([...trialsOf('A', 4, 'unchecked'), ...trialsOf('B', 4, 'unchecked')]));
   assert.equal(none[0]!.significant, false);
   assert.match(none[0]!.reason, /not measured/);
+  // (with a check in the arena, an undecided trial is in N and not a pass: 0/4 against 4/4, F028 re-review)
+  assert.equal(pairwise(armStats([...trialsOf('A', 4, 'unchecked'), ...trialsOf('B', 4, 'pass')]))[0]!.significant, true);
   // a crashed trial counts as not passing (no silent drop-outs); cost, tokens, time per arm and per trial
   const [a] = armStats([ent('A', 1, 'pass'), ent('A', 2, 'fail'), ent('A', 3, 'unchecked', { error: 'boom', costUsd: 0, tokens: 0, seconds: 1 })]);
   assert.deepEqual([a!.passes, a!.trials, a!.checked, a!.errors], [1, 3, 2, 1]);
@@ -190,6 +192,48 @@ test('F028 significance marking: non-overlapping intervals are significant, over
   assert.match(section, /\| A m-A \| model \| 0\/4 \| 0% \| 0%–49% \|/);
   assert.match(section, /Significant differences: B over A\./);
   assert.ok(section.includes(SIGNIFICANCE_RULE) && /conservative/.test(SIGNIFICANCE_RULE));
+});
+
+// F028 re-review (verify-function-2, FAILING-PROBE F028): a crashed trial kept outcome 'unchecked' and the rate was
+// per arm (null when that arm had no decided trial), so an arm whose every trial crashed was "not measured" instead of
+// 0/N, and every pair with it "not measured".
+test('F028 an arm whose every trial crashed is 0/4, significantly below a 4/4 arm, not "not measured"; an arena without a check is still "not measured"', () => {
+  const crashed = (arm: string, n: number) => Array.from({ length: n }, (_, i) => ent(arm, i + 1, 'unchecked', { error: 'cline: command not found', stopReason: 'error', kind: 'external' }));
+  const [a, b] = armStats([...trialsOf('A', 4, 'pass'), ...crashed('B', 4)]);
+  assert.deepEqual([a!.passes, a!.trials, a!.rate], [4, 4, 1]);
+  assert.deepEqual([b!.passes, b!.trials, b!.errors, b!.rate], [0, 4, 4, 0]);
+  assert.deepEqual(b!.ci, wilson(0, 4));
+  const [p] = pairwise(armStats([...trialsOf('A', 4, 'pass'), ...crashed('B', 4)]));
+  assert.equal(p!.significant, true, p!.reason);
+  assert.equal(p!.better, 'A');
+  assert.match(passRateSection(armStats([...trialsOf('A', 4, 'pass'), ...crashed('B', 4)]), [p!]).join('\n'), /\| B m-B \| external \| 0\/4 \| 0% \| 0%–49% \| 4 \|/);
+  // the arena says it has a check: every arm crashed is still 0/N (measured), not "not measured"
+  const all = armStats([...crashed('A', 2), ...crashed('B', 2)], { measured: true });
+  assert.deepEqual(all.map((x) => x.rate), [0, 0]);
+  assert.match(pairwise(all)[0]!.reason, /^not significant: the intervals overlap/);
+  // no check at all: crashed or not, nothing is measured
+  const none = armStats([...crashed('A', 2), ...trialsOf('B', 2, 'unchecked')]);
+  assert.deepEqual(none.map((x) => x.rate), [null, null]);
+  assert.match(pairwise(none)[0]!.reason, /not measured/);
+  assert.deepEqual(armStats([...crashed('A', 2)], { measured: false }).map((x) => x.rate), [null]);
+});
+
+test('F028 end to end: a contestant that crashes in every trial (the external gate refuses it) is a failure 0/4 when the arena has a check, significantly below a 4/4 arm', { timeout: 240_000 }, async () => {
+  const ws = repo();
+  const m = await mock();
+  // no OS sandbox and no user opt-in: the external-agent gate refuses cline (an exception inside the trial)
+  const config = testConfig(m.url, { permissionMode: 'yolo', agent: { harnessCheck: 'off' }, shell: { sandbox: 'none' } });
+  const r = await runArena({ config, workspace: ws, contestants: [{ kind: 'model', model: 'good' }, { kind: 'external', preset: 'cline' }], trials: 4, prompt: 'Fix add() in mathx.py', check: CHECK, mode: 'yolo', parallel: 4, discard: true, timeoutS: 120 });
+  const by = (arm: string) => r.entries.filter((e) => e.arm === arm);
+  assert.ok(by('A').every((e) => e.outcome === 'pass'), JSON.stringify(by('A').map((e) => [e.outcome, e.error, e.checkNote])));
+  assert.ok(by('B').every((e) => e.error && /OS sandbox/.test(e.error) && e.outcome === 'fail' && /crashed before the check/.test(e.checkNote ?? '')), JSON.stringify(by('B').map((e) => [e.outcome, e.error])));
+  assert.deepEqual(r.arms!.map((a) => [a.label, a.passes, a.trials, a.errors, a.rate]), [['A', 4, 4, 0, 1], ['B', 0, 4, 4, 0]]);
+  assert.deepEqual(r.pairs!.map((p) => [p.significant, p.better]), [[true, 'A']]);
+  assert.match(r.report, /\| B cline \| external \| 0\/4 \| 0% \| 0%–49% \| 4 \|/);
+  // without any check (none given, none detectable) the crashed arm is not measured, and neither is the other
+  const r2 = await runArena({ config, workspace: ws, contestants: [{ kind: 'model', model: 'good' }, { kind: 'external', preset: 'cline' }], trials: 1, prompt: 'Fix add() in mathx.py', mode: 'yolo', discard: true, timeoutS: 120 });
+  assert.equal(r2.entries.find((e) => e.arm === 'B')!.outcome, 'unchecked');
+  assert.deepEqual(r2.arms!.map((a) => a.rate), [null, null]);
 });
 
 // ------------------------------------------------------------ spec validation

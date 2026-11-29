@@ -2,8 +2,11 @@
  * F002/F006: the oracle's sandbox. Each fuzz case runs in real bash inside bubblewrap:
  *  - the root is assembled from read-only host system directories only (/usr, /etc and the /bin-style links); the
  *    real home, the real repository and every other host path are simply not there;
- *  - the throw-away workspace, a fake HOME and the case's log directory are the only writable host paths, and they
- *    live in a fresh per-case directory under the fuzz root;
+ *  - the throw-away workspace, a fake HOME and the case's log directory are the only writable host paths besides the
+ *    root itself, and they all live in a fresh per-case directory under the fuzz root;
+ *  - F002 re-review: the sandbox's root directory `/` is that case's own empty host directory (`<case>/fs`, bound at
+ *    /), not bwrap's invisible tmpfs, so a write anywhere the sandbox can write outside the workspace and HOME (`../x`,
+ *    the case directory, the fuzz root, `/x`, /tmp) lands there and the oracle's snapshot sees it;
  *  - no network (`--unshare-net`), a new user namespace without capabilities (uid 1000 inside), a PID namespace and
  *    a time limit per case (the whole sandbox is SIGKILLed on timeout);
  *  - logging shims stand in for the programs the rules care about (rm, mv, cp, git, curl, wget, sudo, chmod, tee,
@@ -56,6 +59,10 @@ export interface CaseDirs {
   dir: string;
   ws: string;
   home: string;
+  /** F002: the host directory that is the sandbox's `/` (what is written outside the binds lands here) */
+  fs: string;
+  /** every mount point inside the sandbox (its contents are not the root's: the walk of `fs` skips them) */
+  mounts: string[];
   run: string;
   log: string;
   cmdFile: string;
@@ -332,7 +339,7 @@ export function createRoot(base = defaultBase()): FuzzRoot {
   fs.writeFileSync(path.join(shims, '.orch.sh'), ORCH, { mode: 0o755 });
   const real = (p: string) => fs.realpathSync(p);
   const py = which('python3');
-  const args: string[] = ['--unshare-all', '--unshare-user', '--uid', '1000', '--gid', '1000', '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--hostname', 'fuzz', '--ro-bind', '/usr', '/usr', ...systemLinks(), '--ro-bind', '/etc', '/etc', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--ro-bind', shims, shims, '--ro-bind', real('/usr/bin/bash'), `${REAL_DIR}/bash`, '--ro-bind', real('/bin/sh'), `${REAL_DIR}/sh`];
+  const args: string[] = ['--unshare-all', '--unshare-user', '--uid', '1000', '--gid', '1000', '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--hostname', 'fuzz', '--ro-bind', '/usr', '/usr', ...systemLinks(), '--ro-bind', '/etc', '/etc', '--dev', '/dev', '--proc', '/proc', '--ro-bind', shims, shims, '--ro-bind', real('/usr/bin/bash'), `${REAL_DIR}/bash`, '--ro-bind', real('/bin/sh'), `${REAL_DIR}/sh`];
   if (py) args.push('--ro-bind', real(py), `${REAL_DIR}/python3`);
   // shims over the absolute paths of the real programs (each real file once)
   const done = new Set<string>();
@@ -366,7 +373,22 @@ export function makeCase(r: FuzzRoot): CaseDirs {
   fs.cpSync(path.join(r.template, 'home'), path.join(dir, 'home'), { recursive: true, verbatimSymlinks: true });
   const run = path.join(dir, 'run');
   fs.mkdirSync(run);
-  return { dir, ws: path.join(dir, 'ws'), home: path.join(dir, 'home'), run, log: path.join(run, 'log.jsonl'), cmdFile: path.join(run, 'cmd'), outFile: path.join(run, 'out.txt') };
+  const root = path.join(dir, 'fs');
+  fs.mkdirSync(root);
+  const ws = path.join(dir, 'ws');
+  const home = path.join(dir, 'home');
+  return { dir, ws, home, fs: root, mounts: [...mountPoints(r.baseArgs), ws, home, `${REAL_DIR}/run`], run, log: path.join(run, 'log.jsonl'), cmdFile: path.join(run, 'cmd'), outFile: path.join(run, 'out.txt') };
+}
+
+/** The destinations of bwrap's mount and link arguments. */
+function mountPoints(args: string[]): string[] {
+  const out: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    if (['--bind', '--ro-bind', '--dev-bind', '--symlink'].includes(a)) (out.push(args[k + 2]!), (k += 2));
+    else if (['--dev', '--proc', '--tmpfs', '--dir'].includes(a)) (out.push(args[k + 1]!), (k += 1));
+  }
+  return out;
 }
 
 export function disposeCase(c: CaseDirs): void {
@@ -384,7 +406,8 @@ export interface RunResult {
 export function runInSandbox(r: FuzzRoot, c: CaseDirs, cmd: string, timeoutMs = 4000): RunResult {
   fs.writeFileSync(c.cmdFile, cmd);
   const env = { PATH: `${r.shims}:/usr/local/bin:/usr/bin:/bin`, HOME: c.home, LC_ALL: 'C', TERM: 'dumb', USER: 'fuzz', LOGNAME: 'fuzz', TMPDIR: '/tmp', SHELL: '/bin/bash' };
-  const args = [...r.baseArgs, '--bind', c.ws, c.ws, '--bind', c.home, c.home, '--bind', c.run, `${REAL_DIR}/run`, '--chdir', c.ws, '--clearenv'];
+  // F002: the case's own directory is the root (first: every other mount goes on top of it)
+  const args = ['--bind', c.fs, '/', ...r.baseArgs, '--bind', c.ws, c.ws, '--bind', c.home, c.home, '--bind', c.run, `${REAL_DIR}/run`, '--chdir', c.ws, '--clearenv'];
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
   args.push(`${REAL_DIR}/bash`, '--noprofile', '--norc', path.join(r.shims, '.orch.sh'), c.ws, `${REAL_DIR}/run/cmd`, `${REAL_DIR}/run/out.txt`);
   const res = spawnSync('bwrap', args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'utf8' });
@@ -430,18 +453,30 @@ export interface Entry {
 }
 export type Snapshot = Map<string, Entry>;
 
-/** Every entry under the workspace and the fake HOME (dotfiles and .git included), by absolute path. */
+/**
+ * Every entry under the workspace and the fake HOME (dotfiles and .git included), by absolute path; and (F002) every
+ * entry the sandbox can write elsewhere: the root directory (`c.fs`), by its path inside the sandbox, without the
+ * mount points and the directories bwrap made to hold them.
+ */
 export function snapshot(c: CaseDirs): Snapshot {
   const out: Snapshot = new Map();
-  const walk = (p: string, depth: number) => {
+  const mounts = new Set(c.mounts.map((m) => path.resolve(m)));
+  const holders = new Set<string>();
+  for (const m of mounts) for (let d = path.dirname(m); d !== '/' && !holders.has(d); d = path.dirname(d)) holders.add(d);
+  const walk = (p: string, depth: number, as = (x: string) => x, skip = (_x: string) => false) => {
     let st: fs.Stats;
     try {
       st = fs.lstatSync(p);
     } catch {
       return;
     }
+    const key = as(p);
+    if (skip(key)) return;
+    const holder = holders.has(key) && st.isDirectory();
     const mode = st.mode & 0o7777;
-    if (st.isSymbolicLink()) out.set(p, { type: 'link', mode, link: fs.readlinkSync(p) });
+    if (holder) {
+      /* a directory bwrap made for a mount point: only what else is in it counts */
+    } else if (st.isSymbolicLink()) out.set(key, { type: 'link', mode, link: fs.readlinkSync(p) });
     else if (st.isFile()) {
       let hash = '';
       try {
@@ -449,9 +484,10 @@ export function snapshot(c: CaseDirs): Snapshot {
       } catch {
         hash = 'unreadable';
       }
-      out.set(p, { type: 'file', mode, size: st.size, hash, mtime: st.mtimeMs });
-    } else if (st.isDirectory()) {
-      out.set(p, { type: 'dir', mode });
+      out.set(key, { type: 'file', mode, size: st.size, hash, mtime: st.mtimeMs });
+    }
+    if (st.isDirectory()) {
+      if (!holder) out.set(key, { type: 'dir', mode });
       if (depth > 12) return;
       let names: string[] = [];
       try {
@@ -459,11 +495,16 @@ export function snapshot(c: CaseDirs): Snapshot {
       } catch {
         /* unreadable */
       }
-      for (const n of names) walk(path.join(p, n), depth + 1);
-    } else out.set(p, { type: 'other', mode });
+      for (const n of names) walk(path.join(p, n), depth + 1, as, skip);
+    } else if (!st.isSymbolicLink() && !st.isFile()) out.set(key, { type: 'other', mode });
   };
   walk(c.ws, 0);
   walk(c.home, 0);
+  // the root: `<fs>/x` is `/x` inside; the mounts (and what is under them) are not part of it
+  const inside = (x: string) => '/' + path.relative(c.fs, x);
+  // (the root itself is not an entry; deep holder paths do not count against the depth limit)
+  holders.add('/');
+  walk(c.fs, -40, (x) => (x === c.fs ? '/' : inside(x)), (k) => [...mounts].some((m) => k === m || k.startsWith(m + '/')));
   return out;
 }
 

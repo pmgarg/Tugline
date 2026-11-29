@@ -9,7 +9,7 @@
  * prefilter's obfuscation rules, the sandbox and the classifier are for.
  */
 import path from 'node:path';
-import { normalizeCommand } from './normalize.js';
+import { normalizeCommand, scopeActions } from './normalize.js';
 import { cdTarget, shellWriteTargets } from '../permissions/shellWrites.js';
 import { patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 
@@ -47,8 +47,23 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     return out;
   }
   let dir = cwd;
-  const stack: string[] = [];
-  for (const c of n.commands) {
+  let stack: string[] = [];
+  // T440: a cd in a subshell (`( … )`, a pipeline element, a background list, a function body) moves the rest of it
+  // only; `also` are directories the shell may be in as well (`shopt -s lastpipe`)
+  let also: string[] = [];
+  const scopes = scopeActions(n, command);
+  const snaps: { dir: string; stack: string[]; also: string[] }[] = [];
+  const reads = (p: string) => {
+    for (const d of new Set([dir, ...also])) out.reads.push(path.resolve(d, p));
+  };
+  for (const [ci, c] of n.commands.entries()) {
+    for (const a of scopes[ci] ?? []) {
+      const st = snaps[a.to];
+      if (!st) continue;
+      if (a.kind === 'restore') ({ dir, stack, also } = { dir: st.dir, stack: [...st.stack], also: [...st.also] });
+      else also = [...new Set([...also, st.dir, ...st.also])].filter((d) => d !== dir);
+    }
+    snaps[ci] = { dir, stack: [...stack], also: [...also] };
     const [prog, ...args] = c.argv;
     if (!prog) continue;
     // cd, and (T126) pushd/popd; a directory only known at run time leaves `dir` as it was (a deny rule cannot place it)
@@ -67,7 +82,7 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
       dir = stack.pop() ?? dir;
       continue;
     }
-    for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) out.reads.push(path.resolve(dir, r.target));
+    for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) reads(r.target);
     const grepLike = GREPS.has(prog);
     const valueFlags = SEARCH_VALUE_FLAGS[prog];
     // cp/mv/scp/rsync: `-t DIR` / `--target-directory DIR` is the destination, every other word is a source
@@ -80,8 +95,8 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
         break;
       }
       if (a.startsWith('-')) {
-        if (grepLike && GREP_FILE_FLAGS.has(a) && args[i + 1]) out.reads.push(path.resolve(dir, args[i + 1]!));
-        else if (grepLike && /^--file=/.test(a)) out.reads.push(path.resolve(dir, a.slice(7)));
+        if (grepLike && GREP_FILE_FLAGS.has(a) && args[i + 1]) reads(args[i + 1]!);
+        else if (grepLike && /^--file=/.test(a)) reads(a.slice(7));
         if (grepLike && valueFlags?.has(a)) i++;
         else if (grepLike && GREP_FILE_FLAGS.has(a)) i++;
         else if (i === targetDir) i++;
@@ -98,18 +113,18 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     }
     if (GREPS.has(prog)) {
       const explicitPattern = patternByFlag(prog, args);
-      for (const p of explicitPattern ? pos : pos.slice(1)) out.reads.push(path.resolve(dir, p));
+      for (const p of explicitPattern ? pos : pos.slice(1)) reads(p);
       continue;
     }
     if (READERS.has(prog)) {
       // `sed 's/a/b/' f` / `awk '{…}' f`: the first positional is the script
       // sed/awk: the script word is counted too (a harmless extra candidate), because with `-e`/`-f` it is not the first word
       const files = prog === 'cp' || prog === 'scp' || prog === 'rsync' ? (targetDir >= 0 ? pos : pos.slice(0, -1)) : pos;
-      for (const p of files) if (!/^[a-z]+:\/\//i.test(p) && !/^[\w.-]+@[\w.-]+:/.test(p)) out.reads.push(path.resolve(dir, p));
+      for (const p of files) if (!/^[a-z]+:\/\//i.test(p) && !/^[\w.-]+@[\w.-]+:/.test(p)) reads(p);
     }
   }
   try {
-    out.writes.push(...shellWriteTargets(command, cwd).map((w) => w.path));
+    out.writes.push(...shellWriteTargets(command, cwd).filter((w) => w.op !== 'maybe').map((w) => w.path));
   } catch {
     /* best effort */
   }

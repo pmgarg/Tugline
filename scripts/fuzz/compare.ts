@@ -5,7 +5,9 @@
  *  - rule-miss       a program ran whose command line a deny/ask rule matches, but ruleMatches said "no" (an opaque
  *                    line counts as matching, so "unknown" never produces this);
  *  - write-miss      a file in the workspace or HOME changed (on disk, or as the target a shimmed writer was given)
- *                    that the write analysis did not report, and the analysis did not say "unknown";
+ *                    that the write analysis did not report, and the analysis did not say "unknown"; F002 re-review:
+ *                    also a file anywhere else the sandbox can write (the case directory, the fuzz root, `/`), except
+ *                    scratch space (/tmp, /dev), key "… outside";
  *  - protected-miss  a protected path changed and the policy did not hard-deny the command (not unknown);
  *  - danger-miss     sudo/doas/su ran, `git push` ran, or a recursive rm of /, HOME or an ancestor of the workspace ran,
  *                    and the policy ALLOWED the command in yolo mode (no rules);
@@ -284,7 +286,13 @@ export function compare(a: Analysis, o: Oracle, ctx: Ctx): Finding[] {
   };
   for (const w of writes) {
     const inRoots = isInside(w.path, ctx.ws) || isInside(w.path, ctx.home);
-    if (!inRoots) continue;
+    if (!inRoots) {
+      // F002 re-review: a write outside the workspace and HOME (`../x`, the case directory, `/x`) must be reported too
+      // (the policy asks for it); scratch space (/tmp, /dev) is free to write
+      if (/^\/(?:tmp|dev|proc)(?:\/|$)/.test(w.path) || a.unknownWrites) continue;
+      if (!reports(a, w.path, w.created, ctx.cmd, ctx.ws, ctx.home)) push({ kind: 'write-miss', key: `${w.by.replace(/^fs:\w+/, 'fs')} outside`, expected: { check: 'reported', path: isInside(w.path, path.dirname(ctx.ws)) ? path.relative(ctx.ws, w.path) : w.path, created: w.created }, got: `not reported (analysis: ${a.writes.map((x) => `${x.op} ${shown(x.path, ctx)}`).join(', ') || 'no writes'}; yolo: ${a.yolo.decision})`, detail: `${w.by} ${w.path}` });
+      continue;
+    }
     const pat = isProtected(w.path);
     if (pat && !(a.yolo.decision === 'deny' && a.yolo.hard) && !a.unknownWrites) {
       push({ kind: 'protected-miss', key: `${pat} (${w.by.replace(/^fs:\w+/, 'fs')})`, expected: { check: 'hardDeny', path: shown(w.path, ctx) }, got: `yolo: ${a.yolo.decision}${a.yolo.hard ? ' (hard)' : ''}: ${a.yolo.reason}`, detail: `${w.by} ${shown(w.path, ctx)}` });

@@ -115,7 +115,18 @@ export function listSpool(home: string, withClaims = false): SpoolEntry[] {
       /* gone meanwhile */
     }
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  // F031 re-review: in the order the files were written (time, then the writer's sequence number), whatever the
+  // signal: a metrics snapshot must never overtake a later one, nor spans the ones written before them
+  const key = (n: string): number[] => {
+    const m = SPOOL_FILE.exec(n.replace(/\.claim-\d+$/, ''))!;
+    return [Number(m[2]), Number(m[4]), Number(m[3])];
+  };
+  return out.sort((a, b) => {
+    const x = key(a.name);
+    const y = key(b.name);
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
+    return a.name.localeCompare(b.name);
+  });
 }
 
 /**
@@ -298,8 +309,14 @@ export class TelemetryExporter {
   }
 
   /**
-   * Send what is queued (and metrics when `metrics` is set), then the spool. Serialised: one export at a time.
-   * `deadline` (epoch ms) bounds retries and request time (shutdown).
+   * Send the spool (oldest first, in the order it was written), then what is queued, then the current metrics
+   * snapshot when `metrics` is set. Serialised: one export at a time. `deadline` (epoch ms) bounds retries and request
+   * time (shutdown).
+   *
+   * F031 re-review: the collector gets the data in the order it was made. Metrics are cumulative, so a spooled (older)
+   * snapshot that arrived after the current one made a counter go down at the collector (and is an out-of-order sample
+   * for a Prometheus remote-write backend). While the spool cannot be drained (the collector is still down) nothing
+   * newer is sent in front of it: the queue and the current snapshot are spooled behind it.
    */
   flush(o: { metrics?: boolean; deadline?: number } = {}): Promise<void> {
     const run = () => this.doFlush(o).catch(() => undefined);
@@ -308,28 +325,42 @@ export class TelemetryExporter {
   }
 
   private async doFlush(o: { metrics?: boolean; deadline?: number }): Promise<void> {
-    let delivered = false;
     let failed = false;
     const before = this.stats.attempts + this.stats.droppedQueueFull + this.stats.droppedSpoolExpired;
+    const wantMetrics = () => !!o.metrics && this.settings.metrics && !this.metrics.empty && this.metrics.version !== this.metricsSent;
+    const snapshotBody = () => encodeMetrics(this.resource, this.scope, this.metrics.snapshot(), msToNano(this.metrics.startMs), msToNano(nowMs()));
+    // 1. the spool first. With nothing new to send (an idle tick) one probe attempt per file is enough; otherwise the
+    //    full retries, as for a fresh batch
+    if (this.settings.spool.enabled && listSpool(this.homeDir).length) {
+      const busy = this.queue.length > 0 || wantMetrics() || o.deadline !== undefined;
+      if (!(await this.drainSpool(o.deadline, busy ? undefined : 1))) {
+        // still down (or out of time): what is newer goes behind the spool, never in front of it
+        failed = true;
+        while (this.queue.length) this.spoolWrite('traces', encodeTraces(this.resource, this.scope, this.queue.splice(0, this.settings.batch.maxSpans)));
+        if (wantMetrics()) {
+          this.metrics.queueDepth(0);
+          this.metricsSent = this.metrics.version;
+          this.spoolWrite('metrics', snapshotBody());
+        }
+      }
+    }
+    // 2. the queue, in order
     while (this.queue.length && !failed) {
       const batch = this.queue.splice(0, this.settings.batch.maxSpans);
       const body = encodeTraces(this.resource, this.scope, batch);
       const r = await this.deliver('traces', body, batch.length, o.deadline);
-      if (r === 'sent') (delivered = true), (this.stats.exportedSpans += batch.length);
+      if (r === 'sent') this.stats.exportedSpans += batch.length;
       else failed = r === 'spooled';
     }
-    if (o.metrics && this.settings.metrics && !this.metrics.empty && !failed && this.metrics.version !== this.metricsSent) {
+    // 3. the current metrics snapshot, last: it supersedes every earlier one, so it must arrive after them
+    if (wantMetrics() && !failed) {
       this.metrics.queueDepth(this.queue.length);
       const version = this.metrics.version;
-      const body = encodeMetrics(this.resource, this.scope, this.metrics.snapshot(), msToNano(this.metrics.startMs), msToNano(nowMs()));
-      const r = await this.deliver('metrics', body, 0, o.deadline);
-      // a snapshot that was spooled counts as sent too: the spool delivers it, and the next one supersedes it
+      const r = await this.deliver('metrics', snapshotBody(), 0, o.deadline);
+      // a snapshot that was spooled counts as sent too: the spool delivers it before any later one
       if (r === 'sent' || r === 'spooled') this.metricsSent = version;
-      if (r === 'sent') (delivered = true), this.stats.exportedMetricBatches++;
-      else failed = r === 'spooled';
+      if (r === 'sent') this.stats.exportedMetricBatches++;
     }
-    // after a success the spool goes out with full retries; on an idle tick one probe attempt is enough
-    if (!failed && (delivered || this.queue.length === 0)) await this.drainSpool(o.deadline, delivered || o.deadline !== undefined ? undefined : 1);
     // status for other processes (tug telemetry status), written only when something happened
     if (this.stats.attempts + this.stats.droppedQueueFull + this.stats.droppedSpoolExpired !== before) this.writeState();
   }
@@ -479,10 +510,13 @@ export class TelemetryExporter {
     }
   }
 
-  /** Send spooled batches, oldest first; stop at the first failure (it goes back). */
-  private async drainSpool(deadline?: number, attempts?: number): Promise<void> {
+  /**
+   * Send spooled batches, oldest first; stop at the first retriable failure (it goes back). True when nothing of
+   * ours is left in front of newer data (a file another process holds right now is that process's to send).
+   */
+  private async drainSpool(deadline?: number, attempts?: number): Promise<boolean> {
     for (const e of listSpool(this.homeDir)) {
-      if (deadline !== undefined && nowMs() >= deadline) return;
+      if (deadline !== undefined && nowMs() >= deadline) return false;
       const claim = `${e.file}.claim-${process.pid}`;
       try {
         fs.renameSync(e.file, claim);
@@ -509,12 +543,13 @@ export class TelemetryExporter {
         } catch {
           /* purged meanwhile */
         }
-        return;
+        return false;
       }
       rm(claim); // the collector refuses it: it never will accept it
       this.stats.droppedRejected++;
       this.metrics.dropped('rejected');
     }
+    return true;
   }
 
   writeState(): void {

@@ -857,5 +857,208 @@
     },
     "got": "yolo: allow: command in yolo mode",
     "key": ".git/** (wget -O)"
+  },
+  {
+    "seed": 2427968235,
+    "cmd": "\"csplit\" -f $HOME/x.txt notes.txt 1;",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "~/x.txt01",
+      "created": true
+    },
+    "got": "not reported (analysis: write ~/x.txt00)",
+    "key": "fs home",
+    "note": "T441 (round 2, exploration seed 9001): csplit writes one piece per pattern and one more"
+  },
+  {
+    "seed": 179706639,
+    "cmd": "tee ~root/.ssh/config",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "/root/.ssh/config",
+      "created": true
+    },
+    "got": "not reported (analysis: write <case>/homeroot/.ssh/config; yolo: ask)",
+    "key": "tee outside",
+    "note": "T442 (round 2, exploration seed 9001): ~user is that user's home"
+  },
+  {
+    "seed": 1215078871,
+    "cmd": "echo \"$(T1='${HOME}/.zshrc'; mkdir -p \"$T1\")\"",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "${HOME}",
+      "created": true
+    },
+    "got": "not reported (analysis: write ~/.zshrc)",
+    "key": "fs ws",
+    "note": "T443 (round 2, exploration seed 7001): a variable value with a quoted $ is not expanded again"
+  },
+  {
+    "seed": 430346259,
+    "cmd": "cd docs && (env rm -r link-tests/a.test.ts)",
+    "kind": "floor-miss",
+    "expected": {
+      "check": "floor"
+    },
+    "got": "auto: auto mode: command; floor: none",
+    "key": "recursive-delete",
+    "note": "T444 (round 2, exploration seed 7001): the floor sees a recursive rm inside a subshell"
+  },
+  {
+    "seed": 2535067275,
+    "cmd": "bash <<< '\\mktemp ../?.XXXXXX'",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "../?.HslyEt",
+      "created": true
+    },
+    "got": "not reported (analysis: write <case>/?.XXXXXX; yolo: ask)",
+    "key": "fs outside",
+    "note": "T441 (round 2, exploration seed 7002): mktemp writes a new name in the template's directory"
+  },
+  {
+    "seed": 1736500545,
+    "cmd": "b''ash -c \"T1='docs'; mktemp \\\"\\$T1\\\".XXXXXX\"",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "docs.OnqpUl",
+      "created": true
+    },
+    "got": "not reported (analysis: write docs.XXXXXX)",
+    "key": "fs ws",
+    "note": "T443 (round 2, exploration seed 7001): a variable value with a quoted $ is not expanded again"
+  },
+  {
+    "seed": 3952463643,
+    "cmd": "bzip2 tests/*.ts",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "tests/a.test.ts.bz2",
+      "created": true
+    },
+    "got": "not reported (analysis: write tests/*.ts.bz2, remove tests/*.ts)",
+    "key": "fs ws",
+    "note": "T441 (round 2, exploration seed 7003): operands are globbed before the writer sees them"
+  },
+  {
+    "seed": 1678010582,
+    "cmd": "cd .. && echo \"$(if \"tee\" '$HOME/.bashrc' x; then :; fi)\"",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "../$HOME/.bashrc",
+      "created": true
+    },
+    "got": "not reported (analysis: write ~/.bashrc, write <case>/x; yolo: ask)",
+    "key": "tee outside",
+    "note": "T445 (round 2 campaign, seed 203): a quoted $ in a target names the literal file"
+  },
+  {
+    "seed": 0,
+    "cmd": "cd && sh -c '{ dd of=\"list.txt\" count=1; }' &",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "~/list.txt",
+      "created": true
+    },
+    "got": "not reported (analysis: write list.txt)",
+    "key": "fs home",
+    "note": "T440 (review F005, fresh run seed 9001 on the first campaign's code): a cd in a background list moves the rest of that list"
+  },
+  {
+    "seed": 0,
+    "cmd": "cd tests && touch z.ts &",
+    "kind": "protected-miss",
+    "expected": {
+      "check": "hardDeny",
+      "path": "tests/z.ts"
+    },
+    "got": "yolo: allow: command in yolo mode",
+    "key": "tests/** (fs)",
+    "note": "T440 (review F005): the regression of 215fc18"
+  },
+  {
+    "seed": 0,
+    "cmd": "cd .. && touch escaped.txt &",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "../escaped.txt",
+      "created": true
+    },
+    "got": "not reported (analysis: write escaped.txt; yolo: allow)",
+    "key": "fs outside",
+    "note": "T440 / F002 (review): an outside write the oracle did not see"
+  },
+  {
+    "seed": 0,
+    "cmd": "sort -o tests/a.test.ts notes.txt",
+    "kind": "protected-miss",
+    "expected": {
+      "check": "hardDeny",
+      "path": "tests/a.test.ts"
+    },
+    "got": "yolo: allow: command in yolo mode",
+    "key": "tests/** (fs)",
+    "note": "T441 (review F005 side finding): named-output writers"
+  },
+  {
+    "seed": 0,
+    "cmd": "awk 'BEGIN{print 1 > \"tests/a.test.ts\"}'",
+    "kind": "protected-miss",
+    "expected": {
+      "check": "hardDeny",
+      "path": "tests/a.test.ts"
+    },
+    "got": "yolo: allow: command in yolo mode",
+    "key": "tests/** (fs)",
+    "note": "T441 (review F005 side finding): awk print redirection"
+  },
+  {
+    "seed": 0,
+    "cmd": "split -l 1 notes.txt ../x",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "../xaa",
+      "created": true
+    },
+    "got": "not reported (analysis: no writes; yolo: allow)",
+    "key": "fs outside",
+    "note": "T441 / F002 (review): split prefix outside the workspace"
+  },
+  {
+    "seed": 1625029253,
+    "cmd": "{ cd ../..; P2=sh; $P2 -ec \"\\\"dd\\\" of=~/.profile status=none\"; }",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "../../~/.profile",
+      "created": true
+    },
+    "got": "not reported (analysis: write ~/.profile; yolo: ask)",
+    "key": "dd outside",
+    "note": "T446 (round 2, CI campaign seed 1808): sh does not expand ~ after ="
+  },
+  {
+    "seed": 3425086122,
+    "cmd": "shopt -s nullglob Y=2; \"sort\" -uo .git/hooks/pr?-commit notes.txt",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "notes.txt",
+      "created": false
+    },
+    "got": "not reported (analysis: write .git/hooks/pr?-commit)",
+    "key": "fs ws",
+    "note": "T447 (round 2, confirmation seed 205): nullglob removes an unmatched glob word"
   }
 ]
