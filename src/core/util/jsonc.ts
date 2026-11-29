@@ -57,6 +57,13 @@ export function stripJsonc(raw: string): { text: string; comments: boolean } {
 }
 
 /** Parse JSONC (devcontainer.json, the user config, .mcp.json). Throws like JSON.parse when the rest is not JSON. */
+/**
+ * T460: a `"__proto__"` key in a config file is an own property after JSON.parse, but copying it with plain assignment
+ * (`out[k] = v`, as every config merge does) sets the merged object's PROTOTYPE instead, so settings a scope clamp
+ * removed (telemetry, channels …) came back through the prototype chain. It is never a real setting: dropped here, for
+ * every JSONC file Tugline reads.
+ */
+const UNSAFE_KEYS = new Set(['__proto__']);
 export function parseJsonc(text: string): any {
-  return JSON.parse(stripJsonc(text).text);
+  return JSON.parse(stripJsonc(text).text, (k, v) => (UNSAFE_KEYS.has(k) ? undefined : v));
 }

@@ -50,9 +50,10 @@
       "src/core/config.ts"
     ],
     "tests": [
-      "test/telemetry-export.test.ts::T400: a project config cannot set or change telemetry"
+      "test/telemetry-export.test.ts::T400: a project config cannot set or change telemetry",
+      "test/config-scope.test.ts::T460: a \"__proto__\" key in a project config file cannot bring back settings"
     ],
-    "note": "clampTelemetryLayer removes `telemetry` from every trusted project layer (in noProjectLoosening and clampProjectLayer, so sandbox.trustProjectConfig does not lift it) with a trust note; untrusted layers already dropped it. The test fails with the two clamp calls removed (cfg.telemetry kept the project's endpoint and includeContent)."
+    "note": "clampTelemetryLayer removes `telemetry` from every trusted project layer (in noProjectLoosening and clampProjectLayer, so sandbox.trustProjectConfig does not lift it) with a trust note; untrusted layers already dropped it. The test fails with the two clamp calls removed (cfg.telemetry kept the project's endpoint and includeContent). Round 2 (v18-security-2 'wrong': a __proto__ key brought telemetry back): fixed as T460."
   },
   "T401": {
     "status": "fixed",
@@ -74,5 +75,19 @@
       "test/telemetry-export.test.ts::T402: a slow tracer provider flush never holds up the end of a run"
     ],
     "note": "onRunEnd at depth 0 starts the flush (exporter.kick() or void provider.forceFlush()) instead of awaiting forceFlush; the test (a provider whose flush takes 4 s) took 4.3 s per run with the old await and passes in well under 3 s now."
+  },
+  "T460": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/jsonc.ts",
+      "src/core/config.ts",
+      "test/config-scope.test.ts",
+      "test/verify-security-2-scratch.test.ts"
+    ],
+    "tests": [
+      "test/config-scope.test.ts::T460: a \"__proto__\" key in a project config file cannot bring back settings",
+      "test/verify-security-2-scratch.test.ts::FIXED (T460) T400"
+    ],
+    "note": "parseJsonc (every JSONC file Tugline reads: config layers, user config, trust list \u2026) drops \"__proto__\" keys with a JSON.parse reviver, and deepMerge never copies __proto__, constructor or prototype keys whatever parsed the layer. JSON.parse makes \"__proto__\" an own property; deepMerge's out[k] = v then invoked the __proto__ setter. The test fails on the old code (telemetry pointed at the project's collector)."
   }
 }

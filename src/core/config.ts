@@ -232,7 +232,8 @@ export function deepMerge<T>(base: T, over: any): T {
   if (!isObj(over)) return base;
   const out: any = Array.isArray(base) ? [...(base as any)] : { ...(base as any) };
   for (const [k, v] of Object.entries(over)) {
-    if (v === undefined) continue;
+    // T460: never copy a key that reaches the prototype (a layer from an object literal or another parser could hold one)
+    if (v === undefined || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (isObj(v) && isObj(out[k])) out[k] = deepMerge(out[k], v);
     else out[k] = v;
   }
