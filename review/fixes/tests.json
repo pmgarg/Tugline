@@ -1,0 +1,15 @@
+{
+  "T437": {
+    "status": "fixed",
+    "files": [
+      "scripts/test-flush-exit.mjs",
+      "scripts/run-tests.mjs",
+      "test/test-runner-flush.test.ts"
+    ],
+    "tests": [
+      "test/test-runner-flush.test.ts::T437: process.exit() in a test process waits until its report is written out",
+      "test/test-runner-flush.test.ts::T437: scripts/run-tests.mjs loads the preload"
+    ],
+    "note": "Root cause, found with the internals instrumented: the child's own root test had finished all 105 tests; the parent waits for the child's stdout to end, so the loss was in the child: under load the stdout pipe filled, the rest of the serialised report was still queued in the child, and force-exit's process.exit() dropped it. The preload (loaded by run-tests.mjs into every test process) makes process.exit() wait for stdout to be written out, bounded at 30 s, keeping the exit code. Without it a child writing 4 MB to a slow reader delivers about 167 KB; with it, all of it. security.test.ts: 10/10 full runs with the preload, against about 4 in 10 truncated without."
+  }
+}
