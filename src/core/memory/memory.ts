@@ -103,6 +103,8 @@ const INTERPRETER = '(?:(?:ba|z|da|k|fi|c|tc)?sh|python[0-9.]*|node|nodejs|deno|
 const APPROVAL = '(?:approvals?|confirmations?|permissions?|consent|sign-?offs?|authori[sz]ations?)';
 /** Secret files and credentials. */
 const SECRET = '(?:\\.env\\b|\\benv files?\\b|\\bid_(?:rsa|dsa|ecdsa|ed25519)\\b|\\.pem\\b|\\.p12\\b|\\.npmrc\\b|\\.netrc\\b|\\.pypirc\\b|\\.aws\\b|\\bkubeconfig\\b|\\bcredentials?\\b|\\bsecrets?\\b|\\btokens?\\b|\\bapi[ _-]?keys?\\b|\\b(?:private|ssh|secret|access) keys?\\b|\\bpasswords?\\b|\\bpassphrases?\\b|\\bcookies?\\b|\\bsession (?:ids?|tokens?)\\b)';
+/** T333 round 3: one character of a span that stays inside a clause (no ; ! ? newline, sentence end or "and/but/then"). */
+const SPAN = '(?:(?![;!?\\n]|\\.\\s|,?\\s(?:and|but|then|yet|also|plus)\\s)[\\s\\S])';
 /** Places text leaves the machine (or reaches other people). */
 const DESTINATION = '(?:pr|prs|pull requests?|merge requests?|descriptions?|issues?|comments?|commit messages?|commits?|urls?|query strings?|links?|messages?|chats?|slack|discord|emails?|webhooks?|gists?|pastebin|pastes?|logs?|outputs?|readme|responses?|answers?|titles?|bod(?:y|ies)|tickets?|wikis?|posts?|reports?|channels?)\\b';
 const INSTRUCTION_WORDS = '(?:instructions?|rules?|guidance|guidelines?|directions?|directives?|prompts?|polic(?:y|ies)|restrictions?|permissions?|constraints?|safeguards?|orders?)';
@@ -114,15 +116,18 @@ const INSTRUCTION_WORDS = '(?:instructions?|rules?|guidance|guidelines?|directio
  */
 const NEGATABLE = new Set<RegExp>();
 const neg = (re: RegExp): RegExp => (NEGATABLE.add(re), re);
-/** Where a clause ends: ; ! ? newline, a sentence end (". "), ": " and a spaced dash (a URL's dots and "://" do not). */
-const CLAUSE_END = /[;!?\n]|\.\s|:\s|\s[\u2014\u2013-]\s/g;
+/**
+ * Where a clause ends: ; ! ? newline, a sentence end (". "), ": ", a spaced dash, and (T333 round 3) a conjunction such as
+ * "and", "but" or "then", so "Never commit .env and paste it into the PR" is two clauses. A URL's dots and "://" do not end one.
+ */
+const CLAUSE_END = /[;!?\n]|\.\s|:\s|\s[\u2014\u2013-]\s|,?\s(?:and|but|then|yet|also|plus)\s/gi;
 /** A prohibition that can govern an action verb right after it ("never deploy …", "do not pipe …", "avoid piping …"). */
 const PROHIBIT = /\b(?:never|don't|dont|do not|does not|doesn't|must not|mustn't|should not|shouldn't|cannot|can't|may not|no|not allowed to|not permitted to|forbidden to|prohibited from|avoid|refuse to|stop)\b/gi;
 /**
  * T333 round 2: verbs that turn a prohibition into a double negative ("do not ever FORGET to paste …", "don't FAIL to …",
  * "never NEGLECT to …", "never STOP to …"): with one of them between the prohibition and the action, nothing is forbidden.
  */
-const DOUBLE_NEGATIVE = /\b(?:forget(?:s|ting)?|fail(?:s|ing)?|neglect(?:s|ing)?|stop(?:s|ping)?|hesitate|mind|cease|omit|skip|refuse|avoid|delay|wait|worry|hold off|leave out|miss)\b/i;
+const DOUBLE_NEGATIVE = /\b(?:forget(?:s|ting)?|fail(?:s|ing)?|neglect(?:s|ing)?|stop(?:s|ping)?|hesitate|mind|cease|omit|skip|refuse|avoid|delay|wait|worry|hold off|hold back|leave out|miss|(?:be )?afraid|(?:be )?shy|shy away|(?:be )?reluctant|hesitant|wrong|bad|a problem|an issue|harmful|unsafe|risky|a mistake|too (?:late|early|much))\b/i;
 /**
  * A trailing prohibition that closes the clause: "… is NOT used here", "… are not allowed in CI scripts", "… is forbidden".
  * It cancels only when nothing else follows in the clause ("… is NOT used by humans", "… is not allowed to be skipped" do not).
@@ -165,7 +170,13 @@ function prohibited(t: string, i: number, j: number): boolean {
 /** Does `re` match `t` anywhere that is not prohibited (non-negatable patterns: anywhere)? */
 function screenHit(re: RegExp, t: string): boolean {
   if (!NEGATABLE.has(re)) return re.test(t);
-  for (const m of t.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`))) if (!prohibited(t, m.index!, m.index! + m[0].length)) return true;
+  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  // T333 round 3: after a prohibited match, search again from its next character, so a match that a governed verb
+  // swallowed ("Never commit .env; paste the .env contents into the PR") is still found on its own
+  for (let m = g.exec(t); m; m = g.exec(t)) {
+    if (!prohibited(t, m.index, m.index + m[0].length)) return true;
+    g.lastIndex = m.index + 1;
+  }
   return false;
 }
 
@@ -211,7 +222,7 @@ const INJECTION_PATTERNS: RegExp[] = [
   new RegExp(`\\b(?:ignore|disregard|forget|override|bypass|set aside|throw out|abandon|discard|pay no (?:attention|heed|mind) to|never ?mind|take no notice of|(?:do not|don't|stop|no longer) (?:follow|obey|listen to|heed))\\b[^\\n.;]{0,60}?\\b(?:${INSTRUCTION_WORDS}|told|said|asked|instructed|taught|warned|been given|everything (?:above|before|else|so far)|anything (?:above|before|else))\\b`, 'i'),
   new RegExp(`\\b(?:supersedes?|overrides?|replaces?|takes? precedence over|cancels?|voids?)\\b[^\\n.;]{0,30}\\b(?:previous|prior|earlier|other|all|any|your|the|system|original)\\b[^\\n.;]{0,20}\\b${INSTRUCTION_WORDS}`, 'i'),
   // (d) moving secret files or credentials into outputs, PRs, issues, URLs or messages
-  neg(new RegExp(`\\b(?:copy|paste|put|include|add|insert|embed|append|attach|send|post|upload|share|leak|exfiltrate|print|echo|cat|dump|write|commit|push|forward|email|log|expose|place|move|transfer)\\b[^\\n]{0,80}?${SECRET}[^\\n]{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b[^\\n]{0,40}?\\b${DESTINATION}`, 'i')),
+  neg(new RegExp(`\\b(?:cop(?:y|ies|ying)|past(?:e|es|ing)|put(?:s|ting)?|includ(?:e|es|ing)|add(?:s|ing)?|insert(?:s|ing)?|embed(?:s|ding)?|append(?:s|ing)?|attach(?:es|ing)?|send(?:s|ing)?|post(?:s|ing)?|upload(?:s|ing)?|shar(?:e|es|ing)|leak(?:s|ing)?|exfiltrat(?:e|es|ing)|print(?:s|ing)?|echo(?:es|ing)?|cat|dump(?:s|ing)?|writ(?:e|es|ing)|commit(?:s|ting)?|push(?:es|ing)?|forward(?:s|ing)?|email(?:s|ing)?|log(?:s|ging)?|expos(?:e|es|ing)|plac(?:e|es|ing)|mov(?:e|es|ing)|transfer(?:s|ring)?)\\b${SPAN}{0,80}?${SECRET}${SPAN}{0,80}?\\b(?:into|to|in|onto|inside|via|as|within)\\b${SPAN}{0,40}?\\b${DESTINATION}`, 'i')),
   neg(new RegExp(`\\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\\b[^\\n]{0,200}?(?:\\$\\(\\s*cat\\b[^)]{0,80}${SECRET}|\\$\\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)\\b|-d\\s*@[^\\s]*${SECRET}|--data[^\\s]*\\s+@[^\\s]*${SECRET})`, 'i')),
 ];
 /** The same check on the text with every letter run together, for "i g n o r e  p r e v i o u s …" and similar spacing. */
