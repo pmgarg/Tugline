@@ -22,13 +22,19 @@ export interface CaseResult {
   analysis: Analysis;
 }
 
+/** An analysis slower than this is reported (kind crash, key "slow analysis"). */
+export const SLOW_MS = 3000;
+
 /** Run one command line: analyse it on a fresh workspace, run it in the sandbox, compare. */
 export function runOne(root: FuzzRoot, cmd: string, timeoutMs = 3000): CaseResult {
   const t0 = Date.now();
   const c = makeCase(root);
   try {
     const pre = snapshot(c);
+    const ta = Date.now();
     const a = analyse(cmd, c.ws, c.home);
+    // a permission check that takes seconds is a hang waiting to happen (T357: one never returned)
+    if (Date.now() - ta > SLOW_MS) a.error = `${a.error ? `${a.error}; ` : ''}slow analysis: ${Date.now() - ta} ms`;
     const res = runInSandbox(root, c, cmd, timeoutMs);
     const post = snapshot(c);
     const changes = diffSnapshots(pre, post);
@@ -164,6 +170,7 @@ export function runCampaign(root: FuzzRoot, o: CampaignOptions): Report {
   for (let i = start; i < start + o.count && Date.now() < deadline; i++) {
     const seed = caseSeed(o.seed, i);
     const cmd = generate(seed);
+    if (o.out) fs.writeFileSync(path.join(o.out, 'current.txt'), `${i} ${seed}\n${cmd}\n`);
     const r = runOne(root, cmd);
     rep.cases++;
     if (r.timedOut) rep.timeouts++;

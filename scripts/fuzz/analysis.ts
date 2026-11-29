@@ -72,7 +72,8 @@ export function analyse(cmd: string, ws: string, home: string): Analysis {
     const paths = new Set<string>();
     for (const w of out.writes) {
       if (w.path.startsWith(UNKNOWN_CWD)) continue;
-      for (const p of guard('expandGlobTarget', () => expandGlobTarget(w.path), [w.path])) {
+      // the glob's matches, and the word itself (a program that does not glob, such as python's open(), writes it)
+      for (const p of [w.path, ...guard('expandGlobTarget', () => expandGlobTarget(w.path), [w.path])]) {
         paths.add(path.resolve(p));
         paths.add(guard('realResolve', () => realResolve(p), p));
       }
