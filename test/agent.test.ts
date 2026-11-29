@@ -39,7 +39,10 @@ test('agent loop: read → edit → verify → answer, with native tool calls ov
   assert.match(res.completion.summary, /`python3 -m pytest -q` passed after the last edit \(run by the harness/);
   assert.equal(res.stats.promptTokens, 100 + 101 + 102 + 103, 'usage from stream_options is metered');
   assert.ok(srv.requests[0].tools.some((t: any) => t.function.name === 'edit_file'), 'native tools sent');
-  assert.equal(srv.requests[1].messages.at(-1).role, 'tool');
+  // the tool result goes back to the model; F012: a repo map that finished building during turn 1 may follow it as a
+  // tagged context message (attached at the turn boundary), so look past that one
+  const sent = srv.requests[1].messages.filter((m: any) => !(m.role === 'user' && /^<repo_map late="true"/.test(String(m.content))));
+  assert.equal(sent.at(-1).role, 'tool');
   assert.ok(events.some((e) => e.type === 'tool_end' && e.name === 'bash' && e.ok));
   assert.ok(agent.journalFile && fs.readFileSync(agent.journalFile, 'utf8').includes('"type":"manifest"'));
   assert.ok(!fs.readFileSync(agent.journalFile!, 'utf8').includes('sk-test-1234567890abcdef'), 'API key never lands in the journal');

@@ -40,7 +40,8 @@ test('G6 AC1: the example in examples/sdk runs against the mock server', async (
       assert.match(String(body.messages[0].content), /math-answers: Use for arithmetic questions\./, 'code-defined skill listed');
       return { toolCalls: [{ name: 'multiply', arguments: { a: 6, b: 7 } }] };
     }
-    assert.equal(body.messages.at(-1).content, '42');
+    // the tool's result (F012: a late repo map may follow it as a tagged context message)
+    assert.equal(body.messages.filter((m: any) => !(m.role === 'user' && /^<repo_map late="true"/.test(String(m.content)))).at(-1).content, '42');
     return { content: '42' };
   });
   try {
