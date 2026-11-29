@@ -610,6 +610,8 @@ const isStatic = (v: string) => !/[$`]/.test(v) && !/^[<>]\(/.test(v);
 interface SettingEffect {
   why?: string;
   code: string[];
+  /** Round 7: git aliases the command defines (name → value as written, `!cmd` or a git subcommand line). */
+  aliases?: Map<string, string>;
 }
 
 /** git config keys whose value names a file or a whole configuration (not a command): always unknown. */
@@ -624,7 +626,10 @@ function gitSettingEffect(key: string, value: string, out: SettingEffect, how: s
   }
   const v = value.trim();
   if (!v) return;
-  if (/^alias\./i.test(key)) out.code.push(v.startsWith('!') ? v.slice(1) : `git ${v}`);
+  if (/^alias\./i.test(key)) {
+    out.code.push(v.startsWith('!') ? v.slice(1) : `git ${v}`);
+    (out.aliases ??= new Map()).set(key.slice(6).toLowerCase(), v);
+  }
   else if (/^credential\./i.test(key)) {
     if (v.startsWith('!')) out.code.push(v.slice(1));
   } else out.code.push(v.replace(/^!/, ''));
@@ -839,6 +844,7 @@ export function normalizeCommand(command: string): Normalized {
   const expand = (w: string) => w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a?: string, b?: string) => vars.get((a ?? b)!) ?? m);
   let cmd: Tok[] = [];
   let prevSep: string | undefined;
+  const gitAliases = new Map<string, string>();
   const flush = (sep?: string) => {
     // words of this simple command, without redirections and their targets
     const words: string[] = [];
@@ -914,6 +920,17 @@ export function normalizeCommand(command: string): Normalized {
         if (!fx) continue;
         if (fx.why) dynamic.push(fx.why);
         nested.push(...fx.code);
+        for (const [k, v] of fx.aliases ?? []) gitAliases.set(k, v);
+      }
+      // round 7: a git alias (set with -c here or by `git config alias.X` earlier on the line) runs its value followed
+      // by the arguments after the alias name: `git -c alias.r='!rm' r -rf build` is `rm -rf build`
+      if (prog === 'git') {
+        const si = 1 + gitSubcommandIndex(real.slice(1));
+        const alias = real[si] !== undefined ? gitAliases.get(real[si]!.toLowerCase()) : undefined;
+        if (alias !== undefined) {
+          const args = real.slice(si + 1).map(quoteWord).join(' ');
+          nested.push(alias.startsWith('!') ? `${alias.slice(1)} ${args}` : `git ${alias} ${args}`);
+        }
       }
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));

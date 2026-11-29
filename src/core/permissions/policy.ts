@@ -34,7 +34,7 @@ import picomatch from 'picomatch';
 import type { PermissionMode, ToolKind } from '../types.js';
 import { ignoreIndexFor, type IgnoreIndex } from './ignore.js';
 import { shellWriteTargets, UNKNOWN_CWD, type ShellWrite } from './shellWrites.js';
-import { firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
+import { fingerprintProtected, firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
 import { isGitControlPath } from './nestedGit.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
@@ -218,7 +218,7 @@ export function dangerousReason(command: string, depth = 0): string | null {
   for (const t of lists) {
     if (!t.length) continue;
     const prog = path.basename(t[0]);
-    if (prog === 'sudo' || prog === 'doas' || prog === 'su') return 'privilege escalation';
+    if (/^(?:sudo|doas|su|pkexec|run0|runuser)$/.test(prog)) return 'privilege escalation';
     // N36 review finding 17: trusting a workspace lets its project config change the harness (and, with
     // trustProjectConfig, loosen the sandbox): only the user decides that, never the model
     if (t.some((x, k) => x === 'trust-project' && t[k - 1] === 'sandbox') || (/^(tug|tugline|oh)$/.test(prog) && t.some((x) => x === '--trust' || x.startsWith('--trust=')))) return 'changes which workspaces the harness trusts';
@@ -300,6 +300,49 @@ export function isInside(child: string, parent: string): boolean {
   const rel = path.relative(b, a);
   // a file named `..secret` is inside; only `..` and `../…` leave
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+/** fnmatch(3) without FNM_PATHNAME / FNM_PERIOD, as find's -name / -path use it: `*` also matches `/` and a leading dot. */
+function fnmatchRegex(pattern: string, nocase: boolean): RegExp {
+  let re = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === '\\' && i + 1 < pattern.length) re += pattern[++i]!.replace(/[.+?^${}()|[\]\\*]/g, '\\$&');
+    else if (c === '*') re += '[\\s\\S]*';
+    else if (c === '?') re += '[\\s\\S]';
+    else if (c === '[') {
+      const end = pattern.indexOf(']', i + 2);
+      if (end < 0) re += '\\[';
+      else {
+        re += '[' + pattern.slice(i + 1, end).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']';
+        i = end;
+      }
+    } else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`, nocase ? 'i' : '');
+}
+
+/** Does one find/fd test select a file with this basename and printed path? An unreadable pattern matches (fail closed). */
+function findTestMatches(t: { kind: string; pattern: string; nocase: boolean }, name: string, shown: string): boolean {
+  try {
+    switch (t.kind) {
+      case 'name':
+        return fnmatchRegex(t.pattern, t.nocase).test(name);
+      case 'path':
+        return fnmatchRegex(t.pattern, t.nocase).test(shown);
+      case 'regex':
+        return new RegExp(`^(?:${t.pattern})$`, t.nocase ? 'i' : '').test(shown);
+      case 'fdregex':
+        return new RegExp(t.pattern, t.nocase ? 'i' : '').test(name);
+      case 'fdglob':
+        return picomatch(t.pattern, { dot: true, nocase: t.nocase })(name);
+      case 'ext':
+        return name.toLowerCase().endsWith(`.${t.pattern.toLowerCase()}`);
+    }
+  } catch {
+    return true;
+  }
+  return true;
 }
 
 /** Match "tool" / "tool(spec)" rules. `*` is a wildcard in tool names and specs. */
@@ -627,6 +670,11 @@ export class PermissionPolicy {
       const pat = this.protectedPattern(t);
       if (pat) return `refusing to run: the command writes ${shown} (${w.by}), which matches protected pattern '${pat}'. Protected files are the judge (tests, CI, config) — change the code, not the judge.`;
       if (rel && AGENT_CONTROL(rel)) return `refusing to run: the command writes ${shown} (${w.by}), which controls the agent, its tools or CI. Use the file tools, which ask the user.`;
+      // round 7: a find/fd delete or edit narrowed by name/path: try its tests on the protected files under it
+      if (w.select && w.op === 'write' && isDir(t)) {
+        const hit = this.protectedMatching(t, w.select);
+        if (hit) return `refusing to run: the command ${/delete|rm|unlink|shred/.test(w.by) ? 'deletes' : 'changes'} ${hit} (${w.by}), which is protected or controls the agent: its name/path tests match it. Protected files are the judge — change the code, not the judge.`;
+      }
       // Removing or replacing a directory removes everything under it.
       if ((w.op === 'remove' || w.op === 'tree') && isDir(t)) {
         const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel);
@@ -634,6 +682,30 @@ export class PermissionPolicy {
         if (under === TOO_MANY) return `refusing to run: the command removes or replaces ${shown} (${w.by}), a directory too large to check for protected or agent-control files. Remove a smaller directory, or ask the user to do it.`;
         if (under) return `refusing to run: the command ${w.op === 'tree' ? 'changes the files under' : 'removes or replaces'} ${shown} (${w.by}), which contains protected or agent-control path ${under}. Protected files are the judge — change the code, not the judge.`;
       }
+    }
+    return null;
+  }
+
+  /**
+   * Round 7: the first protected or agent-control file under `dir` that every test of a find/fd selection matches
+   * (find -name/-iname on the basename, -path/-wholename/-regex on the path as find prints it from `start`, fd's
+   * regex/glob on the basename, fd -e on the extension), or null. Too many protected entries to list: fail closed.
+   */
+  private protectedMatching(dir: string, sel: NonNullable<ShellWrite['select']>): string | null {
+    const { fp, truncated } = fingerprintProtected(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), undefined, false);
+    if (truncated) return 'a protected file (too many to check)';
+    const relDir = this.rel(dir);
+    if (relDir === null) return null;
+    for (const [rel, e] of fp) {
+      if (e.type === 'dir') continue;
+      // regenerated caches are not the judge: `find . -name "*.pyc" -delete` may clear tests/__pycache__
+      if (/(?:^|\/)(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)\/|\.py[co]$/.test(rel)) continue;
+      const inside = relDir === '' ? rel : rel.startsWith(relDir + '/') ? rel.slice(relDir.length + 1) : null;
+      if (inside === null) continue;
+      const name = path.posix.basename(rel);
+      const shown = `${sel.start.replace(/\/+$/, '')}/${inside}`;
+      const ok = sel.tests.every((x) => findTestMatches(x, name, shown));
+      if (ok) return rel;
     }
     return null;
   }

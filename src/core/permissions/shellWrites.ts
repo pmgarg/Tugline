@@ -32,6 +32,18 @@ export interface ShellWrite {
   op: 'write' | 'remove' | 'tree' | 'some';
   /** The program or redirection that writes it, for messages. */
   by: string;
+  /**
+   * Round 7: for a find/fd delete or in-place edit narrowed by name/path tests, those tests (all must match) and the
+   * start path as written: the policy tries them on the protected files under `path`.
+   */
+  select?: { tests: FindTest[]; start: string };
+}
+
+/** A positive find/fd test: find -name/-iname/-path/-ipath/-wholename/-regex/-iregex, fd's regex or glob pattern, fd -e. */
+export interface FindTest {
+  kind: 'name' | 'path' | 'regex' | 'fdregex' | 'fdglob' | 'ext';
+  pattern: string;
+  nocase: boolean;
 }
 
 /** Redirections that open a file for writing: `>f` `>>f` `>|f` `<>f` `>&f` `&>f` `&>>f`, with or without a descriptor (`1>&f`, T189). */
@@ -257,12 +269,13 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   if (!deletes && !changing.length) return [];
   let starts: string[];
   let filtered: boolean;
+  const tests: FindTest[] = [];
   if (FIND_PROGRAMS.has(prog!)) {
     let k = 0;
     while (k < args.length && /^-[HLP]$|^-[DO]/.test(args[k]!)) k += /^-[DO]$/.test(args[k]!) ? 2 : 1;
     starts = [];
     for (; k < args.length && !/^[-(!]/.test(args[k]!); k++) starts.push(args[k]!);
-    filtered = findNarrows(args.slice(k));
+    filtered = findNarrows(args.slice(k), tests);
   } else {
     // fd [options] [pattern] [paths…]; the exec part is everything after -x/-X
     const at = args.findIndex((a) => /^(?:-x|--exec|-X|--exec-batch)$/.test(a));
@@ -282,6 +295,9 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
     // and -E (an exclusion) do not
     const glob = before.some((a) => a === '-g' || a === '--glob');
     filtered = (pattern !== undefined && hasLiteral(pattern, glob ? 'glob' : 'regex', false)) || before.some((a) => a === '-e' || a === '--extension');
+    const ignoreCase = before.some((a) => a === '-i' || a === '--ignore-case') || (!before.some((a) => a === '-s' || a === '--case-sensitive') && pattern !== undefined && pattern === pattern.toLowerCase());
+    if (pattern !== undefined && pattern !== '') tests.push({ kind: glob ? 'fdglob' : 'fdregex', pattern, nocase: ignoreCase });
+    for (let k = 0; k < before.length; k++) if ((before[k] === '-e' || before[k] === '--extension') && before[k + 1]) tests.push({ kind: 'ext', pattern: before[k + 1]!.replace(/^\./, ''), nocase: true });
   }
   if (!starts.length) starts = ['.'];
   const removing = deletes || changing.some((r) => REMOVERS.has(progName(r[0]!)));
@@ -289,7 +305,7 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
-  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by }));
+  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
 }
 
 /**
@@ -317,7 +333,7 @@ export function hasLiteral(pattern: string, kind: 'glob' | 'regex', isPath: bool
  * literal part is in force on every branch: none of it under `-not`/`!` (also a negated `( … )`), and no `-o`/`-or`
  * anywhere (an OR branch can select everything).
  */
-function findNarrows(expr: string[]): boolean {
+function findNarrows(expr: string[], tests: FindTest[] = []): boolean {
   if (expr.some((a) => a === '-o' || a === '-or' || a === ',')) return false;
   const negStack: boolean[] = [];
   let negNext = false;
@@ -344,6 +360,7 @@ function findNarrows(expr: string[]): boolean {
       k++;
       const kind = /regex/.test(m[1]!) ? 'regex' : 'glob';
       if (!negNext && !negated && (m[1] === 'samefile' || hasLiteral(v, kind, /path|wholename|regex/.test(m[1]!)))) narrows = true;
+      if (!negNext && !negated && m[1] !== 'samefile' && !/lname/.test(m[1]!)) tests.push({ kind: /regex/.test(m[1]!) ? 'regex' : /name$/.test(m[1]!) && !/wholename/.test(m[1]!) ? 'name' : 'path', pattern: v, nocase: m[1]!.startsWith('i') });
     }
     negNext = false;
   }

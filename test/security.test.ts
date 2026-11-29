@@ -1088,6 +1088,38 @@ test('round 5: programs whose options run commands are unknown (the cheap cases)
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+// Round 7 (policy)
+// ---------------------------------------------------------------------------------------------------------------
+
+test('T094 round 7: a git alias runs its value followed by the arguments after the alias name', () => {
+  const ws = tmpWorkspace({});
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of ['git -c alias.r="!rm" r -rf build', 'git -c alias.s="!sh" s -c "rm -rf build"', 'git -c alias.b="!bash" b -c "rm -rf build"', 'git -c alias.e="!eval" e "rm -rf build"', 'git -c alias.x="!xargs" x rm -rf build', 'git -c alias.v="!env" v rm -rf build', 'git -c alias.c="!command" c rm -rf build', 'git -c alias.x2="!exec" x2 rm -rf build', 'git -c alias.n="!nice" n rm -rf build', 'git config alias.r "!rm" && git r -rf build', 'git -C . -c alias.R="!rm" R -rf build']) {
+    assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  }
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push --force*)'] });
+  assert.match(ask.check(bash('git -c alias.p=push p --force')).reason, /ask rule/);
+  assert.match(ask.check(bash('git config alias.p push; git p --force origin')).reason, /ask rule/);
+  assert.doesNotMatch(ask.check(bash('git -c alias.p=push p')).reason, /ask rule/, 'the rule needs --force');
+});
+
+test('T094 round 7: pkexec and run0 get the privilege prompt like sudo', () => {
+  const y = pol(tmpWorkspace({}), 'yolo');
+  for (const c of ['pkexec ls', 'run0 ls', 'function g { pkexec ls; }; g', 'nice run0 ls']) assert.match(y.check(bash(c)).reason, /privilege escalation/, c);
+});
+
+test('T325 round 7: a find/fd name/path selection that matches a protected file is refused', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'tests/__pycache__/m.pyc': 'p', 'src/a.ts': 'y', 'src/b.pyc': 'z' });
+  const p = pol(ws, 'yolo');
+  for (const c of ['find . -iname "*.*" -delete', 'find . -name "*t*" -delete', 'find . -name "*.*s" -delete', 'fd -g "*.*" -X rm', 'find tests/.. -name "*.ts" -delete', 'find . -name "*.test.ts" -delete', 'find . -path "./tests/*" -delete', 'find . -regex ".*\\.ts" -delete', 'fd -e ts -X rm', 'fd "test" -X rm', 'find . -name "*.ts" -exec sed -i.bak s/a/b/ {} +']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.decision} ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+  for (const c of ['find . -name "*.pyc" -delete', 'find . -name __pycache__ -type d -prune -exec rm -rf {} +', 'fd -e pyc -X rm', 'find src -name "*.ts" -delete', 'find . -path "./src/*" -delete']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Round 6 (policy)
 // ---------------------------------------------------------------------------------------------------------------
 
