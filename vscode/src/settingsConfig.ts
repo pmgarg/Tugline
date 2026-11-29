@@ -44,7 +44,7 @@ export type SettingsInspect = (key: string) => SettingInspect | undefined;
  * global value counts. A unit test keeps this list in sync with package.json.
  */
 export const APPLICATION_SCOPED = new Set([
-  'baseUrl', 'extraHeaders', 'permissionMode', 'shellMode', 'autoValidate', 'webSearchProvider', 'searxngUrl', 'mcpServers', 'maxTurns', 'visibleTerminal',
+  'baseUrl', 'extraHeaders', 'permissionMode', 'shellMode', 'autoValidate', 'review', 'webSearchProvider', 'searxngUrl', 'mcpServers', 'maxTurns', 'visibleTerminal',
   'autocomplete.enabled', 'autocomplete.profile', 'autocomplete.endpoint', 'autocomplete.template', 'browser.enabled', 'approver.enabled', 'approver.profile',
   // v1.1: preview hosts (N24), next-edit model (N15) and the voice transcriber (N25) move code, audio or authority
   'preview.allowHosts', 'nes.enabled', 'nes.profile', 'voice.enabled', 'voice.transcriber', 'voice.url',
@@ -148,6 +148,9 @@ export function governedConfig(o: GovernedOptions): HarnessConfig {
   if (isPermissionMode(pm)) cfg.permissionMode = pm;
   cfg.agent.promptStyle = def('promptStyle') ?? cfg.agent.promptStyle;
   cfg.agent.autoValidate = def<boolean>('autoValidate') ?? cfg.agent.autoValidate;
+  // v1.8 F007: application scope (a workspace's .vscode/settings.json cannot turn the reviewer off); managed policy re-applies below
+  const review = def<string>('review');
+  if (review === 'off' || review === 'auto' || review === 'always') cfg.agent.review = review;
   cfg.agent.maxTurns = def<number>('maxTurns') ?? cfg.agent.maxTurns;
   cfg.shell.mode = def('shellMode') ?? cfg.shell.mode;
   cfg.permissions.protectedPaths = [...new Set([...cfg.permissions.protectedPaths, ...(def<string[]>('protectedPaths') ?? [])])];

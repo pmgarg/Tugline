@@ -119,7 +119,8 @@ run(prompt):
     if tokens > compactAt × window → compact (precomputed summary if its span is unchanged)
     reply ← LLM(messages, tools)            # streaming; dialect healed in the client
     if empty reply → nudge (≤2), count as unparseable (S18 metric)
-    if no tool calls → Stop hooks → optional validator subagent → final answer
+    if no tool calls → Stop hooks → harness check → verification nudge → optional validator subagent
+                     → independent reviewer (agent.review; needs_work → review block, continue) → final answer
     for each tool call (consecutive task calls in parallel):
       parse/repair args → coerce types → check required
       policy.check → allow | deny (recorded) | ask → approve extensions → UI (headless = deny)
@@ -134,6 +135,7 @@ Design points, each traced to the course:
 - **Thrash ceiling** (S17 §9). The same failing command N times in a row (default 4) stops the run, with a warning at N−1. Identical call plus identical result three times triggers a nudge, and six times stops the run. Eight consecutive tool errors also stop it; a command that exits non-zero is shown to the model as ordinary output but counts toward that streak.
 - **Errors are observations** (S3/S6). Unknown tools, invalid JSON, missing arguments, refusals and tool exceptions return to the model as tool results with corrective guidance. Model output never crashes the loop.
 - **Read-only calls run in parallel** when every call in the turn is read-only and pre-approved (S5/S8 fan-out).
+- **An independent reviewer before "done"** (v1.8, `agent/review.ts`). When the run changed files (`agent.review: "auto"`, or every run with `"always"`), a child session started through `spawnChild` (depth-limited, inside the run's budget pools, tainted when the run is) gets the run's requests, its diff (against the run's turn-1 checkpoint, else rebuilt from the agent's edits), the commands with exit codes and output tails, and the verification state, all in one untrusted envelope. Its authority is code, not prompt: read-only tools only, plan mode with `writeOnly: []`, and `noEscalation` (every ask is a denial; no approval extension or human is consulted). Its reply is parsed strictly (reasoning stripped as for the classifier; anything but one `{verdict, issues}` object is `needs_work` with a note). `needs_work` becomes a synthetic `[review]` message with the findings enveloped (not user intent, not in the brief) and the loop continues, at most `agent.reviewRounds` rounds; the outcome is appended to the final answer, emitted as `review` events and journaled. Only user scope or managed policy can turn it off (`clampProjectLayer`).
 - **Budgets** (S15/S16): `maxTurns`, `maxCostUsd`, `maxTokens`, daily limits (C7), a per-call timeout. Every stop has a typed reason: `end_turn | max_turns | aborted | thrashing | budget | error | llm_unavailable`.
 
 ### 3.2 The LLM client and dialect healing (`src/core/llm/`)

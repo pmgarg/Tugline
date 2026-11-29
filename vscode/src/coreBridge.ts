@@ -5,13 +5,14 @@
  *     through the core's admission point, like every agent call;
  *   - R8: the saved / skipped / failed report of flushForShell and saveDocuments;
  *   - R2: the completion badge for run_end;
+ *   - v1.8 F011: the chat line for the independent reviewer's events;
  *   - R14: the durable session state carried across agent re-creation in a live chat.
  */
 import type { Agent } from '../../src/core/agent/agent.js';
 import type { HarnessConfig } from '../../src/core/config.js';
 import type { CompletionRequest, CompletionResult, LLMClient } from '../../src/core/llm/client.js';
 import type { FlushReport } from '../../src/core/host/workspace.js';
-import type { ChatMessage, CompletionStatus } from '../../src/core/types.js';
+import type { ChatMessage, CompletionStatus, ReviewEvent, ReviewIssue } from '../../src/core/types.js';
 import type { SessionState } from '../../src/core/context/sessionState.js';
 
 // ------------------------------------------------------------ R4
@@ -107,6 +108,40 @@ export function completionBadge(c: CompletionStatus | undefined): CompletionBadg
             ? 'Automatic checks are off for this workspace; the agent\'s own test runs are not counted.'
             : 'No check ran after the last edit.';
   return { state: c.state, cls: c.state === 'verified' ? 'ok' : c.state === 'failed' ? 'fail' : 'warn', label, title: c.summary, why };
+}
+
+// ------------------------------------------------------------ v1.8 F011: the independent reviewer
+
+export interface ReviewLine {
+  /** css modifier */
+  cls: 'ok' | 'warn' | 'fail' | 'info';
+  /** codicon name */
+  icon: string;
+  /** "Reviewed: passed" | "Reviewer found N issues" | … */
+  label: string;
+  /** one plain line next to the label (round, why it did not run) */
+  detail?: string;
+  /** the issues, shown expandable (strings are rendered as text, never as HTML) */
+  issues?: { where?: string; problem: string; fix?: string }[];
+}
+
+/**
+ * The chat line for a review event (one place for the wording; the webview renders it with textContent-safe escaping and
+ * a native <details> for the issues, so no handler is needed under the strict CSP). Undefined: nothing to show.
+ */
+export function reviewLine(e: ReviewEvent): ReviewLine | undefined {
+  const round = `round ${e.round} of ${e.maxRounds}`;
+  const issues = (list: ReviewIssue[]) => list.map((i) => ({ ...(i.file ? { where: `${i.file}${i.line ? `:${i.line}` : ''}` } : {}), problem: i.problem, ...(i.fix ? { fix: i.fix } : {}) }));
+  const n = (k: number) => `${k} issue${k === 1 ? '' : 's'}`;
+  if (e.phase === 'start') return { cls: 'info', icon: 'eye', label: 'Reviewing the changes', detail: `independent reviewer, ${round}` };
+  if (e.phase === 'verdict') {
+    if (e.verdict === 'pass') return { cls: 'ok', icon: 'pass-filled', label: 'Reviewed: passed', detail: `independent reviewer, ${round}` };
+    return { cls: 'warn', icon: 'warning', label: `Reviewer found ${n(e.issues.length)}`, detail: e.note ? `${round}; ${e.note}` : round, issues: issues(e.issues) };
+  }
+  const o = e.outcome;
+  if (o.status === 'passed' || o.status === 'aborted') return undefined;
+  if (o.status === 'issues_open') return { cls: 'fail', icon: 'error', label: `${n(o.issues.length)} left open after review`, detail: o.reason, issues: issues(o.issues) };
+  return { cls: 'warn', icon: 'circle-slash', label: 'Not reviewed', detail: o.reason };
 }
 
 // ------------------------------------------------------------ R14

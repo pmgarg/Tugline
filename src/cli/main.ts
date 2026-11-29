@@ -44,7 +44,7 @@ import { killAutomation } from '../core/automation/policy/index.js';
 import { sandboxStatus } from '../core/sandbox/index.js';
 import { describeManaged, managedWarnings, TUGLINE_VERSION } from '../core/policy/managed.js';
 // v1.2 N49 (WS24): CLI parity+
-import { collectDenial, initLine, resultLine, StreamRedactor, type Denial, type OutputFormat } from './output.js';
+import { collectDenial, initLine, resultLine, reviewLines, StreamRedactor, type Denial, type OutputFormat } from './output.js';
 import { knownSecretValues } from '../core/tools/shell.js';
 import { isTheme, palette, resolveTheme, THEMES, type Palette } from './theme.js';
 import { attachVim } from './vim.js';
@@ -499,6 +499,11 @@ class TerminalUI {
         return;
       case 'assistant_message':
         this.endStream();
+        return;
+      case 'review':
+        // v1.8 F011: the independent reviewer (each round's verdict, with its issues; the outcome when it did not pass)
+        this.endStream();
+        this.out.write(reviewLines(e, c));
         return;
       case 'run_end': {
         this.endStream();

@@ -35,7 +35,8 @@ import { loadConfig } from '../src/core/config.js';
 import { DEFAULT_IDE, ideConfig } from '../src/core/host/vscode-contract.js';
 import type { AgentEvent, RunStats } from '../src/core/types.js';
 import { startMockServer, testConfig, tmpWorkspace } from './helpers.js';
-import { admittedComplete, completionBadge, flushDocuments, historyWithState, saveDocumentsReport, type DocLike } from '../vscode/src/coreBridge.js';
+import { admittedComplete, completionBadge, flushDocuments, historyWithState, reviewLine, saveDocumentsReport, type DocLike } from '../vscode/src/coreBridge.js';
+import { auditWebviewHtml, webviewShell } from '../vscode/src/webviewHtml.js';
 import { Agent } from '../src/core/agent/agent.js';
 import { LLMClient, LLMError } from '../src/core/llm/client.js';
 import { resolveProfile } from '../src/core/config.js';
@@ -1103,6 +1104,41 @@ test('R2 (VS Code): the run_end completion badge', () => {
   assert.equal(completionBadge(undefined), undefined);
   const js = fs.readFileSync(path.join(process.cwd(), 'vscode', 'media', 'main.js'), 'utf8');
   assert.match(js, /if \(e\.badge\) add\(cid, `completion \$\{e\.badge\.cls\}`/, 'the webview renders it on run_end');
+});
+
+test('F011 (VS Code): the review line ("Reviewed: passed" / "Reviewer found N issues", issues expandable) renders escaped under the strict CSP', () => {
+  // the wording, computed in the host
+  assert.deepEqual(reviewLine({ type: 'review', phase: 'verdict', round: 1, maxRounds: 2, verdict: 'pass', issues: [] }), { cls: 'ok', icon: 'pass-filled', label: 'Reviewed: passed', detail: 'independent reviewer, round 1 of 2' });
+  const evil = '<img src=x onerror="alert(1)"> & </details><script>alert(2)</script>';
+  const nw = reviewLine({ type: 'review', phase: 'verdict', round: 1, maxRounds: 2, verdict: 'needs_work', issues: [{ file: 'src/a.ts', line: 12, problem: evil, fix: 'use <b>x</b>' }, { problem: 'second' }] })!;
+  assert.equal(nw.label, 'Reviewer found 2 issues');
+  assert.equal(nw.cls, 'warn');
+  assert.deepEqual(nw.issues![0], { where: 'src/a.ts:12', problem: evil, fix: 'use <b>x</b>' });
+  assert.equal(reviewLine({ type: 'review', phase: 'verdict', round: 2, maxRounds: 2, verdict: 'needs_work', issues: [{ problem: 'p' }] })!.label, 'Reviewer found 1 issue');
+  assert.equal(reviewLine({ type: 'review', phase: 'end', round: 1, maxRounds: 2, outcome: { status: 'passed', rounds: 1, maxRounds: 2, issues: [] } }), undefined, 'the verdict line already said it');
+  assert.equal(reviewLine({ type: 'review', phase: 'end', round: 2, maxRounds: 2, outcome: { status: 'issues_open', rounds: 2, maxRounds: 2, issues: [{ problem: 'p' }], reason: 'round limit' } })!.label, '1 issue left open after review');
+  assert.equal(reviewLine({ type: 'review', phase: 'end', round: 0, maxRounds: 2, outcome: { status: 'not_run', rounds: 0, maxRounds: 2, issues: [], reason: 'budget' } })!.label, 'Not reviewed');
+  assert.equal(reviewLine({ type: 'review', phase: 'start', round: 1, maxRounds: 2 })!.cls, 'info');
+  // the webview's renderer (vscode/media/main.js reviewHtml), run on its own with the panel's own esc/ic helpers
+  const js = fs.readFileSync(path.join(process.cwd(), 'vscode', 'media', 'main.js'), 'utf8');
+  assert.match(js, /case 'review':\s*\/\/[^\n]*\n[^\n]*\n\s*if \(e\.line\) add\(cid, `review \$\{e\.line\.cls\}`, reviewHtml\(e\.line\)\);/, 'the webview renders the line on review events');
+  const pick = (re: RegExp) => js.match(re)?.[0] ?? assert.fail(`not found: ${re}`);
+  const reviewHtml = new Function(`${pick(/const ic = [^\n]*;/)}\n${pick(/const esc = [^\n]*;/)}\n${pick(/function reviewHtml\(l\) \{[\s\S]*?\n {2}\}\n/)}\nreturn reviewHtml;`)() as (l: unknown) => string;
+  const html = reviewHtml(nw);
+  assert.match(html, /^<details><summary><i class="codicon codicon-warning" aria-hidden="true"><\/i><span class="verdict">Reviewer found 2 issues<\/span><span class="why">round 1 of 2<\/span><\/summary><ol class="issues"><li>/);
+  assert.match(html, /<span class="where">src\/a\.ts:12<\/span>/);
+  assert.ok(html.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;/details&gt;&lt;script&gt;alert(2)&lt;/script&gt;'), 'reviewer text is escaped');
+  assert.ok(!/<img|<script|<b>/.test(html), 'no markup from the reviewer');
+  assert.equal((html.match(/<details>/g) ?? []).length, 1);
+  assert.equal(html.match(/<\/details>/g)?.length, 1, 'the issue text cannot close the expandable block');
+  assert.match(html, /<div class="fix">Fix: use &lt;b&gt;x&lt;\/b&gt;<\/div><\/li><li><span class="problem">second<\/span><\/li><\/ol><\/details>$/);
+  // a pass has no expandable part
+  assert.equal(reviewHtml(reviewLine({ type: 'review', phase: 'verdict', round: 1, maxRounds: 1, verdict: 'pass', issues: [] })), '<i class="codicon codicon-pass-filled" aria-hidden="true"></i><span class="verdict">Reviewed: passed</span><span class="why">independent reviewer, round 1 of 1</span>');
+  // strict CSP: the rendered markup has no inline handler, no script, no remote resource
+  const audit = auditWebviewHtml(webviewShell({ title: 't', cspSource: 'vscode-resource:', nonce: 'abc123', style: '', body: html, script: '' }));
+  assert.deepEqual(audit.problems, []);
+  // the host attaches the line to every review event it posts
+  assert.match(fs.readFileSync(path.join(process.cwd(), 'vscode', 'src', 'chat.ts'), 'utf8'), /e\.type === 'review' \? \{ \.\.\.e, line: reviewLine\(e\) \}/);
 });
 
 test('R14 (VS Code): re-creating the agent of a live chat carries the durable session state (brief, tasks, evidence)', async () => {

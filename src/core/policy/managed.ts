@@ -74,6 +74,8 @@ export interface ManagedPolicy {
   usage?: OrgUsagePolicy;
   /** N23 / R6: the external anchor every client must use (`audit.sink`: an http(s) URL or an absolute file path). */
   audit?: { sink?: string };
+  /** v1.8 F007: the independent reviewer before the final answer, for every user (replaces agent.review). */
+  review?: 'off' | 'auto' | 'always';
 }
 
 export interface OrgUsagePolicy {
@@ -142,7 +144,7 @@ export function systemManagedPath(platform: NodeJS.Platform = process.platform, 
   return '/etc/tugline/managed.json';
 }
 
-const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', '$schema', 'comment']);
+const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', '$schema', 'comment']);
 
 function validate(p: any, file: string): ManagedPolicy {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`managed policy ${file}: expected a JSON object`);
@@ -173,6 +175,7 @@ function validate(p: any, file: string): ManagedPolicy {
   url(p, 'usage');
   if (p.audit !== undefined && (typeof p.audit !== 'object' || (p.audit.sink !== undefined && (typeof p.audit.sink !== 'string' || !(/^https?:\/\//.test(p.audit.sink) || path.isAbsolute(p.audit.sink))))))
     throw new Error(`managed policy ${file}: audit.sink must be an http(s) URL or an absolute file path`);
+  if (p.review !== undefined && !['off', 'auto', 'always'].includes(p.review)) throw new Error(`managed policy ${file}: review must be "off", "auto" or "always"`);
   return p as ManagedPolicy;
 }
 
@@ -200,8 +203,12 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     remote: a.remote && b.remote ? { ...a.remote, failClosed: a.remote.failClosed || b.remote.failClosed || undefined, refreshSeconds: min(a.remote.refreshSeconds, b.remote.refreshSeconds), maxStaleSeconds: min(a.remote.maxStaleSeconds, b.remote.maxStaleSeconds) } : (a.remote ?? b.remote),
     usage: a.usage && b.usage ? { ...a.usage, failClosed: a.usage.failClosed || b.usage.failClosed || undefined, intervalSeconds: min(a.usage.intervalSeconds, b.usage.intervalSeconds) } : (a.usage ?? b.usage),
     audit: a.audit || b.audit ? { sink: a.audit?.sink ?? b.audit?.sink } : undefined,
+    // v1.8 F007: the stricter review setting (off < auto < always)
+    review: [a.review, b.review].filter((x): x is NonNullable<ManagedPolicy['review']> => !!x).sort((x, y) => REVIEW_ORDER.indexOf(x) - REVIEW_ORDER.indexOf(y)).at(-1),
   };
 }
+
+const REVIEW_ORDER = ['off', 'auto', 'always'];
 
 /** How strict a `forceSandbox` value is: a named runner (docker) beats a platform runner beats "some sandbox" beats none. */
 const SANDBOX_RANK = (v: ManagedPolicy['forceSandbox']): number => (v === 'docker' ? 3 : v === 'bwrap' || v === 'seatbelt' ? 2 : v === true || v === 'auto' ? 1 : 0);
@@ -332,6 +339,12 @@ export function applyManagedPolicy(cfg: HarnessConfig, policy: ManagedPolicy, op
     if (cur !== undefined && !valid) v.push(`limits.maxCostUsdPerDay ${JSON.stringify(cur)} is not a number ≥ 0; replaced by the managed cap ${cap}`);
     else if (valid && cur > cap) v.push(`limits.maxCostUsdPerDay ${cur} lowered to the managed cap ${cap}`);
     if (!valid || (cur as number) > cap) cfg.limits = { ...(cfg.limits ?? {}), maxCostUsdPerDay: cap };
+  }
+  if (policy.review) {
+    // v1.8 F007: the company decides whether runs are reviewed (it beats the user's agent.review)
+    const cur = (cfg.agent as { review?: string }).review;
+    if (cur !== undefined && cur !== policy.review) v.push(`agent.review "${cur}" replaced by the managed setting "${policy.review}"`);
+    (cfg.agent as { review?: string }).review = policy.review;
   }
   if (policy.audit?.sink) {
     // R6/N23: the company's anchor wins over any configured one (read through a cast until WS4's `audit` key lands on main)
