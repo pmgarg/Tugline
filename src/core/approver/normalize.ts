@@ -926,11 +926,34 @@ export function normalizeCommand(command: string): Normalized {
       // by the arguments after the alias name: `git -c alias.r='!rm' r -rf build` is `rm -rf build`
       if (prog === 'git') {
         const si = 1 + gitSubcommandIndex(real.slice(1));
-        const alias = real[si] !== undefined ? gitAliases.get(real[si]!.toLowerCase()) : undefined;
-        if (alias !== undefined) {
-          const args = real.slice(si + 1).map(quoteWord).join(' ');
-          nested.push(alias.startsWith('!') ? `${alias.slice(1)} ${args}` : `git ${alias} ${args}`);
+        // round 8: follow the whole chain: each non-! step puts its own words in front of the accumulated arguments
+        // (`alias.a="b -x"`: a ARGS → b -x ARGS), a ! step runs its value with all of them; a cycle is refused by git
+        // the arguments as written (canonical forms split `-rf`, which the alias's program would not see)
+        const raw = words.slice(at + 1);
+        const ri = gitSubcommandIndex(raw);
+        let name = real[si];
+        let args = (raw[ri] !== undefined ? raw.slice(ri + 1) : real.slice(si + 1)).map(quoteWord);
+        const seen = new Set<string>();
+        let expanded = false;
+        for (let guard = 0; guard < 32 && name !== undefined; guard++) {
+          const alias = gitAliases.get(name.toLowerCase());
+          if (alias === undefined) break;
+          if (seen.has(name.toLowerCase())) {
+            expanded = false; // git: "recursive alias", nothing runs
+            break;
+          }
+          seen.add(name.toLowerCase());
+          expanded = true;
+          if (alias.startsWith('!')) {
+            nested.push([alias.slice(1), ...args].join(' '));
+            expanded = false;
+            break;
+          }
+          const parts = alias.trim().split(/\s+/).filter(Boolean);
+          name = parts[0];
+          args = [...parts.slice(1), ...args];
         }
+        if (expanded && name !== undefined) nested.push(['git', name, ...args].join(' '));
       }
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));

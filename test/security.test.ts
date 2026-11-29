@@ -1103,6 +1103,25 @@ test('T094 round 7: a git alias runs its value followed by the arguments after t
   assert.doesNotMatch(ask.check(bash('git -c alias.p=push p')).reason, /ask rule/, 'the rule needs --force');
 });
 
+test('T094 round 8: arguments are carried through a whole git alias chain', () => {
+  const ws = tmpWorkspace({});
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm -rf build*)'] });
+  for (const c of ['git -c alias.a=b -c alias.b="!rm" a -rf build', 'git -c alias.a="b -rf" -c alias.b="!rm" a build', 'git config alias.a b && git config alias.b "!rm" && git a -rf build']) {
+    assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  }
+  // `git -c alias.a="b -x" … a -rf build` runs `rm -x -rf build`: denied by bash(rm *), and a rule for the exact order sees it
+  assert.equal(pol(ws, 'yolo', { deny: ['bash(rm *)'] }).check(bash('git -c alias.a="b -x" -c alias.b="!rm" a -rf build')).decision, 'deny');
+  assert.equal(pol(ws, 'yolo', { deny: ['bash(rm -x -rf build*)'] }).check(bash('git -c alias.a="b -x" -c alias.b="!rm" a -rf build')).decision, 'deny');
+  // 3 levels with words at each level: each step puts its words in front, so a build → b -r build → c -f -r build →
+  // rm -v -f -r build (as git runs it)
+  for (const rule of ['bash(rm *)', 'bash(rm -v -f -r build*)']) assert.equal(pol(ws, 'yolo', { deny: [rule] }).check(bash('git -c alias.a="b -r" -c alias.b="c -f" -c alias.c="!rm -v" a build')).decision, 'deny', rule);
+  assert.notEqual(pol(ws, 'yolo', { deny: ['bash(rm -r -f -v build*)'] }).check(bash('git -c alias.a="b -r" -c alias.b="c -f" -c alias.c="!rm -v" a build')).decision, 'deny', 'not in another order');
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push --force*)'] });
+  assert.match(ask.check(bash('git -c alias.a="b --force" -c alias.b=push a origin')).reason, /ask rule/);
+  // a cycle is refused by git: nothing runs
+  assert.notEqual(pol(ws, 'yolo', { deny: ['bash(rm *)'] }).check(bash('git -c alias.a=b -c alias.b=a a -rf build')).decision, 'deny');
+});
+
 test('T094 round 7: pkexec and run0 get the privilege prompt like sudo', () => {
   const y = pol(tmpWorkspace({}), 'yolo');
   for (const c of ['pkexec ls', 'run0 ls', 'function g { pkexec ls; }; g', 'nice run0 ls']) assert.match(y.check(bash(c)).reason, /privilege escalation/, c);
