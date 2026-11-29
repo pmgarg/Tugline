@@ -26,7 +26,7 @@ import type { Agent } from '../agent.js';
 import type { HarnessConfig } from '../../config.js';
 import { EXTERNAL_PRESETS, externalAgentGate, resolveExternal, startMeteringProxy, substitute, type ExternalArm } from '../../eval/external.js';
 import { BRIDGE_JS, BRIDGE_PORT } from '../../sandbox/index.js';
-import { admitCall, prepareAdmission, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
+import { admitCall, prepareAdmission, requestOutputTokens, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
 import type { ChatMessage } from '../../types.js';
 import { costOf } from '../../llm/client.js';
 import { scrubbedEnv } from '../../tools/shell.js';
@@ -176,9 +176,10 @@ export async function runExternalOnce(o: {
       try {
         const j = JSON.parse(body.toString('utf8'));
         const messages = Array.isArray(j.messages) ? j.messages : [{ role: 'user', content: JSON.stringify(j.input ?? j.prompt ?? j) }];
-        req = { messages, maxTokens: Number(j.max_tokens ?? j.max_completion_tokens ?? j.max_output_tokens) || undefined };
+        // T391 round 3: the call's worst-case output is reserved until it settles (the request's own limit, or the profile's)
+        req = { messages, maxTokens: requestOutputTokens(j, profile) };
       } catch {
-        req = { messages: [{ role: 'user', content: body.toString('utf8') }] };
+        req = { messages: [{ role: 'user', content: body.toString('utf8') }], maxTokens: requestOutputTokens(undefined, profile) };
       }
       try {
         tickets.push(withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); })));

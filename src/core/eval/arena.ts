@@ -22,7 +22,7 @@
  * Every model call is admitted and metered the same way: our agents through their own admission scope, an external
  * agent through the metering proxy's gate (budget, C7 limits, ledger kind "arena"). The run is journaled.
  */
-import { admitCall, prepareAdmission, settleCall, withAdmissionScope, type AdmissionScope, type Ticket } from '../llm/admission.js';
+import { admitCall, prepareAdmission, requestOutputTokens, settleCall, withAdmissionScope, type AdmissionScope, type Ticket } from '../llm/admission.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -329,9 +329,10 @@ function externalGate(o: ArenaOptions, sessionId: string, role: string, profile:
       try {
         const j = JSON.parse(body.toString('utf8'));
         const messages = Array.isArray(j.messages) ? j.messages : [{ role: 'user', content: JSON.stringify(j.input ?? j.prompt ?? j) }];
-        req = { messages, maxTokens: Number(j.max_tokens ?? j.max_completion_tokens ?? j.max_output_tokens) || undefined };
+        // T391 round 3: the call's worst-case output is reserved until it settles (the request's own limit, or the profile's)
+        req = { messages, maxTokens: requestOutputTokens(j, profile) };
       } catch {
-        req = { messages: [{ role: 'user', content: body.toString('utf8') }] };
+        req = { messages: [{ role: 'user', content: body.toString('utf8') }], maxTokens: requestOutputTokens(undefined, profile) };
       }
       try {
         tickets.push(withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); })));

@@ -46,7 +46,7 @@ import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
 import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, sandboxPlaceholderPaths, setGitConfigSandboxedHook, setPlaceholderBusyHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
-import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
+import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, requestedRunner, realPathOf, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { isolationOf, type WorktreeIsolation } from './isolation.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
 import { writeScopeOf, resolveWriteScope, type ResolvedWriteScope } from './writeScope.js';
@@ -334,12 +334,9 @@ export function expandHome(p: string): string {
   return p === '~' ? os.homedir() : p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
 }
 
+/** T432/T435 round 3: the real path, also of a path that does not exist yet (its deepest existing ancestor's): settings.ts realPathOf */
 function realOr(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return realPathOf(p);
 }
 
 function networkMode(sb: SandboxConfig): 'none' | 'proxy' | 'host' {
@@ -349,7 +346,9 @@ function networkMode(sb: SandboxConfig): 'none' | 'proxy' | 'host' {
 
 function writableDirs(cfg: HarnessConfig, sb: SandboxConfig, o: { extras?: boolean } = {}): string[] {
   const dirs = [...sb.allowWrite.map(expandHome), ...(o.extras === false ? [] : cfg.permissions.additionalDirectories)];
-  return [...new Set(dirs.map((d) => path.resolve(d)))];
+  // T432/T435 round 3: real paths (Landlock, bwrap and Seatbelt alike), so the split around a read-only or scoped
+  // workspace sees a directory that contains it through a symlink
+  return [...new Set(dirs.map((d) => realOr(d)))];
 }
 
 /**
@@ -763,7 +762,8 @@ export function seatbeltProfile(opts: { workspace: string; writable: string[]; r
     const allow = [...(scope?.dirs ?? []).map((d) => `  (subpath ${sbplString(realOr(d))})`), ...(scope?.files ?? []).map((f) => `  (literal ${sbplString(realOr(f))})`), ...(iso && within(realOr(iso.tmp), ws) ? [`  (subpath ${sbplString(realOr(iso.tmp))})`] : [])];
     if (allow.length) lines.push(`(allow file-write*\n${allow.join('\n')})`);
   }
-  if (opts.readOnly.length) lines.push(`(deny file-write*\n${opts.readOnly.map((r) => `  (subpath ${sbplString(path.resolve(ws, r))})`).join('\n')})`);
+  // T435 round 3: Seatbelt matches real paths: a read-only path reached through a symlink is denied at its target
+  if (opts.readOnly.length) lines.push(`(deny file-write*\n${[...new Set(opts.readOnly.flatMap((r) => [path.resolve(ws, r), realOr(path.resolve(ws, r))]))].map((r) => `  (subpath ${sbplString(r)})`).join('\n')})`);
   // N36: credential stores are unreadable (and unwritable), not just read-only
   if (opts.denyRead?.length) lines.push(`(deny file-read* file-write*\n${opts.denyRead.map((d) => `  (subpath ${sbplString(realOr(d))})`).join('\n')})`);
   if (restrictive && opts.network === 'host') lines.push('(allow network*)');

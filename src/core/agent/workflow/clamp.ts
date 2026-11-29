@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { PermissionMode } from '../../types.js';
 import { modeWithin } from '../../permissions/authority.js';
-import { matchDomain } from '../../sandbox/proxy.js';
+import { hostEntryWithin } from '../../sandbox/proxy.js';
 import { limitState } from '../../llm/admission.js';
 import { ToolError } from '../../tools/types.js';
 import { maxSubagentDepth } from '../nesting.js';
@@ -106,9 +106,9 @@ export function clampChild(req: ChildRequest, parent: ParentAuthority): Granted 
     out.roots = ok;
   }
   if (req.domains) {
-    // a requested domain is kept only when the parent's own allowlist would let that exact host through
-    // (a wildcard request like "*.example.com" needs the same wildcard, or "*", in the parent's list)
-    const ok = req.domains.filter((d) => parent.domains.includes(d) || parent.domains.includes('*') || (!d.includes('*') && !!matchDomain(d, parent.domains)));
+    // a requested domain is kept only when one entry of the parent's own allowlist admits every host and port it
+    // does (T431 round 3: "api.example.org", every port, is not within "api.example.org:443"; "*" only within "*")
+    const ok = req.domains.filter((d) => hostEntryWithin(d, parent.domains));
     const extra = req.domains.filter((d) => !ok.includes(d));
     if (extra.length) clamps.push({ field: 'domains', requested: req.domains, granted: ok, reason: `network domains the parent may not reach were removed: ${extra.join(', ')}` });
     out.domains = ok;

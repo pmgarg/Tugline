@@ -57,7 +57,6 @@ import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
 import { sandboxConfig } from '../sandbox/index.js';
 import { sandboxWidenings } from '../sandbox/narrows.js'; // v1.8 T464
-import { matchDomain } from '../sandbox/proxy.js';
 import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
 import { addToBrief, briefFromMessages, briefToolText, renderBrief, type TaskBrief } from '../context/brief.js';
 import { agentsMdVerifyCommands, classifyCheck, completionStatus, definitionChanges, fileVersion, onlyNewTests, snapshotCheckDefinitions, verificationNudge, zeroTestsReported } from '../context/verification.js';
@@ -1322,6 +1321,8 @@ export class Agent {
     }
   }
 
+  /** T391 round 3: what this agent's in-flight model calls hold against agent.maxTokens / maxCostUsd (one object: the scope is rebuilt per call) */
+  private readonly runInFlight = { tokens: 0, costUsd: 0 };
   /** v1.1 R4: who is calling, for the admission point every model request goes through (llm/admission.ts). */
   private admissionScope(role = 'main'): AdmissionScope {
     const self = this;
@@ -1335,7 +1336,7 @@ export class Agent {
       depth: this.depth,
       kind: 'agent',
       role,
-      run: { maxCostUsd: a.maxCostUsd, maxTokens: a.maxTokens, spent: () => ({ costUsd: self.stats.costUsd, tokens: self.stats.promptTokens + self.stats.completionTokens }) },
+      run: { maxCostUsd: a.maxCostUsd, maxTokens: a.maxTokens, spent: () => ({ costUsd: self.stats.costUsd, tokens: self.stats.promptTokens + self.stats.completionTokens }), held: this.runInFlight },
       // v1.2 N18: the budgets inherited from ancestors (and this run's own), checked and reserved on every call
       get pools() {
         return self.budgetPools();
@@ -3219,8 +3220,7 @@ export class Agent {
     // network, allowlist, env scrubbing; invalid child settings too): see sandbox/narrows.ts for each order
     broader.push(...sandboxWidenings(this.config, child.config));
     if (mine !== undefined && theirs !== undefined) {
-      const extraDomains = theirs.filter((d) => !mine.includes(d) && !mine.includes('*') && (d.includes('*') || !matchDomain(d, mine)));
-      if (extraDomains.length) broader.push(`network domains the parent may not reach: ${extraDomains.join(', ')}`);
+      // the allowlist itself (host and port), web.allowHosts and browser.attachedAllowDomains: sandboxWidenings (T431/T464 round 3)
       // T431: the network mode too (none < proxy to the allowlist < host): an allowlist is no limit when the child's network is "host"
       const NET = { none: 0, proxy: 1, host: 2 } as const;
       const netOf = (sb: NonNullable<typeof mySb>) => (sb.network === 'auto' ? (sb.allowDomains.length ? 'proxy' : 'none') : sb.network);

@@ -377,6 +377,40 @@ function fileLines(text: string): string[] {
 
 type FileCheck = { ok: true; cite: Citation; anchor: boolean } | { ok: false; why: string };
 
+/**
+ * T465 round 3: where a path that does not exist would be: the real path of its deepest existing ancestor with the
+ * rest appended, following a dangling symlink on the way to its target (bounded). Never says whether the end exists.
+ */
+function wouldResolveTo(p: string, depth = 0): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    /* resolved below */
+  }
+  let cur = p;
+  const rest: string[] = [];
+  for (;;) {
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      st = undefined;
+    }
+    if (st) {
+      try {
+        if (st.isSymbolicLink() && depth < 40) return wouldResolveTo(path.join(path.resolve(fs.realpathSync(path.dirname(cur)), fs.readlinkSync(cur)), ...rest.reverse()), depth + 1);
+        return path.join(fs.realpathSync(cur), ...rest.reverse());
+      } catch {
+        return p;
+      }
+    }
+    const up = path.dirname(cur);
+    if (up === cur) return p;
+    rest.push(path.basename(cur));
+    cur = up;
+  }
+}
+
 /** F029: validate one file citation (path inside the workspace by real path, readable, range exists, quote in range, code). */
 function checkFile(root: string, e: Record<string, unknown>, o: CitationContext): FileCheck {
   const bad = (why: string): FileCheck => ({ ok: false, why });
@@ -398,7 +432,16 @@ function checkFile(root: string, e: Record<string, unknown>, o: CitationContext)
   try {
     real = fs.realpathSync(lexical);
   } catch {
-    return bad(`${p} does not exist`);
+    // T465 round 3: a path that does not resolve may still lead out through a symlink (ws/l -> the parent, a dangling
+    // ws/l2 -> /elsewhere/missing): where it would be decides first, so "does not exist" is said only inside
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(root);
+    } catch {
+      return bad(`${p} is outside the workspace`);
+    }
+    const rel = path.relative(rootReal, wouldResolveTo(lexical));
+    return bad(rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel) ? `${p} does not exist` : `${p} is outside the workspace`);
   }
   // realInside compares real paths: `..` segments and symlinks that lead out are both outside
   if (!realInside(real, root)) return bad(`${p} is outside the workspace`);

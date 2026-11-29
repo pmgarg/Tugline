@@ -25,7 +25,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SpawnSpec } from '../tools/shell.js';
 import { LANDLOCK_HELPER_PY } from './landlockHelper.js';
-import { within } from './settings.js';
+import { realPathOf, within } from './settings.js';
 
 export interface LandlockProbe {
   ok: boolean;
@@ -150,7 +150,12 @@ export function readGrants(deny: string[], root = '/', list = listDir, dir = isD
 }
 
 /** The helper invocation for a command. */
-export function landlockSpec(spec: SpawnSpec, pol: LandlockPolicy, probe: LandlockProbe = landlockProbe()): SpawnSpec {
+export function landlockSpec(spec: SpawnSpec, pol0: LandlockPolicy, probe: LandlockProbe = landlockProbe()): SpawnSpec {
+  // T432/T435 round 3: every path compared and granted as its real path (Landlock opens a granted path and follows
+  // its links: a writable directory that reaches the workspace's parent through a symlink was split lexically, so not
+  // at all, and granted whole); scope paths are real already (resolveWriteScope)
+  const real = (ps: string[]) => [...new Set(ps.map(realPathOf))];
+  const pol: LandlockPolicy = { ...pol0, workspace: realPathOf(pol0.workspace), writable: real(pol0.writable), denyRead: real(pol0.denyRead) };
   // review finding 5: Landlock only adds rights, so a writable root that CONTAINS a credential store (the home
   // directory as workspace, ~/.config in allowWrite) is split around it exactly like the read grants: its other
   // children are granted, the store gets nothing

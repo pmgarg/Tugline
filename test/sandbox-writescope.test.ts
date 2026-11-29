@@ -249,6 +249,93 @@ test('T432/T435 [spec]: Landlock grants write only to the scope inside the works
 });
 const within = (c: string, p: string) => c === p || c.startsWith(p + path.sep);
 
+test('T432/T435 round 3 [spec]: every writable and read-only path is compared and granted as its real path (a missing one by its deepest existing ancestor): a directory that contains the workspace through a symlink is split around it, not granted whole', async () => {
+  const { realPathOf } = await import('../src/core/sandbox/settings.js');
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t435r3-')));
+  const ws = path.join(parent, 'ws');
+  for (const d of ['ws/sub', 'ws/other', 'sibling']) fs.mkdirSync(path.join(parent, d), { recursive: true });
+  const link = path.join(fs.realpathSync(os.tmpdir()), `oh-t435r3-link-${process.pid}`);
+  fs.rmSync(link, { force: true });
+  fs.symlinkSync(parent, link);
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t435r3-scr-')));
+  try {
+    assert.equal(realPathOf(link), parent);
+    assert.equal(realPathOf(path.join(link, 'ws', 'not', 'yet')), path.join(ws, 'not', 'yet'), 'a missing path: the real path of its deepest existing ancestor, the rest appended');
+    assert.equal(realPathOf('/no-such-root-oh/x'), '/no-such-root-oh/x');
+    const rwOf = (pol: any): string[] => {
+      const s = landlockSpec({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [link], denyRead: [], filesystem: 'workspace-write', network: 'none', scratch, requireNetwork: false, ...pol }, fakeLandlock);
+      const f = s.args.find((x) => x.startsWith('@'))!.slice(1);
+      const rw = JSON.parse(fs.readFileSync(f, 'utf8')).rw as string[];
+      fs.rmSync(f, { force: true });
+      return rw;
+    };
+    for (const pol of [{ writeScope: { dirs: [path.join(ws, 'sub')], files: [] } }, { filesystem: 'read-only' }, { workspace: path.join(link, 'ws'), filesystem: 'read-only' }]) {
+      const rw = rwOf(pol);
+      assert.ok(!rw.some((p) => p === link || p === parent || p === ws || p === path.join(ws, 'other')), `${JSON.stringify(pol)}: the link, the containing directory and the workspace are not granted:\n${rw.join('\n')}`);
+      assert.ok(rw.includes(path.join(parent, 'sibling')), `${JSON.stringify(pol)}: the rest of the containing directory is:\n${rw.join('\n')}`);
+    }
+    // the sandbox config's writable directories are real paths (what bwrap binds and Seatbelt allows)
+    const cfg = testConfig('http://127.0.0.1:9/v1', { ...BASE, ...SB, sandbox: { ...SB.sandbox, allowWrite: [link, path.join(link, 'missing', 'dir')] } }) as HarnessConfig;
+    const wrap = commandWrapperFor(cfg)!;
+    const args = wrap({ file: '/bin/true', args: [], cwd: ws, env: {} } as any).args;
+    assert.ok(!args.includes(link), `bwrap never binds the link itself (a second way into the workspace): ${args.join(' ')}`);
+    assert.ok(args.includes(parent), args.join(' '));
+    // Seatbelt: a writable directory and a read-only path through links appear as their targets
+    fs.symlinkSync(path.join(parent, 'sibling'), path.join(ws, 'ro-link'));
+    const prof: string = sbx.seatbeltProfile({ workspace: ws, writable: [link], readOnly: ['ro-link'], network: 'none', filesystem: 'read-only' });
+    assert.match(prof, new RegExp(`\\(allow file-write\\*[^]*\\(subpath "${parent}"\\)`));
+    assert.match(prof, new RegExp(`\\(deny file-write\\*\\n  \\(subpath "${ws}"\\)\\)`));
+    assert.ok(prof.lastIndexOf(`(subpath "${path.join(parent, 'sibling')}")`) > prof.indexOf(`(deny file-write*\n  (subpath "${ws}"))`), `the read-only link's target is denied:\n${prof}`);
+  } finally {
+    fs.rmSync(link, { force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** writes each argument (a path), printing path=written or path=<error code> (an inline script: the workspace may be read-only) */
+const WRITER = "const fs=require('fs');for(const p of process.argv.slice(1)){try{fs.writeFileSync(p,'probe\\n');console.log(p+'=written')}catch(e){console.log(p+'='+e.code)}}";
+/** What a scoped (writeOnly sub/**) and a read-only workspace's commands may write when sandbox.allowWrite names the workspace's parent through a symlink (cwd paths and the link path). */
+async function throughLink(runner: string): Promise<{ written: string[]; ok: boolean }> {
+  const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t435r3-run-')));
+  const ws = path.join(parent, 'ws');
+  for (const d of ['ws/sub', 'ws/other', 'sibling']) fs.mkdirSync(path.join(parent, d), { recursive: true });
+  const link = path.join(fs.realpathSync(os.tmpdir()), `oh-t435r3-rl-${process.pid}-${runner}`);
+  fs.rmSync(link, { force: true });
+  fs.symlinkSync(parent, link);
+  const written: string[] = [];
+  let ok = true;
+  try {
+    for (const [label, over, targets] of [
+      ['write scope sub/**', { permissions: { writeOnly: ['sub/**'] } }, ['sub/ok.txt', 'other/x.txt', 'top.txt', `${link}/ws/other/y.txt`, `${parent}/sibling/s.txt`]],
+      ['filesystem read-only', { sandbox: { filesystem: 'read-only' } }, ['top.txt', `${link}/ws/top2.txt`, `${parent}/sibling/s2.txt`]],
+    ] as const) {
+      const cfg = testConfig('http://127.0.0.1:9/v1', { ...BASE, ...SB, shell: { sandbox: runner, requireSandbox: true }, ...over, sandbox: { ...SB.sandbox, allowWrite: [link], ...((over as any).sandbox ?? {}) } }) as HarnessConfig;
+      const r = await execCommand({ shellCommand: `node -e "${WRITER}" ${targets.join(' ')}`, cwd: ws, timeoutMs: 30_000, env: scrubbedEnv(cfg.shell.scrubEnv), wrap: commandWrapperFor(cfg) });
+      const res = results(r.output);
+      for (const t of targets) if (res[t] === 'written' && !/sub\/ok\.txt|sibling/.test(t)) written.push(`${runner}, ${label}: ${t}`);
+      if (label.startsWith('write') && res['sub/ok.txt'] !== 'written') ok = false;
+      if (res[`${parent}/sibling/${label.startsWith('write') ? 's' : 's2'}.txt`] !== 'written') ok = false;
+    }
+  } finally {
+    fs.rmSync(link, { force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+  return { written, ok };
+}
+
+test('T432/T435 round 3 [landlock]: under real Landlock a writable directory that contains the workspace through a symlink no longer makes a scoped or read-only workspace writable (by cwd paths or the link path); the rest of it stays writable', { skip: !sbx.runnerAvailable('landlock') && 'needs Landlock (Linux 6.2+, ABI >= 3)', timeout: 120_000 }, async () => {
+  const r = await throughLink('landlock');
+  assert.deepEqual(r.written, []);
+  assert.ok(r.ok, 'the scope and the rest of the containing directory are writable');
+});
+
+test('T432/T435 round 3 [bwrap]: under bwrap the same: the symlinked containing directory is bound at its real path, not at the link (which reached the workspace writable)', { skip: NO_BWRAP, timeout: 120_000 }, async () => {
+  const r = await throughLink('bwrap');
+  assert.deepEqual(r.written, []);
+  assert.ok(r.ok, 'the scope and the rest of the containing directory are writable');
+});
+
 test('T432 [args]: per-command containers mount the workspace read-only and the scope writable; a scope path that is protected stays read-only', () => {
   const r = containerRunArgs({ image: 'img', network: 'none', mountRoot: '/w', readOnly: ['/w/sub/tests', '/w/.vscode'], readOnlyWorkspace: true, writable: ['/w/sub', '/w/.vscode', '/elsewhere'] } as any, '/w', ['true']);
   const v = r.args.filter((_, i) => r.args[i - 1] === '-v');

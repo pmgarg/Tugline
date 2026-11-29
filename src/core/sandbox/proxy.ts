@@ -92,6 +92,40 @@ function entryMatches(entry: string, host: string, port?: number): boolean {
   return host === e;
 }
 
+/**
+ * T431/T464 round 3: is the host-list entry `child` covered by one of `parent`'s? Entries are `host`, `host:port`,
+ * `[v6]:port`, `*.domain`, `.domain` (the proxy's "domain and its subdomains") or `*`. `apexWildcard` (web.allowHosts
+ * and browser lists, matched by hostMatches): `*.x` also matches x itself and `.x` is only a literal name; the
+ * proxy's `*.x` does not match x. A parent entry with a port covers only
+ * child entries with that port; one without covers every port.
+ */
+export function hostEntryWithin(child: string, parent: readonly string[], apexWildcard = false): boolean {
+  const split = (entry: string): { h: string; port?: number } => {
+    const t = String(entry).trim().toLowerCase().replace(/\.$/, '');
+    const m = /^\[([^\]]+)\]:(\d+)$/.exec(t) ?? /^([^:\[\]]+):(\d+)$/.exec(t);
+    return m ? { h: m[1]!.replace(/\.$/, ''), port: Number(m[2]) } : { h: t.replace(/^\[|\]$/g, '') };
+  };
+  const c = split(child);
+  if (!c.h) return true; // an empty entry matches nothing
+  // what the child entry admits, as [base, includes the base itself, includes subdomains]
+  const admits = (h: string, apex: boolean): [string, boolean, boolean] =>
+    h === '*' ? ['', true, true] : h.startsWith('*.') ? [h.slice(2), apex, true] : h.startsWith('.') && !apex ? [h.slice(1), true, true] : [h, true, false];
+  const [cb, cSelf, cSubs] = admits(c.h, apexWildcard);
+  return parent.some((pe) => {
+    const p = split(pe);
+    if (!p.h) return false;
+    if (p.port !== undefined && p.port !== c.port) return false;
+    const [pb, pSelf, pSubs] = admits(p.h, apexWildcard);
+    if (p.h === '*') return true;
+    if (c.h === '*') return false;
+    const under = (b: string) => b.endsWith('.' + pb);
+    // every host the child admits must be one the parent admits
+    const selfOk = !cSelf || (cb === pb ? pSelf : pSubs && under(cb));
+    const subsOk = !cSubs || (pSubs && (cb === pb || under(cb)));
+    return selfOk && subsOk;
+  });
+}
+
 /** The allowlist entry that admits `host` (on `port`, for `host:port` entries), if any. */
 export function matchDomain(host: string, allow: string[], port?: number): string | undefined {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
