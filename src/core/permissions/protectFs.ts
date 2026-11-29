@@ -27,9 +27,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
+import { isGitDirLayout, pointerTarget } from './nestedGit.js';
 
 /** `.git/` paths the guard watches; everything else under `.git/` is git's own bookkeeping. */
-const GIT_GUARDED = /^\.git(?:$|\/hooks(?:\/|$)|\/config$|\/info\/attributes$|\/modules\/(?:.+\/)?(?:config|hooks(?:\/.*)?|info\/attributes)$)/;
+const GIT_GUARDED = /^\.git(?:$|\/hooks(?:\/|$)|\/(?:config|config\.worktree|commondir)$|\/info\/attributes$|\/worktrees\/[^/]+\/(?:commondir|gitdir|config\.worktree)$|\/modules\/(?:.+\/)?(?:config|config\.worktree|commondir|hooks(?:\/.*)?|info\/attributes)$)/;
 /** Inside `.git/modules/<name>/…` only these are walked (objects, refs and logs are git's own state). */
 const GIT_MODULE_SKIP = new Set(['objects', 'refs', 'logs', 'lfs', 'index', 'packed-refs', 'FETCH_HEAD', 'ORIG_HEAD', 'HEAD', 'COMMIT_EDITMSG', 'description']);
 /** Paths under the protected set the harness itself writes (never through the model's shell). */
@@ -73,6 +74,10 @@ export interface ProtectedEntry {
   ctimeMs?: number;
   hash?: string;
   link?: string;
+  /** T329: this directory is a git dir by layout (HEAD + objects/ + refs/, or HEAD + commondir), not the root .git */
+  gitDir?: true;
+  /** T329: recorded because it is a control file of such a git dir (hooks/ is then mounted read-only whole) */
+  ctl?: true;
 }
 export type ProtectedFingerprint = Map<string, ProtectedEntry>;
 
@@ -113,7 +118,35 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
   const fp: ProtectedFingerprint = new Map();
   let count = 0;
   let truncated = false;
-  const visit = (rel: string, wildRoot: boolean) => {
+  const wsReal = realOr(workspace);
+  const rootGit = path.join(wsReal, '.git');
+  /** git dirs found through a gitfile or a commondir (T329 C): recorded after the walk, wherever they are */
+  const pointed: string[] = [];
+  const follow = (fileRel: string) => {
+    const t = pointerTarget(path.join(workspace, fileRel));
+    const tr = t && realOr(t);
+    if (!tr) return;
+    const r = path.relative(wsReal, tr);
+    if (r === '' || r.startsWith('..') || path.isAbsolute(r)) return; // outside the workspace: the guard removes the pointer
+    const rel = r.split(path.sep).join('/');
+    if (rel === '.git' || rel.startsWith('.git/')) return; // the root repository's own (guarded as the root)
+    pointed.push(rel);
+  };
+  /** A git dir that is not the root .git: record it and its control files (never its objects, refs …). */
+  const gitDirAt = (rel: string, st: fs.Stats) => {
+    const abs = path.join(workspace, rel);
+    fp.set(rel, { ...entryOf(abs, st, hash), gitDir: true });
+    for (const c of ['config', 'config.worktree', 'commondir', 'info/attributes']) visit(`${rel}/${c}`, false, true);
+    visit(`${rel}/hooks`, false, true);
+    let wts: string[] = [];
+    try {
+      wts = fs.readdirSync(path.join(abs, 'worktrees'));
+    } catch {
+      /* none */
+    }
+    for (const w of wts) for (const c of ['commondir', 'gitdir', 'config.worktree']) visit(`${rel}/worktrees/${w}/${c}`, false, true);
+  };
+  const visit = (rel: string, wildRoot: boolean, ctl = false) => {
     if (count++ > maxEntries) {
       truncated = true;
       return;
@@ -125,18 +158,28 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
     } catch {
       return;
     }
-    const hit = rel !== '' && set.match(rel);
-    if (hit) fp.set(rel, entryOf(abs, st, hash));
-    if (!st.isDirectory()) return;
-    if (rel === '.git') {
-      // only code that runs later is guarded inside .git (objects, refs, index … are git's own state):
-      // config, hooks, info/attributes (filters), and the same for every submodule under .git/modules
-      for (const r of ['.git/config', '.git/hooks', '.git/info/attributes', '.git/modules']) visit(r, false);
+    const hit = rel !== '' && (ctl || set.match(rel));
+    if (hit) fp.set(rel, ctl ? { ...entryOf(abs, st, hash), ctl: true } : entryOf(abs, st, hash));
+    if (ctl && st.isFile() && /(?:^|\/)commondir$/.test(rel)) follow(rel);
+    if (!st.isDirectory()) {
+      // a nested gitfile (`sub/.git`): its git dir is guarded too, wherever it is in the workspace
+      if (rel !== '.git' && path.basename(rel) === '.git' && st.isFile()) follow(rel);
+      // T334: the root repository's commondir (and its worktrees'): what it points at inside the workspace is guarded
+      if (st.isFile() && (rel === '.git/commondir' || /^\.git\/worktrees\/[^/]+\/commondir$/.test(rel))) follow(rel);
       return;
     }
-    if (rel !== '.git' && path.basename(rel) === '.git') {
-      // T329: a nested repository's git dir: like the root one, only what runs code later (not objects, refs …)
-      for (const r of ['config', 'hooks', 'info/attributes']) visit(`${rel}/${r}`, false);
+    if (rel === '.git') {
+      // only code that runs later is guarded inside .git (objects, refs, index … are git's own state): config,
+      // config.worktree, commondir (T334), hooks, info/attributes, worktrees/<n>/{commondir,gitdir,config.worktree},
+      // and the same for every submodule under .git/modules
+      for (const r of ['.git/config', '.git/config.worktree', '.git/commondir', '.git/hooks', '.git/info/attributes', '.git/modules']) visit(r, false);
+      let wts: string[] = [];
+      try {
+        wts = fs.readdirSync(path.join(abs, 'worktrees'));
+      } catch {
+        /* none */
+      }
+      for (const w of wts) for (const c of ['commondir', 'gitdir', 'config.worktree']) visit(`.git/worktrees/${w}/${c}`, false);
       return;
     }
     if (rel.startsWith('.git/modules/') && !/\/hooks(?:\/|$)/.test(rel)) {
@@ -150,13 +193,26 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
       for (const n of names) if (!GIT_MODULE_SKIP.has(n)) visit(`${rel}/${n}`, false);
       return;
     }
-    if (wildRoot && SKIP_DIRS.has(path.basename(rel)) && !hit) return;
+    if (ctl) {
+      // inside a git dir's hooks/: everything is a control file
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(abs);
+      } catch {
+        return;
+      }
+      for (const n of names) visit(`${rel}/${n}`, false, true);
+      return;
+    }
     let names: string[];
     try {
       names = fs.readdirSync(abs);
     } catch {
       return;
     }
+    // T329 B: a git dir by layout (a nested .git, an embedded bare repository, a gitdir store), not only by name
+    if (rel !== '' && (path.basename(rel) === '.git' || isGitDirLayout(abs, names)) && !within(realOr(abs), rootGit)) return gitDirAt(rel, st);
+    if (wildRoot && SKIP_DIRS.has(path.basename(rel)) && !hit) return;
     for (const n of names) visit(rel ? `${rel}/${n}` : n, wildRoot);
   };
   for (const b of set.bases) {
@@ -175,11 +231,38 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
     }
     visit(b, b === '' || !!set.wild?.has(b));
   }
+  // T329 C: git dirs that a gitfile or a commondir points at, also when they do not look like one by themselves
+  for (let i = 0; i < pointed.length && i < 1000; i++) {
+    const rel = pointed[i]!;
+    if (fp.get(rel)?.gitDir) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(path.join(workspace, rel));
+    } catch {
+      continue;
+    }
+    // only a real git dir (git ignores one without HEAD and objects/refs or a commondir), never an ordinary folder a
+    // pointer names (its config or hooks/ are the project's files)
+    if (st.isDirectory() && !st.isSymbolicLink() && isGitDirLayout(path.join(workspace, rel))) gitDirAt(rel, st);
+  }
   return { fp, truncated };
 }
 
+function realOr(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function within(child: string, parent: string): boolean {
+  const r = path.relative(parent, child);
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+}
+
 function same(a: ProtectedEntry, b: ProtectedEntry): boolean {
-  if (a.type !== b.type || a.link !== b.link || (a.mode & 0o7777) !== (b.mode & 0o7777)) return false;
+  if (a.type !== b.type || a.link !== b.link || (a.mode & 0o7777) !== (b.mode & 0o7777) || !!a.gitDir !== !!b.gitDir) return false;
   if (a.type !== 'file') return true;
   if (a.ino !== b.ino || a.ctimeMs !== b.ctimeMs) return false;
   if (a.hash && b.hash) return a.hash === b.hash && a.size === b.size;
@@ -406,7 +489,7 @@ export function readOnlyRoots(workspace: string, set: ProtectedSet): string[] {
     if (roots.some((r) => rel === r || rel.startsWith(r + '/'))) continue;
     // A directory whose every descendant is in the set (`tests/**`) is mounted whole.
     const e = fp.get(rel)!;
-    if (e.type === 'dir' && set.match(`${rel}/__oh_probe__/x`)) roots.push(rel);
+    if (e.type === 'dir' && !e.gitDir && (e.ctl || set.match(`${rel}/__oh_probe__/x`))) roots.push(rel);
     else if (e.type === 'file') roots.push(rel); // links are not mounted over (a bind follows them)
   }
   return roots.map((r) => path.join(workspace, r));

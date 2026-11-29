@@ -1,19 +1,18 @@
 /**
- * T329: nested git repositories (below the workspace root) that an agent command creates are KEPT (cloning a
- * library into the workspace to read or patch it is ordinary work) but neutralised: everything in them that makes the
- * user's own git run a program later is removed.
- *   - config (and config.worktree): core.fsmonitor, core.hooksPath, core.sshCommand, core.pager, core.editor,
- *     core.askPass, core.gitProxy, credential[.<url>].helper, filter.<x>.{clean,smudge,process}, diff.external,
- *     diff.<x>.{textconv,command}, merge.<x>.driver, {merge,diff}tool.<x>.cmd, remote.<x>.{uploadpack,receivepack},
- *     uploadpack.packObjectsHook, include.path, includeIf.<cond>.path, sequence.editor, gpg[.<fmt>].program,
- *     pager.<cmd>, web.browser, browser.<x>.{cmd,path}, interactive.diffFilter, sendemail.{smtpServer,toCmd,ccCmd},
- *     protocol[.ext].allow, url.<ext::…>.insteadOf, and any value starting with "!" (alias.<x>, submodule.<x>.update);
- *     lines that cannot be parsed are dropped too (fail closed);
- *   - hooks/: every entry that is not a `*.sample`;
- *   - info/attributes: lines that name a filter, diff or merge driver.
- * A `.git` FILE (gitfile) is followed to its git dir: one inside the workspace is neutralised the same way (and its
- * commondir); one outside the workspace cannot be checked, so the gitfile is removed. A `.git` symlink is removed.
- * Existing nested repositories are not touched here: their config and hooks stay protected (restored when changed).
+ * T329 / T334: git control structures inside the workspace other than the root repository's own `.git`.
+ *
+ * A git dir is recognised by its LAYOUT, not by its name: any directory holding a HEAD file and either objects/ +
+ * refs/ or a commondir file (a nested `vendor/lib/.git`, an embedded bare repository `git init --bare sub`, the
+ * store a gitfile points at). Its control files (config, config.worktree, commondir, hooks/, info/attributes,
+ * worktrees/<n>/{commondir,gitdir,config.worktree}) make the user's own git run programs later, so:
+ *   - EXISTING ones are guarded like the root's: read-only in the OS sandbox, refused to file tools, restored when a
+ *     command changes them (protectFs.ts records them; policy.ts refuses writes via isGitControlPath);
+ *   - NEW ones a command creates (a clone, `git init`, `git init --bare`) are kept and usable, but neutralised
+ *     (neutralizeGitDir): their config and config.worktree keep only an ALLOW-LIST of inert keys (no include,
+ *     core.worktree, fsmonitor, hooksPath, pagers, editors, helpers, drivers, aliases …: everything not listed is
+ *     dropped, so a key git adds tomorrow is dropped too), hooks/ keeps only `*.sample`, info/attributes loses
+ *     driver lines, and a commondir is removed unless it points into the root repository's `.git`.
+ * A `.git` file (gitfile) or a commondir pointing outside the workspace cannot be checked: it is removed.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,65 +22,112 @@ export function isNestedGitEntry(rel: string): boolean {
   return rel !== '.git' && rel.split('/').pop() === '.git';
 }
 
-const CORE = new Set(['fsmonitor', 'hookspath', 'sshcommand', 'pager', 'editor', 'askpass', 'gitproxy']);
+/** The control files of a git dir, relative to it, that the guard records. */
+export const GIT_CONTROL_FILES = ['config', 'config.worktree', 'commondir', 'hooks', 'info/attributes', 'worktrees'];
 
-/** Does this config key make git run a program (or read config from elsewhere)? */
-export function dangerousGitKey(section: string, sub: string | undefined, key: string, value: string): boolean {
+function isFile(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function isDir(p: string): boolean {
+  try {
+    const st = fs.lstatSync(p);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Does this directory look like a git dir (HEAD and objects/ + refs/, or HEAD and commondir)? `names` saves a readdir. */
+export function isGitDirLayout(abs: string, names?: string[]): boolean {
+  const has = (n: string) => (names ? names.includes(n) : fs.existsSync(path.join(abs, n)));
+  if (!has('HEAD')) return false;
+  if (!(has('commondir') || (has('objects') && has('refs')))) return false;
+  if (!isFile(path.join(abs, 'HEAD'))) return false;
+  return isFile(path.join(abs, 'commondir')) || (isDir(path.join(abs, 'objects')) && isDir(path.join(abs, 'refs')));
+}
+
+/** Is this absolute path a control file of some git dir (config, commondir, hooks/…, info/attributes …)? */
+export function isGitControlPath(abs: string): boolean {
+  const base = path.basename(abs);
+  const dir = path.dirname(abs);
+  if (['config', 'config.worktree', 'commondir'].includes(base) && isGitDirLayout(dir)) return true;
+  if (base === 'attributes' && path.basename(dir) === 'info' && isGitDirLayout(path.dirname(dir))) return true;
+  if (['commondir', 'gitdir', 'config.worktree'].includes(base) && path.basename(path.dirname(dir)) === 'worktrees' && isGitDirLayout(path.dirname(path.dirname(dir)))) return true;
+  let d = dir;
+  for (let i = 0; i < 8 && d !== path.dirname(d); i++, d = path.dirname(d)) if (path.basename(d) === 'hooks' && isGitDirLayout(path.dirname(d))) return true;
+  return false;
+}
+
+// ------------------------------------------------------------ config allow-list
+
+const BOOL = /^\s*"?(?:true|false|yes|no|on|off|1|0)?"?\s*$/i;
+const NUM = /^\s*"?-?\d+[kmg]?"?\s*$/i;
+const NAME = /^\s*"?[A-Za-z0-9._\/+-]{0,200}"?\s*$/;
+
+/** The inert keys a neutralised config keeps; everything else is dropped (fail closed). */
+function allowedKey(section: string, sub: string | undefined, key: string, value: string, o: { bareOk: boolean }): boolean {
   const s = section.toLowerCase();
   const k = key.toLowerCase();
-  if (/^\s*"?!/.test(value)) return true; // a shell escape: alias.<x>, submodule.<x>.update, and anywhere else
+  const v = value.trim();
+  if (/^"?!/.test(v)) return false;
   switch (s) {
     case 'core':
-      return CORE.has(k);
-    case 'credential':
-      return k === 'helper';
-    case 'filter':
-      return sub !== undefined && ['clean', 'smudge', 'process'].includes(k);
-    case 'diff':
-      return sub === undefined ? k === 'external' : ['textconv', 'command'].includes(k);
-    case 'merge':
-      return sub !== undefined && k === 'driver';
-    case 'mergetool':
-    case 'difftool':
-      return k === 'cmd' || k === 'path';
+      if (sub !== undefined) return false;
+      if (['repositoryformatversion', 'filemode', 'logallrefupdates', 'ignorecase', 'precomposeunicode', 'symlinks'].includes(k)) return BOOL.test(v) || NUM.test(v);
+      if (k === 'autocrlf') return /^"?(true|false|input)"?$/i.test(v);
+      if (k === 'eol') return /^"?(lf|crlf|native)"?$/i.test(v);
+      if (k === 'bare') return o.bareOk && /^"?true"?$/i.test(v);
+      return false;
     case 'remote':
-      return k === 'uploadpack' || k === 'receivepack';
-    case 'uploadpack':
-      return k === 'packobjectshook';
-    case 'include':
-    case 'includeif':
-      return k === 'path';
-    case 'sequence':
-      return k === 'editor';
-    case 'gpg':
-      return k === 'program';
-    case 'pager':
-      return true;
-    case 'web':
-      return k === 'browser';
-    case 'browser':
-    case 'man':
-      return k === 'cmd' || k === 'path';
-    case 'interactive':
-      return k === 'difffilter';
-    case 'sendemail':
-      return ['smtpserver', 'tocmd', 'cccmd'].includes(k);
-    case 'protocol':
-      return k === 'allow';
-    case 'url':
-      return (k === 'insteadof' || k === 'pushinsteadof') && /^ext::/i.test(sub ?? '');
+      if (sub === undefined) return false;
+      if (k === 'url' || k === 'pushurl') return !/^"?(?:-|ext::)/i.test(v);
+      return ['fetch', 'tagopt', 'prune'].includes(k) && !/^"?-(?!-tags|-no-tags)/.test(v);
+    case 'branch':
+      return sub !== undefined && ['remote', 'merge', 'rebase'].includes(k) && NAME.test(v);
+    case 'user':
+      return sub === undefined && (k === 'name' || k === 'email');
+    case 'init':
+      return sub === undefined && k === 'defaultbranch' && NAME.test(v);
+    case 'pull':
+      return sub === undefined && (k === 'rebase' || k === 'ff') && NAME.test(v);
+    case 'push':
+      return sub === undefined && k === 'default' && NAME.test(v);
+    case 'fetch':
+      return sub === undefined && k === 'prune' && BOOL.test(v);
+    case 'merge':
+      return sub === undefined && k === 'ff' && NAME.test(v);
+    case 'extensions':
+      return sub === undefined && (k === 'objectformat' || k === 'worktreeconfig') && NAME.test(v);
+    case 'gc':
+      return NAME.test(v);
+    case 'pack':
+      return NUM.test(v) || BOOL.test(v);
+    case 'index':
+      return sub === undefined && k === 'version' && NUM.test(v);
+    case 'submodule':
+      return sub !== undefined && (k === 'url' ? !/^"?(?:-|ext::)/i.test(v) : ['path', 'active'].includes(k) && NAME.test(v));
+    case 'color':
+      return !/^"?!/.test(v);
     default:
       return false;
   }
 }
 
-/** Remove the dangerous entries of a git config text. `removed` names them as section[.sub].key. */
-export function sanitizeGitConfig(text: string): { text: string; removed: string[] } {
+/**
+ * Keep only the allow-listed entries of a git config text. `removed` names what was dropped (section[.sub].key, or
+ * an unparsable line). `bareOk`: core.bare = true may stay (a genuinely bare repository; never core.bare = false).
+ */
+export function sanitizeGitConfig(text: string, o: { bareOk?: boolean } = {}): { text: string; removed: string[] } {
   const lines = text.split('\n');
   const out: string[] = [];
   const removed: string[] = [];
   let section = '';
   let sub: string | undefined;
+  let skipSection = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     let rest = line;
@@ -91,6 +137,7 @@ export function sanitizeGitConfig(text: string): { text: string; removed: string
       head = h[1]!;
       const inner = h[2]!.trim();
       const q = /^([A-Za-z0-9.-]+)\s+"((?:[^"\\]|\\.)*)"$/.exec(inner);
+      skipSection = false;
       if (q) {
         section = q[1]!;
         sub = q[2]!.replace(/\\(.)/g, '$1');
@@ -99,40 +146,44 @@ export function sanitizeGitConfig(text: string): { text: string; removed: string
         section = dot < 0 ? inner : inner.slice(0, dot);
         sub = dot < 0 ? undefined : inner.slice(dot + 1);
       } else {
-        // a header git would not read as written: drop it and everything until the next header (fail closed)
         removed.push(`unparsable header ${JSON.stringify(inner.slice(0, 60))}`);
-        section = '\u0000';
-        sub = undefined;
-        continue;
+        skipSection = true;
+        head = '';
       }
       rest = h[3]!;
     }
     const t = rest.trim();
     if (!t || t.startsWith('#') || t.startsWith(';')) {
-      out.push(line);
+      if (!skipSection || !head) out.push(skipSection ? '' : line);
       continue;
     }
-    // the value may continue on the next lines (a trailing backslash)
     let full = rest;
     let j = i;
     while (/(^|[^\\])(\\\\)*\\\s*$/.test(full) && j + 1 < lines.length) full += '\n' + lines[++j];
     const kv = /^\s*([A-Za-z][A-Za-z0-9-]*)\s*(?:=([\s\S]*))?$/.exec(full);
-    if (section === '\u0000' || !kv) {
-      if (section !== '\u0000') removed.push(`unparsable line ${JSON.stringify(t.slice(0, 60))}`);
-      if (head) out.push(head);
-      i = j;
-      continue;
+    if (head) out.push(head);
+    if (skipSection || !kv) {
+      if (!skipSection) removed.push(`unparsable line ${JSON.stringify(t.slice(0, 60))}`);
+    } else if (!allowedKey(section, sub, kv[1]!, kv[2] ?? 'true', { bareOk: !!o.bareOk })) {
+      // core.bare = false (what every clone writes) is dropped silently: without core.worktree it means nothing
+      if (!(section.toLowerCase() === 'core' && sub === undefined && kv[1]!.toLowerCase() === 'bare' && /^\s*"?(false|no|off|0)"?\s*$/i.test(kv[2] ?? '')))
+        removed.push(`${section}${sub !== undefined ? `.${sub}` : ''}.${kv[1]}`);
+    } else {
+      out.push(head ? `\t${full.trim()}` : full);
     }
-    if (dangerousGitKey(section, sub, kv[1]!, kv[2] ?? '')) {
-      removed.push(`${section}${sub !== undefined ? `.${sub}` : ''}.${kv[1]}`);
-      if (head) out.push(head);
-      i = j;
-      continue;
-    }
-    for (let k = i; k <= j; k++) out.push(lines[k]!);
     i = j;
   }
-  return { text: out.join('\n'), removed };
+  // a section left with no entries is dropped too (only comments and blank lines may follow its header)
+  const kept: string[] = [];
+  for (let i = 0; i < out.length; i++) {
+    if (/^\s*\[[^\]]*\]\s*$/.test(out[i]!)) {
+      let k = i + 1;
+      while (k < out.length && (/^\s*$/.test(out[k]!) || /^\s*[#;]/.test(out[k]!))) k++;
+      if (k >= out.length || /^\s*\[/.test(out[k]!)) continue;
+    }
+    kept.push(out[i]!);
+  }
+  return { text: kept.join('\n'), removed };
 }
 
 /** Drop the attribute lines that name a filter, diff or merge driver (those drivers run programs). */
@@ -146,15 +197,49 @@ export function sanitizeAttributes(text: string): { text: string; removed: strin
   return { text: out.join('\n'), removed };
 }
 
+// ------------------------------------------------------------ neutralising a git dir
+
 function within(child: string, parent: string): boolean {
   const r = path.relative(parent, child);
   return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
 }
+function real(p: string): string | undefined {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return undefined;
+  }
+}
 
-/** Neutralise one git dir (absolute). Returns what was removed, as workspace-relative descriptions. */
-function neutralizeGitDir(ws: string, dir: string, out: string[]): void {
+/** The git dir a gitfile (`gitdir: <path>`) or a commondir file names, resolved; undefined when unreadable. */
+export function pointerTarget(file: string): string | undefined {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const v = path.basename(file) === 'commondir' ? text.trim() : /^gitdir:\s*(.+?)\s*$/m.exec(text)?.[1];
+    return v ? path.resolve(path.dirname(file), v) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Neutralise one NEW git dir (absolute) in the workspace `ws`. Appends what was removed (workspace-relative) to `out`.
+ * `bareOk`: a git dir that is not named `.git` may keep core.bare = true.
+ */
+export function neutralizeGitDir(ws: string, dir: string, out: string[]): void {
   const rel = (p: string) => path.relative(ws, p).split(path.sep).join('/');
-  for (const f of ['config', 'config.worktree']) {
+  const bareOk = path.basename(dir) !== '.git';
+  const rootGit = real(path.join(ws, '.git')) ?? path.join(ws, '.git');
+  const configs = ['config', 'config.worktree'];
+  for (const wt of (() => {
+    try {
+      return fs.readdirSync(path.join(dir, 'worktrees'));
+    } catch {
+      return [];
+    }
+  })())
+    configs.push(`worktrees/${wt}/config.worktree`);
+  for (const f of configs) {
     const p = path.join(dir, f);
     let st: fs.Stats;
     try {
@@ -167,15 +252,26 @@ function neutralizeGitDir(ws: string, dir: string, out: string[]): void {
       out.push(`${rel(p)} (not a regular file: removed)`);
       continue;
     }
-    const r = sanitizeGitConfig(fs.readFileSync(p, 'utf8'));
+    const r = sanitizeGitConfig(fs.readFileSync(p, 'utf8'), { bareOk: bareOk && f === 'config' });
     if (r.removed.length) {
       fs.writeFileSync(p, r.text);
       out.push(`${rel(p)}: ${r.removed.join(', ')}`);
     }
   }
+  // commondir (its own and its worktrees'): only into the root repository's .git
+  const commondirs = [path.join(dir, 'commondir'), ...configs.filter((c) => c.startsWith('worktrees/')).map((c) => path.join(dir, path.dirname(c), 'commondir'))];
+  for (const cd of commondirs) {
+    if (!fs.existsSync(cd) && !isLink(cd)) continue;
+    const t = isLink(cd) ? undefined : pointerTarget(cd);
+    const tr = t && real(t);
+    if (!tr || !within(tr, rootGit)) {
+      fs.rmSync(cd, { recursive: true, force: true });
+      out.push(`${rel(cd)} (commondir ${tr ? 'pointing outside the root repository' : 'unreadable'}: removed)`);
+    }
+  }
   const hooks = path.join(dir, 'hooks');
   try {
-    if (fs.lstatSync(hooks).isSymbolicLink() || !fs.lstatSync(hooks).isDirectory()) {
+    if (isLink(hooks) || !fs.lstatSync(hooks).isDirectory()) {
       fs.rmSync(hooks, { recursive: true, force: true });
       out.push(`${rel(hooks)} (not a directory: removed)`);
     } else
@@ -205,65 +301,32 @@ function neutralizeGitDir(ws: string, dir: string, out: string[]): void {
   }
 }
 
+function isLink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Neutralise the nested repository whose `.git` entry is `gitRel` (workspace-relative), created by a command.
- * Returns what was removed (empty: nothing in it could run code).
+ * A NEW `.git` entry that is a file or a symlink (`gitRel`, workspace-relative): a symlink is removed, a gitfile is
+ * removed unless it points at a git dir inside the workspace (which the guard records and neutralises or protects as
+ * a git dir of its own). Returns what was removed.
  */
-export function neutralizeNestedRepo(ws: string, gitRel: string): string[] {
-  const out: string[] = [];
+export function checkNewGitPointer(ws: string, gitRel: string): string[] {
   const abs = path.join(ws, gitRel);
-  const rootGit = path.join(ws, '.git');
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(abs);
-  } catch {
-    return out;
-  }
-  if (st.isSymbolicLink()) {
+  if (isLink(abs)) {
     fs.rmSync(abs, { force: true });
-    out.push(`${gitRel} (a symlink: removed)`);
-    return out;
+    return [`${gitRel} (a symlink: removed)`];
   }
-  if (st.isDirectory()) {
-    neutralizeGitDir(ws, abs, out);
-    return out;
-  }
-  // a gitfile: "gitdir: <path>"
-  let target: string | undefined;
-  try {
-    const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(abs, 'utf8'));
-    if (m) target = path.resolve(path.dirname(abs), m[1]!);
-  } catch {
-    /* unreadable */
-  }
-  const real = (p: string) => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      return undefined;
-    }
-  };
-  const t = target && real(target);
+  if (!isFile(abs)) return [];
+  const t = pointerTarget(abs);
+  const tr = t && real(t);
   const wsReal = real(ws) ?? ws;
-  const rootReal = real(rootGit) ?? rootGit;
-  if (!t || !within(t, wsReal)) {
+  if (!tr || !within(tr, wsReal) || !isGitDirLayout(tr)) {
     fs.rmSync(abs, { force: true });
-    out.push(`${gitRel} (a gitfile pointing ${t ? 'outside the workspace' : 'nowhere'}: removed)`);
-    return out;
+    return [`${gitRel} (a gitfile pointing ${!tr ? 'nowhere' : !within(tr, wsReal) ? 'outside the workspace' : 'at something that is not a git dir'}: removed)`];
   }
-  // inside the root repository's own git dir (a linked worktree or a submodule): the root's protection covers it
-  if (within(t, rootReal)) return out;
-  neutralizeGitDir(ws, t, out);
-  try {
-    const cd = fs.readFileSync(path.join(t, 'commondir'), 'utf8').trim();
-    const c = real(path.resolve(t, cd));
-    if (c && within(c, wsReal) && !within(c, rootReal)) neutralizeGitDir(ws, c, out);
-    else if (c && !within(c, wsReal)) {
-      fs.rmSync(abs, { force: true });
-      out.push(`${gitRel} (its commondir is outside the workspace: gitfile removed)`);
-    }
-  } catch {
-    /* no commondir */
-  }
-  return out;
+  return [];
 }

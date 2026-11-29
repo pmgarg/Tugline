@@ -203,7 +203,7 @@ export function defaultConfig(): HarnessConfig {
 }
 
 /** T329: the nested-repository paths every config protects (below the workspace root; the root .git is `.git/**`). */
-export const NESTED_GIT_PROTECTED = ['*/**/.git', '*/**/.git/config', '*/**/.git/hooks/**', '*/**/.git/info/attributes'];
+export const NESTED_GIT_PROTECTED = ['*/**/.git', '*/**/.git/config', '*/**/.git/config.worktree', '*/**/.git/hooks/**', '*/**/.git/info/attributes', '**/commondir'];
 
 function readJson(file: string): any {
   try {
