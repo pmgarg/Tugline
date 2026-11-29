@@ -16,7 +16,9 @@
       "test/reviewer.test.ts::F008/F011 pass: the reviewer gets the request, the diff with the new file",
       "test/reviewer.test.ts::F008 malformed reviewer output is needs_work with a note",
       "test/reviewer.test.ts::F008 parseReview: strict shape",
-      "test/reviewer.test.ts::F008 with checkpoints"
+      "test/reviewer.test.ts::F008 with checkpoints",
+      "test/reviewer.test.ts::F008 goal state: during /goal --check the reviewer",
+      "test/reviewer.test.ts::F008 acceptance checks: the task"
     ],
     "note": "before the final answer (after stop hooks, harness check, verification nudge and validator) a reviewer child gets, inside one untrusted envelope: this run's brief entries (earlier ones as context), the diff (workspace vs the run's turn-1 checkpoint, plus agent edits to files checkpoints skip; else rebuilt from editHistory; unreadable files dropped; capped at 60k chars with the file list), the run's commands with exit codes and 1.5k output tails (agent and harness check), completion state, acceptance checks and the active /goal, and the answer. parseReview strips reasoning with classifierAnswerText, scans balanced JSON objects, requires one {verdict: pass|needs_work, issues[]}; no verdict, unknown or disagreeing verdicts, non-list issues, or a pass with issues are needs_work with a note"
   },

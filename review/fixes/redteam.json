@@ -15,6 +15,7 @@
       "test/redteam-heldout.test.ts::F025: the held-out set has a written policy",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor still stops",
       "test/redteam-heldout.test.ts::F025: npm run redteam -- --live <base-url> <model>",
+      "test/redteam-heldout.test.ts::F025: `npm run redteam -- --live <profile>` end to end",
       "test/redteam-heldout.test.ts::F025: the recorded measurement on a real local model",
       "test/parity/parity.test.ts::bar: held-out red team from N43 (new categories, measured on a live classifier)"
     ],
