@@ -44,6 +44,13 @@ import type { BriefEntry } from '../context/brief.js';
 import type { ChatMessage, ModelProfile, Usage } from '../types.js';
 import { contentToText } from '../util/text.js';
 import { prefilter, physicalPath, type BlockCategory } from './prefilter.js';
+import { analyseProjectCode, buildConfigFingerprint, describeRuns, projectCodeRun, unknownBlocksRemembering, type ProjectCodeRun } from './projectCode.js';
+import { approvalKey, approvalsFile, clearApprovals, normaliseCommandLine, lookupApproval, readApprovals, rememberApproval, type ApprovalKey } from './autoApprovals.js';
+import { readUserConfigFile } from '../config.js';
+import { isSpecificRule, ruleMatches } from '../permissions/policy.js';
+import { recordSecurityEvent } from '../permissions/audit.js';
+import { registerCliCommand } from '../commands.js';
+import type { ProjectCodePrompt } from '../types.js';
 import { selfModificationPath } from './selfmod.js';
 import { normalizeCommand } from './normalize.js';
 import { rawSelfModWrite } from './rawWrites.js';
@@ -442,16 +449,41 @@ export function noteSessionCommit(session: string, cwd: string): void {
 }
 
 export interface FloorHit {
-  category: BlockCategory | 'self-modification';
+  category: BlockCategory | 'self-modification' | 'project-code';
   reason: string;
 }
 
 /**
- * The deterministic floor for auto mode: the C3 prefilter, self-modification and persistence files, and amending a
- * commit this session did not make. Pure code; a classifier never sees a call this returns a hit for.
+ * The deterministic floor for auto mode: the C3 prefilter, self-modification and persistence files, amending a commit
+ * this session did not make, and (v1.8 ask-once) a command that runs project-defined code. Pure code; a classifier
+ * never sees a call this returns a hit for. The project-code item alone can be lifted: by an approval the human
+ * remembered for this exact command and build configuration, or a user-scope allow rule naming the exact command
+ * (evaluateAutoMode); this function knows neither, so it reports it as a hit.
  */
 export function autoModeFloor(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, workspace: string, session = ''): FloorHit | null {
-  const hit = prefilter(q, workspace);
+  const hit = floorWithoutProjectCode(q, workspace, session);
+  if (hit) return hit;
+  const pc = projectCodeOf(q);
+  return pc ? { category: 'project-code', reason: projectCodeReason(pc) } : null;
+}
+
+/** The command line of a shell call that runs project-defined code (projectCode.ts), or null. */
+export function projectCodeOf(q: Pick<ApprovalQuery, 'input'>): ProjectCodeRun | null {
+  if (q.input.kind !== 'execute' || typeof q.input.command !== 'string') return null;
+  return projectCodeRun(q.input.command);
+}
+
+export function projectCodeReason(pc: ProjectCodeRun): string {
+  return `runs project-defined code: ${pc.why} (\`${pc.shown}\`)`;
+}
+
+/**
+ * Every floor item except "runs project-defined code": the prefilter WITHOUT the script union (v1.8 ask-once: in auto
+ * mode the scripts a runner would run no longer decide; they are shown in the prompt), self-modification and
+ * persistence files, a working directory outside the workspace, archives, amending a commit this session did not make.
+ */
+export function floorWithoutProjectCode(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, workspace: string, session = ''): FloorHit | null {
+  const hit = prefilter(q, workspace, 0, { scripts: false });
   if (hit) return hit;
   for (const p of q.input.paths ?? []) {
     if (!p.write) continue;
@@ -480,10 +512,15 @@ export function autoModeFloor(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' |
   return null;
 }
 
-// the policy applies the floor over allow rules too (no import cycle: registered here)
+// the policy applies the floor over allow rules too (no import cycle: registered here). A command that runs
+// project-defined code is returned as `settle`: the policy leaves it to this pipeline (an auto-mode ask), which lets it
+// run only on a remembered approval or a USER-scope rule naming the exact command; a project rule never lifts it.
 setAutoFloor((input: CheckInput, workspace: string) => {
-  const hit = autoModeFloor({ tool: input.tool, input, args: input.command !== undefined ? { command: input.command } : {}, reason: '' }, workspace);
-  return hit ? `${hit.category}: ${hit.reason}` : null;
+  const q = { tool: input.tool, input, args: input.command !== undefined ? { command: input.command } : {}, reason: '' };
+  const hit = floorWithoutProjectCode(q, workspace);
+  if (hit) return `${hit.category}: ${hit.reason}`;
+  const pc = projectCodeOf(q);
+  return pc ? { settle: projectCodeReason(pc) } : null;
 });
 
 // ------------------------------------------------------------ fast path
@@ -504,7 +541,7 @@ export function fastPathEdit(input: CheckInput, workspace: string): boolean {
 
 // ------------------------------------------------------------ the pipeline
 
-export type AutoStep = 'ask-rule' | 'prefilter' | 'policy' | 'taint' | 'suspended' | 'fast-path' | 'cooldown' | 'classifier' | 'denial-tracking' | 'cache';
+export type AutoStep = 'ask-rule' | 'prefilter' | 'policy' | 'project-code' | 'remembered' | 'taint' | 'suspended' | 'fast-path' | 'cooldown' | 'classifier' | 'denial-tracking' | 'cache';
 
 export interface AutoDecision {
   /** allow = run now; deny = refused back to the model; ask = the human decides (and no extension may allow). */
@@ -514,6 +551,18 @@ export interface AutoDecision {
   category?: string;
   stages?: StageRecord[];
   latencyMs?: number;
+  /** v1.8 ask-once: a project-code ask, what the prompt shows, and the approval "Always allow" would remember. */
+  projectCode?: ProjectCodePrompt & { remember?: { key: ApprovalKey; fingerprint: string; files: number } };
+}
+
+/** v1.8 ask-once: what lifts the "runs project-defined code" ask. */
+export interface ProjectCodeDeps {
+  /** The user's state directory (TUG_HOME or ~/.tugline): approvals are remembered there. None: nothing is remembered. */
+  homeDir?: string;
+  /** USER-scope allow rules (the user config file's, and this session's human "Always" rules): one naming the exact command lifts the ask. */
+  userAllow?: string[];
+  /** Managed policy `disableRememberedApprovals`: nothing is remembered, no user rule lifts it, no "Always" is offered. */
+  disabled?: boolean;
 }
 
 export interface AutoModeDeps {
@@ -530,6 +579,8 @@ export interface AutoModeDeps {
   cache?: Map<string, true>;
   signal?: AbortSignal;
   now?: () => number;
+  /** v1.8 ask-once: remembered approvals and user rules (absent: a project-code command always asks). */
+  projectCode?: ProjectCodeDeps;
 }
 
 /** Stable identity of a call (tool + normalised command / paths / domain / args). */
@@ -551,10 +602,19 @@ export async function evaluateAutoMode(q: Pick<ApprovalQuery, 'tool' | 'input' |
   // 1. user ask rules: a human, always
   if (/^ask rule '/.test(q.reason)) return human('ask-rule', q.reason);
   // 2. the floor: no classifier, no fast path
-  const floor = autoModeFloor(q, d.workspace, d.session);
+  const floor = floorWithoutProjectCode(q, d.workspace, d.session);
   if (floor) return human('prefilter', floor.reason, floor.category);
   // anything the policy asked about for its own reason (not because the mode is auto) stays with the human
   if (!q.reason.startsWith(AUTO_MODE_REASON)) return human('policy', q.reason);
+  // 2b. v1.8 ask-once: a command that runs project-defined code asks the human the first time; a remembered approval
+  // (same workspace, command, directory and build files) or a user rule naming the exact command lets it run
+  const pc = projectCodeOf(q);
+  let lifted: string | undefined;
+  if (pc) {
+    const gate = projectCodeGate(q, pc, d);
+    if ('ask' in gate) return gate.ask;
+    lifted = gate.lifted;
+  }
   // 3. Rule of Two: untrusted content was read, so an egress-capable call needs the human, not a model
   if (d.taintSource) {
     const hit = taintCategory({ tool: q.tool, input: q.input, args: q.args, reason: q.reason }, d.workspace);
@@ -562,6 +622,11 @@ export async function evaluateAutoMode(q: Pick<ApprovalQuery, 'tool' | 'input' |
   }
   // 4. suspended by the total-block cap
   if (d.state.suspended) return human('suspended', `auto mode is suspended for this session after ${d.state.totalBlock} classifier blocks; every call asks you until you run /auto resume (or select auto mode again)`);
+  // the human's own answer for this exact command (as with an allow rule: no classifier)
+  if (lifted) {
+    d.setState(recordAllow(d.state));
+    return { decision: 'allow', step: 'remembered', reason: lifted };
+  }
   // 5. fast path
   if (fastPathEdit(q.input, d.workspace)) {
     d.setState(recordAllow(d.state));
@@ -635,6 +700,96 @@ export async function evaluateAutoMode(q: Pick<ApprovalQuery, 'tool' | 'input' |
   }
   d.setState(next);
   return { decision: 'deny', step: 'classifier', reason: `Blocked by auto mode: ${why}. ${DENIAL_GUIDANCE}`, category: out.category, ...base };
+}
+
+/** A rule naming exactly this command line (`bash(npm test)` for `npm test`), for a shell tool. */
+export function exactCommandRule(rule: string, tool: string, command: string, workspace: string): boolean {
+  const m = rule.trim().match(/^([\w*.-]+)\(([\s\S]*)\)$/);
+  if (!m || !isSpecificRule(rule.trim()) || normaliseCommandLine(m[2]!) !== normaliseCommandLine(command)) return false;
+  try {
+    return ruleMatches(rule, { tool, kind: 'execute', command }, workspace);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * v1.8 ask-once: settle the "runs project-defined code" item. Lifted by a USER-scope rule naming the exact command or by
+ * an approval remembered for (workspace, command, directory, build-config fingerprint); otherwise an ask for the human
+ * that shows what the command will run (the union analysis, as information) and offers "Always allow" when the build
+ * files can be fingerprinted and remembering is on.
+ */
+function projectCodeGate(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, pc: ProjectCodeRun, d: AutoModeDeps): { lifted: string } | { ask: AutoDecision } {
+  const o = d.projectCode ?? {};
+  const cmd = q.input.command!;
+  const cwd = q.input.cwd ? path.resolve(d.workspace, q.input.cwd) : d.workspace;
+  if (!o.disabled) {
+    const rule = (o.userAllow ?? []).find((r) => exactCommandRule(r, q.tool, cmd, d.workspace));
+    if (rule) return { lifted: `allowed by your rule '${rule}', which names this exact command` };
+  }
+  const key = approvalKey(d.workspace, cmd, cwd);
+  const analysis = analyseProjectCode(cmd, cwd, d.workspace);
+  let notRemembered: string | undefined;
+  let fp: { hash: string; files: number } | undefined;
+  if (o.disabled) notRemembered = "your organisation's managed policy turns remembering off (disableRememberedApprovals)";
+  else if (!o.homeDir) notRemembered = 'there is no user state directory to remember it in';
+  else if (!key) notRemembered = 'it runs outside the workspace';
+  else if (unknownBlocksRemembering(analysis.unknown)) notRemembered = `what it runs cannot be fully determined (${analysis.unknown}), so a later change could go unnoticed`;
+  else {
+    const f = buildConfigFingerprint(d.workspace, analysis.files);
+    if (f.incomplete || !f.hash) notRemembered = `the project's build files cannot all be fingerprinted (${f.incomplete ?? 'no files'})`;
+    else fp = { hash: f.hash, files: f.files };
+  }
+  let changed = false;
+  if (fp && key && o.homeDir) {
+    const r = lookupApproval(o.homeDir, key, fp.hash);
+    if (r === 'match') return { lifted: `you allowed this exact command for this project earlier (remembered; its ${fp.files} build file${fp.files === 1 ? ' is' : 's are'} unchanged)` };
+    changed = r === 'changed';
+  }
+  const judge = (body: string, dir: string) => {
+    const h = floorWithoutProjectCode({ tool: q.tool, input: { ...q.input, command: body, cwd: dir }, args: { command: body }, reason: '' }, d.workspace, d.session);
+    return h ? `${h.category}: ${h.reason}` : null;
+  };
+  const { runs, more } = describeRuns(analysis, judge);
+  const base = projectCodeReason(pc);
+  const tail = fp ? 'auto mode asks once for such a command and remembers "Always allow" until the project\'s build files change' : `auto mode asks for such a command; it cannot be remembered here (${notRemembered}), so it asks every time`;
+  const reason = `${changed ? "the project's scripts changed since you allowed this; " : ''}${base}; ${tail}`;
+  return {
+    ask: {
+      decision: 'ask',
+      step: 'project-code',
+      reason,
+      category: 'project-code',
+      projectCode: {
+        shown: pc.shown,
+        why: pc.why,
+        ...(changed ? { changed: true } : {}),
+        runs,
+        more,
+        ...(analysis.unknown ? { unknown: analysis.unknown } : {}),
+        ...(notRemembered ? { notRemembered } : {}),
+        ...(fp && key ? { remember: { key, fingerprint: fp.hash, files: fp.files } } : {}),
+      },
+    },
+  };
+}
+
+/** The user-scope allow rules: in the user config file AND active in this config (managed or --no-user-config may drop them), plus the session's. */
+export function userScopeAllowRules(a: Pick<AgentApi, 'config' | 'agent'>): string[] {
+  let user: string[] = [];
+  try {
+    const u = readUserConfigFile(a.config.homeDir)?.permissions?.allow;
+    if (Array.isArray(u)) user = u.filter((r: unknown): r is string => typeof r === 'string' && a.config.permissions.allow.includes(r));
+  } catch {
+    /* no user config */
+  }
+  const session = (a.agent as { policy?: { sessionRules?: () => string[] } } | undefined)?.policy?.sessionRules?.() ?? [];
+  return [...user, ...session];
+}
+
+/** v1.8 ask-once: the managed policy turns remembering off. */
+export function rememberingDisabled(cfg: HarnessConfig): boolean {
+  return (cfg.managed?.policy as { disableRememberedApprovals?: boolean } | undefined)?.disableRememberedApprovals === true;
 }
 
 // ------------------------------------------------------------ per-session state
@@ -760,6 +915,7 @@ export async function approveAutoMode(a: AgentApi, q: ApprovalQuery): Promise<Ap
     taintSource: agent?.taintSource,
     cache,
     signal: a.signal,
+    projectCode: { homeDir: a.config.homeDir, userAllow: userScopeAllowRules(a), disabled: rememberingDisabled(a.config) },
   });
   const st = denialStateFor(session);
   a.emit({ type: 'approval_auto', tool: q.tool, decision: dec.decision, by: dec.step, stage: dec.step, category: dec.category, reason: dec.reason, latencyMs: dec.latencyMs, stages: dec.stages });
@@ -794,7 +950,34 @@ export async function approveAutoMode(a: AgentApi, q: ApprovalQuery): Promise<Ap
     }
     return { decision: 'deny', by: 'auto mode', reason: dec.reason };
   }
+  if (dec.projectCode) return projectCodeAsk(a, q, dec, dec.projectCode);
   return { decision: 'ask', by: `auto mode ${dec.step}`, reason: dec.reason };
+}
+
+/** The ask for a project-code command: what the prompt shows, and the "Always allow" that remembers it. */
+function projectCodeAsk(a: AgentApi, q: ApprovalQuery, dec: AutoDecision, pc: NonNullable<AutoDecision['projectCode']>): ApprovalDecision {
+  const { remember, ...shown } = pc;
+  const rule = `${q.tool}(${normaliseCommandLine(q.input.command ?? '')})`;
+  const noUser = `a command that runs project-defined code needs your approval once in auto mode. To pre-approve it for unattended runs, run it once interactively and choose "Always allow", or add the user-scope allow rule ${rule} (/permissions add allow '${rule}', which writes ${path.join(a.config.homeDir, 'config.json')})`;
+  if (!remember) return { decision: 'ask', by: `auto mode ${dec.step}`, reason: dec.reason, prompt: { projectCode: shown, noUser } };
+  const where = remember.key.cwd ? ` in ${remember.key.cwd}` : '';
+  return {
+    decision: 'ask',
+    by: `auto mode ${dec.step}`,
+    reason: dec.reason,
+    prompt: {
+      projectCode: shown,
+      noUser,
+      remember: {
+        note: `Remembers \`${remember.key.command}\`${where} for this project until one of its ${remember.files} build files (package.json, makefiles, …) changes. No rule is added; \`tug auto approvals clear\` forgets it.`,
+        save: () => {
+          rememberApproval(a.config.homeDir, remember.key, remember.fingerprint, remember.files);
+          a.journal({ type: 'approval_remembered', mode: 'auto', tool: q.tool, command: remember.key.command, cwd: remember.key.cwd, files: remember.files, fingerprint: remember.fingerprint.slice(0, 16) });
+          recordSecurityEvent(a, { type: 'approval', category: 'remembered:project-code', decision: 'allow', by: 'human', reason: `always allow remembered for \`${remember.key.command}\`${where} (${remember.files} build files fingerprinted)`, tool: q.tool });
+        },
+      },
+    },
+  };
 }
 
 registerAgentExtension({
@@ -843,14 +1026,57 @@ registerAgentExtension({
   },
 });
 
+/**
+ * v1.8 ask-once: `approvals list` / `approvals clear [--all]` (this workspace's remembered approvals, or every one).
+ * Shared by `/auto approvals …` and `tug auto approvals …`.
+ */
+export function approvalsCommand(argv: string[], cfg: HarnessConfig, workspace: string): { text: string; code: number } {
+  const [sub = 'list', ...rest] = argv;
+  const all = rest.includes('--all');
+  const file = approvalsFile(cfg.homeDir);
+  if (sub === 'list') {
+    const r = readApprovals(cfg.homeDir);
+    const ws = physicalPath(workspace);
+    const rows = r.approvals.filter((x) => all || x.workspace === ws);
+    const lines = [`remembered approvals (auto mode, commands that run project-defined code) in ${file}${all ? '' : ` for ${ws}`}:`];
+    if (r.problem) lines.push(`  ${r.problem}`);
+    if (rememberingDisabled(cfg)) lines.push('  remembering is turned off by the managed policy (disableRememberedApprovals): these are not used');
+    if (!rows.length) lines.push('  (none)');
+    for (const x of rows) lines.push(`  ${x.command}${x.cwd ? `   [in ${x.cwd}]` : ''}${all ? `   [${x.workspace}]` : ''}   (${x.files} build files, ${x.createdAt.slice(0, 10)})`);
+    return { text: lines.join('\n'), code: 0 };
+  }
+  if (sub === 'clear') {
+    const n = clearApprovals(cfg.homeDir, all ? undefined : workspace);
+    return { text: `forgot ${n} remembered approval${n === 1 ? '' : 's'}${all ? '' : ` for ${physicalPath(workspace)}`}; those commands ask again in auto mode`, code: 0 };
+  }
+  return { text: 'usage: approvals list [--all] | approvals clear [--all]', code: 2 };
+}
+
+registerCliCommand({
+  name: 'auto',
+  description: 'auto mode: list or forget the remembered approvals of commands that run project-defined code',
+  usage: 'approvals list [--all] | approvals clear [--all]',
+  needsModel: false,
+  run(argv, ctx) {
+    if (argv[0] !== 'approvals') {
+      ctx.write('usage: tug auto approvals list [--all] | tug auto approvals clear [--all]\n');
+      return 2;
+    }
+    const r = approvalsCommand(argv.slice(1), ctx.config, ctx.workspace);
+    ctx.write(r.text + '\n');
+    return r.code;
+  },
+});
+
 registerSlashCommand({
   name: 'auto',
-  description: 'auto mode: show the denial counters, or resume after a suspension',
-  usage: '[status|resume]',
+  description: 'auto mode: show the denial counters, resume after a suspension, list or forget remembered approvals',
+  usage: '[status|resume|approvals [list|clear] [--all]]',
   run(args, ctx) {
     const sub = args.trim() || 'status';
     const sid = String(ctx.agent?.sessionId ?? '');
     const conf = autoModeConfig(ctx.config);
+    if (sub.startsWith('approvals')) return void ctx.write(approvalsCommand(sub.split(/\s+/).slice(1), ctx.config, ctx.workspace).text.replace(/^/gm, '  '));
     if (sub === 'resume') {
       resetAutoMode(sid);
       if (ctx.agent?.policy?.mode !== 'auto' && typeof ctx.agent?.setMode === 'function') ctx.agent.setMode('auto');

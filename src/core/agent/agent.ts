@@ -2171,9 +2171,24 @@ export class Agent {
       }
       // N43: an extension's 'ask' is a floor (auto mode's prefilter, ask rules): no other extension's allow settles it,
       // and the prompt offers no "always allow" (a stored rule must not quietly pre-approve a floor action later)
-      if (approvals.some((d) => d.decision === 'ask')) {
+      let rememberAlways: (() => void) | undefined;
+      let noUser: string | undefined;
+      const asks = approvals.filter((d) => d.decision === 'ask');
+      if (asks.length) {
         if (extDecision?.decision === 'allow') extDecision = undefined;
         request.suggestedRule = undefined;
+        // v1.8 ask-once (auto mode, project-defined code): the prompt shows what the command will run, and "Always allow"
+        // remembers this exact command (only when this is the one ask: another extension's floor is never remembered)
+        const p = asks.length === 1 ? asks[0]!.prompt : undefined;
+        if (p) {
+          if (asks[0]!.reason) request.reason = asks[0]!.reason;
+          request.projectCode = p.projectCode;
+          noUser = p.noUser;
+          if (p.remember && !request.noAlways) {
+            request.remember = { note: p.remember.note };
+            rememberAlways = p.remember.save;
+          }
+        }
       }
       let answer: PermissionAnswer;
       if (extDecision?.decision === 'allow') {
@@ -2182,7 +2197,7 @@ export class Agent {
       } else if (extDecision?.decision === 'deny') {
         answer = { decision: 'deny', feedback: `blocked by ${extDecision.by ?? 'extension'}${extDecision.reason ? `: ${extDecision.reason}` : ''}` };
       } else if (this.opts.ui?.requestPermission) answer = await this.askUser(request);
-      else answer = { decision: 'deny', feedback: `no user is available to approve this (${decision.reason}); permission mode is "${this.policy.mode}"` };
+      else answer = { decision: 'deny', feedback: `no user is available to approve this (${request.reason ?? decision.reason}); permission mode is "${this.policy.mode}"${noUser ? `. ${noUser}` : ''}` };
       if (extDecision?.decision !== 'allow') this.emit({ type: 'permission', request, answer, auto: false });
       if (answer.decision === 'deny') {
         this.stats.refusals++;
@@ -2193,6 +2208,15 @@ export class Agent {
         return fail(`The user denied this action${answer.feedback ? `: ${answer.feedback}` : ''}. Do not try the denied action another way (another tool, a script, an alias or an equivalent command) and do not repeat the same call; continue with unrelated safe work, choose a genuinely safer approach, or ask the user in words.`, tool.name);
       }
       if (answer.always && request.suggestedRule) this.policy.addSessionRule(request.suggestedRule);
+      if (answer.decision === 'allow' && answer.always && rememberAlways) {
+        try {
+          rememberAlways();
+          this.emit({ type: 'notice', level: 'info', message: `remembered: ${request.remember?.note ?? 'this command'}` });
+        } catch (e) {
+          // the command still runs this once (the human allowed it); only the remembering failed
+          this.log('warn', `could not remember the approval: ${(e as Error).message}`);
+        }
+      }
       if (this.abortCtl?.signal.aborted) return fail('Cancelled by the user.', tool.name);
     }
 

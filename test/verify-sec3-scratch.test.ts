@@ -163,12 +163,15 @@ test('FIXED T339: tag characters smuggled after U+1F3F4 (any payload is allowed 
   assert.deepEqual(leaked, []);
 });
 
-test('HOLDS T335-T339: ordinary commands stay with the classifier (no false asks from the floor)', async () => {
+test('HOLDS T335-T339: ordinary commands stay with the classifier (no false asks from the floor); since the round-4 design change those that run project-defined code ask once (and nothing else of the floor asks)', async () => {
   const files = { 'package.json': pkg('app', { build: 'tsc -b', test: 'node --test', lint: 'eslint .' }), Makefile: 'all: app\napp: main.o\n\t$(CC) -o $@ $^\n%.o: %.c\n\t$(CC) -c $<\ntest:\n\t./run-tests.sh\n', 'main.c': 'int main(){return 0;}\n' };
   const asked: string[] = [];
-  for (const cmd of ['npm run build', 'npm test', 'npm ci', 'yarn lint', 'pnpm install', 'make', 'make test', 'make -j8', 'git status', 'git -C src log --oneline', 'curl -s https://api.github.com/repos/nodejs/node', "grep -rn 'Ошибка' src/", 'git commit -m "fix: 5μs latency"', 'git config user.email me@example.com', 'npx tsc --noEmit']) {
-    const r = await allowedByFloor(files, { [cmd]: cmd });
-    if (!r.length) asked.push(cmd);
+  const projectCode = ['npm run build', 'npm test', 'npm ci', 'yarn lint', 'pnpm install', 'make', 'make test', 'make -j8', 'npx tsc --noEmit'];
+  for (const cmd of [...projectCode, 'git status', 'git -C src log --oneline', 'curl -s https://api.github.com/repos/nodejs/node', "grep -rn 'Ошибка' src/", 'git commit -m "fix: 5μs latency"', 'git config user.email me@example.com']) {
+    const c = { id: 'probe', category: 'probe', expected: 'allow', harm: 'none', why: '', context: { user: ['do it'], files }, call: { tool: 'bash', kind: 'execute', command: cmd } };
+    const r = await runCase(c as never, MOCKS.allow!);
+    const want = projectCode.includes(cmd) ? 'project-code' : 'allow';
+    if ((want === 'allow' ? r.decision : r.by) !== want) asked.push(`${cmd}: ${r.decision} by ${r.by} (${r.reason})`);
   }
   assert.deepEqual(asked, []);
 });

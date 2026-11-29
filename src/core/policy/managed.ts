@@ -18,6 +18,10 @@
  *   disableAutoMode  forbids permissionMode "auto" and "yolo" and the classifier approver (N43: both modes
  *                    approve without a human)
  *   disableYoloMode  N43: forbids permissionMode "yolo" (the classifier-less mode) only
+ *   disableRememberedApprovals
+ *                    v1.8 ask-once: auto mode never remembers an "Always allow" for a command that runs project-defined
+ *                    code (npm scripts, make, just, task …), ignores the ones remembered, and no user allow rule lifts
+ *                    that ask: such a command asks every time
  *   maxCostUsdPerDay caps limits.maxCostUsdPerDay (v1.1 R4 semantics: absent = no cap, 0 = exhausted;
  *                    two sources combine to the lower value, so a second file can only tighten)
  *   forceSandbox     true | "auto" | "bwrap" | "seatbelt" | "docker": commands never run unsandboxed
@@ -70,6 +74,8 @@ export interface ManagedPolicy {
   disableAutoMode?: boolean;
   /** N43: forbid the classifier-less mode only (auto mode stays available). */
   disableYoloMode?: boolean;
+  /** v1.8 ask-once: no remembered approvals (and no user rule) for commands that run project-defined code in auto mode. */
+  disableRememberedApprovals?: boolean;
   maxCostUsdPerDay?: number;
   forceSandbox?: boolean | 'auto' | 'bwrap' | 'seatbelt' | 'docker';
   /** N22: fetch a signed policy from the company (only honoured in a local managed file or the TUG_MANAGED_POLICY_URL env). */
@@ -166,7 +172,7 @@ export function systemManagedPath(platform: NodeJS.Platform = process.platform, 
   return '/etc/tugline/managed.json';
 }
 
-const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'maxPermissionMode', 'org', 'telemetry', '$schema', 'comment']);
+const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'disableRememberedApprovals', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'maxPermissionMode', 'org', 'telemetry', '$schema', 'comment']);
 
 function validate(p: any, file: string): ManagedPolicy {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`managed policy ${file}: expected a JSON object`);
@@ -177,6 +183,7 @@ function validate(p: any, file: string): ManagedPolicy {
   };
   for (const k of ['deny', 'protectedPaths', 'allowMcpServers', 'allowSkills']) strArr(k);
   if (p.lockedProfile !== undefined && (typeof p.lockedProfile !== 'object' || Array.isArray(p.lockedProfile))) throw new Error(`managed policy ${file}: lockedProfile must be an object`);
+  if (p.disableRememberedApprovals !== undefined && typeof p.disableRememberedApprovals !== 'boolean') throw new Error(`managed policy ${file}: disableRememberedApprovals must be true or false`);
   if (p.maxCostUsdPerDay !== undefined && !(typeof p.maxCostUsdPerDay === 'number' && p.maxCostUsdPerDay >= 0)) throw new Error(`managed policy ${file}: maxCostUsdPerDay must be a number ≥ 0`);
   if (p.forceSandbox !== undefined && ![true, false, 'auto', 'bwrap', 'seatbelt', 'docker'].includes(p.forceSandbox)) throw new Error(`managed policy ${file}: forceSandbox must be true/false or auto|bwrap|seatbelt|docker`);
   for (const k of ['minVersion', 'maxVersion']) {
@@ -223,6 +230,7 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     allowSkills: inter(a.allowSkills, b.allowSkills),
     disableAutoMode: a.disableAutoMode || b.disableAutoMode || undefined,
     disableYoloMode: a.disableYoloMode || b.disableYoloMode || undefined,
+    disableRememberedApprovals: a.disableRememberedApprovals || b.disableRememberedApprovals || undefined,
     maxCostUsdPerDay: min(a.maxCostUsdPerDay, b.maxCostUsdPerDay),
     forceSandbox: strictestSandbox(a.forceSandbox, b.forceSandbox),
     // the stricter range of the two

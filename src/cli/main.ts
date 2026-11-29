@@ -535,8 +535,20 @@ class TerminalUI {
     this.out.write(c.yellow(`\n  ⚠ Permission needed: ${r.title}`) + (r.reason ? c.dim(` (${r.reason})`) : '') + '\n');
     if (r.diff) this.out.write(diffPreview(r.diff.before, r.diff.after) + '\n');
     else if (r.detail && r.detail !== r.title) this.out.write(c.dim(r.detail.split('\n').slice(0, 20).join('\n')) + '\n');
-    const ans = ((await this.rl!.question(`  Allow? ${c.bold('[y]')}es${r.suggestedRule ? ` / ${c.bold('[a]')}lways ${c.dim(`(${r.suggestedRule})`)}` : ''} / ${c.bold('[N]')}o: `)) || 'n').trim().toLowerCase();
-    if ((ans === 'a' || ans === 'always') && r.suggestedRule) return { decision: 'allow', always: true };
+    // v1.8 ask-once: what a command that runs project-defined code will run (information; floor hits inside highlighted)
+    const pc = r.projectCode;
+    if (pc) {
+      if (pc.changed) this.out.write(c.yellow("  the project's scripts changed since you allowed this command\n"));
+      if (pc.runs.length) this.out.write(c.dim('  it runs:\n'));
+      for (const x of pc.runs) this.out.write((x.floor ? c.red : c.dim)(`    ${x.where}: ${x.body}${x.floor ? `   ⚠ ${x.floor}` : ''}`) + '\n');
+      if (pc.more > 0) this.out.write(c.dim(`    … and ${pc.more} more\n`));
+      if (pc.unknown) this.out.write(c.yellow(`  not everything it runs can be told: ${pc.unknown}\n`));
+      if (pc.notRemembered) this.out.write(c.dim(`  "always" is not offered: ${pc.notRemembered}\n`));
+    }
+    const alwaysOk = !r.noAlways && !!(r.suggestedRule || r.remember);
+    const alwaysNote = r.remember ? 'remember this command until the build files change' : r.suggestedRule;
+    const ans = ((await this.rl!.question(`  Allow? ${c.bold('[y]')}es${alwaysOk ? ` / ${c.bold('[a]')}lways ${c.dim(`(${alwaysNote})`)}` : ''} / ${c.bold('[N]')}o: `)) || 'n').trim().toLowerCase();
+    if ((ans === 'a' || ans === 'always') && alwaysOk) return { decision: 'allow', always: true };
     if (ans === 'y' || ans === 'yes') return { decision: 'allow' };
     const fb = (await this.rl!.question('  Tell the agent what to do instead (optional): ')).trim();
     return { decision: 'deny', feedback: fb || undefined };

@@ -69,7 +69,28 @@ const unknown = (why: string): never => {
   throw new Unknown(why);
 };
 
+/** v1.8 ask-once: while set, every file the analysis reads (or tries to read) is added here (projectCode.ts fingerprints them). */
+let readLog: Set<string> | null = null;
+
+/**
+ * Run `fn` and return, besides its value, every file the analysis read or tried to read meanwhile (manifests, makefiles
+ * and the files they include, recipe files, settings): the build configuration the command depends on.
+ */
+export function withReadLog<T>(fn: () => T): { value: T; files: string[] } {
+  const outer = readLog;
+  const log = new Set<string>();
+  readLog = log;
+  try {
+    const value = fn();
+    return { value, files: [...log] };
+  } finally {
+    readLog = outer;
+    if (outer) for (const f of log) outer.add(f);
+  }
+}
+
 function readSmall(file: string): string | null {
+  readLog?.add(path.resolve(file));
   let st: fs.Stats;
   try {
     st = fs.statSync(file);

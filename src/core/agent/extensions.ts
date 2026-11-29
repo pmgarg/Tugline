@@ -9,7 +9,7 @@
  * as 'ask'. Hard denies (protected paths, dangerous commands, deny rules,
  * managed policy) never reach an extension.
  */
-import type { AgentEvent, ChatMessage, PermissionMode, RunStats, StopReason } from '../types.js';
+import type { AgentEvent, ChatMessage, PermissionMode, ProjectCodePrompt, RunStats, StopReason } from '../types.js';
 import type { HarnessConfig } from '../config.js';
 import type { LLMClient } from '../llm/client.js';
 import type { CheckInput } from '../permissions/policy.js';
@@ -69,7 +69,17 @@ export interface TurnGate {
 
 export type AfterToolResult = string | { text: string; isError?: boolean };
 
-export type ApprovalDecision = { decision: 'allow' | 'ask' | 'deny'; reason?: string; by?: string };
+export type ApprovalDecision = {
+  decision: 'allow' | 'ask' | 'deny';
+  reason?: string;
+  by?: string;
+  /**
+   * v1.8 ask-once: an 'ask' for a command that runs project-defined code (auto mode). The prompt shows `projectCode` and
+   * its reason; with `remember`, "Always allow" calls `remember.save()` (the agent, after the human's answer) instead of
+   * adding a rule. `noUser`: what a refusal says when no human is there to ask (how to pre-approve).
+   */
+  prompt?: { projectCode: ProjectCodePrompt; remember?: { note: string; save: () => void }; noUser?: string };
+};
 
 export interface AgentExtension {
   id: string;

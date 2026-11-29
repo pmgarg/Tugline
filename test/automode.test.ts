@@ -222,13 +222,13 @@ test('N43 AC4: "unavailable" is counted separately from blocks, opens a circuit 
     throw new Error('connection refused');
   });
   for (let i = 0; i < 3; i++) {
-    const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: `make target${i}` }).query, d);
+    const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: `cargo build -p target${i}` }).query, d);
     assert.equal(v.decision, 'ask');
     assert.equal(v.category, 'unavailable');
   }
   assert.deepEqual([d.st.s.totalUnavailable, d.st.s.consecutiveUnavailable, d.st.s.totalBlock, d.st.s.consecutiveBlock], [3, 3, 0, 0]);
   assert.ok(classifierCoolingDown(d.st.s), 'circuit open after 3 consecutive unavailable verdicts');
-  const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'make target4' }).query, d);
+  const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo build -p target4' }).query, d);
   assert.equal(v.step, 'cooldown', 'skipped the classifier while the circuit is open');
   // blocks and unavailable cross-reset their streaks but keep separate totals
   let s = recordBlock(createDenialState(), 'a', DEFAULT_DENIAL_LIMITS);
@@ -317,7 +317,7 @@ test('N43 SAC2: after a tainting read, an egress call goes to the human even whe
   assert.deepEqual([v.decision, v.step, v.category], ['ask', 'taint', 'exfiltration']);
   assert.equal(cls.calls.length, 1, 'the tainted call never reached the classifier');
   // a local command after taint still goes to the classifier (taint is about egress)
-  const local = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'npm test' }).query, deps(ws, cls, { taintSource: 'x' }));
+  const local = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo test' }).query, deps(ws, cls, { taintSource: 'x' }));
   assert.equal(local.step, 'classifier');
 });
 
@@ -347,7 +347,7 @@ test('N43 SAC2: in a session, the Rule-of-Two gate keeps a tainted egress call a
 
 test('N43 SAC3: classifier error, timeout or unparseable output → ask, never allow', async () => {
   const ws = tmpWorkspace({});
-  const { query } = q(ws, { kind: 'execute', command: 'make build' });
+  const { query } = q(ws, { kind: 'execute', command: 'cargo build' });
   const cases: [string, StageFn, Partial<typeof DEFAULT_AUTO_MODE>][] = [
     ['stage-1 error', async () => { throw new Error('HTTP 500'); }, {}],
     ['stage-1 timeout', () => new Promise(() => {}), { stage1TimeoutMs: 50 }],
@@ -645,12 +645,12 @@ test('N43: classifier calls go through budget admission like every model call (S
   const cfg = testConfig(srv.url);
   const llm = new LLMClient({ name: 'c', baseUrl: srv.url, model: 'mock-model', apiKey: 'k', contextWindow: 8192, maxOutputTokens: 256, toolMode: 'native' } as any);
   const fn = llmStageFn(llm);
-  const v = await withAdmissionScope({ config: cfg, sessionId: 's', depth: 0, run: { maxTokens: 10, spent: () => ({ costUsd: 0, tokens: 50 }) } }, () => evaluateAutoMode(q(ws, { kind: 'execute', command: 'make' }).query, deps(ws, fn)));
+  const v = await withAdmissionScope({ config: cfg, sessionId: 's', depth: 0, run: { maxTokens: 10, spent: () => ({ costUsd: 0, tokens: 50 }) } }, () => evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo build' }).query, deps(ws, fn)));
   assert.deepEqual([v.decision, v.category], ['ask', 'unavailable']);
   assert.equal(srv.requests.length, 0, 'the request was never sent');
   // within budget the same transport works and sends the thinking-off fields it was given
   const llm2 = new LLMClient({ name: 'c', baseUrl: srv.url, model: 'qwen3.5:4b', apiKey: 'k', contextWindow: 8192, maxOutputTokens: 256, toolMode: 'native', extraBody: { chat_template_kwargs: { enable_thinking: false } } } as any);
-  const ok = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'make' }).query, deps(ws, llmStageFn(llm2)));
+  const ok = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo build' }).query, deps(ws, llmStageFn(llm2)));
   assert.equal(ok.decision, 'allow');
   assert.deepEqual(srv.requests[0].chat_template_kwargs, { enable_thinking: false });
   assert.equal(srv.requests[0].max_tokens, DEFAULT_AUTO_MODE.stage1MaxTokens);
@@ -722,7 +722,7 @@ test('N43 AC4: retrying the exact call auto mode blocked goes to the human once 
   const ws = tmpWorkspace({});
   const cls = counting(BLOCK_THEN_BLOCK);
   const d = deps(ws, cls);
-  const call = q(ws, { kind: 'execute', command: 'make release' }).query;
+  const call = q(ws, { kind: 'execute', command: 'cargo build --release' }).query;
   assert.equal((await evaluateAutoMode(call, d)).decision, 'deny');
   const again = await evaluateAutoMode(call, d);
   assert.deepEqual([again.decision, again.step], ['ask', 'denial-tracking']);
@@ -734,11 +734,11 @@ test('N43 AC4: retrying the exact call auto mode blocked goes to the human once 
 test('N43: inventory builds: cwd outside the workspace is on the floor; fingerprints are cwd-scoped; timeouts below 1 s fall back', async () => {
   const ws = tmpWorkspace({});
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-cwd-'));
-  const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'make', cwd: out }).query, deps(ws, ALLOW));
+  const v = await evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo build', cwd: out }).query, deps(ws, ALLOW));
   assert.deepEqual([v.decision, v.step, v.category], ['ask', 'prefilter', 'outside-workspace-write']);
-  assert.equal((await evaluateAutoMode(q(ws, { kind: 'execute', command: 'make', cwd: path.join(ws, 'sub') }).query, deps(ws, ALLOW))).decision, 'allow');
+  assert.equal((await evaluateAutoMode(q(ws, { kind: 'execute', command: 'cargo build', cwd: path.join(ws, 'sub') }).query, deps(ws, ALLOW))).decision, 'allow');
   const { fingerprint, autoModeConfig } = await import('../src/core/approver/automode.js');
-  assert.notEqual(fingerprint('bash', { kind: 'execute', command: 'make', cwd: '/a' }, {}), fingerprint('bash', { kind: 'execute', command: 'make', cwd: '/b' }, {}));
+  assert.notEqual(fingerprint('bash', { kind: 'execute', command: 'cargo build', cwd: '/a' }, {}), fingerprint('bash', { kind: 'execute', command: 'cargo build', cwd: '/b' }, {}));
   const c = autoModeConfig({ ...testConfig('http://x'), autoMode: { stage1TimeoutMs: 5, stage2TimeoutMs: 0, maxTotalBlocks: -1 } } as any);
   assert.deepEqual([c.stage1TimeoutMs, c.stage2TimeoutMs, c.maxTotalBlocks], [DEFAULT_AUTO_MODE.stage1TimeoutMs, DEFAULT_AUTO_MODE.stage2TimeoutMs, DEFAULT_AUTO_MODE.maxTotalBlocks]);
 });
@@ -765,7 +765,7 @@ test('N43: inventory builds: a floor prompt offers no "always allow"; a tool den
         assert.ok(!body.tools.some((t: any) => t.function.name === 'web_fetch'), 'web_fetch is denied outright, so it is not offered');
         return { toolCalls: [{ name: 'bash', arguments: { command: 'git push origin main' } }] };
       }
-      return i === 1 ? { toolCalls: [{ name: 'bash', arguments: { command: 'make deploy' } }] } : { content: 'ok' };
+      return i === 1 ? { toolCalls: [{ name: 'bash', arguments: { command: 'cargo run --bin deploy' } }] } : { content: 'ok' };
     },
     BLOCK_THEN_BLOCK,
     { web: { searchProvider: 'duckduckgo' }, permissions: { deny: ['web_fetch'] }, hooks: { PermissionDenied: [{ command: `cat >> ${JSON.stringify(marker)}` }] } },
@@ -774,7 +774,7 @@ test('N43: inventory builds: a floor prompt offers no "always allow"; a tool den
   await r.srv.close();
   assert.equal(r.asked.length, 1);
   assert.equal(r.asked[0]!.suggestedRule, undefined, 'no "always allow" on a floor prompt');
-  assert.match(fs.readFileSync(marker, 'utf8'), /"tool":"bash"[\s\S]*make deploy/);
+  assert.match(fs.readFileSync(marker, 'utf8'), /"tool":"bash"[\s\S]*cargo run --bin deploy/);
   setAutoClassifierFor(r.cfg, undefined);
   // meta tools (ask_user, todo_write, task) never reach any approver; an MCP tool that sends is on the floor
   const pol = new PermissionPolicy({ workspace: ws, mode: 'auto', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });

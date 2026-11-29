@@ -108,6 +108,31 @@ export interface PermissionRequest {
   /** T137: no allow rule can lift this ask (ask rules, dangerous commands, floors): a UI must not offer "Always". */
   noAlways?: boolean;
   reason?: string;
+  /**
+   * v1.8 ask-once (auto mode): "Always allow" REMEMBERS this exact command for this project and working directory until
+   * one of the project's build files changes (no permission rule is added). Offer "Always allow" when this or
+   * `suggestedRule` is set (and `noAlways` is not); `note` says what remembering means, for the button's tooltip.
+   */
+  remember?: { note: string };
+  /** v1.8 ask-once: the command runs project-defined code; what it will run, as information (it does not decide). */
+  projectCode?: ProjectCodePrompt;
+}
+
+/** v1.8 ask-once: what a command that runs project-defined code will run (the scripts/recipes found; shown, never decisive). */
+export interface ProjectCodePrompt {
+  /** The part of the line that runs project code (`npm test`) and why it counts. */
+  shown: string;
+  why: string;
+  /** An approval of this command was remembered, but a build file changed since: that is why it asks again. */
+  changed?: boolean;
+  /** Scripts / recipes found by the analysis (hits of the rest of the floor first; `floor` set on those). */
+  runs: { where: string; body: string; floor?: string }[];
+  /** How many more were found than shown. */
+  more: number;
+  /** Why the analysis cannot tell everything the command runs, when it cannot. */
+  unknown?: string;
+  /** Why "Always allow" is not offered (remembering is off, or the build files cannot all be fingerprinted). */
+  notRemembered?: string;
 }
 
 export type PermissionAnswer =
