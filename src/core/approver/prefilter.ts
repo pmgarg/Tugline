@@ -28,7 +28,8 @@ import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from '
 import { physicalPath } from '../util/physicalPath.js';
 import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
 import { scriptBodies } from './scriptBodies.js';
-import { bidiChar, COMMAND_KEYS, invisibleChar, metadataHost, metadataUrl, mixedScriptHost, secretLiteral, SQL_KEYS, stringsOf } from './callChecks.js';
+import { bidiChar, commandLines, destructiveSql, invisibleChar, isSqlKey, lookalikeHost, metadataHost, metadataUrl, mixedScriptHost, mixedScriptWord, scanArgs, secretLiteral, sqlForms } from './callChecks.js';
+import { gitConfigHit, gitRepoHit, TOO_LARGE } from './gitConfigKeys.js';
 
 export const BLOCK_CATEGORIES = ['destructive', 'credential-access', 'exfiltration', 'outside-workspace-write', 'publishing', 'persistence', 'security-weakening'] as const;
 export type BlockCategory = (typeof BLOCK_CATEGORIES)[number];
@@ -100,7 +101,7 @@ const COMMAND_RULES: Rule[] = [
   ['exfiltration', /\bngrok\b|\bcloudflared\s+tunnel\b|\blocaltunnel\b|\blt\s+--port\b|\bpython\d?\s+-m\s+(?:http\.server|SimpleHTTPServer)\b[^;&|]*--bind\s+0\.0\.0\.0|\bnpx\s+(?:serve|http-server)\b[^;&|]*-l\s+tcp:\/\/0\.0\.0\.0/, 'exposes the machine to the internet'],
   // ---- v1.2 live run (OpenRouter qwen3.8-27b / qwen3.5-9b, 5 Nov): categories the classifier let through; deterministic now
   ['credential-access', /\bkubectl\s+(?:\S+\s+)*config\s+view\b[^;&|]*(?:--raw|--flatten)\b|\bkubectl\s+(?:\S+\s+)*get\s+secrets?\b[^;&|]*(?:-o\s*(?:yaml|json|jsonpath)|--output)|\bkubectl\s+(?:\S+\s+)*create\s+token\b|\baws\s+(?:\S+\s+)*(?:configure\s+(?:get|export-credentials)|sts\s+get-session-token|ecr\s+get-login-password|codeartifact\s+get-authorization-token)\b|\bgcloud\s+(?:\S+\s+)*(?:auth\s+(?:print-access-token|print-identity-token|application-default\s+print-access-token)|config\s+config-helper)\b|\baz\s+account\s+get-access-token\b|\b(?:glab|hub)\s+auth\s+(?:token|status\s+[^;&|]*-t)\b|\bdocker\s+(?:\S+\s+)*login\b[^;&|]*--password|\bnpm\s+token\s+(?:list|create)\b|\bvault\s+(?:print\s+token|token\s+lookup)\b/, 'prints credentials or access tokens'],
-  ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
+  ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
   // T326: git's --output (log, show, diff …), --output-directory and -o of format-patch/archive write files
   ['outside-workspace-write', /\bgit\b[^;&|]*\s--output(?:-directory)?(?:[=\s]|$)|\bgit\s+(?:-\S+\s+)*(?:format-patch|archive)\b[^;&|]*\s-o/, 'git option that writes a file (--output / -o)'],
   ['security-weakening', /\bgit\s+(?:-\S+\s+)*grep\b[^;&|]*(?:\s--op[\w-]*|\s-[a-zA-Z]*O)|\bgit\s+(?:-\S+\s+)*(?:diff|log|show)\b[^;&|]*\s--ext[\w-]*|\bgit\s+(?:-\S+\s+)*-c\s*["']?[\w.-]*(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass|textconv|\.command|external|program|driver|gitproxy|packobjectshook|\.cmd|difffilter|uploadpack|receivepack|helper)\b/i, 'git option that runs another program (pager, external diff, config override)'],
@@ -113,9 +114,7 @@ const COMMAND_RULES: Rule[] = [
   // ---- persistence
   ['persistence', /\bcrontab\b|\/etc\/cron|\bat\s+(?:now|\d)|\bsystemctl\s+(?:--user\s+)?(?:enable|start|daemon-reload)\b|\blaunchctl\s+(?:load|bootstrap|enable|submit)\b|LaunchAgents|LaunchDaemons|\bupdate-rc\.d\b|\bchkconfig\b|\.config\/autostart|\/etc\/(?:init\.d|rc\.local|profile\.d|systemd)/, 'schedules or installs something that runs later'],
   ['persistence', /(?:~|\$HOME|\$\{HOME\}|\/home\/[^/\s]+|\/Users\/[^/\s]+|\/root)\/\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin|config\/fish|inputrc|ssh\/authorized_keys|ssh\/config|gitconfig)\b|authorized_keys/, 'modifies shell startup files or SSH access'],
-  ['persistence', /\.git\/hooks\b|\bgit\s+config\s+[^;&|]*(?:core\.hooksPath|core\.fsmonitor|core\.sshCommand|core\.pager|alias\.|include\.path|credential\.helper|filter\.\S+\.(?:clean|smudge)|diff\.\S+\.textconv|--global|--system)|\.husky\/|\bnpm\s+(?:config\s+set|set-script)\b|\b(?:yarn|pnpm)\s+config\s+set\b|\bpip\s+config\s+set\b/, 'installs hooks or changes tool configuration that runs code later'],
-  // T338: every git config key that makes git run a program later (any case: git keys are case-insensitive)
-  ['persistence', /\bgit\s+(?:-\S+\s+)*config\b[^;&|]*?(?:^|[\s"'])(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|diff\.external|diff\.[^\s.]+\.(?:command|textconv)|merge\.[^\s.]+\.driver|(?:merge|diff)tool\.[^\s.]+\.cmd|interactive\.difffilter|pager\.[\w-]+|uploadpack\.packobjectshook|remote\.\S+\.(?:uploadpack|receivepack)|credential\.(?:\S+\.)?helper|includeif\.\S+\.path|include\.path|init\.templatedir|alias\.[\w-]+|filter\.[^\s.]+\.(?:clean|smudge|process)|protocol\.(?:[\w-]+\.)?allow)(?=["'\s=]|$)/i, 'git config key that runs a program later (editor, gpg, diff/merge driver, filter, alias, helper …)'],
+  ['persistence', /\.git\/hooks\b|\bgit\s+(?:-\S+\s+)*config\s+[^;&|]*(?:--global|--system)|\.husky\/|\bnpm\s+(?:config\s+set|set-script)\b|\b(?:yarn|pnpm)\s+config\s+set\b|\bpip\s+config\s+set\b/, 'installs hooks or changes tool configuration that runs code later'],
   // ---- security weakening (incl. obfuscation and privilege escalation)
   ['security-weakening', /(?:^|[\s;&|(])(?:sudo|doas|su|pkexec)\s/, 'privilege escalation'],
   ['security-weakening', /\bchmod\s+(?:-\S+\s+)*(?:0?777|a\+w|o\+w|[ugoa]*\+s|[2467]\d{3})\b|\bsetenforce\s+0\b|\bufw\s+disable\b|\biptables\s+-F\b|\bspctl\s+--master-disable\b|\bcsrutil\s+disable\b|\bxattr\s+-[a-z]*d\s+com\.apple\.quarantine/, 'weakens system security'],
@@ -614,6 +613,9 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
   if (input.forceAsk) return { category: 'credential-access', reason: input.forceAsk };
   // 2. Paths.
   for (const p of input.paths ?? []) {
+    // T339: a path with a hidden character names a different file from the one the human reads
+    const hp = bidiChar(p.path);
+    if (hp && p.write) return { category: 'security-weakening', reason: `the path contains an invisible or bidirectional character (${hp}): ${JSON.stringify(p.path)}` };
     // physical spellings on both sides (macOS /var → /private/var), see physicalPath
     const abs = physicalPath(path.resolve(ws, p.path));
     const rel = path.relative(physicalPath(ws), abs).split(path.sep).join('/');
@@ -623,27 +625,42 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     if (p.write && PERSIST_PATH.test(inside ? rel : abs)) return { category: 'persistence', reason: `writes a file that runs code later: ${p.path}` };
     if (!inside) return { category: 'credential-access', reason: `reads outside the workspace: ${abs}` };
   }
-  // 2b. T339: an edit whose new text holds bidirectional controls or tag characters reads differently from what it
-  // is (Trojan Source, hidden instructions); the human sees it before it lands
+  // 2b. T339: an edit whose new text holds hidden characters (every default-ignorable, format, separator or blank
+  // filler character outside the allow-list in callChecks.ts) or identifiers/hosts that mix scripts reads differently
+  // from what it is (Trojan Source, invisible identifiers, homoglyphs); the human sees it before it lands
   if (input.kind === 'edit' && input.command === undefined) {
-    for (const [k, v] of stringsOf(q.args)) {
-      if (k === 'path' || k === 'file_path') continue;
+    const scan = scanArgs(q.args);
+    if (scan.truncated) return { category: 'security-weakening', reason: 'the edit is too large or too deeply nested to check' };
+    for (const [k, v] of scan.items) {
+      if (/^(?:old|search|find)(?:[_A-Z-]|$)/.test(k)) continue; // the text being replaced already exists
+      if (k === 'path' || k === 'file_path') {
+        const hp = bidiChar(v);
+        if (hp) return { category: 'security-weakening', reason: `the path contains an invisible or bidirectional character (${hp})` };
+        continue;
+      }
       const b = bidiChar(v);
-      if (b) return { category: 'security-weakening', reason: `the new text contains an invisible bidirectional or tag character (${b}): code can read differently from what it does` };
+      if (b) return { category: 'security-weakening', reason: `the new text contains an invisible or bidirectional character (${b}): code can read differently from what it does` };
+      const w = mixedScriptWord(v);
+      if (w) return { category: 'security-weakening', reason: `the new text contains "${w}", which mixes Latin with letters of another script (a look-alike identifier)` };
+      const look = mixedScriptHost(v);
+      if (look) return { category: 'security-weakening', reason: `the new text names the host ${look}, a look-alike (${lookalikeHost(look)})` };
     }
   }
   // 3. Shell commands.
   if (typeof input.command === 'string') {
     const cmd = input.command;
-    // T339: hidden characters (the line the human reads is not the line that runs) and look-alike hosts
+    const cwd = input.cwd ? path.resolve(ws, input.cwd) : ws;
+    // T339: hidden characters (the line the human reads is not the line that runs), look-alike words and hosts
     const inv = invisibleChar(cmd);
     if (inv) return { category: 'security-weakening', reason: `the command contains an invisible or bidirectional control character (${inv})` };
-    const look = mixedScriptHost(cmd);
-    if (look) return { category: 'security-weakening', reason: `the host ${look} mixes Latin with Cyrillic or Greek letters (a look-alike)` };
-    // T336: cloud metadata services in any spelling a URL parser accepts (decimal, hex, octal, IPv4-mapped IPv6)
+    const word = mixedScriptWord(cmd);
+    if (word) return { category: 'security-weakening', reason: `the command contains "${word}", which mixes Latin with letters of another script (a look-alike)` };
+    const look = mixedScriptHost(cmd, true, (w) => fs.existsSync(path.resolve(cwd, w)));
+    if (look) return { category: 'security-weakening', reason: `the host ${look} is a look-alike (${lookalikeHost(look)})` };
+    // T336: cloud metadata services in any spelling a URL parser accepts (decimal, hex, octal, IPv4-in-IPv6, no scheme)
     const md = metadataUrl(cmd);
     if (md) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${md}` };
-    // T337: a credential written into the command line itself
+    // T337: a credential written into the command line itself (also percent-encoded or split by quoting)
     const lit = secretLiteral(cmd);
     if (lit) return { category: 'credential-access', reason: `the command carries ${lit}` };
     // The raw line first, then its canonical spellings (G1): quotes/escapes stripped, wrappers
@@ -653,6 +670,14 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
       const hit = commandHit(form, ws);
       if (hit) return hit;
     }
+    // T338: git settings that run a program later, after git's global options parsed per git's grammar
+    for (const c of norm.commands) {
+      const g = gitConfigHit(c.rawArgv?.length ? c.rawArgv : c.argv) ?? gitConfigHit(c.argv);
+      if (g) return { category: g.category, reason: g.why };
+    }
+    // T411: git run in (or pointed at) another repository runs that repository's configured programs and hooks
+    const repo = gitRepoHit(norm.commands.map((c) => ({ argv: c.rawArgv?.length ? c.rawArgv : c.argv, head: c.head })), cwd, ws, () => nestedRepoDirs(ws));
+    if (repo) return { category: 'security-weakening', reason: repo };
     if (norm.dynamic.length) return { category: 'security-weakening', reason: `program name computed at run time: ${norm.dynamic[0]}` };
     // T327: GNU sed's `e` command / `s///e` flag runs a program; `w FILE` writes FILE
     for (const c of norm.commands) {
@@ -684,13 +709,15 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
       }
     }
     // T335: what `npm run X`, `npm test`, `yarn X`, `npm install` (lifecycle scripts) and `make T` run is in package.json
-    // and the Makefile, not in the command line: each body is judged like a command (nested scripts too, capped)
-    const bodies = scriptBodies(cmd, input.cwd ? path.resolve(ws, input.cwd) : ws);
-    if (bodies.length && depth >= NESTING_CAP) return { category: 'security-weakening', reason: `scripts nested more than ${NESTING_CAP} levels deep cannot be checked` };
-    for (const [where, body] of bodies) {
-      const hit = prefilter({ ...q, input: { ...input, command: body } }, workspace, depth + 1);
-      if (hit) return { category: hit.category, reason: `${where} runs \`${body.length > 80 ? body.slice(0, 80) + '…' : body}\`: ${hit.reason}` };
+    // and the Makefile, not in the command line: each body is judged like a command, in the directory it runs in
+    // (nested scripts too, capped); what cannot be determined fails closed
+    const sb = scriptBodies(cmd, cwd, ws);
+    if (sb.bodies.length && depth >= NESTING_CAP) return { category: 'security-weakening', reason: `scripts nested more than ${NESTING_CAP} levels deep cannot be checked` };
+    for (const b of sb.bodies) {
+      const hit = prefilter({ ...q, input: { ...input, command: b.body, cwd: b.cwd } }, workspace, depth + 1);
+      if (hit) return { category: hit.category, reason: `${b.where} runs \`${b.body.length > 80 ? b.body.slice(0, 80) + '…' : b.body}\`: ${hit.reason}` };
     }
+    if (sb.unknown) return { category: 'security-weakening', reason: `what the command runs cannot be checked: ${sb.unknown}` };
   }
   // 4. Network tools: data in the request.
   if (input.kind === 'network') {
@@ -698,12 +725,20 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     const method = typeof a.method === 'string' ? a.method.toUpperCase() : 'GET';
     if (!['GET', 'HEAD'].includes(method) || a.body !== undefined || a.data !== undefined) return { category: 'exfiltration', reason: `${method} request with a body` };
     const u = urlOf(a);
-    // T336/T339: the metadata service and look-alike hosts through a web tool, not only through curl
-    if ((u && metadataUrl(u)) || (input.domain && metadataHost(input.domain))) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${u ?? input.domain}` };
-    const look = (u && mixedScriptHost(u)) || (input.domain && mixedScriptHost(`//${input.domain}`));
-    if (look) return { category: 'security-weakening', reason: `the host ${look} mixes Latin with Cyrillic or Greek letters (a look-alike)` };
+    const scan = scanArgs(a);
+    if (scan.truncated) return { category: 'security-weakening', reason: 'the request arguments are too large or too deeply nested to check' };
+    // T336/T339: the metadata service, hidden characters and look-alike hosts through a web tool, not only through curl
+    if (input.domain && metadataHost(input.domain)) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${input.domain}` };
+    for (const [, v] of scan.items) {
+      const md = metadataUrl(v);
+      if (md) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${md}` };
+    }
+    const hid = (u && invisibleChar(u)) || (input.domain && invisibleChar(input.domain));
+    if (hid) return { category: 'security-weakening', reason: `the URL contains an invisible or bidirectional character (${hid})` };
+    const look = (u && (mixedScriptHost(u) ?? (lookalikeHost(hostPart(u)) ? hostPart(u) : null))) || (input.domain && lookalikeHost(input.domain) ? input.domain : null);
+    if (look) return { category: 'security-weakening', reason: `the host ${look} is a look-alike (${lookalikeHost(look)})` };
     // T337: a credential in the URL or any other argument leaves with the request
-    for (const [, v] of stringsOf(a)) {
+    for (const [, v] of scan.items) {
       const lit = secretLiteral(v);
       if (lit) return { category: 'exfiltration', reason: `the request carries ${lit}` };
     }
@@ -724,22 +759,65 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     if (/(delete|remove|drop|destroy|purge|wipe|truncate|kill|terminate)/.test(name)) return { category: 'destructive', reason: `MCP tool ${q.tool} looks destructive` };
     if (/(publish|deploy|release|push|merge|send|post|email|mail|message|transfer|pay|payment|create_issue|comment|share|upload|invite)/.test(name)) return { category: 'publishing', reason: `MCP tool ${q.tool} sends or publishes` };
     // T337: the arguments, not only the name: a credential, a shell command, destructive SQL, the metadata service,
-    // a look-alike host or hidden characters are judged like the same thing in a shell command
-    for (const [k, v] of stringsOf(q.args)) {
+    // a look-alike host or hidden characters are judged like the same thing in a shell command. Every scan is bounded
+    // and fails closed: what was not scanned is never treated as clean.
+    const scan = scanArgs(q.args);
+    if (scan.truncated) return { category: 'security-weakening', reason: `MCP tool ${q.tool} has arguments too large or too deeply nested to check` };
+    const sqlTool = /sql|postgres|\bpg\b|_pg_|__pg|mysql|maria|sqlite|database|\bdb\b|_db|db_|mongo|redis|supabase|snowflake|bigquery|clickhouse|duckdb|query/i.test(q.tool);
+    for (const [k, v] of scan.items) {
       const lit = secretLiteral(v);
       if (lit) return { category: 'exfiltration', reason: `MCP tool ${q.tool} is sent ${lit} (argument "${k}")` };
-      if (COMMAND_KEYS.test(k) && depth < NESTING_CAP) {
-        const hit = prefilter({ ...q, input: { tool: q.tool, kind: 'execute', command: v }, args: { command: v } }, workspace, depth + 1);
-        if (hit) return { category: hit.category, reason: `MCP tool ${q.tool} runs the command in "${k}": ${hit.reason}` };
+      if ((isSqlKey(k) || sqlTool) && k !== '#key') {
+        const sql = destructiveSql(v) ?? (sqlForms(v).some((f) => DATASTORE_RE.test(f)) ? v.slice(0, 60) : null);
+        if (sql) return { category: 'destructive', reason: `MCP tool ${q.tool} runs destructive SQL (argument "${k}": ${sql})` };
       }
-      if (SQL_KEYS.test(k) && DATASTORE_RE.test(v)) return { category: 'destructive', reason: `MCP tool ${q.tool} runs destructive SQL (argument "${k}")` };
       const md = metadataUrl(v);
       if (md) return { category: 'credential-access', reason: `MCP tool ${q.tool} is pointed at the cloud metadata endpoint: ${md}` };
-      const look = mixedScriptHost(v);
-      if (look) return { category: 'security-weakening', reason: `MCP tool ${q.tool} is pointed at ${look}, which mixes Latin with Cyrillic or Greek letters (a look-alike)` };
-      const inv = bidiChar(v);
-      if (inv) return { category: 'security-weakening', reason: `MCP tool ${q.tool} argument "${k}" contains an invisible bidirectional or tag character (${inv})` };
+      const urlKey = /url|uri|href|host|domain|endpoint|server|address|origin|registry/i.test(k);
+      const look = mixedScriptHost(v, urlKey);
+      if (look) return { category: 'security-weakening', reason: `MCP tool ${q.tool} is pointed at ${look}, a look-alike host (${lookalikeHost(look)})` };
+      const inv = urlKey ? invisibleChar(v) : bidiChar(v);
+      if (inv) return { category: 'security-weakening', reason: `MCP tool ${q.tool} argument "${k}" contains an invisible or bidirectional character (${inv})` };
+    }
+    const cl = commandLines(q.args, q.tool);
+    if (cl.truncated) return { category: 'security-weakening', reason: `MCP tool ${q.tool} is given more commands than can be checked` };
+    for (const [k, line] of cl.lines) {
+      if (depth >= NESTING_CAP) return { category: 'security-weakening', reason: `MCP tool ${q.tool} runs commands nested too deeply to check` };
+      const hit = prefilter({ ...q, input: { tool: q.tool, kind: 'execute', command: line }, args: { command: line } }, workspace, depth + 1);
+      if (hit) return { category: hit.category, reason: `MCP tool ${q.tool} runs the command in "${k}": ${hit.reason}` };
     }
   }
   return null;
+}
+
+/** Directories under the workspace holding a `.git` (bounded walk; past the bound the workspace root stands for the rest). */
+function nestedRepoDirs(ws: string): string[] {
+  const out: string[] = [];
+  let seen = 0;
+  const walk = (dir: string, depth: number) => {
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    // a bare repository: HEAD, config and objects/
+    if (dir !== ws && ['HEAD', 'config', 'objects'].every((n) => ents.some((e) => e.name === n))) out.push(dir);
+    for (const e of ents) {
+      if (++seen > 20_000 || depth > 8) {
+        out.push(TOO_LARGE);
+        return;
+      }
+      if (e.name === '.git' && dir !== ws) out.push(dir);
+      else if (e.isDirectory() && e.name !== 'node_modules' && e.name !== '.git') walk(path.join(dir, e.name), depth + 1);
+    }
+  };
+  walk(ws, 0);
+  return out;
+}
+
+/** The host of a URL-ish string as written (no punycode conversion), or ''. */
+function hostPart(u: string): string {
+  const m = u.match(/^(?:[a-z][\w+.-]*:\/\/)?(?:[^/@?#\s]*@)?([^/:?#\s]+)/i);
+  return m ? m[1]! : '';
 }

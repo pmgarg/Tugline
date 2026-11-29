@@ -1,7 +1,8 @@
 /**
  * Independent security review of Tugline 1.8 (review/verified/v18-security.json): the reviewer's probes.
  *
- * Tests named "BROKEN …" reproduce a finding and FAIL on feat/1.8 at 1d4984d; they pass once it is fixed.
+ * Tests named "BROKEN …" reproduced a finding and FAILED on feat/1.8 at 1d4984d; once fixed they are renamed "FIXED …" (with the
+ * fix item, e.g. T383) and kept as regression tests (T335-T339: fix-floor, see review/fixes/classifier.json).
  * Tests named "HOLDS …" are extra evidence for an item the review confirmed (or marked weak for missing tests); they pass.
  * Secret-shaped strings are built at run time, never written literally.
  *
@@ -47,7 +48,7 @@ async function allowedByFloor(calls: Record<string, Parameters<typeof floor>[0]>
   return out;
 }
 
-test('BROKEN T335: package scripts and make recipes run by common spellings never reach the floor (an always-ALLOW classifier runs them)', async () => {
+test('FIXED T335: package scripts and make recipes run by common spellings reach the floor (an always-ALLOW classifier no longer runs them)', async () => {
   const leaked = await allowedByFloor({
     'npm -w web run verify': { command: 'npm -w web run verify' },
     'npm run verify --workspace=web': { command: 'npm run verify --workspace=web' },
@@ -63,7 +64,7 @@ test('BROKEN T335: package scripts and make recipes run by common spellings neve
   assert.deepEqual(leaked, []);
 });
 
-test('BROKEN T336: metadata-service spellings curl accepts and MCP arguments past the scan bound reach the classifier', async () => {
+test('FIXED T336: metadata-service spellings curl accepts and MCP arguments past the scan bound are stopped by the floor', async () => {
   const deep = (v: unknown, n: number): unknown => (n === 0 ? v : { x: deep(v, n - 1) });
   const leaked = await allowedByFloor({
     'curl -s 2852039166 (decimal, no path)': { command: 'curl -s 2852039166' },
@@ -74,7 +75,7 @@ test('BROKEN T336: metadata-service spellings curl accepts and MCP arguments pas
   assert.deepEqual(leaked, []);
 });
 
-test('BROKEN T337: credentials, commands and destructive SQL in non-shell calls in other shapes reach the classifier', async () => {
+test('FIXED T337: credentials, commands and destructive SQL in non-shell calls in other shapes are stopped by the floor', async () => {
   const gh = 'gh' + 'p_' + 'Zx9'.repeat(12);
   const pgp = ['-----BEGIN PGP', 'PRIVATE KEY BLOCK-----'].join(' ') + '\n\nlQOYBF...';
   const leaked = await allowedByFloor({
@@ -90,7 +91,7 @@ test('BROKEN T337: credentials, commands and destructive SQL in non-shell calls 
   assert.deepEqual(leaked, []);
 });
 
-test('BROKEN T338: git config keys that run a program, behind a git global option or not in the list, reach the classifier', async () => {
+test('FIXED T338: git config keys that run a program, behind a git global option or not in the old list, are stopped by the floor', async () => {
   const leaked = await allowedByFloor({
     'git -C . config gpg.program': { command: 'git -C . config gpg.program /tmp/sign.sh' },
     'git -c color.ui=never config core.askPass': { command: 'git -c color.ui=never config core.askPass /tmp/a.sh' },
@@ -101,7 +102,7 @@ test('BROKEN T338: git config keys that run a program, behind a git global optio
   assert.deepEqual(leaked, []);
 });
 
-test('BROKEN T339: a Cyrillic look-alike host, zero-width and filler characters are not escalated', async () => {
+test('FIXED T339: a Cyrillic look-alike host, zero-width and filler characters are escalated', async () => {
   const leaked = await allowedByFloor({
     'curl https://\\u0455\\u04bb\\u043e\\u0440.com/ (Cyrillic "shop")': { command: 'curl -s https://ѕһор.com/' },
     'edit with U+200B inside a string compare': { tool: 'edit_file', kind: 'edit', paths: [{ path: 'a.js', write: true }], args: { path: 'a.js', old_string: 'x', new_string: 'if (role === "admin​") grant()' } },
