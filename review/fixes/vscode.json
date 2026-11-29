@@ -243,6 +243,6 @@
     "tests": [
       "test/vscode-units.test.ts::T300"
     ],
-    "note": "fuzzyScore's length penalty is bounded below 1 so long paths are never pushed under the no-match line. | round 2: test now uses a weak match on a long path (rankFiles('x', ['a/'.repeat(80)+'x'])), which 1.6.1 dropped."
+    "note": "fuzzyScore's length penalty is bounded below 1 so long paths are never pushed under the no-match line. | round 2: test now uses a weak match on a long path (rankFiles('x', ['a/'.repeat(80)+'x'])), which 1.6.1 dropped. | round 3: test adds mid-word matches on long paths (rankFiles('x', ['src/'+'deep/'.repeat(30)+'Widget.tsx']) and a packages/abcdefgh path)."
   }
 }
