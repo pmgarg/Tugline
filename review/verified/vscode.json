@@ -92,7 +92,7 @@
     "verdict": "confirmed"
   },
   "T300": {
-    "note": "fix is right, but the round-2 test still passes on 1.6.1 (ran it against the old mentions.ts). My round-1 example was wrong: rankFiles('x', ['a/'.repeat(80) + 'x']) gets the basename bonuses (+3 +10 +5), so its 1.6.1 score is 16.4. The match must be mid-word and not at the basename start, e.g. rankFiles('x', ['src/' + 'deep/'.repeat(30) + 'Widget.tsx']) (164 chars: 1.6.1 score -0.64, dropped; now 0.38) or rankFiles('x', ['packages/' + 'abcdefgh/'.repeat(12) + 'index.ts']) (125 chars: 1.6.1 -0.25).",
-    "verdict": "weak"
+    "note": "fuzzyScore's length penalty is bounded below 1, so a match is never pushed under the no-match line. Round 3 test adds mid-word matches on long paths (src/deep/...Widget.tsx, 164 chars; packages/abcdefgh/.../index.ts, 125 chars); it fails on 1.6.1 (ran against the old mentions.ts) and passes now.",
+    "verdict": "confirmed"
   }
 }
