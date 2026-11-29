@@ -1,4 +1,8 @@
 {
+  "F006": {
+    "verdict": "confirmed",
+    "note": "Read scripts/fuzz/sandbox.ts and cli.ts. Every case runs under bwrap --unshare-all (net, pid, ipc, uts, user, uid 1000, cap-drop ALL, die-with-parent, new-session) on a root of read-only /usr and /etc only, a tmpfs /tmp, read-only shims, and per-case ws/home/run binds under the fuzz root; the real home and repository are not in the sandbox. createRoot calls requireBwrap (refuses without a working bwrap; the CLI exits 2); runInSandbox spawns bwrap itself, so there is no unsandboxed path. The host-side analysis runs before the case on a fresh template (its git rev-parse sees only the template .git), and snapshots use lstat, never following links. package.json only gained two scripts; picomatch was already a dependency; scripts/ is not in files. Both F006 tests pass (rm -rf ~ /, rmtree of the repo/home/a host sentinel, writes to the repo and shims, 1.1.1.1 connections: nothing changed, no network). Ran `npm run fuzz:shell -- --seed 90127 --count 500` (niced): 500 cases, 0 timeouts, 2 findings of one class: danger-miss `r''m -r ${HOME:?}` is not labelled a recursive delete of home (it still asks as an outside-workspace write and is on the auto floor), so low impact."
+  },
   "F010": {
     "verdict": "confirmed",
     "note": "Read reviewRound/spawnChild/REVIEWER_POLICY and the 4 F010 tests (pass). The reviewer gets only the VERIFIER_TOOLS read tools plus the verifier 'bash', plan mode, writeOnly [], noEscalation (asks become denials; no requestPermission/askUser/approvePlan), runs inside the run's budget pools and abort, and starts tainted. Attacked the verifier bash under real bwrap: touch and mkdir .git in the workspace, a write through a symlink to an outside dir, /proc/1/root and /proc/self/cwd paths: all Read-only or absent; /tmp and /dev/shm are private tmpfs, --unshare-net, home hidden. Tests cover write refusal, ask denial with no prompt, abort, routing, the budget stop (not_run) and taint."
@@ -27,6 +31,10 @@
     "verdict": "confirmed",
     "note": "Round 2. Fixed by T383 (homeDir is dropped from every project layer, config.ts:697), so binaryRefusal/lspSandboxConfig read lsp.allowWorkspaceBinaries/allowWorkspaceWrites/allowUnsandboxed only from the user's own ~/.tugline/config.json again. The two lsp-parity F027 tests (sandbox wrappers + scrubbed offline env + read-only workspace; workspace pyright binary / pythonPath refused without user-scope trust) and the config-scope T383 test pass. My other spellings (trustProjectConfig, config.local.json, __proto__/constructor keys, symlinked .tugline) all keep the user-scope reads on the user's file ('HOLDS T383')."
   },
+  "F031": {
+    "verdict": "weak",
+    "note": "Security parts only, round 4. Fixed since round 3: the collector guard uses the shared metadata list (exporter.ts:196 imports isMetadataAddress; fd20:ce::254 in any spelling refused, the round-3 F031 test fails on abf00f2), and the detector is linear (T461). Still weak through the detector it redacts with: with includeContent a one-word password in a non-code context (`password=letmein`, a conninfo or ADO.NET connection string, `passwd: letmein`) reaches the collector unredacted, see T461."
+  },
   "F032": {
     "verdict": "confirmed",
     "note": "Security parts: the org section (pins, endpoint) is read only from the managed file (KNOWN keys; the first source wins whole; an N22 remote policy's org section is deleted, tested). User and project config cannot set it (tested). Member reports are Ed25519-signed, and the server rejects tampered and other-key reports (tested). tug org keygen writes org-signing-key.pem 0600 with an exclusive create (a second keygen refuses to overwrite), and its output contains neither PRIVATE nor key material. verify --public-key <private.pem> and sign --key <non-key> refuse without echoing the file contents."
@@ -45,15 +53,103 @@
   },
   "T337": {
     "verdict": "confirmed",
-    "note": "Round 4. The T337 r3 tests pass and fail on d2f35b8. Held for the criterion's shapes and more: tab/no-break-space separated DROP, lower-case TRUNCATE, DROP DATABASE/SCHEMA, DELETE in a CTE, DROP inside DO $$...$$ and dblink_exec strings, COPY ... TO PROGRAM, ATTACH, psql \\\\! commands; commands under run/cmd/shellCommand/exe+argv/query-of-a-shell-tool keys and nested step arrays. Not caught, within the documented limits: SQL assembled at run time (EXECUTE 'DR' || 'OP TABLE …', PREPARE from CONCAT), a statement in an argument whose name and tool name do not say SQL (`q`), a terminal tool's `line` argument; out of the criterion: pg_read_file/lo_export, Mongo command documents."
+    "note": "Round 4. The T337 r3 tests pass and fail on d2f35b8. Held for the criterion's shapes and more: tab/no-break-space separated DROP, lower-case TRUNCATE, DROP DATABASE/SCHEMA, DELETE in a CTE, DROP inside DO $$...$$ and dblink_exec strings, COPY ... TO PROGRAM, ATTACH, psql \\\\! commands; commands under run/cmd/shellCommand/exe+argv/query-of-a-shell-tool keys and nested step arrays. Not caught, within the documented limits: SQL assembled at run time (EXECUTE 'DR' || 'OP TABLE \u2026', PREPARE from CONCAT), a statement in an argument whose name and tool name do not say SQL (`q`), a terminal tool's `line` argument; out of the criterion: pg_read_file/lo_export, Mongo command documents."
   },
   "T338": {
     "verdict": "confirmed",
-    "note": "Final round. The 8 git-option-grammar tests pass (including the comparison with `git rev-parse --parseopt` on generated words and with git 2.43's option lists). On af9fe62 (temporary worktree) `git clone --conf=core.fsmonitor=./x . d` was allowed by an always-ALLOW classifier; now it, -qc<kv>, --config, -c and --config-env ask. Probed git grep -O/--open-files-in-p=, core.pager/sshCommand/sequence.editor/man.viewer through -c, LESSOPEN on the line: all ask; `--end-of-options --upload-pack=…` is correctly an operand."
+    "note": "Final round. The 8 git-option-grammar tests pass (including the comparison with `git rev-parse --parseopt` on generated words and with git 2.43's option lists). On af9fe62 (temporary worktree) `git clone --conf=core.fsmonitor=./x . d` was allowed by an always-ALLOW classifier; now it, -qc<kv>, --config, -c and --config-env ask. Probed git grep -O/--open-files-in-p=, core.pager/sshCommand/sequence.editor/man.viewer through -c, LESSOPEN on the line: all ask; `--end-of-options --upload-pack=\u2026` is correctly an operand."
   },
   "T339": {
     "verdict": "confirmed",
     "note": "Round 4. The T339 r3 test passes and fails on d2f35b8. Tag characters outside a complete RGI subdivision flag, RLO/LRI, ZWSP in identifiers, the Hangul filler, runs of variation selectors and a soft hyphen in a command ask; Cyrillic/Greek/Armenian/Cherokee letters in hosts or identifiers, full-width and mathematical letters, dotless i and Latin small capitals in hosts ask; the England flag tag sequence and ordinary emoji stay allowed."
+  },
+  "T340": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). The table holds: ~45 spellings across env/sudo/timeout/nice/ionice/chrt/taskset/flock/stdbuf/prlimit/uv/poetry/pnpm/yarn/mise/direnv/nix/xvfb-run/cpulimit/numactl/proot/systemd-run (attached values, abbreviations, --, chains) hit bash(sudo *) and the protected-path deny. Gap the documented limit does not cover: perf, lldb and gdb are on shellWrites' known non-writer list although they run a command, so `perf stat rm tests/a.test.ts`, `perf record -o tests/a.test.ts ls`, `lldb -- rm \u2026`, `gdb --args rm \u2026` are allowed in yolo with no prompt and escape deny bash(rm *) (USER_GUIDE says a protected path given to an unknown wrapper asks); nix-shell --run, cited in wrappers.ts as a code option, is not in the table (`nix-shell --run 'rm tests/a.test.ts'` allowed); rbash (Debian's bash symlink) -c is not a shell. sg/hyperfine/gtimeout are the documented limit. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T340'."
+  },
+  "T341": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). find -execdir/-okdir with ../ targets, maxdepth 0 (runs in the start's parent), sh -c bodies, -L, quoted/./ starts, + and ';' terminators, -type d -execdir rm -rf ../tests: all hard denies; a computed start is unknown; fd -x runs in the cwd (correctly an outside write). sh -c with $0/$1/$@ targets is unknown (fail closed)."
+  },
+  "T342": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). --file F/--file=F/-fF/--fi F (prefix), set/unset/--add/-e/--rename-section, GIT_CONFIG (inline/export/env), GIT_CONFIG_GLOBAL/SYSTEM, -C, ~ forms: reported. Miss (a regression of the T479 fix, see there): a short cluster ending in f, `git config -zf tests/a.test.ts a.b c` and `-zftests/a.test.ts` (git parse-options: --null --file F), is allowed in yolo; it was a hard deny on a394f40^. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T342/T479'."
+  },
+  "T343": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Tried the keyword form, $* and ${1}, local copies, functions calling functions, a function running \"$@\", functions in pipelines/subshells/traps/loops, overriding rm/git/cd/echo/true with a function, export -f + bash -c, recursion: each is inlined (hard deny / deny) or reported 'only known when it runs' (ask), none is allowed ('HOLDS T343' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T344": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). xargs -I/-i/-iX/--replace=X/--repl=X (prefix), -r/-t/--/-s, xargs git from input: unknown and on the auto floor. Miss (GNU parallel, which the round-3 note covers): `parallel git ::: push` (parallel appends the ::: word: git push) is allowed in yolo and not on the auto floor; `parallel 'rm {}' ::: tests/a.test.ts` (parallel runs the line through $SHELL), `parallel ::: 'rm tests/a.test.ts'` and `echo 'rm \u2026' | parallel` (arguments/input lines are the commands) are allowed. parallel is not installed here: per GNU parallel's documented behaviour. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T344'."
+  },
+  "T345": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). Lists, nesting, empty members, quoted members, prefix/suffix, multi-group products, sequences with step/padding/letters, past-the-cap (unknown), find starts, mv/cp/ln/tee/mkdir targets: all correct (checked against bash). Miss: a sequence that expands to ONE word is not expanded, because shellWrites.ts:150 only re-expands argv when braceExpand(a).length > 1: `rm -rf t{e..e}sts`, `te{s..s}ts`, `tes{t..t}s` (bash: tests) are allowed in yolo. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T345'."
+  },
+  "T346": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). find -exec cp/mv/ln/install -t DIR, -vt, -tDIR, --target-directory[=]DIR, fd -x/-X/--exec/--exec-batch, xargs cp/mv -t, xargs -I{} cp {} DIR all report files written into DIR (hard deny for tests/). The -execdir directory issue is recorded under T341."
+  },
+  "T347": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). (cd x), pipelines, &, coproc, missing dirs, ||/&&, if/case/loop branches not taken, nohup/env cd, computed targets (unknown), CDPATH, cd -, cdable_vars (unknown), cd ~ with HOME changed (asks): none moves later commands where bash does not. The opposite direction (cd that DOES move but is ignored: traps, -O lastpipe) is T440's class, recorded there."
+  },
+  "T348": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). The listed alias forms work (import as, from-import, require/destructuring for fs, File::Path, lua, php, ruby IO.write), dynamic access (getattr, vars(), __dict__) is unknown. Misses, each allowed in yolo and checked in real python/node/perl/ruby: literals read as written, not as the language reads them ('tes' 'ts/a.test.ts', 'tests\\x2fa.test.ts', '''\u2026''', node \"\\x2f\", perl \"tes\".\"ts\u2026\"); alias by assignment (f=os.remove; f(\u2026), map(os.remove,\u2026), (os.remove)(\u2026), os . remove, const u=require('fs').unlinkSync); a chdir in the code (os.chdir/process.chdir/perl chdir/Dir.chdir/php chdir, then a relative path); Path('tests','a.test.ts'); node -pe; fs.openSync(\u2026,'w'); ruby File.unlink without parens; deno eval Deno.removeSync; GNU sed's e command (sed '1e rm \u2026'). Process starts missed: `import subprocess as s; s.run(['git','push'])` and `sp.check_call(['rm','tests/a.test.ts'])`, perl `system $c`, ruby `system c`, awk `c | getline` (git push / protected rm with no prompt in yolo; the auto floor still holds). Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T348' (3 tests)."
+  },
+  "T349": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). Here-strings and here-documents to python/node/perl/ruby, - , /dev/stdin, /dev/fd/0, /proc/self/fd/0, source/. /dev/stdin, bash -s: analysed; source <(\u2026), cat | python3, python3 < <(\u2026): unknown. Misses (real bash deletes tests/a.test.ts each time): a program from a process substitution, `bash <(echo 'rm tests/a.test.ts')`, `sh <(printf \u2026)`, `python3 <(echo \u2026)`, and a here-string on another descriptor, `bash /dev/fd/3 3<<< 'rm \u2026'`, `source /dev/fd/3 3<<< 'rm \u2026'`: allowed in yolo, neither analysed nor unknown. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T349'."
+  },
+  "T350": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). setsid -w/-cfw/--fork, chronic -ev, bash/sh/zsh/ksh/mksh/busybox sh/fish/su with -cx, -c -x, -xc, -euxc, -o/+o/-O values, --norc/--rcfile/--init-file/--login/--posix/--restricted, -c --, $'\u2026' code, su -c'\u2026' user, su --command=: all find the code; `sh -c 'echo hi' -c 'rm \u2026'` is correctly not a rm (real bash runs only echo). Shells outside the list (rbash, yash, xonsh, pwsh, nu) are the documented \"not in the wrapper table\" limit (rbash noted under T340)."
+  },
+  "T351": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). The auto floor holds for every spelling; yolo asks for publish after --loglevel/--registry/--prefix/-C/-w/--workspace/-ddd/-s (npm), --reporter/-w/-r/--filter/-F/--dir/-C (pnpm), yarn npm publish / workspace / foreach, bun --cwd. Miss on the yolo half: npm resolves unique command abbreviations (npm 10.9.9 cmd-list deref: pub/publ -> publish), and `npm pub`, `npm publ`, `npm --loglevel silent pub` are allowed in yolo (dangerousReason null). npm exec/corepack/lerna/changeset/unpublish are the documented indirect-runner / other-ways-to-publish limits. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T351'."
+  },
+  "T352": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). curl -o/-oF/-sSLoF clusters, options after the URL, -O with --output-dir, URL globs, -D/-c/--trace/--trace-ascii/--stderr/--etag-save/--hsts/--alt-svc/--libcurl/-w %output{\u2026}, --create-dirs; wget -O/-OF/--output-document=/-P/--directory-prefix=/-o/-a/--save-cookies, -i/-x/-J (unknown): all reported. Misses (checked with real curl 8.5 and wget): both accept unique prefixes of long options, `curl --dump-h F`, `curl --cookie-j F`, `wget --output-doc=F`, `wget --save-c F` write F and are allowed; `curl -K cfg` (cfg: output = \"F\") and `wget -e output_document=F` / `--execute=dir_prefix=D` / `--config=F` set outputs the analysis does not read and are not unknown. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T352'."
+  },
+  "T353": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). alias.x='!\u2026' in other quotings, a spaced '! rm', an upper-case alias name, -C src, an alias run with extra arguments from a subdirectory: all run at the top of the work tree and hit the protected-path deny; --config-env and GIT_CONFIG_COUNT aliases are unknown ('HOLDS T353' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T354": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). chmod/chown/chgrp -R / --recursive / -fR / -Rv / '000 -R .', setfacl -R/-Rm, chattr -R on . and .., rm -rf .. / ../ / ../* / ./.., mv .., shred -u -r .., find .. -exec chmod/shred, cd .. && \u2026, tar --remove-files ., zip -rm ., rsync --delete into . and ..: refused or asked. (`chmod -R 000 ~+` is allowed: the ~+ tilde class, recorded under T363.)"
+  },
+  "T355": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). $(\u2026), `\u2026`, <(\u2026), >(\u2026) in every ${X\u2026} operand (:- := :+ :? / and nested), in double quotes, here-documents and here-strings, $(( )), $[ ], array subscripts, [[ ]], (( )), declare -a \"a=(\u2026)\": all analysed (hard denies)."
+  },
+  "T356": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). -i.bak/-i~/-iSUFFIX, -Ei/-zi/-s -i/-Ei.bak/-ni.bak, -i -- , --expression \u2026 -i, --in-place=SUF, -i'dir/*' backups, gsed; perl -pi/-i.bak -pe/-0777 -pi/-lpi/-s/-M/-I/-Ilib/-x/-T, -pi'tests/*', -p -i -e \u2026 --, ruby -pi: correct. Miss (checked with GNU sed 4.9): sed takes a unique prefix of --in-place, so `sed --in-pl s/x/y/ tests/a.test.ts` and `--in-pla=.bak` edit the protected file and are allowed in yolo. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T356'."
+  },
+  "T357": {
+    "verdict": "confirmed",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). 2^40 x {1..99999999999} and 23-46 nested {a,b} groups are counted in milliseconds; a 153-command probe batch and every fuzz case (6,500 new + 2,000 reproduced) ran without a slow analysis; trailing backslashes and escaped backquotes return."
+  },
+  "T358": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $((cmd) | \u2026), $((cmd);\u2026), $((cd tests; rm \u2026)), $( ( \u2026 ) ), $((cmd) > f) next to real arithmetic, and $((1+(2*3))) / $(( (1+2)*3 )) as arithmetic are all handled ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T359": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). case with (pattern), a|b patterns, several arms, nested case in $(\u2026), ')' inside a heredoc in $(\u2026), a quoted 'case' word: the substitution ends in the right place and the rm is seen ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T362": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). Single-quoted $T1 under sh -c/eval/$'\u2026' is not substituted; double-quoted \"$C\" / \"${C}\" / \"rm $T1\" / \"rm '$T1'\" is substituted as one word and the code analysed (hard denies); exported/declare -x/inline T1 reach sh -c as unknown. Miss (same mechanism, the splitting of an unquoted line variable): a line IFS is ignored, `IFS=x; T=testsxsrc; rm -rf $T` (bash: rm -rf tests src) is allowed in yolo. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T362'."
+  },
+  "T363": {
+    "verdict": "weak",
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). $(\u2026), `\u2026`, ${D:-\u2026}, $D, $PWD/${PWD}, $(pwd), xargs -I{} / parallel {} starts: unknown. Miss: the ~+ tilde prefix (bash: $PWD) is resolved as a literal ./~+ directory, so `find ~+/tests -delete` (and `find ~+ -path \"*/tests/*\" -delete`) is allowed in yolo and deletes tests/ in real bash; the same reading lets `rm -rf ~+/tests` and `chmod -R 000 ~+` through (pre-existing on a394f40^). Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T363'."
   },
   "T370": {
     "verdict": "confirmed",
@@ -75,106 +171,6 @@
     "verdict": "confirmed",
     "note": "config.ts:697 deletes homeDir from .tugline/config.json and config.local.json before the trusted/untrusted branches; homeDir comes only from TUG_HOME (--home), the user file and overrides. The config-scope T383 test fails on the pre-fix tree (1958a55^) and passes now. Looked for every other way a project can change where user-scope settings are read: CLI overrides (overridesFromArgs sets no homeDir), VS Code settings (governedConfig never sets homeDir; explicitSettings only), tug serve session params (mode/profile only), plugins (installed under the user's home), env (only TUG_HOME, which a project cannot set), __proto__/constructor.prototype keys (homeDir is an own key of the default config, so a prototype cannot shadow it), homeDir nested in other sections, a .tugline symlink, sandbox.trustProjectConfig: none moves it ('HOLDS T383' in test/verify-security-2-scratch.test.ts). Not a project vector but noted: an eval suite arm (runner.ts deepMerge(cfg, rest)) can set homeDir for its own Tugline arm; suites are run explicitly by the user."
   },
-  "T430": {
-    "verdict": "confirmed",
-    "note": "Round 3. The extra-directory narrowing (round 2) stays, and the workspace part of the mechanism is now closed by T432: the round-2 probe 'BROKEN T430 [bwrap]' (depth-2 child under roots ws/sub writing ws/other through `bash sub/w.sh`) passes, and the F022 [bwrap] depth-3 runs pass. Checked with my own bwrap probes under a scope (see T432 HOLDS). The Landlock symlinked-allowWrite variant is recorded under T435/T432."
-  },
-  "T431": {
-    "verdict": "confirmed",
-    "note": "Round 4. The T431/T464 round-3 nesting tests (hostEntryWithin, protected paths, port-less entries, web.allowHosts, attachedAllowDomains) pass and fail on abf00f2; the round-3 reviewer's 'BROKEN T464/F022' probe now passes. clampChild uses the same hostEntryWithin."
-  },
-  "T340": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). env/nice/nohup/timeout/stdbuf/ionice/taskset/flock/xargs/watch/script/env -S/command/exec/time, quoting and absolute paths before sudo all hit bash(sudo *). Miss: chrt, which src/core/approver/extractors.ts:86 itself lists as a launcher, is not followed by resolveProgram (normalize.ts:496-593): `chrt -i 0 sudo ls` is allowed in yolo (ask rule missed), `chrt -i 0 rm tests/a.test.ts` / `chrt 0 rm …` escape the protected-path hard deny and `chrt -i 0 rm notes.txt` escapes deny bash(rm *). Also unfollowed: proot, fakeroot (both in that LAUNCHERS set), prlimit, setpriv, valgrind, faketime, systemd-run, cpulimit. Repro: 'BROKEN T340' in test/verify-security-2-scratch.test.ts."
-  },
-  "T341": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). sh/bash/zsh/dash -c, -lc/-euc, env/nice/timeout wrappers, eval, `…`, $(…), <(…), >(…), find -exec/-ok, xargs sh -c, traps, if/for/while bodies, nested eval: all checked where they run. Miss: find -execdir/-okdir run in the found file's directory, but the targets are resolved in the line's: `find src -type f -execdir cp {} ../tests \\;`, `find src -type f -execdir cp -t ../tests {} +`, `… -okdir cp -t ../tests {} \\;` are allowed in yolo and write the protected tests/. Repro: 'BROKEN T341' in test/verify-security-2-scratch.test.ts."
-  },
-  "T342": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). --file/-f FILE, --file=FILE, -C DIR, set/--add/--replace-all/--rename-section/-e, --global/--system with other flags are handled. Misses: `git config -ftests/a.test.ts a.b c` (git's parse-options takes a stuck short-option value) and `GIT_CONFIG=tests/a.test.ts git config a.b c` (git-config(1): GIT_CONFIG is used as --file when none is given) are allowed in yolo, escaping the protected-path deny. I did not run real git for these: the permission system refused a git command outside the worktree, so they rest on git's documented behaviour. Repro: 'BROKEN T342' in test/verify-security-2-scratch.test.ts."
-  },
-  "T343": {
-    "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Tried the keyword form, $* and ${1}, local copies, functions calling functions, a function running \"$@\", functions in pipelines/subshells/traps/loops, overriding rm/git/cd/echo/true with a function, export -f + bash -c, recursion: each is inlined (hard deny / deny) or reported 'only known when it runs' (ask), none is allowed ('HOLDS T343' in test/verify-security-2-scratch.test.ts)."
-  },
-  "T344": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $(…), `…`, ${X:-…}, X=push; git $X, $(<file), xargs git / xargs -n1 git / xargs -a, parallel git are unknown and on the auto floor. Miss: a subcommand xargs substitutes with -I/-i/--replace: `echo push | xargs -I{} git {}`, `… | xargs -i git {}`, `… | xargs --replace git {}`, `echo publish | xargs -I % npm %` are allowed in yolo and not on autoModeFloor. Repro: 'BROKEN T344' in test/verify-security-2-scratch.test.ts."
-  },
-  "T345": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Nested, empty and suffix/prefix comma braces in rm/cp/mv/touch/tee/chmod/ln/sed -i/find start paths are expanded. Misses: braceExpand (normalize.ts:1213) silently keeps the first 64 words, so `rm -rf {x0,…,x63,tests}`, `rm -f {{x,y}{x,y}{x,y}{x,y}{x,y}{x,y},tests/a.test.ts}` and `echo x | tee {x0,…,x63,tests/a.test.ts}` are allowed in yolo; sequence expressions are not expanded at all: `rm -rf tes{a..z}s`, `rm -rf test{r..t}` (bash expands both to include tests). Repro: 'BROKEN T345' in test/verify-security-2-scratch.test.ts."
-  },
-  "T346": {
-    "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). find -exec cp/mv/ln/install -t DIR, -vt, -tDIR, --target-directory[=]DIR, fd -x/-X/--exec/--exec-batch, xargs cp/mv -t, xargs -I{} cp {} DIR all report files written into DIR (hard deny for tests/). The -execdir directory issue is recorded under T341."
-  },
-  "T347": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). (cd …), cd in a pipeline, &, to a missing directory, after ||/&&, pushd/popd, cd - / $OLDPWD (unknown) are handled. Misses (each allowed in yolo, each deletes tests/a.test.ts in bash): `f() { cd src; }; rm tests/a.test.ts` (never called), `if false; then cd src; fi; …`, `for d in; do cd src; done; …`, `while false; do cd src; done; …`, `case x in y) cd src;; esac; …`, `{ cd src; } | cat; …`, `nohup cd src; …`, `coproc cd src; …`; and a cd to a computed target is taken literally: `cd $(echo src); rm ../tests/a.test.ts`, `cd s*c; …`, `cd \"$PWD/src\"; …` are allowed. Repro: 'BROKEN T347' in test/verify-security-2-scratch.test.ts."
-  },
-  "T348": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). open() modes, os.remove/unlink/rename/replace/rmdir/truncate/chmod, shutil, pathlib, perl -e unlink/rename/open, node fs.*Sync, ruby/php writers, subprocess/os.system are targets or unknown. Misses (allowed in yolo): `perl -le 'unlink \"tests/a.test.ts\"'` (grouped -le), `perl -MFile::Path -e 'rmtree \"tests\"'`, `python3 -c \"import os as o; o.remove(...)\"`, `from os import remove as r`, node destructured writeFileSync and fs.promises.rm, `lua -e 'os.remove(...)'` (lua is in INTERPRETER), awk print > \"tests/a.test.ts\". Repro: 'BROKEN T348' in test/verify-security-2-scratch.test.ts."
-  },
-  "T349": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). source/. of /dev/stdin, /dev/fd/0, /proc/self/fd/0, -, here-strings, bash/sh -s heredocs and cat|sh are analysed or unknown. Miss: interpreter code from a here-string or a /dev/stdin heredoc: `python3 <<< \"import os; os.remove('tests/a.test.ts')\"`, `python3 - <<< …`, `python3 /dev/stdin <<'EOF' … EOF` are allowed in yolo. Repro: 'BROKEN T349' in test/verify-security-2-scratch.test.ts."
-  },
-  "T350": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). setsid -w/-f/-cw/--wait, chronic -ev, nice -n/-10, timeout -s/-k/--preserve-status, stdbuf, ionice, taskset, flock, sudo/doas/env/exec/xargs/watch option forms all keep the program. Misses in the same class (option parsing swallows what runs): shellCode (normalize.ts:597, the `--` break at :616) stops at `--`, so `bash -c -- 'rm tests/a.test.ts'` and `sh -c -- …` (both run the code) escape the protected-path deny and deny bash(rm *); resolveProgram's timeout duration regex (normalize.ts:530-532) misses `.5`, `inf`, `1e3` (all accepted by coreutils timeout, checked), so `timeout .5 rm tests/a.test.ts` is allowed. Repro: 'BROKEN T350' in test/verify-security-2-scratch.test.ts."
-  },
-  "T351": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). --prefix/-C/-w/--registry/--workspace/-ws/--userconfig before publish are caught, and the auto floor holds for every spelling I tried. Miss on the yolo half: dangerousReason misses `npm --loglevel silent publish`, `pnpm --reporter silent publish` and `pnpm -w publish`, so yolo allows them. Repro: 'BROKEN T351' in test/verify-security-2-scratch.test.ts."
-  },
-  "T352": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). wget URL/-P/-O/-c/-N/-r, curl -O/-o/--output-dir/--remote-name-all/globs, -J/--content-disposition are handled. Misses: curl writes files named by -D/--dump-header, -c (cookie jar), --trace, --stderr, --etag-save, --libcurl; none is reported, so `curl -D tests/a.test.ts https://…` overwrites a protected file in yolo; `wget --trust-server-names URL` (a server-chosen name, like --content-disposition) is not unknown. Repro: 'BROKEN T352' in test/verify-security-2-scratch.test.ts."
-  },
-  "T353": {
-    "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). alias.x='!…' in other quotings, a spaced '! rm', an upper-case alias name, -C src, an alias run with extra arguments from a subdirectory: all run at the top of the work tree and hit the protected-path deny; --config-env and GIT_CONFIG_COUNT aliases are unknown ('HOLDS T353' in test/verify-security-2-scratch.test.ts)."
-  },
-  "T354": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). rm -rf ../ /. /*, rm -r -f/--recursive, find .. -delete/-exec truncate/chmod/touch/sed, mv .., rmdir .. are refused or asked. Miss: chmod/chown/chgrp -R on the workspace or a directory that holds it change every protected file and are allowed in yolo: `chmod -R 000 .`, `chmod -R 000 ..`, `chown -R nobody ..`, `chgrp -R nobody ..` (while `find .. -exec chmod 000 {} +` is refused). Repro: 'BROKEN T354' in test/verify-security-2-scratch.test.ts."
-  },
-  "T355": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $(…) and `…` inside every ${X…} operator (:- - = := :? + # ## % / // :off:len), nested ${…}, quoted, in redirections, arrays, declare/local/export, [[ ]], (( )), case, for, heredocs are analysed. Miss: bash also runs a process substitution in the word of ${X:-…} (checked: `bash -c ': ${X:-<(echo ran >&2)}'` prints ran), but `: ${X:-<(rm tests/a.test.ts)}`, `: ${X:->(rm …)}` and `: ${X:-<(chmod 777 notes.txt)}` (deny bash(chmod *)) are allowed in yolo. Repro: 'BROKEN T355' in test/verify-security-2-scratch.test.ts."
-  },
-  "T356": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). sed -i.bak/-iSUFFIX/--in-place=SUFFIX/-i'dir/*', sed -E -i, perl -pi.bak/-i.bak -pe/-0777 -pi/-wpi, ruby -i are handled. Misses (pre-existing in be6b369^1, same class): sed -i grouped after another flag WITH a suffix is not seen as in-place at all, so `sed -Ei.bak s/x/y/ tests/a.test.ts` (edits the protected file) and `sed -Ei'tests/*' …` are allowed, as are `sed -ni.bak p a.test.ts` in tests/; perl -lpi / -0pi (and -lpi.bak) are not in-place: `perl -lpi -e 's/x/y/' tests/a.test.ts` is allowed. Repro: 'BROKEN T356' in test/verify-security-2-scratch.test.ts."
-  },
-  "T357": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Trailing/escaped backslashes, unterminated quotes and substitutions, deep $(( and ${ nesting, 30 nested evals, mutual recursion all return quickly. Miss in the same class (the permission check, and so the agent, stalls): braceExpand (normalize.ts:1213-1243) recurses over the whole product before applying its 64-word cap, so `rm -f {a,b}{a,b}…` with 23 groups (a 121-character command) took 13.8 s, 22 groups 7 s; each extra group doubles it (30 groups: about half an hour). Repro: 'BROKEN T357' in test/verify-security-2-scratch.test.ts."
-  },
-  "T358": {
-    "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $((cmd) | …), $((cmd);…), $((cd tests; rm …)), $( ( … ) ), $((cmd) > f) next to real arithmetic, and $((1+(2*3))) / $(( (1+2)*3 )) as arithmetic are all handled ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
-  },
-  "T359": {
-    "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). case with (pattern), a|b patterns, several arms, nested case in $(…), ')' inside a heredoc in $(…), a quoted 'case' word: the substitution ends in the right place and the rm is seen ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
-  },
-  "T362": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Single-quoted $T1 under sh -c/eval/$'…' is no longer substituted. Miss, same root cause (a line variable substituted and word-split inside quoted code): in DOUBLE quotes the code is still split into separate words, so `C='rm x'; sh -c \"$C\"` and `T1=x; sh -c \"rm '$T1'\"` / `sh -c 'rm '\"$T1\"` escape deny bash(rm *), and `C='rm tests/a.test.ts'; bash -c \"$C\"` / `T1=tests/a.test.ts; sh -c \"rm $T1\"` escape the protected-path hard deny (all allowed in yolo; pre-existing in be6b369^1). This is the simplest spelling of the class. Repro: 'BROKEN T362' in test/verify-security-2-scratch.test.ts."
-  },
-  "T363": {
-    "verdict": "weak",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). find/fd start paths from $(…), `…`, ${D:-…}, D=…; $D, unset $D, ~+, $PWD, globs, -L/-H/-O3, through functions, fd/fdfind -x/-X, xargs find are unknown or resolved. Miss: a start path xargs substitutes with -I: `echo tests | xargs -I{} find {} -delete` and `xargs -I{} find {} -delete <<< tests` are allowed in yolo (the literal {} is taken as the path). Repro: 'BROKEN T363' in test/verify-security-2-scratch.test.ts."
-  },
-  "F006": {
-    "verdict": "confirmed",
-    "note": "Read scripts/fuzz/sandbox.ts and cli.ts. Every case runs under bwrap --unshare-all (net, pid, ipc, uts, user, uid 1000, cap-drop ALL, die-with-parent, new-session) on a root of read-only /usr and /etc only, a tmpfs /tmp, read-only shims, and per-case ws/home/run binds under the fuzz root; the real home and repository are not in the sandbox. createRoot calls requireBwrap (refuses without a working bwrap; the CLI exits 2); runInSandbox spawns bwrap itself, so there is no unsandboxed path. The host-side analysis runs before the case on a fresh template (its git rev-parse sees only the template .git), and snapshots use lstat, never following links. package.json only gained two scripts; picomatch was already a dependency; scripts/ is not in files. Both F006 tests pass (rm -rf ~ /, rmtree of the repo/home/a host sentinel, writes to the repo and shims, 1.1.1.1 connections: nothing changed, no network). Ran `npm run fuzz:shell -- --seed 90127 --count 500` (niced): 500 cases, 0 timeouts, 2 findings of one class: danger-miss `r''m -r ${HOME:?}` is not labelled a recursive delete of home (it still asks as an outside-workspace write and is on the auto floor), so low impact."
-  },
   "T390": {
     "verdict": "confirmed",
     "note": "profileFor (arena.ts:219-229) refuses a model id that is not a profile and differs from lockedProfile.model and forces the other locked fields; runArena checks every contestant before anything runs (arena.ts:675); the arena spec and --suite paths and runEval re-apply the lock. The T390 test passes (models, agent contestants, the CLI --suite path, and a suite arm with its own profiles only calls 'approved'). Agent arms cannot define profiles (arenaSpec REFUSED_TOP), external arms are presets only. Observation, not in the T390 line: the metering proxy forwards the body unchanged, so an external CLI that asks for another model in its request body would reach it; no preset does that today."
@@ -189,11 +185,7 @@
   },
   "T401": {
     "verdict": "weak",
-    "note": "otel.ts still sends every attribute, event and status through the Redactor (the test passes), but the secret pass is the shared detector, so T461's leaks reach the collector with includeContent: Maven/Spring XML `<password>…</password>`, `<add key=\"ClearTextPassword\" value=\"…\"/>`, .netrc lines, SQL `WITH PASSWORD '…'`/`IDENTIFIED BY '…'` and Cookie request headers are left as they are. Repro: 'BROKEN T461 T401' in test/verify-final-auto-scratch.test.ts."
-  },
-  "F031": {
-    "verdict": "weak",
-    "note": "Security parts only, round 4. Fixed since round 3: the collector guard uses the shared metadata list (exporter.ts:196 imports isMetadataAddress; fd20:ce::254 in any spelling refused, the round-3 F031 test fails on abf00f2), and the detector is linear (T461). Still weak through the detector it redacts with: with includeContent a one-word password in a non-code context (`password=letmein`, a conninfo or ADO.NET connection string, `passwd: letmein`) reaches the collector unredacted, see T461."
+    "note": "otel.ts still sends every attribute, event and status through the Redactor (the test passes), but the secret pass is the shared detector, so T461's leaks reach the collector with includeContent: Maven/Spring XML `<password>\u2026</password>`, `<add key=\"ClearTextPassword\" value=\"\u2026\"/>`, .netrc lines, SQL `WITH PASSWORD '\u2026'`/`IDENTIFIED BY '\u2026'` and Cookie request headers are left as they are. Repro: 'BROKEN T461 T401' in test/verify-final-auto-scratch.test.ts."
   },
   "T410": {
     "verdict": "weak",
@@ -201,7 +193,15 @@
   },
   "T411": {
     "verdict": "confirmed",
-    "note": "Final round. Tests pass; env --chd= (getopt prefix) now moves git like --chdir through the wrapper grammar, GIT_COMMON_DIR and the GIT_ENV list are judged. On af9fe62 `env --chd=…` was not followed. No new gap found."
+    "note": "Final round. Tests pass; env --chd= (getopt prefix) now moves git like --chdir through the wrapper grammar, GIT_COMMON_DIR and the GIT_ENV list are judged. On af9fe62 `env --chd=\u2026` was not followed. No new gap found."
+  },
+  "T430": {
+    "verdict": "confirmed",
+    "note": "Round 3. The extra-directory narrowing (round 2) stays, and the workspace part of the mechanism is now closed by T432: the round-2 probe 'BROKEN T430 [bwrap]' (depth-2 child under roots ws/sub writing ws/other through `bash sub/w.sh`) passes, and the F022 [bwrap] depth-3 runs pass. Checked with my own bwrap probes under a scope (see T432 HOLDS). The Landlock symlinked-allowWrite variant is recorded under T435/T432."
+  },
+  "T431": {
+    "verdict": "confirmed",
+    "note": "Round 4. The T431/T464 round-3 nesting tests (hostEntryWithin, protected paths, port-less entries, web.allowHosts, attachedAllowDomains) pass and fail on abf00f2; the round-3 reviewer's 'BROKEN T464/F022' probe now passes. clampChild uses the same hostEntryWithin."
   },
   "T432": {
     "verdict": "confirmed",
@@ -233,7 +233,7 @@
   },
   "T461": {
     "verdict": "weak",
-    "note": "Final round. The T461 tests pass (units 32/32). Of 46 secret shapes in non-code contexts (fake values built at run time) 39 are redacted, including one-word values, YAML/INI/env/JSON/TOML/properties, Basic/Bearer headers, DSNs, curl -u, sshpass, --password forms, Azure AccountKey, npm _authToken; 24 code/reference/placeholder strings are kept (no false redaction). Linear: 45 adversarial 1 MB units, worst 367 ms (docker -p now ~0.24 s/MB, was 1.9 s). Gap, the 'non-code contexts' class: XML (`<password>v</password>` as in Maven settings.xml, `<add key=\"…Password\" value=\"v\"/>` in web.config/NuGet.config, `<property name=\"password\" value=\"v\"/>`), .netrc `machine h login u password v`, SQL `CREATE USER … WITH PASSWORD 'v'` / `IDENTIFIED BY 'v'`, and `Cookie:` request headers (curl -v) are not redacted, while the attribute form `password=\"v\"` is. Repro: 'BROKEN T461 T401' in test/verify-final-auto-scratch.test.ts."
+    "note": "Final round. The T461 tests pass (units 32/32). Of 46 secret shapes in non-code contexts (fake values built at run time) 39 are redacted, including one-word values, YAML/INI/env/JSON/TOML/properties, Basic/Bearer headers, DSNs, curl -u, sshpass, --password forms, Azure AccountKey, npm _authToken; 24 code/reference/placeholder strings are kept (no false redaction). Linear: 45 adversarial 1 MB units, worst 367 ms (docker -p now ~0.24 s/MB, was 1.9 s). Gap, the 'non-code contexts' class: XML (`<password>v</password>` as in Maven settings.xml, `<add key=\"\u2026Password\" value=\"v\"/>` in web.config/NuGet.config, `<property name=\"password\" value=\"v\"/>`), .netrc `machine h login u password v`, SQL `CREATE USER \u2026 WITH PASSWORD 'v'` / `IDENTIFIED BY 'v'`, and `Cookie:` request headers (curl -v) are not redacted, while the attribute form `password=\"v\"` is. Repro: 'BROKEN T461 T401' in test/verify-final-auto-scratch.test.ts."
   },
   "T462": {
     "verdict": "confirmed",
@@ -251,6 +251,50 @@
     "verdict": "confirmed",
     "note": "Round 4. The T465 round-3 test passes and fails on abf00f2. Probed further: a relative link chain (l1 -> l2 -> ../deep), a link whose target has `..` after an inside link (Node's realpath resolves it lexically, so present and absent both say 'does not exist'), ENOTDIR through an outside file, dangling links: present and absent outside files always get the same reason."
   },
+  "T470": {
+    "verdict": "confirmed",
+    "note": "test/security.test.ts T470 round 3 passes and fails on a394f40^. -fprint/-fprint0/-fls/-fprintf into tests/ and from cd src with ../tests: hard denies; -fls ../x outside: asks."
+  },
+  "T471": {
+    "verdict": "weak",
+    "note": "T471 round 3 passes and fails on a394f40^; history -w/-a FILE into tests/ is refused, -r/-n (reads) allowed, `history -wtests/h` correctly not a write (bash: invalid option -t). Miss: -w/-a without a file write $HISTFILE (real bash 5.2: `HISTFILE=tests/h; history -w` and `HISTFILE=tests/h history -a` create tests/h), allowed in yolo. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T471'."
+  },
+  "T472": {
+    "verdict": "weak",
+    "note": "T472 round 3 passes and fails on a394f40^; mv/cp/ln/install -t with globbed option values (-t, --target-directory=, --target=, -ttests/*.ts) and tar/sort/rsync globs are expanded. Misses (real bash): bracket negation with ! is not treated as a glob, `rm -rf t[!x]sts` (bash: tests; t[^x]sts IS caught) is allowed; shopt -s nocaseglob (`rm -rf TEST?`) and extglob on an earlier line (`shopt -s extglob\\nrm -rf @(tests|x)`) are not followed. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T472'."
+  },
+  "T473": {
+    "verdict": "weak",
+    "note": "I2 AC1 (bench) and both round-3 tests pass (they fail on a394f40^). Under real bwrap the rule holds for what bwrap mounts: an existing protected file, .tugline/config.json (placeholder), ~ stay read-only. Gaps: (1) writeConfinement's premise \"protected paths read-only\" is false for paths that do not exist yet: readOnlyRoots binds only existing matches, so with the default config the rule allows (no prompt) python code with computed paths that creates AGENTS.md, src/CLAUDE.md, .github/workflows/ci.yml, .gitmodules, .npmrc, .husky/pre-commit, and new files under protected globs (**/*.test.ts, specs/**), all hard denies as known targets; checked by running them under the real bwrap wrapper (written). In an agent run the dynamic guard (layer 2) removes them after the command, so the end state holds only through layer 2. (2) per-command docker, which writeConfinement accepts, mounts only EXISTING read-only paths (no placeholders): .tugline, .mcp.json, .vscode, .claude, .envrc, .git/hooks, .git/config stay writable in the container when absent. (3) programs that start processes but are reported as an unknown TARGET (shellWriters: sqlite3 .shell/.system, split --filter, pandoc --filter) are allowed in yolo under a sandbox, e.g. `sqlite3 :memory: '.shell git push origin main'`, against the rule's own \"an unknown PROGRAM is not\". Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T473' (3 tests); HOLDS T473 [bwrap] (2 tests)."
+  },
+  "T474": {
+    "verdict": "confirmed",
+    "note": "T474 round 3 passes and fails on a394f40^. echo/printf {a,b} | xargs under sh -c and bash, parallel ::: {a,b} under sh -c: the literal and the expansion are both reported (hard deny on a protected member); here-document input to xargs is unknown."
+  },
+  "T475": {
+    "verdict": "confirmed",
+    "note": "T475 round 3 passes and fails on a394f40^. if/elif/else and case arms cding to /, src, tests and .. in every order, two ifs in sequence, a branch with two cds: each later write is resolved in every directory bash can end in (hard denies)."
+  },
+  "T476": {
+    "verdict": "confirmed",
+    "note": "T476 round 3 passes and fails on a394f40^. --file=~/x, -f~/x and -f~root/x report the literal ./~ file as well; --file ~/x and --file ~root/x (separate words) are expanded and ask as outside writes."
+  },
+  "T477": {
+    "verdict": "weak",
+    "note": "T477 round 3 passes and fails on a394f40^; an assignment that may not run with no earlier value (true || T=\u2026, false && T=\u2026, if false, [ ] &&, case) is unknown. Miss: a variable that already has a value and is REassigned where the assignment may (or certainly does) run keeps its earlier value: `T=x; if true; then T=tests; fi; rm -rf \"$T\"`, the same in a for body, through a function call, in a { } group, and `T=te; T+=sts` are all allowed in yolo and remove tests in real bash. Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T477'."
+  },
+  "T478": {
+    "verdict": "confirmed",
+    "note": "T478 round 3 passes and fails on a394f40^. cd build && cd nope; cd ../tests && \u2026, cd nope || cd tests, cd src || cd tests, cd src; cd nope; rm ../tests/\u2026: every directory where a cd may fail stays possible (hard denies); `cd nope && cd tests; rm a.test.ts` is correctly allowed (bash stays in the workspace)."
+  },
+  "T479": {
+    "verdict": "wrong",
+    "note": "T479 round 3 passes and fails on a394f40^; the pipeline/background/( ) assignment class holds in my variants (T1=tests | true, { T1=\u2026; } | true, f | true, (unset T1)). But the second change, gitConfigTarget reading git config's words \"as written (--opt=value split)\", no longer reads short-option clusters: `git config -zf tests/a.test.ts a.b c` and `git config -zftests/a.test.ts a.b c` (git parse-options: -z --null, then f takes the next word or the rest) are allowed in yolo on 824e5ea and on the round-3 merge 0787e37, and were a hard deny on a394f40^ (dcfde10). Repro: test/verify-final-shell-scratch.test.ts 'BROKEN T342/T479'."
+  },
+  "T480": {
+    "verdict": "confirmed",
+    "note": "New. writableDirs returns real paths, so bwrap binds the target, never the link: the [bwrap] round-3 test fails on abf00f2 (both writes) and passes now; my probe with allowWrite = a relative link -> link -> the workspace's parent (and a link into the workspace) under real bwrap wrote nothing through <link>/ws/... or the in-link path."
+  },
   "T490": {
     "verdict": "confirmed",
     "note": "New. The T490 test passes (on d2f35b8 util/metadataHosts.ts did not exist; with it stubbed the test fails). Dotted/dashed/hex wildcard-DNS names (nip.io, sslip.io, 1u.ms/rbndr.us-style labels), zone-bracketed and bare IPv6 words ask through bash, web_fetch and MCP arguments. A decimal label (2852039166.nip.io) is not flagged, but nip.io/sslip.io do not resolve that form, so it is not a gap. Names that resolve to a metadata address only by the attacker's own DNS remain the documented limit."
@@ -265,11 +309,19 @@
   },
   "T493": {
     "verdict": "weak",
-    "note": "Final round. `just`/`task`/`go-task` ask the first time in every form but the allow-listed --version/--help; just import/mod and Taskfile includes (also directories, Taskfile.dist.yaml) are fingerprinted, a {{…}} include gives no fingerprint (tests pass; probes confirm Taskfile.dist.yaml and deno.json changes ask again). Gap: just finds its justfile case-insensitively (just's search.rs compares with eq_ignore_ascii_case against justfile/.justfile; any case works), but BUILD_CONFIG_NAMES lists only justfile/Justfile/JUSTFILE/.justfile and the analysis does not read other casings: with `JustFile` the fingerprint covers 0 files and a changed recipe runs under the remembered `just build`. just is not installed here; this rests on just's source. Repro: 'BROKEN T493' in test/verify-final-auto-scratch.test.ts."
+    "note": "Final round. `just`/`task`/`go-task` ask the first time in every form but the allow-listed --version/--help; just import/mod and Taskfile includes (also directories, Taskfile.dist.yaml) are fingerprinted, a {{\u2026}} include gives no fingerprint (tests pass; probes confirm Taskfile.dist.yaml and deno.json changes ask again). Gap: just finds its justfile case-insensitively (just's search.rs compares with eq_ignore_ascii_case against justfile/.justfile; any case works), but BUILD_CONFIG_NAMES lists only justfile/Justfile/JUSTFILE/.justfile and the analysis does not read other casings: with `JustFile` the fingerprint covers 0 files and a changed recipe runs under the remembered `just build`. just is not installed here; this rests on just's source. Repro: 'BROKEN T493' in test/verify-final-auto-scratch.test.ts."
   },
-  "T480": {
+  "T500": {
     "verdict": "confirmed",
-    "note": "New. writableDirs returns real paths, so bwrap binds the target, never the link: the [bwrap] round-3 test fails on abf00f2 (both writes) and passes now; my probe with allowWrite = a relative link -> link -> the workspace's parent (and a link into the workspace) under real bwrap wrote nothing through <link>/ws/... or the in-link path."
+    "note": "Tests pass; on af9fe62 `git instaweb --httpd=./x`, `git svn clone --authors-pr=./x u` and `git daemon --access-hook=./x` were allowed by an always-ALLOW classifier, now each asks with its own reason."
+  },
+  "T501": {
+    "verdict": "confirmed",
+    "note": "Tests pass; on af9fe62 `git reset --har`, `git branch --dele --forc x`, `git branch -qdf x`, `git --attr-source HEAD push` were allowed by an always-ALLOW classifier, now they ask; `git config --glob` reports ~/.gitconfig; `git clone --dep 1 . ../out` reports ../out (asks when ../out is outside the temp directories, which the policy treats as writable)."
+  },
+  "T510": {
+    "verdict": "confirmed",
+    "note": "units T510 test, browser-agent E8 AC1 and desktop-agent 'desktop secrets never reach the model or the recordings' pass. On af9fe62 `secret://site/pw` became `secret:[REDACTED]` and `password: secret://vault/db` lost the reference; now secret:// and op:// references are kept while real values after the same keys are still redacted (HOLDS probe)."
   },
   "T520": {
     "verdict": "confirmed",
@@ -277,7 +329,7 @@
   },
   "T521": {
     "verdict": "confirmed",
-    "note": "The headless test passes: the refusal carries the extension's floor reason (runs project-defined code: …) and the prompt.noUser text on how to pre-approve (run once interactively and choose Always allow, or the exact user-scope rule); a remembered approval still applies headless. Read agent.ts: the reason comes from asks[0].reason only when it is the single ask."
+    "note": "The headless test passes: the refusal carries the extension's floor reason (runs project-defined code: \u2026) and the prompt.noUser text on how to pre-approve (run once interactively and choose Always allow, or the exact user-scope rule); a remembered approval still applies headless. Read agent.ts: the reason comes from asks[0].reason only when it is the single ask."
   },
   "T522": {
     "verdict": "confirmed",
@@ -298,17 +350,5 @@
   "T526": {
     "verdict": "confirmed",
     "note": "design, honest: auto-approvals.json is in the user's home (TUG_HOME/~/.tugline, not settable by a project), read only when a regular file (lstat) owned by the user and not group/other-writable, written 0600 via temp+rename under a lock, every remembering journaled and a security event; writes to .tugline paths are self-modification on the floor and the OS sandbox keeps them read-only. The same trust boundary as config.json allow rules. Acceptable."
-  },
-  "T500": {
-    "verdict": "confirmed",
-    "note": "Tests pass; on af9fe62 `git instaweb --httpd=./x`, `git svn clone --authors-pr=./x u` and `git daemon --access-hook=./x` were allowed by an always-ALLOW classifier, now each asks with its own reason."
-  },
-  "T501": {
-    "verdict": "confirmed",
-    "note": "Tests pass; on af9fe62 `git reset --har`, `git branch --dele --forc x`, `git branch -qdf x`, `git --attr-source HEAD push` were allowed by an always-ALLOW classifier, now they ask; `git config --glob` reports ~/.gitconfig; `git clone --dep 1 . ../out` reports ../out (asks when ../out is outside the temp directories, which the policy treats as writable)."
-  },
-  "T510": {
-    "verdict": "confirmed",
-    "note": "units T510 test, browser-agent E8 AC1 and desktop-agent 'desktop secrets never reach the model or the recordings' pass. On af9fe62 `secret://site/pw` became `secret:[REDACTED]` and `password: secret://vault/db` lost the reference; now secret:// and op:// references are kept while real values after the same keys are still redacted (HOLDS probe)."
   }
 }
