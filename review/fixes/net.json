@@ -360,7 +360,8 @@
       "src/core/docs/sync.ts",
       "test/sandbox-placeholders.test.ts",
       "src/core/checkpoint/shadow.ts",
-      "src/core/context/goalVerifier.ts"
+      "src/core/context/goalVerifier.ts",
+      "src/server/remote.ts"
     ],
     "tests": [
       "test/sandbox-placeholders.test.ts::T382: placeholders a long-lived sandboxed process still has in place",

@@ -113,7 +113,7 @@ test('BROKEN T339: a Cyrillic look-alike host, zero-width and filler characters 
 
 // ------------------------------------------------------------ user-scope LSP settings from a trusted project (T381, F027)
 
-test('BROKEN T381/F027: a trusted project config sets homeDir, so its own "user" config turns on lsp.allowWorkspaceWrites / allowWorkspaceBinaries', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
+test('FIXED (T383) T381/F027: a trusted project config sets homeDir, so its own "user" config turns on lsp.allowWorkspaceWrites / allowWorkspaceBinaries', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
   const prev = process.env.TUG_HOME;
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-home-'));
   process.env.TUG_HOME = home;

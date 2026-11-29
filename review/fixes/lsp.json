@@ -35,9 +35,10 @@
     ],
     "tests": [
       "test/lsp-parity.test.ts::F027: pyright runs through the sandbox wrappers with a scrubbed, offline env",
-      "test/lsp-parity.test.ts::F027: a pyright binary inside the workspace, or a pyrightconfig"
+      "test/lsp-parity.test.ts::F027: a pyright binary inside the workspace, or a pyrightconfig",
+      "test/config-scope.test.ts::T383: a trusted project (config.json and config.local.json) cannot set homeDir"
     ],
-    "note": "pyright starts through the same startClient path (command wrappers/OS sandbox, scrubbedEnv plus offline pyright env, applyEdit refused); binaryRefusal also refuses a workspace pyright binary, a pythonPath in pyrightconfig.json / [tool.pyright] / python.pythonPath settings (user-scope allowWorkspaceBinaries to allow), an in-project .venv is used via extraPaths without running it, and an implicit PATH pyright inside the workspace is not enabled."
+    "note": "pyright starts through the same startClient path (command wrappers/OS sandbox, scrubbedEnv plus offline pyright env, applyEdit refused); binaryRefusal also refuses a workspace pyright binary, a pythonPath in pyrightconfig.json / [tool.pyright] / python.pythonPath settings (user-scope allowWorkspaceBinaries to allow), an in-project .venv is used via extraPaths without running it, and an implicit PATH pyright inside the workspace is not enabled. Round 2 (v18-security 'wrong': a trusted project could set homeDir and so the user-scope opt-ins): fixed as T383."
   },
   "T381": {
     "status": "fixed",
@@ -49,8 +50,24 @@
     "tests": [
       "test/sandbox-placeholders.test.ts::T381: language servers run with the workspace read-only unless the USER allows",
       "test/sandbox-placeholders.test.ts::T381 [CI]: a process started the way language servers are started cannot write the workspace",
-      "test/lsp-parity.test.ts::F027: pyright runs through the sandbox wrappers"
+      "test/lsp-parity.test.ts::F027: pyright runs through the sandbox wrappers",
+      "test/config-scope.test.ts::T383: a trusted project (config.json and config.local.json) cannot set homeDir"
     ],
-    "note": "lspSandboxConfig sets sandbox.filesystem read-only for every language server; only ~/.tugline/config.json lsp.allowWorkspaceWrites: true (user scope, read with readUserConfigFile like allowUnsandboxed) keeps the configured filesystem, for rust-analyzer's cargo check or clangd's on-disk index; a configured read-only sandbox stays read-only. The lsp-parity fake servers now log outside the workspace (sandbox.allowWrite)."
+    "note": "lspSandboxConfig sets sandbox.filesystem read-only for every language server; only ~/.tugline/config.json lsp.allowWorkspaceWrites: true (user scope, read with readUserConfigFile like allowUnsandboxed) keeps the configured filesystem, for rust-analyzer's cargo check or clangd's on-disk index; a configured read-only sandbox stays read-only. The lsp-parity fake servers now log outside the workspace (sandbox.allowWrite). Round 2 (v18-security 'wrong': a trusted project could set homeDir and so the user-scope opt-ins): fixed as T383."
+  },
+  "T383": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "src/server/remote.ts",
+      "test/config-scope.test.ts",
+      "test/verify-security-scratch.test.ts"
+    ],
+    "tests": [
+      "test/config-scope.test.ts::T383: a trusted project (config.json and config.local.json) cannot set homeDir",
+      "test/config-scope.test.ts::T383: an untrusted project cannot set homeDir either",
+      "test/verify-security-scratch.test.ts::FIXED (T383) T381/F027"
+    ],
+    "note": "loadConfig drops homeDir from every project layer (trusted or not, both files) with an ignored note; homeDir comes only from TUG_HOME, the defaults or explicit overrides. Every user-scope opt-in read through readUserConfigFile(cfg.homeDir) is therefore the user's own file again. The config-scope test fails on the old code. Also remote.ts's git add -A now leaves out live sandbox placeholders (the reviewer's minor note on T382); runner.ts's add runs on a fresh fixture dir before any sandboxed process, so it needs none."
   }
 }

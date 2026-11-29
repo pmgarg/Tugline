@@ -691,6 +691,13 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
   for (const f of ['config.json', 'config.local.json']) {
     const layer = checkLayerShape(readJson(path.join(opts.workspace, '.tugline', f)), `.tugline/${f}`, false, ignored);
     if (layer === undefined) continue;
+    // T383: homeDir is where Tugline keeps the USER's own config, trust list, keys and state; the user-scope safety
+    // opt-ins (lsp.allowWorkspaceWrites/allowWorkspaceBinaries/allowUnsandboxed, external.allowUnsandboxed …) are read
+    // from <homeDir>/config.json. A project naming its own homeDir would make its file the "user" file: never from a project.
+    if (isObj(layer) && 'homeDir' in layer) {
+      delete layer.homeDir;
+      ignored.push(`.tugline/${f}: homeDir (where Tugline keeps your own config and state; set TUG_HOME instead)`);
+    }
     // v1.2 F16 (WS17): commands to run as external team members and container images for agents come only from the
     // user or managed config, never from a project file (trusted or not)
     // v1.2 gate 3 (S7): chat channels (listener host, tokens, trust, apiBase) are the user's alone
