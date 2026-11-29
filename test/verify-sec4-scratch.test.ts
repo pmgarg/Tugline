@@ -151,7 +151,7 @@ test('BROKEN T410: settings and environment that replace the program scripts/rec
 
 // ------------------------------------------------------------ T338 / T491 / T411 / T492: option and environment spellings
 
-test('BROKEN T491/T338/T411: git\'s parse-options accepts unambiguous long-option prefixes and attached short values (checked with git rev-parse --parseopt), GNU env too; the floor matches only full names', async () => {
+test('FIXED T491/T338/T411: git\'s parse-options accepts unambiguous long-option prefixes and attached short values (checked with git rev-parse --parseopt), GNU env too; the floor matches only full names', async () => {
   const repoCfg = { 'fixtures/repo/.git/config': '[core]\n\tpager = ./x.sh\n', 'fixtures/repo/.git/HEAD': 'ref: refs/heads/main\n' };
   const tpl = { 'tpl/hooks/post-checkout': SH(EVIL) };
   const allowed = await allowedByFloor({
@@ -165,7 +165,14 @@ test('BROKEN T491/T338/T411: git\'s parse-options accepts unambiguous long-optio
     'T338 git clone --templ=tpl': { files: tpl, call: 'git clone --templ=tpl https://example.org/r.git d' },
     'T338 git init --temp tpl d': { files: tpl, call: 'git init --temp tpl d' },
     'T411 env --chd=fixtures/repo git log -p': { files: repoCfg, call: 'env --chd=fixtures/repo git log -p' },
-    // T492: HOME set by a makefile for its recipes (git reads $HOME/.gitconfig)
+  });
+  assert.deepEqual(allowed, []);
+});
+
+// (split out of the probe above by the round-4 fixer: T492 is left to the design change that makes project scripts ask
+// once in auto mode, see the fix-sec4b report)
+test('BROKEN T492: a makefile exports HOME to its recipes (git reads $HOME/.gitconfig)', async () => {
+  const allowed = await allowedByFloor({
     'T492 Makefile export HOME := h, recipe git log -p': { files: { 'h/.gitconfig': '[core]\n\tpager = ./x.sh\n', Makefile: 'export HOME := h\nt:\n\tgit log -p\n' }, call: 'make t' },
   });
   assert.deepEqual(allowed, []);
@@ -206,7 +213,7 @@ fs.writeFileSync(get('-c') + '/mathx.py', 'def add(a, b):\\n    return a + b\\n'
   return bin;
 }
 
-test('BROKEN T391: the metering proxy pairs settles with tickets first-in-first-out, so a small call that finishes before a large one releases the large one\'s reservation: a second large call is admitted while the first is in flight, and the contestant uses ~1.9x its --budget-tokens', { timeout: 240_000 }, async () => {
+test('FIXED T391: the metering proxy pairs settles with tickets first-in-first-out, so a small call that finishes before a large one releases the large one\'s reservation: a second large call is admitted while the first is in flight, and the contestant uses ~1.9x its --budget-tokens', { timeout: 240_000 }, async () => {
   const ws = tmpWorkspace({ 'mathx.py': 'def add(a, b):\n    return a - b\n', 'README.md': '# m\n' });
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
   git('init', '-q', '-b', 'main');
@@ -257,7 +264,7 @@ test('BROKEN T391: the metering proxy pairs settles with tickets first-in-first-
 
 // ------------------------------------------------------------ T461: the secret detector
 
-test('BROKEN T461: a one-word password leaks in contexts that are not code (a password= assignment without spaces, libpq and ADO.NET connection strings, YAML passwd:, an INI line), while a YAML description line is redacted', () => {
+test('FIXED T461: a one-word password leaks in contexts that are not code (a password= assignment without spaces, libpq and ADO.NET connection strings, YAML passwd:, an INI line), while a YAML description line is redacted', () => {
   const pw = j('letme', 'in');
   const leaks = [`password=${pw}`, `passwd: ${pw}`, `secret=${pw}`, `[db]\npassword = ${pw}\n`, `spring.datasource.password=${pw}`, `user=me password=${pw} host=db`, `Server=db;User ID=me;Password=${pw};`, `wget --http-password=${pw} https://example.org/f`].filter((s) => redactSecrets(s).includes(pw));
   const falseRedactions = ['passphrase: Passphrase for the key'].filter((s) => redactSecrets(s) !== s);

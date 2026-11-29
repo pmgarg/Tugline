@@ -37,7 +37,7 @@ import { costOf, LLMClient } from '../llm/client.js';
 import type { AgentEvent, ChatMessage, ModelProfile, PermissionMode, RunStats } from '../types.js';
 import { parseJsonLenient } from '../util/json.js';
 import { wrapUntrusted } from '../util/untrusted.js';
-import { EXTERNAL_PRESETS, resolveExternal, runExternal, type ExternalArm } from './external.js';
+import { EXTERNAL_PRESETS, resolveExternal, runExternal, type AdmittedCall, type ExternalArm, type ProxyUsage } from './external.js';
 import type { RawRunRecord } from './scorer.js';
 import { placeholderPathspec } from '../permissions/protect.js';
 import { Journal } from '../agent/journal.js';
@@ -306,7 +306,6 @@ function budgetOf(o: ArenaOptions): Budget {
  */
 function externalGate(o: ArenaOptions, sessionId: string, role: string, profile: ModelProfile, budget: Budget, emit: (e: ArenaStreamEvent) => void) {
   const usage = { promptTokens: 0, completionTokens: 0, costUsd: 0, calls: 0, admitted: 0, refused: 0, lastRefusal: undefined as string | undefined };
-  const tickets: (Ticket | undefined)[] = [];
   const scope: AdmissionScope = {
     config: o.config,
     sessionId,
@@ -321,9 +320,19 @@ function externalGate(o: ArenaOptions, sessionId: string, role: string, profile:
     emit({ type: 'refusal', tool: 'external_model_call', reason: why, args: {} } as AgentEvent);
     return why;
   };
+  const settle = (ticket: Ticket | undefined, u: ProxyUsage): void => {
+    settleCall(ticket, u ? { promptTokens: u.prompt, completionTokens: u.completion, ...(u.estimated ? { estimated: true } : {}) } : undefined, profile.model, profile);
+    if (!u) return;
+    const cost = costOf({ promptTokens: u.prompt, completionTokens: u.completion }, profile);
+    usage.promptTokens += u.prompt;
+    usage.completionTokens += u.completion;
+    usage.costUsd += cost;
+    usage.calls++;
+    emit({ type: 'usage', usage: { promptTokens: u.prompt, completionTokens: u.completion }, costUsd: cost, latencyMs: 0, model: profile.model, role } as AgentEvent);
+  };
   const gate = {
     prepare: () => prepareAdmission(scope),
-    admit(body: Buffer): string | undefined {
+    admit(body: Buffer): string | AdmittedCall {
       if (budget.maxTurns !== undefined && usage.admitted >= budget.maxTurns) return refuse(`Stopped before the model call: this contestant has made ${usage.admitted} of its ${budget.maxTurns} model requests (--max-turns).`);
       let req: { messages: ChatMessage[]; maxTokens?: number };
       try {
@@ -334,23 +343,15 @@ function externalGate(o: ArenaOptions, sessionId: string, role: string, profile:
       } catch {
         req = { messages: [{ role: 'user', content: body.toString('utf8') }], maxTokens: requestOutputTokens(undefined, profile) };
       }
+      let ticket: Ticket | undefined;
       try {
-        tickets.push(withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); })));
-        usage.admitted++;
-        return undefined;
+        ticket = withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); }));
       } catch (e) {
         return refuse((e as Error).message);
       }
-    },
-    settle(u: { prompt: number; completion: number; estimated: boolean } | undefined): void {
-      settleCall(tickets.shift(), u ? { promptTokens: u.prompt, completionTokens: u.completion, ...(u.estimated ? { estimated: true } : {}) } : undefined, profile.model, profile);
-      if (!u) return;
-      const cost = costOf({ promptTokens: u.prompt, completionTokens: u.completion }, profile);
-      usage.promptTokens += u.prompt;
-      usage.completionTokens += u.completion;
-      usage.costUsd += cost;
-      usage.calls++;
-      emit({ type: 'usage', usage: { promptTokens: u.prompt, completionTokens: u.completion }, costUsd: cost, latencyMs: 0, model: profile.model, role } as AgentEvent);
+      usage.admitted++;
+      // T391 round 4: this call's own ticket, released when THIS call settles (calls complete in any order)
+      return { settle: (u) => settle(ticket, u) };
     },
   };
   return { gate, usage };

@@ -41,6 +41,8 @@ import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '.
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
 import { gitSubcommandIndex, normalizeCommand, progName, resolveProgram } from '../approver/normalize.js';
+import { parseGitGlobal } from '../approver/gitConfigKeys.js';
+import { parseGitArgs } from '../approver/optionGrammar.js';
 import { PRIVILEGED_WRAPPERS, WRAPPER_NAMES, WRAPPERS } from '../approver/wrappers.js';
 
 export type Decision = {
@@ -301,17 +303,21 @@ export function dangerousReason(command: string, depth = 0): string | null {
     }
     if (prog === 'chmod' && t.includes('-R') && t.some((x) => x === '/' || x === '~')) return 'recursive permission change on root/home';
     if (prog === 'git') {
-      const args = t.slice(1);
-      // find the subcommand, skipping global options (and their values)
-      let i = 0;
-      while (i < args.length && args[i].startsWith('-')) i += ['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(args[i]) ? 2 : 1;
-      const sub = args[i] ?? '';
-      const rest = args.slice(i + 1);
-      if (sub === 'push') return 'publishes the change (the agent may change the repo, not publish it)';
-      if (sub === 'reset' && rest.includes('--hard')) return 'discards uncommitted work';
-      if (sub === 'clean' && rest.some((x) => /^-[a-z]*f/.test(x) || x === '--force')) return 'deletes untracked files';
-      if ((sub === 'checkout' || sub === 'restore') && rest.some((x) => x === '.' || x === '--' && rest[rest.indexOf('--') + 1] === '.')) return 'discards uncommitted work';
-      if (sub === 'branch' && rest.some((x) => x === '-D')) return 'force-deletes a branch';
+      // T501: the subcommand after git's global options per git.c (parseGitGlobal: `--attr-source X`, `--config-env X`
+      // take a value; an unknown option makes every later word a candidate), and its options by git's parse-options
+      // grammar (optionGrammar.ts: `reset --har`, `clean -df`, `clean --for`, `branch --del --for`)
+      for (const at of parseGitGlobal(t).subs) {
+        const sub = t[at] ?? '';
+        const rest = t.slice(at + 1);
+        const p = parseGitArgs(sub, rest);
+        const has = (...ids: string[]) => !!p?.options.some((o) => !o.negated && ids.includes(o.id));
+        const ambiguous = (...ids: string[]) => !!p?.problems.some((x) => ids.some((id) => x.includes(`--${id}`)));
+        if (sub === 'push') return 'publishes the change (the agent may change the repo, not publish it)';
+        if (sub === 'reset' && (rest.includes('--hard') || has('hard') || ambiguous('hard'))) return 'discards uncommitted work';
+        if (sub === 'clean' && (rest.some((x) => /^-[a-z]*f/.test(x) || x === '--force') || has('force') || ambiguous('force'))) return 'deletes untracked files';
+        if ((sub === 'checkout' || sub === 'restore') && rest.some((x) => x === '.' || x === '--' && rest[rest.indexOf('--') + 1] === '.')) return 'discards uncommitted work';
+        if (sub === 'branch' && (rest.some((x) => x === '-D') || has('-D') || (has('delete') && has('force')) || ambiguous('delete'))) return 'force-deletes a branch';
+      }
     }
     // T351 (fuzz): after the package manager's global options (`npm --prefix . publish`, `pnpm -C pkg publish`)
     if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommands(t).has('publish')) return 'publishes a package';

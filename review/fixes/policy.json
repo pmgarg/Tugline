@@ -1019,5 +1019,19 @@
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "round-3 campaign (seeds 315, 316), two classes of the same kind (a line state read wrongly): an assignment in a pipeline element or a background list runs in a subshell, and one inside ( \u2026 ) ends with it (`CDPATH=/tmp | T1=Makefile && openssl rand -out $T1 4` writes ./4), so such a variable is computed after it and ( \u2026 ) restores the line's variables; and git config's options were read from the canonical split, which uses git's GLOBAL option letters (`-fpackage.json` became -f -p -a -c kage.json): gitConfigTarget now reads git config's words as written (`--opt=value` split)."
+  },
+  "T501": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/normalize.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/git-option-grammar.test.ts::T501: the policy"
+    ],
+    "note": "round 4 (v18-security-4), the T491 class in the policy: dangerousReason finds git's subcommand with parseGitGlobal (git.c's grammar: --attr-source, --config-env, --super-prefix take a value; an unknown global option makes every later word a candidate) and reads reset/clean/branch options with the shared parse-options matcher (`reset --har`, `clean --forc`, `clean -qfd`, `branch --dele --forc`, `branch -qdf`; an ambiguous option that may be one of them asks). The write analysis (shellWrites.ts) skips git's global options with normalize's GIT_GLOBAL_VALUE list (gitSubcommandIndex) instead of its own short one, reads `git config` options with the matcher (`--glob`, `--sys`, `--fil F`; an option it cannot place counts the global and system files and its value as targets) and the clone directory by clone's full option list (`--dep 1`, `-qb main`); normalize reads `git config KEY VALUE` through gitConfigWrites, so `--fil F` is not taken for the key and a command-valued key's value is analysed as a command."
   }
 }
