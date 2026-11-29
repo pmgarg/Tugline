@@ -60,7 +60,7 @@ function keepCorruptCopy(file: string, text: string): string | undefined {
 }
 
 /** Missing file: `fallback`. Unreadable JSON: keep a copy and throw CorruptStoreError (never silently an empty store). */
-export function readJsonStrict<T>(file: string, fallback: T): T {
+export function readJsonStrict<T>(file: string, fallback: T, valid?: (v: unknown) => boolean): T {
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -69,7 +69,9 @@ export function readJsonStrict<T>(file: string, fallback: T): T {
     throw e;
   }
   try {
-    return JSON.parse(text) as T;
+    const v = JSON.parse(text) as unknown;
+    if (valid && !valid(v)) throw new Error('unexpected shape');
+    return v as T;
   } catch (e) {
     throw new CorruptStoreError(file, keepCorruptCopy(file, text), (e as Error).message.slice(0, 120));
   }
@@ -89,7 +91,7 @@ export function readJsonKeep<T>(file: string, fallback: T): T {
 
 /** T211: a corrupt schedules.json throws (CorruptStoreError), so no later add/remove can overwrite it. */
 export function loadSchedules(homeDir: string): Schedule[] {
-  const j = readJsonStrict<{ schedules?: Schedule[] } | null>(path.join(scheduleDir(homeDir), 'schedules.json'), { schedules: [] });
+  const j = readJsonStrict<{ schedules?: Schedule[] } | null>(path.join(scheduleDir(homeDir), 'schedules.json'), { schedules: [] }, (v) => !!v && typeof v === 'object' && Array.isArray((v as { schedules?: unknown }).schedules));
   return Array.isArray(j?.schedules) ? j!.schedules! : [];
 }
 

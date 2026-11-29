@@ -95,7 +95,7 @@
     "tests": [
       "test/docs-wiki.test.ts::T201"
     ],
-    "note": "readablePath asks git (ls-files -co --exclude-standard, literal pathspec) whether the file is trackable, so git-ignored files are 404; also a malformed %-escape is a 400 and a symlink leading outside the workspace is refused in the wiki server."
+    "note": "readablePath asks git (ls-files -co --exclude-standard, literal pathspec) whether the file is trackable, so git-ignored files are 404; also a malformed %-escape is a 400 and a symlink leading outside the workspace is refused in the wiki server. | round 2: gitWouldTrack now fails closed on any git error except 'not a git repository' (or no git binary); readablePath also checks the realpath of an in-workspace symlink (secret, .tuglineignore, gitWouldTrack), so a link to a git-ignored file is 404."
   },
   "T202": {
     "status": "fixed",
@@ -197,9 +197,10 @@
       "src/core/schedule/parked.ts"
     ],
     "tests": [
-      "test/schedule.test.ts::T211"
+      "test/schedule.test.ts::T211",
+      "test/schedule.test.ts::T211 round 2"
     ],
-    "note": "loadSchedules uses readJsonStrict: a corrupt file keeps a .corrupt-<timestamp> copy and throws CorruptStoreError (the CLI prints it, exit 1; the daemon tick records it); nothing overwrites the file. The parked index keeps a copy too (readJsonKeep) and is rebuilt by the scan fallback. Window counters were left as before."
+    "note": "loadSchedules uses readJsonStrict: a corrupt file keeps a .corrupt-<timestamp> copy and throws CorruptStoreError (the CLI prints it, exit 1; the daemon tick records it); nothing overwrites the file. The parked index keeps a copy too (readJsonKeep) and is rebuilt by the scan fallback. Window counters were left as before. | round 2: readJsonStrict takes a shape validator; loadSchedules treats valid JSON without a schedules array ({schedules:{}}, 'x', [], null, {}) as corrupt: .corrupt copy kept, CorruptStoreError, file never overwritten."
   },
   "T212": {
     "status": "fixed",

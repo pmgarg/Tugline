@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
-import { checkInput, connTestMessage, ConnectionStore, DraftTests, defaultName, friendly, PROVIDERS, providerFor, type MementoLike, type SecretsLike } from '../vscode/src/connections.js';
+import { checkInput, connTestMessage, ConnectionStore, DraftTests, testFingerprint, defaultName, friendly, PROVIDERS, providerFor, type MementoLike, type SecretsLike } from '../vscode/src/connections.js';
 
 import { governedConfig, clientProfile } from '../vscode/src/settingsConfig.js';
 import { tmpWorkspace } from './helpers.js';
@@ -206,7 +206,15 @@ test('T290: a test passed on an unsaved draft is remembered for the connection s
   const t = dt.recall(connection.baseUrl, connection.model)!;
   await store.setLastTest(connection.id, t);
   assert.deepEqual(store.get(connection.id)!.lastTest, result);
+  // round 2: a test is reused only if the key, URL, headers and model are unchanged since it ran
+  const fp = testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k1', headers: { 'X-A': '1' } });
+  dt.remember('http://h/v1', 'm', result, fp);
+  assert.deepEqual(dt.recall('http://h/v1', 'm', fp), result);
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k2', headers: { 'X-A': '1' } })), undefined, 'key changed');
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k1', headers: { 'X-A': '2' } })), undefined, 'header changed');
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1/', model: 'm', apiKey: 'k1', headers: { 'x-a': '1' } })), result, 'slash and header-name case do not matter');
   const host = fs.readFileSync('vscode/src/connectionsHost.ts', 'utf8');
   assert.match(host, /draftTests\.remember\(/);
+  assert.match(host, /testFingerprint\(/);
   assert.match(host, /draftTests\.recall\(/);
 });

@@ -192,18 +192,30 @@ export function connTestMessage(reqId: number, name: string, state: 'run' | 'ok'
  * instead of showing 'Not tested yet'. Keyed by server and model, as a saved connection's own last test is.
  */
 export class DraftTests {
-  private readonly m = new Map<string, LastTest>();
+  private readonly m = new Map<string, { t: LastTest; fp?: string }>();
   private key(baseUrl: string, model: string): string {
     return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}\n${model.trim()}`;
   }
-  remember(baseUrl: string, model: string, t: LastTest): void {
+  /** `fp` (see testFingerprint) pins the result to the key and headers it was tested with. */
+  remember(baseUrl: string, model: string, t: LastTest, fp?: string): void {
     this.m.delete(this.key(baseUrl, model));
-    this.m.set(this.key(baseUrl, model), t);
+    this.m.set(this.key(baseUrl, model), { t, fp });
     while (this.m.size > 20) this.m.delete(this.m.keys().next().value as string);
   }
-  recall(baseUrl: string, model: string): LastTest | undefined {
-    return this.m.get(this.key(baseUrl, model));
+  /** The remembered result, unless the fingerprint of what is being saved differs from what was tested. */
+  recall(baseUrl: string, model: string, fp?: string): LastTest | undefined {
+    const e = this.m.get(this.key(baseUrl, model));
+    if (!e) return undefined;
+    if (e.fp !== undefined && e.fp !== fp) return undefined;
+    return e.t;
   }
+}
+
+/** A hash of everything a test depends on: server, model, key and headers. A saved draft reuses a test only if it matches. */
+export function testFingerprint(p: { baseUrl: string; model: string; apiKey?: string; headers?: Record<string, string> | { name: string; value?: string }[] }): string {
+  const h = p.headers ?? {};
+  const hs = (Array.isArray(h) ? h.map((x) => [x.name, x.value ?? ''] as [string, string]) : Object.entries(h)).map(([k, v]) => `${k.toLowerCase()}=${v}`).sort();
+  return crypto.createHash('sha256').update(JSON.stringify([p.baseUrl.trim().replace(/\/+$/, '').toLowerCase(), p.model.trim(), p.apiKey ?? '', hs])).digest('hex');
 }
 
 export class ConnectionStore {

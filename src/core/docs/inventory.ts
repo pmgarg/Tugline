@@ -101,10 +101,13 @@ export function headSha(ws: string): string | undefined {
 /** In a git repo: is `rel` listed by `git ls-files -co --exclude-standard`? Outside a repo (or without git) there is no .gitignore to apply: true. */
 function gitWouldTrack(ws: string, rel: string): boolean {
   try {
-    const out = hardenedGitSync(ws, ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = hardenedGitSync(ws, ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
     return out.split('\0').includes(rel);
-  } catch {
-    return true;
+  } catch (e) {
+    // no git, or not a repo: no .gitignore to apply. Any other git error (timeout, bad argument): fail closed.
+    const err = e as { code?: string; stderr?: Buffer | string };
+    if (err.code === 'ENOENT') return true;
+    return /not a git repository/i.test(String(err.stderr ?? ''));
   }
 }
 
@@ -117,6 +120,18 @@ export function readablePath(ws: string, rel: string, o: InventoryOptions = {}):
   if (o.exclude?.length && picomatch(o.exclude, { dot: true })(rel)) return false;
   // T201: only what git would track (tracked, or untracked and not ignored): a git-ignored file is not served
   if (!gitWouldTrack(ws, rel)) return false;
+  // an in-workspace symlink: its real path must be trackable too (a link to a git-ignored file is not served)
+  try {
+    const wsReal = fs.realpathSync(ws);
+    const real = fs.realpathSync(path.join(ws, rel));
+    if (real !== path.join(wsReal, rel) && real.startsWith(wsReal + path.sep)) {
+      const relReal = path.relative(wsReal, real).split(path.sep).join('/');
+      if (SECRET_PATH(relReal) || ignoreMatcher(readLines(path.join(ws, '.tuglineignore')))(relReal)) return false;
+      if (!gitWouldTrack(wsReal, relReal)) return false;
+    }
+  } catch {
+    /* a missing file: the callers report not found */
+  }
   return !o.canRead || o.canRead(path.join(ws, rel));
 }
 

@@ -164,16 +164,25 @@ export interface HandoffTarget {
   fieldKind?: 'card' | 'otp' | 'password' | 'other';
 }
 
-const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|place order|buy|complete order|confirm order|subscribe)\b/i;
+const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|buy|subscribe|donate|donation|transfer)\b/i;
+/** Purchase intents in any word order: "Place your order", "Submit order", "Send money", "Start free trial", "Confirm booking". */
+const PAY_INTENT = [
+  /\b(place|submit|complete|confirm|finali[sz]e|send|make|process|authori[sz]e|approve|review and)\b.{0,24}\b(order|payment|purchase|booking|reservation|donation|money|transfer|transaction|checkout)\b/i,
+  /\b(order|payment|purchase|booking|reservation|donation|money|transfer|transaction)\b.{0,16}\b(now|confirm|submit|place)\b/i,
+  /\b(start|begin|get|activate)\b.{0,20}\b(trial|subscription|membership|plan)\b/i,
+  /\b(trial|membership)\b.{0,12}\b(start|now)\b/i,
+  /\bbook( it| this| your)? now\b|\bbook(ing)? (and )?(pay|confirm)\b|\breserve now\b|\bbuy now\b|\bgive now\b|\bsend (a )?gift\b|\badd funds\b|\btop ?up\b/i,
+];
+const looksLikePayment = (name: string | undefined): boolean => !!name && (PAY_WORDS.test(name) || PAY_INTENT.some((r) => r.test(name)));
 
 /** needs_human for payments, 2FA and CAPTCHAs (never automated), else ok. */
 export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPayments: boolean }): PolicyVerdict {
   if (facts.captcha) return { ok: false, code: 'blocked_captcha', message: 'this page shows a CAPTCHA. Do not try to solve it: ask the human to complete it in a headed browser, or use another source.' };
   if (!opts.allowPayments) {
     if (t.fieldKind === 'card') return { ok: false, code: 'needs_human', message: 'this is a payment-card field. The agent never enters card details: ask the human to complete the payment.' };
-    if (facts.cardFields && (t.submit || PAY_WORDS.test(t.name ?? ''))) return { ok: false, code: 'needs_human', message: 'this submits a payment (the page has card fields). Stop and ask the human to review and complete the payment themselves.' };
+    if (facts.cardFields && (t.submit || looksLikePayment(t.name))) return { ok: false, code: 'needs_human', message: 'this submits a payment (the page has card fields). Stop and ask the human to review and complete the payment themselves.' };
     // a pay / checkout control is a payment even where the card is saved or entered elsewhere (no card fields on the page)
-    if (t.kind !== 'type' && PAY_WORDS.test(t.name ?? '')) return { ok: false, code: 'needs_human', message: `"${t.name}" looks like a payment or checkout step. Stop and ask the human to review and complete it themselves.` };
+    if (t.kind !== 'type' && looksLikePayment(t.name)) return { ok: false, code: 'needs_human', message: `"${t.name}" looks like a payment or checkout step. Stop and ask the human to review and complete it themselves.` };
   }
   if (t.fieldKind === 'otp') return { ok: false, code: 'needs_human', message: 'this is a 2FA / one-time-code field. Ask the human to enter the code.' };
   // a page asking for a one-time code: submitting it (or anything that reads like submitting) is the human's step
@@ -181,7 +190,7 @@ export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPa
   return OK;
 }
 
-const OTP_SUBMIT_WORDS = /\b(verify|confirm|submit|continue|next|sign ?in|log ?in|authenticate|send code|resend|enter code)\b/i;
+const OTP_SUBMIT_WORDS = /\b(ok|okay|done|go|enter|verify|confirm|submit|continue|next|proceed|finish|save|apply|activate|sign ?in|log ?in|authenticate|send( code)?|resend|enter code|trust)\b/i;
 
 const DESTRUCTIVE = /\b(delete|remove|destroy|erase|drop|discard|wipe|purge|deactivate|close account|cancel (my )?subscription|unsubscribe)\b/i;
 

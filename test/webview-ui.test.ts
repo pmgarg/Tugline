@@ -311,6 +311,11 @@ test('webview: a run renders on the light theme too (visual check)', async () =>
   await p.close();
 });
 
+test('T291 round 2: the host answers a rejected setMode with a status message (source check on chat.ts)', () => {
+  const src = fs.readFileSync('vscode/src/chat.ts', 'utf8');
+  assert.match(src, /case 'setMode':[\s\S]*?if \(!isPermissionMode\(m\.mode\)\) \{[\s\S]*?this\.sendStatus\(\);[\s\S]*?return;/);
+});
+
 test('webview: T272 the model menu search box is focused when it opens; T273 emphasis nests and a lone * between digits is text; T274 the MCP search box and results survive a re-render; T291 the status message puts back the mode really in force', async () => {
   const p = await open('dark');
   await p.click('#modelBtn');

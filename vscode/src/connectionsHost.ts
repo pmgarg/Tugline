@@ -11,7 +11,7 @@ import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { detectLocalServers, detectOllama, isEmbeddingModel, LOCAL_SERVERS, ollamaShow, sameModel, type LocalServer } from '../../src/core/llm/ollama.js';
 import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { ModelProfile } from '../../src/core/types.js';
-import { checkInput, connTestMessage, ConnectionStore, DraftTests, friendly, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
+import { checkInput, connTestMessage, ConnectionStore, DraftTests, friendly, testFingerprint, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
 import { clientProfile, lockedFields, sameOrigin } from './settingsConfig.js';
 
 /** The active connection's custom headers (values are secrets), read when the agent's config is built. */
@@ -308,7 +308,7 @@ export class ConnectionsController {
     const tools = r.nativeTools ? 'native' : r.textTools ? 'text' : 'none';
     step('tools', tools === 'native' ? 'ok' : tools === 'text' ? 'warn' : 'fail', tools === 'native' ? 'Native tool calls work' : tools === 'text' ? 'No native tool calls; the text protocol works' : 'The model did not call a tool, so it cannot edit files or run commands');
     const result = { ok: tools !== 'none', at: Date.now(), latencyMs: r.latencyMs, tools: tools as 'native' | 'text' | 'none', error: tools === 'none' ? 'no tool calls' : undefined };
-    this.draftTests.remember(p.baseUrl, p.model, result);
+    this.draftTests.remember(p.baseUrl, p.model, result, testFingerprint(p));
     const saved = this.d.store.get(dr.id);
     if (saved && saved.baseUrl === p.baseUrl.replace(/\/+$/, '') && saved.model === p.model) {
       await this.serial(async () => {
@@ -326,9 +326,11 @@ export class ConnectionsController {
     const problem = checkInput(dr ?? ({} as Draft)) ?? (await this.lockProblem(dr.baseUrl).catch((e) => (e as Error).message));
     if (problem) return reply({ ok: false, error: problem });
     try {
+      // T290: a test run on this form (before it was saved) counts as the connection's last test, if the key, URL,
+      // headers and model are still the ones that were tested
+      const fp = testFingerprint(await this.profileFor(dr));
       let { connection, dropped } = await this.d.store.save(dr);
-      // T290: a test run on this form (before it was saved) counts as the connection's last test
-      const tested = connection.lastTest ? undefined : this.draftTests.recall(connection.baseUrl, connection.model);
+      const tested = connection.lastTest ? undefined : this.draftTests.recall(connection.baseUrl, connection.model, fp);
       if (tested) {
         await this.d.store.setLastTest(connection.id, tested);
         connection = { ...connection, lastTest: tested };

@@ -1268,6 +1268,23 @@ test('T300: rankFiles still finds files whose path is longer than 100 characters
   assert.deepEqual(rankFiles('widget', [long, 'src/other.ts']), [long]);
   assert.ok(fuzzyScore('widget', long) >= 0);
   assert.equal(rankFiles('widget', ['src/Widget.tsx', long])[0], 'src/Widget.tsx', 'a shorter path still ranks first');
+  // round 2: a WEAK match on a long path (the 1.6.1 length penalty pushed it under the no-match line)
+  const weak = 'a/'.repeat(80) + 'x';
+  assert.deepEqual(rankFiles('x', [weak]), [weak]);
+  assert.ok(fuzzyScore('x', weak) >= 0);
+});
+
+test('T294 round 2: parity.ts writes the config through writeConfigFile (atomic, 0600), never a plain writeFileSync', () => {
+  const src = fs.readFileSync('vscode/src/parity.ts', 'utf8');
+  assert.match(src, /setAutoApprove[\s\S]*?writeConfigFile\(file, next\)/);
+  const body = src.slice(src.indexOf('async setAutoApprove'), src.indexOf('autoApprove()', src.indexOf('async setAutoApprove')));
+  assert.doesNotMatch(body, /writeFileSync/, 'no plain write in setAutoApprove');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-par-'));
+  const f = path.join(dir, 'config.json');
+  fs.writeFileSync(f, '{"a":1}', { mode: 0o644 });
+  writeConfigFile(f, { a: 2 });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(f).mode & 0o777, 0o600, 'a 0644 file becomes 0600');
+  assert.deepEqual(fs.readdirSync(dir), ['config.json'], 'no temp file left');
 });
 
 test('T296: the inline-edit reply filter keeps real code lines that start like chatter ("note:", "changes:") and the contents of <replacement>', () => {

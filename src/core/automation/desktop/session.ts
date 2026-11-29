@@ -81,47 +81,126 @@ const DESTRUCTIVE_NAME = new RegExp(
       'empty trash', 'move to trash', 'log ?out', 'sign ?out', 'shut ?down', 'power off', 'restart', 'reboot', 'terminate', 'kill', 'force quit',
       "don'?t save", 'overwrite', 'replace', 'reset', 'revoke', 'disable', 'deactivate', 'unsubscribe', 'cancel (my )?(subscription|order|account)',
       'send', 'submit', 'publish', 'share', 'transfer', 'pay', 'payment', 'purchase', 'buy', 'order', 'checkout', 'check out', 'place order', 'subscribe', 'donate',
+      'ok', 'okay', 'done', 'empty', 'move to (the )?(bin|trash|recycle bin)', 'clear (all |browsing |my )?(history|data|cache|cookies|downloads|recent)', 'leave', 'end( the)? (call|meeting|session|chat)', 'hang up', 'erase all',
       'confirm', 'proceed', 'continue', 'yes', 'accept', 'agree', 'authori[sz]e', 'approve', 'allow', 'grant', 'install', 'apply',
     ].join('|') +
     ')\\b',
   'i',
 );
 
-const MODIFIER_ALIASES: Record<string, string> = { cmd: 'cmd', command: 'cmd', meta: 'cmd', super: 'cmd', win: 'cmd', windows: 'cmd', ctrl: 'ctrl', control: 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', shift: 'shift' };
+const MODIFIER_ALIASES: Record<string, string> = {
+  cmd: 'cmd', command: 'cmd', meta: 'cmd', super: 'cmd', win: 'cmd', windows: 'cmd', hyper: 'cmd', mod4: 'cmd',
+  ctrl: 'ctrl', control: 'ctrl', primary: 'ctrl',
+  alt: 'alt', option: 'alt', opt: 'alt', mod1: 'alt', altgr: 'alt', iso_level3_shift: 'alt',
+  shift: 'shift',
+  fn: 'fn',
+};
 
-/** "ctrl+shift+w" -> {mods, key}; a trailing "+" is the plus key ("ctrl++"). */
-function parseChord(spec: string): { mods: Set<string>; key: string } {
-  const s = spec.replace(/\s+/g, '').toLowerCase();
-  const parts = s === '+' ? ['+'] : s.endsWith('++') ? [...s.slice(0, -2).split('+').filter(Boolean), '+'] : s.split('+').filter(Boolean);
-  const key = parts.length ? parts[parts.length - 1] : '';
-  const mods = new Set<string>();
-  for (const m of parts.slice(0, -1)) mods.add(MODIFIER_ALIASES[m] ?? m);
-  return { mods, key };
+/** Normalise a modifier / key name: lower case, X keysym side suffix dropped ("Control_L" -> "control"). */
+function keyName(n: string): string {
+  const k = n.toLowerCase();
+  return /^(control|ctrl|alt|super|meta|shift|hyper|win|windows|cmd|command)_[lr]$/.test(k) ? k.slice(0, -2) : k;
 }
+
+interface Chord {
+  mods: Set<string>;
+  key: string;
+  /** a part before the key that is not a known modifier (rejected: asks for an expect) */
+  unknownMod?: string;
+}
+
+/** "ctrl+shift+w", "Control_L+w", "Alt_L+F4" -> a chord; a trailing "+" is the plus key ("ctrl++"). */
+function parseChord(spec: string): Chord {
+  const s = spec.replace(/\s+/g, '');
+  const parts = s === '+' ? ['+'] : s.endsWith('++') ? [...s.slice(0, -2).split('+').filter(Boolean), '+'] : s.split('+').filter(Boolean);
+  const key = parts.length ? keyName(parts[parts.length - 1]) : '';
+  const mods = new Set<string>();
+  let unknownMod: string | undefined;
+  for (const m of parts.slice(0, -1)) {
+    const n = MODIFIER_ALIASES[keyName(m)];
+    if (n) mods.add(n);
+    else unknownMod = m;
+  }
+  return { mods, key, unknownMod };
+}
+
+/** Windows SendKeys notation ("^w", "%{F4}", "+^w", "^(w)", "{DELETE}") -> chords. Whitespace is ignored, as the backend concatenates chords. */
+function parseSendKeys(spec: string): Chord[] {
+  const out: Chord[] = [];
+  const s = spec.replace(/\s+/g, '');
+  let mods = new Set<string>();
+  let group: Set<string> | undefined;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '^') mods.add('ctrl');
+    else if (c === '%') mods.add('alt');
+    else if (c === '+') mods.add('shift');
+    else if (c === '(') {
+      group = new Set(mods);
+      mods = new Set();
+    } else if (c === ')') {
+      group = undefined;
+      mods = new Set();
+    } else {
+      let key = c;
+      if (c === '{') {
+        const e = s.indexOf('}', i + 1);
+        const body = e < 0 ? s.slice(i + 1) : s.slice(i + 1, e);
+        i = e < 0 ? s.length : e;
+        key = body.split(/\s+/)[0];
+      } else if (c === '~') key = 'enter';
+      else {
+        // a bare key word after modifiers ("% f4", "^delete") is the named key, as the backend's converter reads it
+        const w = /^(f\d{1,2}|delete|del|backspace|escape|esc|enter|return|tab|home|end)(?![a-z])/i.exec(s.slice(i));
+        if (w) {
+          key = w[1];
+          i += w[1].length - 1;
+        }
+      }
+      out.push({ mods: new Set([...(group ?? []), ...mods]), key: key.toLowerCase() });
+      if (!group) mods = new Set();
+    }
+  }
+  return out;
+}
+
+const DELETE_KEYS = ['delete', 'del', 'kp_delete', 'forwarddelete'];
 
 /** Why a key chord is destructive (close/quit/log out/delete-like with a modifier, force quit), or undefined. */
 export function destructiveChord(spec: string): string | undefined {
+  const chords: { c: Chord; label: string }[] = [];
+  if (/[\^%~{]/.test(spec)) for (const c of parseSendKeys(spec)) chords.push({ c, label: spec.trim() });
   // a sequence of chords is separated by spaces: "ctrl+a Delete"; any destructive step counts
-  for (const one of spec.trim().split(/\s+/).filter(Boolean)) {
-    const { mods, key } = parseChord(one);
+  else for (const one of spec.trim().split(/\s+/).filter(Boolean)) chords.push({ c: parseChord(one), label: one });
+  for (const { c, label } of chords) {
+    const { mods, key } = c;
     const m = (n: string) => mods.has(n);
     const primary = m('cmd') || m('ctrl');
-    if (primary && ['q', 'w', 'f4'].includes(key)) return `the shortcut ${one} (closes or quits)`;
-    if (m('alt') && key === 'f4') return `the shortcut ${one} (closes or quits)`;
-    if (mods.size > 0 && ['delete', 'del', 'backspace', 'forwarddelete'].includes(key)) return `the shortcut ${one} (deletes)`;
-    if ((key === 'escape' || key === 'esc') && m('cmd') && m('alt')) return `the shortcut ${one} (force quit)`;
-    if (m('ctrl') && m('alt') && ['delete', 'del', 'backspace'].includes(key)) return `the shortcut ${one} (system menu)`;
+    if (c.unknownMod) return `the shortcut ${label} (unknown modifier "${c.unknownMod}")`;
+    if (primary && ['q', 'w', 'f4'].includes(key)) return `the shortcut ${label} (closes or quits)`;
+    if (m('alt') && key === 'f4') return `the shortcut ${label} (closes or quits)`;
+    if (mods.size > 0 && [...DELETE_KEYS, 'backspace'].includes(key)) return `the shortcut ${label} (deletes)`;
+    if (mods.size === 0 && DELETE_KEYS.includes(key)) return `the key ${label} (deletes the selection in a file manager)`;
+    if ((key === 'escape' || key === 'esc') && m('cmd') && m('alt')) return `the shortcut ${label} (force quit)`;
   }
   return undefined;
 }
 
+/** Return / Enter / space on a focused control presses it. */
+const PRESS_KEY = /^(return|enter|kp_enter|space|~|\{enter\}|\{space\})$/i;
+
 /** Destructive desktop actions need an explicit `expect` (S10: verification is mandatory for them). */
-export function desktopDestructiveCheck(t: { kind: DesktopActionKind; action: string; name?: string; hasExpect: boolean }, required: boolean): PolicyVerdict {
+export function desktopDestructiveCheck(t: { kind: DesktopActionKind; action: string; name?: string; hasExpect: boolean; focusedName?: string }, required: boolean): PolicyVerdict {
   if (!required || t.hasExpect) return { ok: true };
   let why: string | undefined;
   const label = (t.name ?? '').replace(/[‘’]/g, "'");
   if (t.kind === 'quit') why = 'quitting an app';
-  else if (t.kind === 'key') why = destructiveChord(t.action);
+  else if (t.kind === 'key') {
+    why = destructiveChord(t.action);
+    // Return / Enter / space presses the focused control: if it was focused by name, its label counts
+    const fl = (t.focusedName ?? '').replace(/[‘’]/g, "'");
+    if (!why && fl && PRESS_KEY.test(t.action.trim()) && DESTRUCTIVE_NAME.test(fl)) why = `pressing ${t.action} on the focused "${t.focusedName}"`;
+  }
   else if (t.kind === 'menu' && DESTRUCTIVE_NAME.test((t.action.split('>').pop() ?? '').replace(/[‘’]/g, "'"))) why = `the menu item "${t.action}"`;
   // focus never presses anything (the backend sends a real focus action, never a click); every other action on such a label counts
   else if ((t.kind === 'act' || t.kind === 'point') && t.action !== 'focus' && DESTRUCTIVE_NAME.test(label)) why = `"${t.name}"`;
@@ -135,6 +214,11 @@ export class DesktopSession {
   readonly mask: (s: string) => string;
   readonly fence: FenceTracker;
   readonly limiter: ActionLimiter;
+  /** Replays have their own, higher per-minute cap (a recording is not a model acting blind). */
+  readonly replayLimiter: ActionLimiter;
+  private replaySteps = 0;
+  /** Label of the control last focused by a `focus` action (until another action moves the focus). */
+  private focusedName?: string;
   readonly stopFile: string;
   recorder?: TrajectoryRecorder;
   backend?: DesktopBackend;
@@ -160,6 +244,7 @@ export class DesktopSession {
     this.mask = makeMasker(() => this.vault.usedValues());
     this.fence = new FenceTracker(this.cfg.maxActionsPerTurn);
     this.limiter = new ActionLimiter(this.cfg.maxActionsPerMinute, this.cfg.maxIdenticalActions);
+    this.replayLimiter = new ActionLimiter(Math.max(1000, this.cfg.maxActionsPerMinute), this.cfg.maxIdenticalActions);
     this.stopFile = stopFilePath(env.config.homeDir, this.cfg.stopFile);
     this.releaseStop = watchStopFile(this.stopFile, this.cfg.stopPollMs);
     // The global kill switch (WS5) stops desktop input too: shut the backend down at once.
@@ -271,15 +356,20 @@ export class DesktopSession {
     if (!k.ok) return k;
     const sp = selfProtectCheck(t.window, this.cfg.denyApps);
     if (!sp.ok) return sp;
-    const d = desktopDestructiveCheck({ kind, action, name: t.node?.name, hasExpect: !!t.hasExpect }, this.cfg.requireExpectForDestructive);
+    const d = desktopDestructiveCheck({ kind, action, name: t.node?.name, hasExpect: !!t.hasExpect, focusedName: this.focusedName }, this.cfg.requireExpectForDestructive);
     if (!d.ok) return d;
+    // track what has the keyboard focus (a destructive control focused, then Return/space, is a press)
+    if (kind === 'act' && action === 'focus') this.focusedName = t.node?.name;
+    else if (kind !== 'key' && kind !== 'scroll') this.focusedName = undefined;
     if (fence) {
       const f = this.fenceCheck(t, kind, action);
       if (!f.ok) return f;
     }
     // typing is not a loop: "7777" is four identical key presses. Only repeated identical clicks/actions on one target are limited.
     const typing = kind === 'type' || kind === 'set_value' || (kind === 'key' && [...action].length === 1);
-    const r = this.limiter.take(`${kind}:${action}:${t.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t.ref ?? t.window.windowId}`, { identicalOk: typing });
+    // a replay: own (higher) cap, and scrolling carries a step counter so a recording that scrolls repeatedly is not a loop
+    const sig = `${kind}:${action}:${t.key ? `${t.key.role}|${t.key.name}|${t.key.nth}` : t.ref ?? t.window.windowId}`;
+    const r = fence ? this.limiter.take(sig, { identicalOk: typing }) : this.replayLimiter.take(kind === 'scroll' ? `${sig}:${++this.replaySteps}` : sig, { identicalOk: typing });
     if (!r.ok) return r;
     if (fence) this.fenceRecord(t, kind, action);
     return { ok: true };
