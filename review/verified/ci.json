@@ -4,8 +4,8 @@
     "verdict": "confirmed"
   },
   "T025": {
-    "note": "Round 3 value checks hold: '--isolation=docker --isolation host', '--isolation host' in quotes, a bare '--isolation', --data with /abs, ./, .. (also quoted), '--image docker.io/...', a second bad --image, '--agent-version 1.2.3+../../x', and '--Isolation' are refused. Gap: when --isolation is LEFT OUT, the re-run is accepted and bench uses 'auto', which is host when Docker is unreachable (isolation.ts resolveIsolation) or when TUG_BENCH_ISOLATION=host; and --data evals/bench/... resolves against the caller's cwd, because the script never cds to $ROOT. So running the script from inside a downloaded result directory that has its own evals/bench/evil tasks runs those tasks' tests on the host ('tug bench terminal-bench --data evals/bench/evil' accepted). Fix: cd \"$ROOT\" before running and always pass --isolation docker. Minor: '--agent-version tugline@1.2.3-evil.tgz' matches the version pattern (only used inside the Harbor container).",
-    "verdict": "weak"
+    "note": "Round 4, run from a downloaded result dir with TUG_BENCH_ISOLATION=host and a fake TUG_BIN that prints cwd/env/args: the re-run cds to the repo, unsets TUG_BENCH_ISOLATION and adds --isolation docker when none is given; --data is realpath-resolved against the repo and rewritten to the absolute real path. Refused: --data evals/bench/evil (exists only in the cwd), symlinks in evals/bench pointing out (absolute and relative, inline and spaced, as a second --data), '--subset --data /tmp/x', '--data=', evals/benchmark-evil; --agent-version 1.6.1-evil, tugline@1.2.3-evil.tgz, latest, ./evil.tgz, https URL, a second file: value; '--isolation docker --isolation=host'. Accepted: evals/bench, evals/bench/swe-bench, 1.6.1, tugline@1.6.1. Global flags and shell syntax stay refused (rounds 2-3).",
+    "verdict": "confirmed"
   },
   "T058": {
     "note": "design is true: package.json 1.6.0, vscode 1.6.1; release.yml now fails a tag when the extension's version differs from the CLI's (minus pre-release suffix), so a mismatched release cannot ship.",
