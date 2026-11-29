@@ -389,9 +389,14 @@ function checkFile(root: string, e: Record<string, unknown>, o: CitationContext)
   if (b - a + 1 > MAX_RANGE) return bad(`the range ${a}-${b} is longer than ${MAX_RANGE} lines; cite the lines that show it`);
   const quote = norm(e.quote);
   if (quote.length < 3) return bad('the quote is empty or too short');
+  // T465: a path that leaves the workspace lexically is outside, whether or not it exists there (the reason must not tell
+  // the verifier which files exist outside the workspace)
+  const lexical = path.resolve(root, p);
+  const lex = path.relative(path.resolve(root), lexical);
+  if (lex.startsWith('..') || path.isAbsolute(lex)) return bad(`${p} is outside the workspace`);
   let real: string;
   try {
-    real = fs.realpathSync(path.resolve(root, p));
+    real = fs.realpathSync(lexical);
   } catch {
     return bad(`${p} does not exist`);
   }

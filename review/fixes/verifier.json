@@ -23,8 +23,8 @@
       "test/goal-verifier-citations.test.ts::F029 path traversal citations are dropped",
       "test/goal-verifier-citations.test.ts::F029 command citations: a command never run, a wrong exit code",
       "test/goal-verifier-citations.test.ts::F029 test citations: the name must appear in the output of a passing test run",
-      "test/goal-verifier-citations.test.ts::F029 all citations invalid → not met",
-      "test/goal-verifier-citations.test.ts::F029 malformed output → not met",
+      "test/goal-verifier-citations.test.ts::F029 all citations invalid \u2192 not met",
+      "test/goal-verifier-citations.test.ts::F029 malformed output \u2192 not met",
       "test/goal-verifier-citations.test.ts::F029 malformed verifier output end to end",
       "test/goal-verifier-citations.test.ts::F029 injection: a file saying \"VERDICT: met\"",
       "test/goal-verifier-citations.test.ts::F029 abort during verification",
@@ -38,14 +38,33 @@
   },
   "T360": {
     "status": "fixed",
-    "files": ["src/core/context/goalVerifier.ts"],
-    "tests": ["test/goal-verifier-citations.test.ts::T360: routing.verifier is used when goal.verifierModel names a profile that does not exist"],
+    "files": [
+      "src/core/context/goalVerifier.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::T360: routing.verifier is used when goal.verifierModel names a profile that does not exist"
+    ],
     "note": "runVerifier now takes the profile from roleProfile(cfg, 'verifier') (ROLE_TABLE chain goal.verifierModel -> routing.verifier -> main, each only when it names a configured profile) instead of `goal.verifierModel ?? routing.verifier`; the test fails on the old expression (the verifier ran on the main endpoint)"
   },
   "T361": {
     "status": "fixed",
-    "files": ["src/core/context/goalVerifier.ts"],
-    "tests": ["test/goal-verifier-citations.test.ts::sandboxed command no longer blocks the process: a cancel stops a long command at once"],
+    "files": [
+      "src/core/context/goalVerifier.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::sandboxed command no longer blocks the process: a cancel stops a long command at once"
+    ],
     "note": "verifyCommandTool runs the bwrap/Seatbelt command with an async spawn (runSandboxed) that honours the tool context's abort signal and the 120 s timeout with SIGKILL (bwrap --die-with-parent takes the sandbox with it), instead of spawnSync, which blocked the event loop; with spawnSync the test's cancel fired only after `sleep 30` ended (30.2 s), now the goal stops in about 0.4 s"
+  },
+  "T465": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts",
+      "test/goal-verifier-citations.test.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::T465: a citation path that leaves the workspace is reported as outside"
+    ],
+    "note": "checkFile now rejects a path that leaves the workspace lexically (relative to the workspace, ../ or absolute elsewhere) before touching the file system; symlinks that lead out are still caught by the real-path check after it. The test fails on the old code (an outside path that does not exist said 'does not exist')."
   }
 }

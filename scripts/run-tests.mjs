@@ -21,11 +21,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 // browser-extension drives a real Chromium too: in the parallel group its pairing timed out on a loaded runner
 // latency-budget times Tugline itself (F016): run alone, so the parallel files do not compete with it for the CPU
-const SERIAL = /^(browser-driver|browser-agent|browser-extension|webview-ui|desktop-driver|desktop-agent|latency-budget)\.test\.ts$/;
+// safety-protect's R1 re-checks wait for a detached writer process between two sessions: under the parallel group's load
+// the writer missed its window in about one full run in three (passes alone and under plain CPU load)
+const SERIAL = /^(browser-driver|browser-agent|browser-extension|webview-ui|desktop-driver|desktop-agent|latency-budget|safety-protect)\.test\.ts$/;
 const dir = path.resolve('test');
 const files = fs.readdirSync(dir).filter((f) => f.endsWith('.test.ts')).sort();
 // v1.2 (WS18): the surface conformance suite (V0.1) and the parity audit (V0.2) live in their own directories
@@ -41,7 +42,7 @@ const env = { ...process.env, TMPDIR: tmpRoot, TMP: tmpRoot, TEMP: tmpRoot };
 // T437: --test-force-exit exits a test file's process as soon as its last test ends; when this runner read its stdout
 // slowly the rest of that file's report was dropped and its tests silently went missing (exit code 0). The preload makes
 // process.exit() wait until stdout is written out (scripts/test-flush-exit.mjs).
-const flushExit = ['--import', pathToFileURL(path.resolve('scripts/test-flush-exit.mjs')).href];
+const flushExit = ['--import', new URL('./test-flush-exit.mjs', import.meta.url).href]; // next to this script, whatever the cwd
 const guard = ['--test-force-exit', '--test-timeout=600000', ...(process.env.CI ? ['--test-reporter=tap'] : [])];
 const STALL_MS = Number(process.env.TUG_TEST_STALL_MS) || 15 * 60_000;
 

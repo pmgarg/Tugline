@@ -550,3 +550,22 @@ test('F029 VS Code goal lines: "Judged met by the independent verifier" vs "Goal
   assert.equal(goalLine(ev({ status: 'max_turns', label: 'not met' }))!.label, 'Goal not met');
   for (const s of ['judged_met', 'max_turns', 'stopped', 'thrashing', 'paused']) assert.notEqual(goalLine(ev({ status: s }))!.label, 'Goal met', s);
 });
+
+test('T465: a citation path that leaves the workspace is reported as outside whether or not it exists there', async () => {
+  const { validateEvidence } = await import('../src/core/context/goalVerifier.js');
+  const fsm = await import('node:fs');
+  const osm = await import('node:os');
+  const pathm = await import('node:path');
+  const base = fsm.mkdtempSync(pathm.join(osm.tmpdir(), 'oh-t465-'));
+  const ws = pathm.join(base, 'a', 'ws');
+  fsm.mkdirSync(ws, { recursive: true });
+  fsm.writeFileSync(pathm.join(base, 'outside.txt'), 'secret line here\n');
+  const why = (p: string) => {
+    const r = validateEvidence(ws, { kind: 'file', path: p, lines: [1, 1], quote: 'secret line here' });
+    return r.ok ? 'ok' : r.why;
+  };
+  for (const p of ['../../outside.txt', '../../no-such-file.txt', '../../../../../../etc/passwd', pathm.join(base, 'outside.txt'), pathm.join(base, 'missing.txt')]) {
+    assert.match(why(p), /is outside the workspace$/, p);
+  }
+  assert.match(why('missing-inside.txt'), /does not exist$/);
+});
