@@ -23,7 +23,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 // browser-extension drives a real Chromium too: in the parallel group its pairing timed out on a loaded runner
-const SERIAL = /^(browser-driver|browser-agent|browser-extension|webview-ui|desktop-driver|desktop-agent)\.test\.ts$/;
+// safety-protect's R1 re-checks wait for a detached writer process between two sessions: under the parallel group's load
+// the writer missed its window in some full runs (they pass alone and under plain CPU load)
+const SERIAL = /^(browser-driver|browser-agent|browser-extension|webview-ui|desktop-driver|desktop-agent|safety-protect)\.test\.ts$/;
 const dir = path.resolve('test');
 const files = fs.readdirSync(dir).filter((f) => f.endsWith('.test.ts')).sort();
 // v1.2 (WS18): the surface conformance suite (V0.1) and the parity audit (V0.2) live in their own directories
