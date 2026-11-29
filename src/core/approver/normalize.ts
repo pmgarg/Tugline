@@ -28,8 +28,17 @@ export interface SimpleCommand {
   redirs: { op: string; target: string }[];
   /** Wrapper programs before the real one (`xargs`, `sudo`, `timeout` …), canonical names. */
   wrappers?: string[];
+  /** Every word before the real program (wrappers with their options), as written. */
+  head?: string[];
+  /** The real program (canonical name) and its arguments as written (short flags not split). */
+  rawArgv?: string[];
   /** The operator that ends this command (`|`, `&&`, `;` …), when one does. */
   sep?: string;
+  /**
+   * Round 4: the program gets words only known at run time: it runs under xargs or parallel (its input), or its first
+   * argument (git's subcommand after the global options) is an expansion (`git $(echo push)`, `git ${X:-push}`).
+   */
+  runtimeArgs?: boolean;
 }
 
 export interface Normalized {
@@ -458,6 +467,39 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
       i = j;
     } else if (p === 'xargs') {
       i = skipOpts(t, i + 1, 'IinPLldsEea', ['--max-args', '--max-procs', '--max-lines', '--delimiter', '--max-chars', '--eof', '--arg-file', '--replace', '--process-slot-var']);
+    } else if (p === 'flock') {
+      // flock [options] FILE COMMAND… | flock [options] FILE -c CODE | flock [options] FD
+      let j = skipOpts(t, i + 1, 'wE', ['--timeout', '--wait', '--conflict-exit-code']);
+      const c = t.findIndex((x, k) => k > i && (x === '-c' || x === '--command'));
+      if (c > 0) {
+        if (t[c + 1] !== undefined) nested.push(t[c + 1]!);
+        return i;
+      }
+      if (j >= t.length || /^\d+$/.test(t[j]!)) return i;
+      i = j + 1;
+    } else if (p === 'strace' || p === 'ltrace') {
+      if (t.slice(i + 1).some((x) => x === '-p' || /^-p\d/.test(x) || x === '--attach')) return i;
+      i = skipOpts(t, i + 1, 'eopsuabIXPSOEnA', ['--output', '--signal', '--trace', '--user', '--string-limit', '--env', '--attach']);
+    } else if (p === 'taskset') {
+      if (t.slice(i + 1).some((x) => /^-[a-z]*p/.test(x) || x === '--pid')) return i;
+      const j = skipOpts(t, i + 1, '');
+      i = j + 1; // the affinity mask or CPU list, then the command
+    } else if (p === 'chroot') {
+      const j = skipOpts(t, i + 1, '', ['--userspec', '--groups']);
+      i = j + 1; // the new root, then the command
+    } else if (p === 'unshare' || p === 'nsenter') i = skipOpts(t, i + 1, 'SGRwtUuimnpCT', ['--setuid', '--setgid', '--root', '--wd', '--propagation', '--map-user', '--map-group', '--map-users', '--map-groups', '--target']);
+    else if (p === 'numactl') i = skipOpts(t, i + 1, 'NmCpiP', ['--cpunodebind', '--membind', '--physcpubind', '--preferred', '--interleave']);
+    else if (p === 'firejail' || p === 'cgexec' || p === 'torify') i = skipOpts(t, i + 1, 'g', []);
+    else if (p === 'proxychains' || p === 'proxychains4') i = skipOpts(t, i + 1, 'f');
+    else if (p === 'torsocks') i = skipOpts(t, i + 1, 'upaP');
+    else if (p === 'parallel') {
+      // parallel [options] COMMAND ::: args; a one-word command with blanks is run by a shell
+      const j = skipOpts(t, i + 1, 'jSPXIEdaLlnNsCMm', ['--jobs', '--sshlogin', '--joblog', '--results', '--delimiter', '--arg-file', '--colsep', '--max-args', '--timeout', '--workdir', '--tmpdir']);
+      if (t[j] !== undefined && /\s/.test(t[j]!) && (t[j + 1] === undefined || /^:::/.test(t[j + 1]!))) {
+        nested.push(t[j]!);
+        return i;
+      }
+      i = j;
     } else return i;
   }
   return Math.min(i, t.length);
@@ -468,6 +510,11 @@ function shellCode(argv: string[]): string | undefined {
   const p = argv[0];
   if (!p) return undefined;
   if (p === 'eval') return argv.slice(1).join(' ');
+  // `script [options] [file]` runs `-c CODE` / `--command CODE` in a shell
+  if (p === 'script') {
+    const k = argv.findIndex((a, x) => x > 0 && (a === '-c' || a === '--command'));
+    return k > 0 ? argv[k + 1] : undefined;
+  }
   if (!SHELLS.test(p) && p !== 'su' && p !== 'runuser') return undefined;
   let hasC = false;
   for (let k = 1; k < argv.length; k++) {
@@ -483,6 +530,53 @@ function shellCode(argv: string[]): string | undefined {
     else if (hasC) return a;
   }
   return undefined;
+}
+
+const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|Rscript|osascript)$/;
+
+/**
+ * Round 4: why a simple command runs code only known at run time, or undefined: a shell or interpreter that reads
+ * its program from stdin (`… | sh`, `… | python -`, `bash < file`, `bash -s`), an alias definition, or a git alias set
+ * with -c (`git -c alias.x='!rm …' x`).
+ */
+function dynamicInput(argv: string[], redirs: { op: string; target: string }[], prevSep: string | undefined, code: string | undefined): string | undefined {
+  const p = argv[0];
+  if (!p) return undefined;
+  if (p === 'alias' && argv.slice(1).some((a) => a.includes('='))) return 'an alias definition';
+  if (p === 'git' && argv.some((a, k) => (argv[k - 1] === '-c' || argv[k - 1] === '--config-env') && /^alias\./i.test(a))) return 'a git alias set on the command line';
+  const shell = SHELLS.test(p);
+  if (!shell && !INTERPRETER.test(p)) return undefined;
+  if (code !== undefined) return undefined;
+  const args = argv.slice(1);
+  if (!shell && args.some((a) => /^(?:-[A-Za-z]*[ce]|-r|--eval|--print|-p|-Command)$/.test(a))) return undefined; // inline code (spawnedStrings looks at it)
+  const operand = args.find((a) => !a.startsWith('-') || a === '-');
+  const stdinScript = operand === undefined || operand === '-' || (shell && args.includes('-s'));
+  if (!stdinScript) return undefined;
+  const fed = prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op) || r.op === '<<<');
+  return fed ? `${p} reads its program from its input` : undefined;
+}
+
+const SPAWN_API = /\bos\.system\b|(?<![\w.])system\s*\(|\bpopen\b|\bsubprocess\b|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bOpen3\b|\bqx\b|`|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn|\$)|\bdo shell script\b/;
+
+/**
+ * Round 4: inline interpreter code (`python -c`, `node -e`, `perl -e`, an awk program …) that starts processes runs
+ * the commands in its string literals: those strings, as command lines. Null when it starts processes but has no
+ * string literal to look at (unknown); [] when it starts none.
+ */
+function spawnedStrings(argv: string[]): string[] | null {
+  const p = argv[0];
+  if (!p) return [];
+  let code: string | undefined;
+  if (/^(?:g|m|n)?awk$/.test(p)) {
+    if (argv.includes('-f')) return [];
+    code = argv.slice(1).find((a, k, rest) => !a.startsWith('-') && !['-F', '-v'].includes(rest[k - 1] ?? ''));
+  } else if (INTERPRETER.test(p)) {
+    const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ce]|-r|--eval|--print|-p|-Command)$/.test(a));
+    code = k > 0 ? argv[k + 1] : undefined;
+  }
+  if (!code || !SPAWN_API.test(code)) return [];
+  const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)].map((m) => (m[1] ?? m[2] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
+  return strings.length ? strings : null;
 }
 
 /** Programs of the find family, whose `-exec`/`-execdir`/`-ok`/`-okdir` run a command per match. */
@@ -572,6 +666,7 @@ export function normalizeCommand(command: string): Normalized {
   const vars = new Map<string, string>([['IFS', ' ']]);
   const expand = (w: string) => w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a?: string, b?: string) => vars.get((a ?? b)!) ?? m);
   let cmd: Tok[] = [];
+  let prevSep: string | undefined;
   const flush = (sep?: string) => {
     // words of this simple command, without redirections and their targets
     const words: string[] = [];
@@ -608,11 +703,18 @@ export function normalizeCommand(command: string): Normalized {
       const at = resolveProgram(words, nested, positions);
       const progAt = new Set(positions);
       const prog = words[at] !== undefined ? progName(words[at]!) : '';
-      if (/\$\(|`/.test(prog)) dynamic.push(prog);
+      // round 4: a program from any expansion (`$X`, `${X:-rm}`, `$(…)`) is only known at run time
+      if (/[$`]/.test(prog)) dynamic.push(prog);
       const head = words.slice(0, at).map((w, k) => (progAt.has(k) ? progName(w) : w));
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
+      const why = dynamicInput(real, rawRedirs, prevSep, code);
+      if (why) dynamic.push(why);
+      // inline interpreter code that starts processes: its string literals are commands too (none: unknown)
+      const spawned = spawnedStrings(real);
+      if (spawned === null) dynamic.push(`${prog} code that starts a process`);
+      else nested.push(...spawned);
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));
       const watched = watchCode(real);
@@ -634,7 +736,10 @@ export function normalizeCommand(command: string): Normalized {
           }
         }
       }
-      commands.push({ argv: real, redirs: rawRedirs, wrappers: positions.filter((k) => k < at).map((k) => progName(words[k]!)), ...(sep ? { sep } : {}) });
+      const wrappers = positions.filter((k) => k < at).map((k) => progName(words[k]!));
+      const firstArg = prog === 'git' ? real[1 + gitSubcommandIndex(real.slice(1))] : real.slice(1).find((a) => !a.startsWith('-'));
+      const runtimeArgs = wrappers.includes('xargs') || wrappers.includes('parallel') || (firstArg !== undefined && /[$`]/.test(firstArg));
+      commands.push({ argv: real, redirs: rawRedirs, wrappers, head: words.slice(0, at), rawArgv: words[at] !== undefined ? [prog, ...words.slice(at + 1)] : [], ...(sep ? { sep } : {}), ...(runtimeArgs ? { runtimeArgs } : {}) });
       kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
       resolved.push(real.map(quoteWord).concat(redirs).join(' '));
     }
@@ -642,6 +747,7 @@ export function normalizeCommand(command: string): Normalized {
       kept.push(sep);
       resolved.push(sep);
     }
+    prevSep = sep;
     cmd = [];
   };
   for (const tk of toks) {

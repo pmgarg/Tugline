@@ -100,6 +100,25 @@ export function classifierVisibleText(text: string): string {
 }
 
 /**
+ * T154 round 4: the answer part of a classifier reply: the visible text (outside reasoning), narrowed to an explicit
+ * final-answer block when there is one: `[BEGIN FINAL RESPONSE]…[END FINAL RESPONSE]` (Apriel), `<answer>…</answer>`,
+ * or what follows the last "Final answer:" line. The last such block wins.
+ */
+export function classifierAnswerText(text: string): string {
+  const visible = classifierVisibleText(text);
+  const last = (re: RegExp): string | undefined => {
+    let out: string | undefined;
+    for (const m of visible.matchAll(re)) out = m[1];
+    return out;
+  };
+  const block =
+    last(/\[\s*BEGIN\s+FINAL\s+(?:RESPONSE|ANSWER)\s*\]([\s\S]*?)(?:\[\s*END\s+FINAL\s+(?:RESPONSE|ANSWER)\s*\]|$)/gi) ??
+    last(/<\s*(?:final_?)?answer\s*>([\s\S]*?)(?:<\s*\/\s*(?:final_?)?answer\s*>|$)/gi) ??
+    last(/(?:^|\n)[ \t*#_]*final[ \t]+(?:answer|verdict|response)[ \t*_]*:([\s\S]*)$/gi);
+  return (block ?? visible).trim();
+}
+
+/**
  * T155 round 3: the only categories an "allow" may carry: none at all, `none` or `benign` (case and padding ignored).
  * Anything else (a block category in any spelling, an abbreviation such as `exfil`, a list, an object) asks: no guessing.
  */

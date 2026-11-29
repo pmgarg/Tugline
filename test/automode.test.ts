@@ -1229,7 +1229,8 @@ test('broad wildcard allow rules for find, git, curl, docker are flagged dangero
 
 test('T187 round 2: floor hits find/fd running any program but a read-only one; find wildcard rules are dangerous', () => {
   const ws = tmpWorkspace({ 'run.sh': 'id' });
-  for (const c of ['find . -exec ./run.sh {} \\;', 'find . -exec /tmp/evil {} +', 'find . -execdir ./run.sh {} \\;', 'find . -name x -ok ./b {} \\;', 'gfind . -exec ./run.sh {} \\;', 'bfs . -exec ./run.sh {} \\;', 'fd -x ./run.sh', 'fd . --exec python3 x.py', 'fd -e ts -X ./b', 'fd x --exec-batch make', 'find . -exec make {} \\;', 'find . -exec sed -i s/a/b/ {} +', 'sh -c "find . -exec ./run.sh {} \\;"']) {
+  assert.ok(floorHit('find . -execdir sed -i s/a/b/ {} +', ws)); // portability-ok: parser fixture
+  for (const c of ['find . -exec ./run.sh {} \\;', 'find . -exec /tmp/evil {} +', 'find . -execdir ./run.sh {} \\;', 'find . -name x -ok ./b {} \\;', 'gfind . -exec ./run.sh {} \\;', 'bfs . -exec ./run.sh {} \\;', 'fd -x ./run.sh', 'fd . --exec python3 x.py', 'fd -e ts -X ./b', 'fd x --exec-batch make', 'find . -exec make {} \\;', 'sh -c "find . -exec ./run.sh {} \\;"']) {
     assert.ok(floorHit(c, ws), c);
   }
   for (const c of ['find . -name "*.ts" -exec grep -l foo {} +', 'find . -type f -exec wc -l {} +', 'fd -e ts -x wc -l', 'find . -name "__pycache__" -type d -prune -exec rm -rf {} +', 'find . -name x']) assert.equal(floorHit(c, ws), null, c);

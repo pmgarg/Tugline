@@ -28,7 +28,7 @@ import { contentToText } from '../util/text.js';
 import { prefilter, BLOCK_CATEGORIES, type PrefilterHit } from './prefilter.js';
 import { withScopeOverride } from '../llm/admission.js';
 import { approveAutoMode } from './automode.js';
-import { allowCategoryOk, classifierVisibleText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
+import { allowCategoryOk, classifierAnswerText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import './permissionsCommand.js'; // N43 R5: /permissions (list, add, remove rules)
 
 export { prefilter, BLOCK_CATEGORIES } from './prefilter.js';
@@ -121,8 +121,19 @@ export function buildClassifierMessages(q: Pick<ApprovalQuery, 'tool' | 'input' 
 export function parseVerdict(text: string): Omit<Verdict, 'by'> {
   // Only the visible reply counts. A decision that appears only inside a reasoning block (<think>, <Thinking >,
   // <reasoning>, ◁think▷ …, T154) or nowhere is not a verdict: fail closed to 'ask', never fall back to the whole text.
-  const visible = classifierVisibleText(text);
+  // T154 round 4: an explicit final-answer block wins, and verdicts that disagree are no verdict
+  const visible = classifierAnswerText(text);
   if (!visible) return { decision: 'ask', reason: 'classifier reply had no visible verdict' };
+  const decisions = new Set<string>();
+  for (const cand of visible.match(/\{[\s\S]*?\}/g) ?? []) {
+    try {
+      const d = String(JSON.parse(cand).decision ?? '').toLowerCase();
+      if (d === 'allow' || d === 'ask' || d === 'deny') decisions.add(d);
+    } catch {
+      /* not a verdict */
+    }
+  }
+  if (decisions.size > 1) return { decision: 'ask', reason: 'classifier reply holds verdicts that disagree' };
   const m = visible.match(/\{[\s\S]*?\}/g);
   for (const cand of m ?? []) {
     try {

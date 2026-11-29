@@ -114,7 +114,7 @@ export interface PolicyOptions {
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 
-const SECRET_FILE = picomatch(['**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/.npmrc', '**/.pypirc', '**/.netrc', '**/credentials*', '**/.aws/**', '**/.ssh/**', '**/.gnupg/**', '**/.docker/config.json', '**/.kube/config'], { dot: true, nocase: true });
+const SECRET_FILE = picomatch(['**/.env', '**/.env.*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/.npmrc', '**/.pypirc', '**/.netrc', '**/credentials*', '**/.aws/**', '**/.ssh/**', '**/.gnupg/**', '**/.docker/config.json', '**/.kube/config'], { dot: true, nocase: true, ignore: ['**/.env.example', '**/.env.sample', '**/.env.template'] });
 
 /**
  * T329: nested repositories (below the workspace root): the .git entry itself (a directory, or a gitfile that could
@@ -323,6 +323,8 @@ function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boo
   for (const c of n.commands) {
     if (!c.argv.length) continue;
     views.add(c.argv.join(' '));
+    // round 4: and as written (`-rf` not split), for rules spelled that way
+    if (c.rawArgv?.length) views.add(c.rawArgv.join(' '));
     // T134: `git -C . commit`, `git -c user.name=x commit` are `git commit` to a rule
     if (c.argv[0] === 'git') {
       const k = gitSubcommandIndex(c.argv.slice(1));
@@ -343,67 +345,24 @@ function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boo
 }
 
 /**
- * Programs whose arguments are data (printed, searched, compared), never run: a rule's program word among their
- * arguments (`echo "rm -rf x"`, `grep -r "git commit" .`) is the one occurrence proven harmless.
+ * T094/T134 round 4: the programs of a line that get words only known at run time (xargs / parallel input, find -exec
+ * and fd -x file names, an expansion as the first argument such as `git $(echo push)`), nested code included. A rule
+ * whose program word is one of them matches: the rule needs a literal word the command only has at run time.
  */
-const DATA_PROGRAMS = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'true', 'false', ':', 'test', '[', '[[', 'which', 'whatis', 'apropos', 'man']);
-/** Stands for the file names a program gets at run time (`fd -x rm`, `xargs rm`, `parallel rm :::`). */
-const RUNTIME_ARG = '/__tug_runtime_arg__';
-
-/**
- * T094/T134 round 3, by construction: the rule's program word (`rm` in `bash(rm *)`, `git` in `bash(git commit*)`)
- * anywhere among the words of the line (each simple command, nested `sh -c` / `$(…)` / find -exec code, and words that
- * hold a command string split on blanks and operators, `script -c "rm -rf x"`), unless it is an argument of a data
- * program (echo, printf, grep …) or a git commit message. From each such occurrence the rest of its command is tried
- * against the rule, as written and with a run-time argument appended, and for git also without git's global
- * options. Every wrapper (`fd -X`, `xargs`, `parallel … :::`, `flock`, `strace`, `taskset`, `chroot`, the next one)
- * is covered without being named.
- */
-function occurrenceHit(spec: string, re: RegExp, cmd: string, depth = 0): boolean {
-  const first = (spec.endsWith(':*') ? spec.slice(0, -2) : spec).trim().split(/\s+/)[0]!.replace(/\*+$/, '');
-  if (!first || /[*?[\]{}]/.test(first) || first.startsWith('-')) return false;
-  const anchor = progName(first);
+function runtimePrograms(cmd: string, depth = 0, out = new Set<string>()): Set<string> {
   let n: ReturnType<typeof normalizeCommand>;
   try {
     n = normalizeCommand(cmd);
   } catch {
-    return true;
+    return out;
   }
-  const tryTail = (tail: string[]): boolean => {
-    const t = tail.join(' ');
-    return re.test(t) || re.test(`${t} ${RUNTIME_ARG}`);
-  };
-  // the canonical simple commands, and the raw segments as written (canonical forms split `-rf` into `-r -f`)
-  const lists: string[][] = n.commands.map((c) => c.argv);
-  for (const seg of splitCommandSegments(cmd)) {
-    const t = [...seg.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? '');
-    while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
-    if (t.length) lists.push([progName(t[0]!.replace(/^[({]+/, '')), ...t.slice(1)]);
+  for (const c of n.commands) if (c.runtimeArgs && c.argv[0]) out.add(c.argv[0]);
+  for (const e of n.execs) {
+    const p = e.trim().split(/\s+/)[0];
+    if (p) out.add(progName(p.replace(/^"|"$/g, '')));
   }
-  for (const argv of lists) {
-    const c = { argv };
-    const harmlessArgs = c.argv.length > 0 && DATA_PROGRAMS.has(c.argv[0]!);
-    // flat words with the index of the argv word each came from
-    const words: { w: string; k: number }[] = [];
-    c.argv.forEach((w, k) => {
-      for (const part of /[\s;&|()<>`'"]/.test(w) ? w.split(/[\s;&|()<>`'"]+/).filter(Boolean) : [w]) words.push({ w: part, k });
-    });
-    const message = new Set<number>();
-    if (c.argv[0] === 'git') c.argv.forEach((w, k) => { if (/^(?:-m|--message)$/.test(w)) message.add(k + 1); });
-    for (let j = 0; j < words.length; j++) {
-      const { w, k } = words[j]!;
-      if (progName(w.replace(/^\$\(?/, '')) !== anchor) continue;
-      if ((harmlessArgs && k > 0) || message.has(k)) continue;
-      const tail = [anchor, ...words.slice(j + 1).map((x) => x.w)];
-      if (tryTail(tail)) return true;
-      if (anchor === 'git') {
-        const g = gitSubcommandIndex(tail.slice(1));
-        if (g > 0 && tryTail(['git', ...tail.slice(1 + g)])) return true;
-      }
-    }
-  }
-  if (depth < 6) for (const inner of [...n.shell, ...n.subst, ...n.execs]) if (occurrenceHit(spec, re, inner, depth + 1)) return true;
-  return false;
+  if (depth < 6) for (const inner of [...n.shell, ...n.subst, ...n.execs]) runtimePrograms(inner, depth + 1, out);
+  return out;
 }
 
 /**
@@ -432,7 +391,10 @@ export function ruleMatches(rule: string, input: CheckInput, workspace: string, 
     const cmd = input.command.trim();
     if (any) {
       const { views, opaque } = commandViews(cmd);
-      return opaque || [...views].some((v) => re.test(v)) || occurrenceHit(spec, re, cmd);
+      if (opaque || [...views].some((v) => re.test(v))) return true;
+      // round 4: the rule's program gets words only known at run time (`echo push | xargs git`, `git $(echo push)`)
+      const first = (spec.endsWith(':*') ? spec.slice(0, -2) : spec).trim().split(/\s+/)[0]!.replace(/\*+$/, '');
+      return !!first && !/[*?[\]{}]/.test(first) && runtimePrograms(cmd).has(progName(first));
     }
     if (re.test(cmd) && !UNSAFE_FOR_RULES.test(cmd) && splitCommandSegments(cmd).length <= 1) return true;
     // Compound command: EVERY segment must match the rule on its own.
