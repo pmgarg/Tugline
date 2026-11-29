@@ -67,11 +67,11 @@
     "tests": [
       "test/security.test.ts::T340 (fuzz)",
       "test/security.test.ts::T348 (fuzz)",
-      "test/security.test.ts::T361 (fuzz)",
+      "test/security.test.ts::T363 (fuzz)",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
       "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808, 300 cases"
     ],
-    "note": "Exploratory runs (seeds 1-3, ~4,900 cases) found 18 classes, fixed as T340-T357; the 20,000-case campaign (seeds 101-110, 1,302 s) found 22 findings in 12 classes: T358-T361 new, seven extensions of earlier items, one oracle error. All 22 ledger items (T340-T361) are fixed with a regression test in security.test.ts and recorded in policy.json; 3 classes are documented known limits in USER_GUIDE 'How commands are matched' (script files, the repository's own git config, protected writes by unknown code ask rather than refuse). A confirmation run (seed 111, 2,000 cases) on the final code: 0 findings. Numbers in docs/TESTING.md section 5."
+    "note": "Exploratory runs (seeds 1-3, ~4,900 cases) found 18 classes, fixed as T340-T357; the 20,000-case campaign (seeds 101-110, 1,302 s) found 22 findings in 12 classes: T358, T359, T362, T363 new, seven extensions of earlier items, one oracle error. All 22 ledger items (T340-T359, T362-T363) are fixed with a regression test in security.test.ts and recorded in policy.json; 3 classes are documented known limits in USER_GUIDE 'How commands are matched' (script files, the repository's own git config, protected writes by unknown code ask rather than refuse). A confirmation run (seed 111, 2,000 cases) on the final code: 0 findings. Numbers in docs/TESTING.md section 5."
   },
   "F006": {
     "status": "fixed",

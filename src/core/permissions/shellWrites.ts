@@ -585,7 +585,7 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
-  // T361 (fuzz): a start path computed at run time (`find $(echo .github) -delete`) is only known when it runs
+  // T363 (fuzz): a start path computed at run time (`find $(echo .github) -delete`) is only known when it runs
   return starts.flatMap((s) => braceExpand(s)).map((s) => (computedTarget(expandHome(s)) ? { path: `${UNKNOWN_CWD}/${s}`, op, by } : { path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
 }
 

@@ -21,7 +21,7 @@ import path from 'node:path';
  * `unterminated`: no line matched the delimiter, so the body ran to the end of the text. That is also what a `<<` the
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
-/** `lit` (T360): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
+/** `lit` (T362): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
 type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
@@ -249,7 +249,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     // A word: everything up to unquoted blank / operator / redirection.
     let w = '';
     const n0 = nested.length;
-    // T360: where the `$`s of the word come from (quoted ones are literal text, not variables)
+    // T362: where the `$`s of the word come from (quoted ones are literal text, not variables)
     let quotedDollar = false;
     const live0 = () => (w.match(/\$/g) ?? []).length;
     let quotedCount = 0;

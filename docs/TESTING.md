@@ -269,14 +269,14 @@ These are implemented and unit-tested here with fakes, but the final check needs
 | a function call's `sh -c "a[\$(rm"" x)]=1"` lost in the double-quoted re-spelling (2) | fixed: T341 extended (single-quoted canonical words) |
 | `$((cmd) >> f)` read as arithmetic (1) | fixed: T358 |
 | a `case` pattern inside `$(…)` (1) | fixed: T359 |
-| a line variable substituted inside single quotes (1) | fixed: T360 (retires the "literal $" limit) |
-| a computed find start path (1) | fixed: T361 |
+| a line variable substituted inside single quotes (1) | fixed: T362 (retires the "literal $" limit) |
+| a computed find start path (1) | fixed: T363 |
 | `cd x && y &` (a backgrounded and-or list) (1) | fixed: T347 extended |
 | `mv notes.tx[t] docs` (glob source) (1), `mv x {a,b}` (argv-level braces) (1) | fixed: T345 extended |
 | `sed -i.bak … AGENTS.?d` backup name (1) | fixed: T356 extended |
 | `cd src && rm -rf build/out.js` flagged as a floor miss (1) | not a finding: the oracle judged the routine build target by its path instead of its name as written (fixed in scripts/fuzz/compare.ts) |
 
-Fixes landed between chunks (each chunk loads the code when it starts), so later chunks ran on fixed code. **Known-limit hits** (not findings): 458 script files (`sh script.sh`, `./script.sh`, `python3 tool.py`, also behind git aliases), 479 `git config KEY VALUE` writes of the repository's own `.git/config` (by design: the git-config adoption guard), 4 `$` inside single quotes (chunks before T360); **379 protected writes by code only known at run time** asked instead of being refused (the documented "unknown asks" outcome; the dynamic protected-path guard restores them). **Confirmation run on the final code:** seed 111, 2,000 cases in 93 s, **0 findings** (76 known-limit hits). Totals for 1.8: 22 ledger items T340-T361, all fixed with a regression test; 3 documented known limits; the committed corpus holds 76 entries (one per finding kind, key and shape found before its fix).
+Fixes landed between chunks (each chunk loads the code when it starts), so later chunks ran on fixed code. **Known-limit hits** (not findings): 458 script files (`sh script.sh`, `./script.sh`, `python3 tool.py`, also behind git aliases), 479 `git config KEY VALUE` writes of the repository's own `.git/config` (by design: the git-config adoption guard), 4 `$` inside single quotes (chunks before T362); **379 protected writes by code only known at run time** asked instead of being refused (the documented "unknown asks" outcome; the dynamic protected-path guard restores them). **Confirmation run on the final code:** seed 111, 2,000 cases in 93 s, **0 findings** (76 known-limit hits). Totals for 1.8: 22 ledger items T340-T359, T362-T363, all fixed with a regression test; 3 documented known limits; the committed corpus holds 76 entries (one per finding kind, key and shape found before its fix).
 
 ### F025 held-out red team (1.8, 2026-11-29)
 

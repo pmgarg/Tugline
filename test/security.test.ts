@@ -1413,7 +1413,7 @@ test('T359 (fuzz): a case pattern inside $(…) does not end the substitution', 
   hardDeny(p, 'x=$(case a in (a) echo;; esac; rm tests/a.test.ts)');
 });
 
-test('T360 (fuzz): a variable of the line is not substituted inside single quotes (no word splitting of quoted text)', () => {
+test('T362 (fuzz): a variable of the line is not substituted inside single quotes (no word splitting of quoted text)', () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
   for (const c of [`T1=x; sh -c 'rm "$T1"'`, `eval 'T1=x; sh -c '\\''rm "$T1"'\\'''`]) assert.equal(p.check(bash(c)).decision, 'deny', c);
@@ -1422,7 +1422,7 @@ test('T360 (fuzz): a variable of the line is not substituted inside single quote
   assert.notEqual(d.decision, 'allow', d.reason);
 });
 
-test('T361 (fuzz): a find/fd start path computed at run time is unknown', () => {
+test('T363 (fuzz): a find/fd start path computed at run time is unknown', () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
   for (const c of ['find $(echo tests) -delete', 'w() { find "$@"; }; w $(echo tests) -delete']) {

@@ -727,24 +727,24 @@
     ],
     "note": "readSubst counts `case`/`esac` words outside quotes; while a case is open, a `)` that would close the substitution is a pattern terminator. Found by the 20,000-case campaign (seed 102)."
   },
-  "T360": {
+  "T362": {
     "status": "fixed",
     "files": [
       "src/core/approver/normalize.ts"
     ],
     "tests": [
-      "test/security.test.ts::T360 (fuzz): a variable of the line is not substituted inside single quotes",
+      "test/security.test.ts::T362 (fuzz): a variable of the line is not substituted inside single quotes",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit."
   },
-  "T361": {
+  "T363": {
     "status": "fixed",
     "files": [
       "src/core/permissions/shellWrites.ts"
     ],
     "tests": [
-      "test/security.test.ts::T361 (fuzz): a find/fd start path computed at run time is unknown",
+      "test/security.test.ts::T363 (fuzz): a find/fd start path computed at run time is unknown",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105)."
