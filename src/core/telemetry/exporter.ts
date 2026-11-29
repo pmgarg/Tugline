@@ -29,6 +29,7 @@ import path from 'node:path';
 import { assertPublicUrl, embeddedIPv4, fetchText, guardingProxyFor, ipv6Bytes, UnresolvedHostError } from '../tools/web.js';
 import { ToolError } from '../tools/types.js';
 import { redactSecrets } from '../util/text.js';
+import { isMetadataAddress } from '../util/metadataHosts.js';
 import { TUGLINE_VERSION } from '../policy/managed.js';
 import { encodeMetrics, encodeTraces, msToNano, type Scope, type SpanRecord } from './otlp.js';
 import { MetricsRecorder } from './metrics.js';
@@ -192,13 +193,13 @@ export function readTelemetryState(home: string): TelemetryState | undefined {
 /** Addresses a collector may never be on, even with allowPrivateNetwork: loopback, link-local, metadata, unspecified, multicast. */
 export function forbiddenCollectorAddress(ip: string): boolean {
   const v = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isMetadataAddress(v)) return true; // T336 r3: the shared metadata list (IPv4 and IPv6)
   if (net.isIPv4(v)) {
     const [a, b] = v.split('.').map(Number);
     return a === 127 || a === 0 || (a === 169 && b === 254) || a! >= 224 || (a === 100 && b === 100); // 100.100.100.200: Alibaba metadata
   }
   const bytes = ipv6Bytes(v);
   if (!bytes) return true; // not an address that can be checked
-  if (bytes[0] === 0xfd && bytes[1] === 0 && bytes[2] === 0x0e && bytes[3] === 0xc2) return true; // AWS fd00:ec2::/32 (IMDS, ECS/EKS)
   // T463: the IPv4 an IPv6 form embeds (::, ::1, mapped, compatible, translated, NAT64 incl. local-use, 6to4, Teredo)
   if (embeddedIPv4(v).some(forbiddenCollectorAddress)) return true;
   const first = (bytes[0]! << 8) | bytes[1]!;

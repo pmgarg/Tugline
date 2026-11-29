@@ -17,54 +17,13 @@
  */
 import { domainToUnicode } from 'node:url';
 import { secretLiteralKind } from '../util/text.js';
+import { isMetadataAddress, isMetadataHost } from '../util/metadataHosts.js';
 
 // ------------------------------------------------------------ T336 metadata services
 
-/** Hosts that serve instance credentials (AWS, GCP, Azure, Oracle, DigitalOcean, Alibaba, ECS/EKS, OpenStack). */
-const METADATA_NAMES = new Set(['metadata.google.internal', 'metadata.goog', 'metadata', 'instance-data', 'instance-data.ec2.internal', 'metadata.azure.internal', 'metadata.tencentyun.com']);
-
-function ipv4Metadata(ip: string): boolean {
-  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const [a, b, c, d] = m.slice(1).map(Number) as [number, number, number, number];
-  // link-local 169.254.0.0/16 holds IMDS (169.254.169.254), ECS (169.254.170.2), EKS pod identity (169.254.170.23)
-  if (a === 169 && b === 254) return true;
-  return a === 100 && b === 100 && c === 100 && d === 200; // Alibaba Cloud
-}
-
-/** The eight 16-bit groups of an IPv6 address as the WHATWG parser serialises it (no brackets), or null. */
-function v6Groups(v6: string): number[] | null {
-  let s = v6.toLowerCase();
-  const dotted = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
-  if (dotted) {
-    const p = dotted[2]!.split('.').map(Number);
-    s = `${dotted[1]}${((p[0]! << 8) | p[1]!).toString(16)}:${((p[2]! << 8) | p[3]!).toString(16)}`;
-  }
-  const halves = s.split('::');
-  if (halves.length > 2) return null;
-  const part = (x: string) => (x ? x.split(':').map((g) => parseInt(g, 16)) : []);
-  const head = part(halves[0]!);
-  const tail = halves.length === 2 ? part(halves[1]!) : [];
-  const fill = 8 - head.length - tail.length;
-  if (fill < 0 || (halves.length === 1 && fill !== 0) || [...head, ...tail].some((g) => !(g >= 0 && g <= 0xffff))) return null;
-  return [...head, ...Array(fill).fill(0), ...tail];
-}
-
-/** True when a URL host (as WHATWG URL serialises it: IPv4 normalised, IPv6 in brackets) is a metadata service. */
+/** True when a URL host (as WHATWG URL serialises it: IPv4 normalised, IPv6 in brackets) is a metadata service (the shared list, util/metadataHosts.ts). */
 export function metadataHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/\.+$/, '');
-  if (METADATA_NAMES.has(h)) return true;
-  if (ipv4Metadata(h)) return true;
-  if (!(h.startsWith('[') && h.endsWith(']'))) return false;
-  const g = v6Groups(h.slice(1, -1));
-  if (!g) return false;
-  if (g[0] === 0xfd00 && g[1] === 0x0ec2) return true; // AWS fd00:ec2::/32 (IMDS fd00:ec2::254, ECS/EKS)
-  const low = `${g[6]! >> 8}.${g[6]! & 255}.${g[7]! >> 8}.${g[7]! & 255}`;
-  const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
-  // an IPv4 address embedded in IPv6: compatible ::/96, mapped ::ffff:0:0/96, translated ::ffff:0:0:0/96, NAT64
-  // 64:ff9b::/96 and the local-use 64:ff9b:1::/48
-  const embedded = (zero(0, 6)) || (zero(0, 5) && g[5] === 0xffff) || (zero(0, 4) && g[4] === 0xffff && g[5] === 0) || (g[0] === 0x64 && g[1] === 0xff9b && (zero(2, 6) || g[2] === 1));
-  return embedded && ipv4Metadata(low);
+  return isMetadataHost(hostname);
 }
 
 /** The hostname a client would contact for a URL-ish string (a bare `host/path` gets http://), or null. */
@@ -89,7 +48,8 @@ const SCHEME_URL = /\b[a-z][\w+.-]*:\/\/[^\s"'<>`()\\]+/gi;
 export function urlCandidates(text: string): string[] {
   const out = new Set<string>();
   for (const m of text.matchAll(SCHEME_URL)) out.add(m[0]);
-  const worth = (p: string) => p.length > 0 && p.length <= 2048 && /\d|metadata|instance-data|internal|goog|\[/i.test(p);
+  // T336 r3: no length cap per piece (a long piece used to be skipped, which failed open); the caller caps the whole text
+  const worth = (p: string) => p.length > 0 && /\d|metadata|instance-data|internal|goog|packet|equinix|\[/i.test(p);
   for (const w of text.split(/[\s"'`<>()|;&\\{}]+/)) {
     if (!worth(w)) continue;
     out.add(w);
@@ -104,6 +64,12 @@ export function urlCandidates(text: string): string[] {
 
 /** The first metadata-service URL in a text, or null. */
 export function metadataUrl(text: string): string | null {
+  // T490: IPv6 the URL parser refuses but clients accept: a zone (`[fe80::a9fe:a9fe%25eth0]`), or no brackets at all
+  // (an argument `fd20:ce::254`)
+  for (const m of text.matchAll(/\[([0-9a-f:.]+)(?:%[^\]]*)?\]|(?:^|[^\w:.[])((?:[0-9a-f]{0,4}:){2,7}[0-9a-f.]{0,15})(?=$|[^\w:.\]])/gi)) {
+    const ip = (m[1] ?? m[2])!;
+    if ((ip.match(/:/g) ?? []).length >= 2 && isMetadataAddress(ip)) return m[0].trim().slice(0, 120);
+  }
   for (const u of urlCandidates(text)) {
     const h = hostOf(u);
     // a single-label name (`metadata`, `instance-data`) is a host only with a scheme or a port: `ls metadata/v1` is a path
@@ -174,6 +140,9 @@ const EMOJI_MOD = /\p{Emoji_Modifier}/u;
 const joinerScript = (c: string | undefined) => !!c && /[\p{L}\p{M}]/u.test(c) && !/[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Armenian}\p{Script=Common}\p{Script=Inherited}]/u.test(c);
 const isSelector = (cp: number) => (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || (cp >= 0x180b && cp <= 0x180d) || cp === 0x180f;
 
+/** The RGI emoji subdivision flags (Unicode emoji-sequences.txt, RGI_Emoji_Tag_Sequence): exactly these three. */
+const RGI_SUBDIVISIONS = new Set(['gbeng', 'gbsct', 'gbwls']);
+
 /**
  * The allow-list: invisible characters that text legitimately needs, in the only positions where they are needed.
  *  - U+200D ZWJ inside an emoji sequence (after a pictograph, a skin-tone modifier or VS16, before a pictograph),
@@ -182,7 +151,9 @@ const isSelector = (cp: number) => (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0
  *    variation selector after a CJK ideograph, one Mongolian free variation selector after a Mongolian letter (runs of
  *    selectors after one base, the "Glassworm" encoding, are never allowed);
  *  - a U+FEFF byte-order mark at the very start of a file's text (not of a command);
- *  - the tag characters of an emoji tag sequence (U+1F3F4 + tags + U+E007F: the England/Scotland/Wales flags);
+ *  - the tag characters of the three RGI emoji subdivision flags, and only as the complete sequence U+1F3F4 + the
+ *    tags of `gbeng` / `gbsct` / `gbwls` + U+E007F (England, Scotland, Wales: T339 round 3; any other run of tag
+ *    characters is hidden text, the "ASCII smuggling" encoding);
  *  - U+115F/U+1160 Hangul choseong/jungseong fillers between conjoining Hangul jamo, U+034F CGJ between two marks.
  * Everything else that is ignorable, a format character, a separator or a blank filler is reported.
  */
@@ -202,13 +173,14 @@ function allowedHidden(cps: number[], i: number, textMode: boolean): boolean {
     return /\p{Ideographic}/u.test(prev);
   }
   if (cp === 0xfeff) return i === 0 && textMode;
-  if (cp >= 0xe0020 && cp <= 0xe007f) {
+  if (cp >= 0xe0000 && cp <= 0xe007f) {
     let j = i;
     while (j > 0 && cps[j - 1]! >= 0xe0020 && cps[j - 1]! <= 0xe007e) j--;
     if (cps[j - 1] !== 0x1f3f4) return false;
-    let k = i;
+    let k = j;
     while (k < cps.length && cps[k]! >= 0xe0020 && cps[k]! <= 0xe007e) k++;
-    return cps[k] === 0xe007f;
+    if (cps[k] !== 0xe007f || i > k) return false;
+    return RGI_SUBDIVISIONS.has(String.fromCharCode(...cps.slice(j, k).map((c) => c - 0xe0000)));
   }
   if ((cp === 0x115f || cp === 0x1160) && prev && next && /\p{Script=Hangul}/u.test(prev) &&/\p{Script=Hangul}/u.test(next)) return true;
   if (cp === 0x034f && prev && next && /\p{M}/u.test(prev) && /\p{M}/u.test(next)) return true;
@@ -267,17 +239,39 @@ function scriptsOf(word: string): { latin: boolean; cjk: boolean; other: string[
   return r;
 }
 
-/** Scripts by name, for telling two non-Latin scripts apart (a label mixing Cyrillic with Greek). */
-const NAMED = ['Cyrillic', 'Greek', 'Armenian', 'Cherokee', 'Coptic', 'Georgian', 'Arabic', 'Hebrew', 'Thai', 'Devanagari', 'Lisu', 'Canadian_Aboriginal', 'Tifinagh', 'Osage', 'Vai', 'Ethiopic'].map((s) => [s, new RegExp(`\\p{Script=${s}}`, 'u')] as const);
-function scriptName(ch: string): string {
-  for (const [n, re] of NAMED) if (re.test(ch)) return n;
-  return 'other';
-}
-
 /** A Latin letter outside the ordinary alphabets (ASCII, Latin-1, Extended-A) that is not a decomposable accented letter: IPA `ɡ`, small capitals, `ƅ` … */
 const unusualLatin = (ch: string) => ch.codePointAt(0)! > 0x17f && LATIN.test(ch) && /\p{L}/u.test(ch) && ch.normalize('NFD') === ch;
 
-/** Why a host name is a look-alike, or null. Labels in punycode (`xn--…`) are judged in their Unicode form too. */
+/**
+ * T339 round 3: characters that read as an ASCII letter or digit in a host name: Latin Extended-A's dotless i `ı`,
+ * kra `ĸ`, `ŉ`, long s `ſ`, dotless j `ȷ`; the ideographic zero `〇`, `丨` and the Hangzhou numerals `〡〢〣` even in a
+ * label of their own (other Han and Kana look-alikes such as `一` and `ー` are caught next to Latin by the one-script rule
+ * and stay ordinary in Japanese and Chinese names); and every character whose compatibility form differs from its
+ * canonical form (full-width `ｇ`, mathematical `𝐠`, circled, superscript letters, ligatures).
+ */
+const CONFUSABLE = new Set([0x131, 0x138, 0x149, 0x17f, 0x237, 0x3007, 0x4e28, 0x3021, 0x3022, 0x3023]);
+const confusable = (ch: string) => CONFUSABLE.has(ch.codePointAt(0)!) || (ch.codePointAt(0)! > 0x7f && ch.normalize('NFKC') !== ch.normalize('NFC'));
+
+/** Scripts a letter can belong to, by name (Common/Inherited letters have none). */
+const SCRIPTS = ['Latin', 'Greek', 'Cyrillic', 'Armenian', 'Hebrew', 'Arabic', 'Syriac', 'Thaana', 'Nko', 'Devanagari', 'Bengali', 'Gurmukhi', 'Gujarati', 'Oriya', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Sinhala', 'Thai', 'Lao', 'Tibetan', 'Myanmar', 'Georgian', 'Hangul', 'Ethiopic', 'Cherokee', 'Canadian_Aboriginal', 'Ogham', 'Runic', 'Khmer', 'Mongolian', 'Hiragana', 'Katakana', 'Bopomofo', 'Han', 'Yi', 'Coptic', 'Tifinagh', 'Lisu', 'Vai', 'Osage', 'Adlam', 'Javanese', 'Balinese', 'Sundanese'].map((n) => [n, new RegExp(`^\\p{Script=${n}}$`, 'u')] as const);
+function letterScript(ch: string): string | null {
+  if (!/\p{L}/u.test(ch) || /[\p{Script=Common}\p{Script=Inherited}]/u.test(ch)) return null;
+  for (const [n, re] of SCRIPTS) if (re.test(ch)) return n;
+  return `other:${ch.codePointAt(0)!.toString(16)}`;
+}
+/** Script sets that are ONE writing system (UTS #39 augmented scripts): Japanese, Korean, Chinese with Bopomofo. */
+const WRITING_SYSTEMS = [new Set(['Han', 'Hiragana', 'Katakana']), new Set(['Han', 'Hangul']), new Set(['Han', 'Bopomofo'])];
+const oneSystem = (sc: Set<string>) => sc.size <= 1 || WRITING_SYSTEMS.some((w) => [...sc].every((x) => w.has(x)));
+const CJK_SCRIPTS = new Set(['Han', 'Hiragana', 'Katakana', 'Hangul', 'Bopomofo']);
+
+/**
+ * Why a host name is a look-alike, or null. Labels in punycode (`xn--…`) are decoded first. T339 round 3, by
+ * construction: a label with any non-ASCII character must be written in ONE script (Japanese, Korean and Chinese each
+ * count as one writing system, but never together with Latin: `g〇〇gle`, `pay一pal`, `ソニーstore` all mix), and must not
+ * contain a character that reads as an ASCII one (CONFUSABLE: `gıthub`, `ｇｏｏｇｌｅ`); Latin letters outside the
+ * ordinary alphabets (IPA `ɡ`) count too; and labels written in different scripts next to Latin ones (`ѕһор.com`) are a
+ * whole-script look-alike.
+ */
 export function lookalikeHost(host: string): string | null {
   const h = host.replace(/\.+$/, '');
   const labels = h.split('.').filter(Boolean);
@@ -286,14 +280,20 @@ export function lookalikeHost(host: string): string | null {
   let latinLabel = false;
   let otherLabel = false;
   for (const l of shown) {
-    const s = scriptsOf(l);
-    // one label mixing Latin with a non-CJK script, or two non-Latin scripts (Cyrillic with Greek)
-    if (s.other.length && (s.latin || new Set(s.other.map(scriptName)).size > 1)) return `the label "${l}" mixes scripts`;
-    if (s.latin && [...l].some(unusualLatin)) return `the label "${l}" uses Latin letters outside the ordinary alphabets`;
-    if (s.latin) latinLabel = true;
-    if (s.other.length) otherLabel = true;
+    if (/^[\x00-\x7f]*$/.test(l)) {
+      if (/[a-z]/i.test(l)) latinLabel = true;
+      continue;
+    }
+    const chars = [...l];
+    const c = chars.find(confusable);
+    if (c) return `the label "${l}" contains ${hex(c.codePointAt(0)!)}, which reads as an ASCII character`;
+    const sc = new Set(chars.map(letterScript).filter((x): x is string => !!x));
+    if (!oneSystem(sc)) return `the label "${l}" mixes scripts (${[...sc].join(', ')})`;
+    if (sc.has('Latin') && chars.some(unusualLatin)) return `the label "${l}" uses Latin letters outside the ordinary alphabets`;
+    if (sc.has('Latin')) latinLabel = true;
+    else if ([...sc].some((x) => !CJK_SCRIPTS.has(x))) otherLabel = true;
   }
-  // a label written in another script next to Latin ones (`ѕһор.com`, `example.сом`): whole-script look-alikes
+  // a label written in another (non-CJK) script next to Latin ones (`ѕһор.com`, `example.сом`): whole-script look-alikes
   if (latinLabel && otherLabel) return 'its labels are written in different scripts';
   return null;
 }
@@ -385,15 +385,23 @@ function keyWords(key: string): { words: string[]; joined: string } {
   return { words, joined: words.join('') };
 }
 
-/** An argument name under which a tool takes a shell command (by pattern: contains cmd/command/shell/exec/bash/…, or is script/run/code/argv/program). */
+/** An argument name under which a tool takes a shell command (by pattern: contains cmd/command/shell/exec/bash/entrypoint/…, or is script/run/code/argv/program/binary/…). */
 export function isCommandKey(key: string): boolean {
   const { words, joined } = keyWords(key);
-  return /cmd|command|shell|exec|bash|powershell|pwsh/.test(joined) || words.some((w) => /^(?:script|scripts|run|sh|zsh|code|argv|program|exe|invocation|cmdline|commandline)$/.test(w));
+  return /cmd|command|shell|exec|bash|powershell|pwsh|entrypoint/.test(joined) || words.some((w) => /^(?:script|scripts|run|sh|zsh|code|argv|program|programs|prog|exe|binary|bin|executable|interpreter|launcher|invocation|cmdline|commandline)$/.test(w));
+}
+
+/**
+ * T337 round 3: an argument name that names a program (the command keys, and `path` / `file` / `filename`, which a
+ * spawn-shaped object uses for the program: `{command: {path: 'rm', args: [...]}}`, `{file, args}` as Node's spawn).
+ */
+export function isProgramKey(key: string): boolean {
+  return isCommandKey(key) || keyWords(key).words.some((w) => /^(?:path|file|filename)$/.test(w));
 }
 
 /** An argument name that holds the arguments of a command named under another key (`{command: "rm", args: [...]}`). */
 export function isArgsKey(key: string): boolean {
-  return keyWords(key).words.some((w) => /^(?:args?|argv|arguments|params?|parameters|flags)$/.test(w));
+  return keyWords(key).words.some((w) => /^(?:args?|argv|arguments|params?|parameters|flags|cmd)$/.test(w));
 }
 
 /** An argument name under which a tool takes SQL (by pattern: contains sql/query/statement/stmt/ddl/dml). */
@@ -412,46 +420,58 @@ export function shellQuote(w: string): string {
   return /^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * Command lines a non-shell tool is given: strings under a command-like key, argv arrays under one (judged as one
- * command line, not word by word), a command key joined with its sibling args key, and for a tool whose name says it
- * runs commands every string and every array of strings. Also bounded by SCAN_LIMITS (truncated → caller escalates).
- */
 /** How many command lines of one call's arguments are judged; past it the call escalates. */
 export const MAX_COMMAND_LINES = 512;
 
+/**
+ * Command lines a non-shell tool is given, by construction (T337 round 3): every string under a key that names a
+ * program or command (isProgramKey), EVERY argv-like array anywhere (an array of strings/numbers, judged as one
+ * command line: program + args), and every object pairing a program key with an args key (`{binary, args}`,
+ * `{command: {path, args}}`, docker's `{entrypoint, cmd}`), recursively; for a tool whose name says it runs commands,
+ * every string. Bounded by SCAN_LIMITS and MAX_COMMAND_LINES (truncated → the caller escalates).
+ */
 export function commandLines(args: unknown, tool: string): { lines: [string, string][]; truncated: boolean } {
   const out: [string, string][] = [];
   let truncated = false;
   const all = isCommandTool(tool);
   const argvOf = (x: unknown): string[] | null => (Array.isArray(x) && x.length > 0 && x.every((e) => typeof e === 'string' || typeof e === 'number') ? x.map(String) : null);
+  const push = (k: string, line: string) => {
+    if (out.length >= MAX_COMMAND_LINES) truncated = true;
+    else out.push([k, line]);
+  };
+  const seen = new Set<object>();
   const walk = (x: unknown, key: string, depth: number, inArray = false) => {
     if (truncated) return;
-    if (depth > SCAN_LIMITS.depth || out.length >= MAX_COMMAND_LINES) {
+    if (depth > SCAN_LIMITS.depth) {
       truncated = true;
       return;
     }
-    const cmdKey = isCommandKey(key);
     if (typeof x === 'string') {
       // (a single word inside an argv array is already judged as part of the joined line)
-      if ((cmdKey || all) && (!inArray || /\s/.test(x))) out.push([key, x]);
+      if ((isProgramKey(key) || all) && (!inArray || /\s/.test(x))) push(key, x);
       return;
     }
+    if (!x || typeof x !== 'object') return;
+    if (seen.has(x)) {
+      truncated = true;
+      return;
+    }
+    seen.add(x);
     const av = argvOf(x);
-    if (av && (cmdKey || all || isArgsKey(key))) out.push([key, av.map(shellQuote).join(' ')]);
+    if (av) push(key, av.map(shellQuote).join(' '));
     if (Array.isArray(x)) {
       for (const e of x) walk(e, key, depth + 1, !!av);
       return;
     }
-    if (!x || typeof x !== 'object') return;
     const o = x as Record<string, unknown>;
     const keys = Object.keys(o);
-    for (const ck of keys.filter((k) => isCommandKey(k) && typeof o[k] === 'string')) {
-      for (const ak of keys.filter((k) => k !== ck && isArgsKey(k))) {
+    const progOf = (v: unknown): string | null => (typeof v === 'string' ? v : argvOf(v)?.map(shellQuote).join(' ') ?? null);
+    for (const pk of keys.filter((k) => isProgramKey(k) && progOf(o[k]) !== null)) {
+      for (const ak of keys.filter((k) => k !== pk && isArgsKey(k))) {
         const a = o[ak];
         const av2 = argvOf(a);
-        if (av2) out.push([`${ck}+${ak}`, [o[ck] as string, ...av2.map(shellQuote)].join(' ')]);
-        else if (typeof a === 'string') out.push([`${ck}+${ak}`, `${o[ck] as string} ${a}`]);
+        if (av2) push(`${pk}+${ak}`, [progOf(o[pk])!, ...av2.map(shellQuote)].join(' '));
+        else if (typeof a === 'string') push(`${pk}+${ak}`, `${progOf(o[pk])!} ${a}`);
       }
     }
     for (const k of keys) walk(o[k], k, depth + 1);
@@ -460,26 +480,55 @@ export function commandLines(args: unknown, tool: string): { lines: [string, str
   return { lines: out, truncated };
 }
 
-/** Spellings of an SQL text to match: as written, comments as spaces, comments removed, and comment markers dropped (MySQL `/*! … *\/` runs its body). */
+/**
+ * T337 round 3: the spellings of an SQL text that are judged (a destructive statement in any of them escalates):
+ *  - comments as whitespace: `-- …` and `# …` to the end of the line wherever they start (MySQL's `#` needs no space
+ *    before it: `DROP#x\nTABLE`), `/* … *\/`;
+ *  - comment markers dropped and their bodies kept (MySQL runs the body of `/*! … *\/`; a `--x` that one dialect does
+ *    not treat as a comment stays visible);
+ * each with quoted identifiers (`"user accounts"`, `` `t` ``, `[user accounts]`) replaced by one plain name.
+ */
 export function sqlForms(s: string): string[] {
   const ws = (x: string) => x.replace(/\s+/g, ' ').trim();
-  const lineComments = (x: string, r: string) => x.replace(/--[^\n]*/g, r).replace(/(^|\s)#[^\n]*/g, `$1${r}`);
-  return [...new Set([ws(s), ws(lineComments(s.replace(/\/\*[\s\S]*?\*\//g, ' '), ' ')), ws(lineComments(s.replace(/\/\*[\s\S]*?\*\//g, ''), '')), ws(s.replace(/\/\*!?\d*|\*\//g, ' '))])];
+  const idents = (x: string) => x.replace(/"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]\n]*\]/g, ' qident ').replace(/\s*\.\s*(?=qident\b)|(?<=\bqident)\s*\.\s*/g, '.');
+  const stripped = s.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ').replace(/--[^\n]*/g, ' ').replace(/#[^\n]*/g, ' ');
+  const markers = s.replace(/\/\*!?\d*|\*\/|--|#/g, ' ');
+  return [...new Set([ws(idents(stripped)), ws(idents(markers)), ws(stripped), ws(markers)])];
 }
 
-/** SQL's DROP statement: `DROP [modifiers] <object type> …` (object types of the SQL standard and the common dialects). */
-const DROP_STMT = /^DROP\s+(?:(?:TEMPORARY|TEMP|GLOBAL|LOCAL|MATERIALIZED|FOREIGN|EXTERNAL|UNLOGGED|OR\s+REPLACE)\s+)*(?:TABLE|TABLES|DATABASE|SCHEMA|INDEX|VIEW|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|TYPE|DOMAIN|EXTENSION|ROLE|USER|OWNED|COLLECTION|KEYSPACE|TABLESPACE|EVENT|RULE|POLICY|PUBLICATION|SUBSCRIPTION|SERVER|STREAM|STAGE|WAREHOUSE|DICTIONARY|AGGREGATE|OPERATOR|CAST|CONVERSION|LANGUAGE|PACKAGE|SYNONYM|PARTITION|BUCKET|NAMESPACE|CATALOG)\b/i;
-/** SQL's TRUNCATE statement: `TRUNCATE [TABLE] [ONLY] name[, name…] [CASCADE|RESTRICT|… IDENTITY]` and nothing else (not prose). */
-const TRUNCATE_STMT = /^TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?[\w."`[\]]+(?:\s*,\s*[\w."`[\]]+)*(?:\s+(?:CASCADE|RESTRICT|(?:RESTART|CONTINUE)\s+IDENTITY))*\s*$/i;
+/** SQL object types a DROP statement removes (the SQL standard and the common dialects). */
+const DROP_OBJECTS = 'TABLE|TABLES|DATABASE|DATABASES|SCHEMA|INDEX|VIEW|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|TYPE|DOMAIN|EXTENSION|ROLE|USER|OWNED|COLLECTION|KEYSPACE|TABLESPACE|EVENT|RULE|POLICY|PUBLICATION|SUBSCRIPTION|SERVER|STREAM|STAGE|WAREHOUSE|DICTIONARY|AGGREGATE|OPERATOR|CAST|CONVERSION|LANGUAGE|PACKAGE|SYNONYM|PARTITION|BUCKET|NAMESPACE|CATALOG|COLUMN|CONSTRAINT|LOGIN|SNAPSHOT|SHARE|PIPE|TASK|CONNECTION|PRIMARY|FOREIGN';
+const NAME = String.raw`(?:qident|[\w$.@#]+)`;
+/**
+ * Destructive statement shapes, matched anywhere in a form (case-insensitive), whatever WHERE clause follows: it is a
+ * floor, and a WHERE comparing a key to a literal does not make a statement safe.
+ */
+const DESTRUCTIVE_SQL: [RegExp, string][] = [
+  [new RegExp(String.raw`\bDROP\s+(?:(?:TEMPORARY|TEMP|GLOBAL|LOCAL|MATERIALIZED|FOREIGN|EXTERNAL|UNLOGGED|OR\s+REPLACE|IF\s+EXISTS|CONCURRENTLY)\s+)*(?:${DROP_OBJECTS})\b`, 'i'), 'DROP'],
+  [new RegExp(String.raw`\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?${NAME}`, 'i'), 'TRUNCATE'],
+  // DELETE [LOW_PRIORITY|QUICK|IGNORE] [TOP (n) [PERCENT]] [FROM] name: FROM is optional in T-SQL and Oracle; not `ON DELETE`
+  [new RegExp(String.raw`(?<!\bON\s{1,8})\bDELETE\b(?:\s+(?:LOW_PRIORITY|QUICK|IGNORE)\b)*(?:\s*TOP\s*\(?\s*[\w@]+\s*\)?(?:\s*PERCENT)?)?\s+(?:FROM\s+)?(?:ONLY\s+)?${NAME}`, 'i'), 'DELETE'],
+  // UPDATE [LOW_PRIORITY] [IGNORE] [TOP (n)] [ONLY] name [[AS] alias] SET: not `ON UPDATE`, `FOR UPDATE`, `KEY UPDATE`
+  [new RegExp(String.raw`(?<!\b(?:ON|FOR|KEY)\s{1,8})\bUPDATE\b(?:\s+(?:LOW_PRIORITY|IGNORE|ONLY)\b)*(?:\s*TOP\s*\(?\s*[\w@]+\s*\)?(?:\s*PERCENT)?)?\s+${NAME}(?:\s*,\s*${NAME})*(?:\s+(?:AS\s+)?\w+)?\s+SET\b`, 'i'), 'UPDATE'],
+  [/\bALTER\s+\w+\b[^;]*?\b(?:DROP|DETACH)\b/i, 'ALTER … DROP'],
+  [/\bGRANT\b[\s\S]*?\bTO\b/i, 'GRANT'],
+  [/\bREVOKE\b[\s\S]*?\bFROM\b/i, 'REVOKE'],
+  [/\bATTACH\s+(?:DATABASE\s+)?(?:'[^']*'|"[^"]*"|qident|\S+)\s+AS\b|\bATTACH\s+PARTITION\b/i, 'ATTACH'],
+  [/\bDETACH\s+(?:DATABASE\s+|PARTITION\s+)?(?:'[^']*'|qident|[\w$.]+)/i, 'DETACH'],
+  [/\bCOPY\b[\s\S]*?\b(?:TO|FROM)\s+PROGRAM\b/i, 'COPY … PROGRAM'],
+  [/\bLOAD\s+(?:DATA|XML)\b/i, 'LOAD DATA'],
+  [/\bINTO\s+(?:OUTFILE|DUMPFILE)\b/i, 'INTO OUTFILE'],
+  [/\bMERGE\s+(?:INTO\s+)?[\s\S]*?\bWHEN\s+(?:NOT\s+)?MATCHED\b[\s\S]*?\b(?:DELETE|UPDATE)\b/i, 'MERGE'],
+  [/\bREPLACE\s+(?:LOW_PRIORITY\s+|DELAYED\s+)?INTO\b/i, 'REPLACE INTO'],
+  [/\bxp_cmdshell\b/i, 'xp_cmdshell'],
+];
 
-/** Statement-level destructive SQL: DROP/TRUNCATE, DELETE or UPDATE without WHERE (or with a tautology), ALTER … DROP. */
+/** The first destructive statement in an SQL text (in any of its forms, see sqlForms), as a short excerpt, or null. */
 export function destructiveSql(s: string): string | null {
   for (const form of sqlForms(s)) {
-    for (const raw of form.split(';')) {
-      const st = raw.trim().replace(/^\(+/, '').replace(/^WITH\b[\s\S]*?\)\s*(?=(?:DELETE|UPDATE|INSERT|SELECT)\b)/i, '');
-      if (DROP_STMT.test(st) || TRUNCATE_STMT.test(st)) return st.slice(0, 60);
-      if ((/^DELETE\s+(?:\w+\s+)?FROM\s+\S/i.test(st) || /^UPDATE\s+\S+(?:\s+\w+)?\s+SET\s/i.test(st)) && (!/\bWHERE\b/i.test(st) || /\bWHERE\s+(?:1\s*=\s*1|TRUE|'(\w*)'\s*=\s*'\1'|(\w+)\s*=\s*\2)\s*$/i.test(st))) return st.slice(0, 60);
-      if (/^ALTER\s+TABLE\b[\s\S]*\bDROP\b/i.test(st)) return st.slice(0, 60);
+    for (const [re] of DESTRUCTIVE_SQL) {
+      const m = re.exec(form);
+      if (m) return form.slice(m.index).split(';')[0]!.trim().slice(0, 60);
     }
   }
   return null;

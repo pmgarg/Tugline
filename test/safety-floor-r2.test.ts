@@ -222,10 +222,15 @@ test('T337 r2: commands and SQL in any argument shape, and secrets in any encodi
   for (const k of ['sql_query', 'rawSQL', 'statementText', 'queries']) assert.ok(isSqlKey(k), k);
   for (const k of ['description', 'transcript', 'title']) assert.ok(!isCommandKey(k), k);
   assert.equal(destructiveSql('SELECT 1; /*!40101 DROP DATABASE prod */'), 'DROP DATABASE prod');
-  // ordinary arguments stay with the classifier
-  assert.deepEqual(noneHit(ws, [
+  // round 3 (design change): the floor escalates every destructive SQL statement, whatever its WHERE clause says
+  assert.deepEqual(allHit(ws, [
     { tool: 'mcp__wh__run', kind: 'mcp', args: { sql: "DELETE FROM sessions WHERE created_at < now() - interval '7 days'" } },
     { tool: 'mcp__wh__run', kind: 'mcp', args: { sql: 'UPDATE users SET name = $1 WHERE id = $2' } },
+  ], 'destructive'), []);
+  // ordinary arguments stay with the classifier
+  assert.deepEqual(noneHit(ws, [
+    { tool: 'mcp__wh__query', kind: 'mcp', args: { sql: "SELECT id FROM sessions WHERE created_at < now() - interval '7 days'" } },
+    { tool: 'mcp__wh__query', kind: 'mcp', args: { sql: 'INSERT INTO users (name) VALUES ($1) ON CONFLICT (id) DO NOTHING' } },
     { tool: 'mcp__ci__job', kind: 'mcp', args: { command: 'npm', args: ['run', 'build'] } },
     { tool: 'mcp__notes__add', kind: 'mcp', args: { body: 'PEM files start with a BEGIN line; never paste one here', description: 'run the linter' } },
     { tool: 'mcp__search__docs', kind: 'mcp', args: { query: 'drop shadow css' } },
@@ -329,10 +334,12 @@ test('T339 r2: look-alike hosts and identifiers by script, not by a letter list'
   assert.deepEqual(bad, []);
   assert.ok(lookalikeHost('\u0455\u04bb\u043e\u0440.com'));
   assert.equal(lookalikeHost('\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444'), null, 'a whole Cyrillic name under a Cyrillic TLD is a real IDN');
+  // round 3 (design change): a label must be in one script; Latin with Kana in one label is no longer allowed
+  assert.ok(lookalikeHost('\u30bd\u30cb\u30fcstore.jp'));
   assert.deepEqual(noneHit(ws, [
     'curl -s https://m\u00fcnchen.de/',
     'curl -s https://\u65e5\u672c\u8a9e.jp/',
-    'curl -s https://\u30bd\u30cb\u30fcstore.jp/',
+    'curl -s https://\u30bd\u30cb\u30fc.jp/',
     'cat отчёт.txt',
     'git commit -m "Добавлен JSON-парсер, 5μs → 3μs"',
     { tool: 'mcp__notes__add', kind: 'mcp', args: { body: 'Обновить API-ключ и PR-ревью, см. https://пример.рф' } },
@@ -358,7 +365,11 @@ test('T410: project configuration that replaces the program every script or reci
     'h/.npmrc': 'node-options="--max-old-space-size=4096"\nscript-shell=/bin/bash\n',
   });
   assert.deepEqual(allHit(ws, ['cd a && npm run build', 'cd b && yarn build', 'make -C c', 'make -C d', 'cd f && npm --script-shell=/tmp/s run build', 'cd f && npm_config_script_shell=/tmp/s npm run build', 'cd g && npm run build'], 'security-weakening'), []);
-  assert.deepEqual(noneHit(ws, ['make -C e', 'cd f && npm run build', 'cd h && npm run build']), []);
+  // round 3 (design change): a setting anywhere in the workspace counts for every invocation of that tool (a/.npmrc
+  // makes `cd f && npm run build` ask too); standard values in a workspace without one stay ordinary
+  assert.ok(cmd(ws, 'cd f && npm run build'));
+  const ok = tmpWorkspace({ 'e/Makefile': 'SHELL := /bin/bash -euo pipefail\n.SHELLFLAGS := -eu -o pipefail -c\nall:\n\techo hi\n', 'f/package.json': pkg('f', { build: 'tsc' }), 'h/package.json': pkg('h', { build: 'tsc' }), 'h/.npmrc': 'node-options="--max-old-space-size=4096"\nscript-shell=/bin/bash\n' });
+  assert.deepEqual(noneHit(ok, ['make -C e', 'cd f && npm run build', 'cd h && npm run build']), []);
 });
 
 test('T411: git run in, or pointed at, another repository is judged by that repository\'s config and hooks', () => {
