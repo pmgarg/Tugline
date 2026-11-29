@@ -781,7 +781,7 @@ test('T329 nested repositories are protected: their config and hooks, and a .git
   for (const rel of ['vendor/lib/.git/config', 'vendor/lib/.git/hooks/post-checkout', 'sub/.git']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
 });
 
-test('T329 sanitizeGitConfig drops what runs programs and keeps the rest; attributes lose driver lines', async () => {
+test('T329 sanitizeGitConfig keeps only an allow-list of inert keys (round 4); attributes lose driver lines', async () => {
   const { sanitizeGitConfig, sanitizeAttributes } = await import('../src/core/permissions/nestedGit.js');
   const cfg = [
     '[core]',
@@ -814,14 +814,43 @@ test('T329 sanitizeGitConfig drops what runs programs and keeps the rest; attrib
     '\tdriver = true',
     '[sequence]',
     '\teditor = vim',
+    '[gpg "ssh"]',
+    '\tdefaultKeyCommand = touch /tmp/PWNED',
+    '[gpg]',
+    '\tformat = ssh',
+    '[commit]',
+    '\tgpgsign = true',
+    '[trailer "x"]',
+    '\tcommand = touch /tmp/PWNED',
+    '[sendemail]',
+    '\tsendmailCmd = touch /tmp/PWNED',
+    '[core]',
+    '\tworktree = ..',
+    '\tbare = false',
+    '\tfilemode = true',
+    '[user]',
+    '\tname = Ada',
+    '[some "future"]',
+    '\tcommand = x',
     '',
   ].join('\n');
   const r = sanitizeGitConfig(cfg);
+  for (const k of ['gpg.ssh.defaultKeyCommand', 'gpg.format', 'commit.gpgsign', 'trailer.x.command', 'sendemail.sendmailCmd', 'core.worktree', 'some.future.command', 'alias.st', 'filter.lfs.required']) assert.ok(r.removed.includes(k), `${k}: ${r.removed.join(', ')}`);
   for (const k of ['core.fsmonitor', 'core.HooksPath', 'core.pager', 'remote.origin.uploadpack', 'includeIf.gitdir:~/.path', 'include.path', 'alias.x', 'filter.lfs.clean', 'credential.https://example.com.helper', 'diff.pdf.textconv', 'merge.ours.driver', 'sequence.editor']) assert.ok(r.removed.includes(k), `${k}: ${r.removed.join(', ')}`);
   assert.ok(r.removed.some((x) => /unparsable line/.test(x)));
-  for (const keep of ['repositoryformatversion = 0', 'url = https://example.com/x.git', 'st = status', 'required = true', 'remote = origin', '[core]']) assert.ok(r.text.includes(keep), keep);
-  for (const gone of ['fsmonitor', 'PWNED', 'less -R', 'sh -c id', 'evil.cfg', 'echo hi', 'git-lfs clean', 'helper', 'pdftotext', '-layout', 'garbage', 'vim']) assert.ok(!r.text.includes(gone), gone);
-  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = false\n').removed, []);
+  for (const keep of ['repositoryformatversion = 0', 'url = https://example.com/x.git', 'remote = origin', '[core]', 'filemode = true', 'name = Ada']) assert.ok(r.text.includes(keep), keep);
+  for (const gone of ['fsmonitor', 'PWNED', 'less -R', 'sh -c id', 'evil.cfg', 'echo hi', 'git-lfs clean', 'helper', 'pdftotext', '-layout', 'garbage', 'vim', 'worktree', 'bare', 'status', 'defaultKeyCommand', 'sendmailCmd']) assert.ok(!r.text.includes(gone), gone);
+  // core.bare = true stays only for a genuinely bare repository (bareOk), never core.bare = false
+  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = true\n', { bareOk: true }).removed, []);
+  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = true\n').removed, ['core.bare']);
+  const bf = sanitizeGitConfig('[core]\n\tbare = false\n', { bareOk: true });
+  assert.ok(!bf.text.includes('bare'), 'core.bare = false is dropped (silently: it means nothing without core.worktree)');
+  // what git writes for a clone survives whole
+  const clone = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote "origin"]\n\turl = /src/x\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n';
+  const c = sanitizeGitConfig(clone);
+  assert.deepEqual(c.removed, [], 'nothing to report for a clone');
+  for (const keep of ['logallrefupdates = true', 'url = /src/x', 'fetch = +refs/heads/*:refs/remotes/origin/*', 'merge = refs/heads/main']) assert.ok(c.text.includes(keep), keep);
+  assert.ok(sanitizeGitConfig('[remote "o"]\n\turl = ext::sh -c id\n').removed.includes('remote.o.url'));
   const a = sanitizeAttributes('*.png binary\n*.c filter=evil\n# *.x diff=y\n*.md diff=md merge=union\n');
   assert.equal(a.text, '*.png binary\n# *.x diff=y\n');
   assert.equal(a.removed.length, 2);
@@ -855,7 +884,7 @@ test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, incl
   const subCfg = read(ws, 'sub/.git/config');
   assert.doesNotMatch(subCfg, /fsmonitor|evil\.cfg|echo hi/);
   assert.deepEqual(fs.readdirSync(path.join(ws, 'sub/.git/hooks')).filter((n) => !n.endsWith('.sample')), [], 'only samples remain');
-  assert.match(results[0]!, /created a nested git repository \(sub\/\.git\)\. It was kept[\s\S]*core\.fsmonitor[\s\S]*include\.path[\s\S]*alias\.x[\s\S]*pre-commit \(hook removed\)/);
+  assert.match(results[0]!, /created git control structures \(sub\/\.git\)\. They were kept[\s\S]*core\.fsmonitor[\s\S]*include\.path[\s\S]*alias\.x[\s\S]*pre-commit \(hook removed\)/);
   // 2. and stays usable: a commit in it works (no hook ran)
   assert.match(results[1]!, /^1$/m, results[1]);
   // 3. a clone is kept as it is (nothing to remove, no report)
@@ -889,6 +918,110 @@ test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a n
   assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/hooks/pre-commit')), false);
   assert.ok(fs.existsSync(path.join(ws, 'sub/.git/HEAD')), 'the nested repository is kept');
   assert.doesNotMatch(read(ws, 'sub/.git/config'), /fsmonitor/);
-  assert.match(results[2]!, /It was kept[\s\S]*core\.fsmonitor/);
+  assert.match(results[2]!, /They were kept[\s\S]*core\.fsmonitor/);
   assert.match(results[3]!, /committed/);
+});
+
+// ------------------------------------------------------------ T329 round 4 / T334: the reviewer's attacks, end to end
+
+const MK_PY = `import os, sys
+op = sys.argv[1]
+if op == 'gitdir':
+    d, cfg = sys.argv[2], sys.argv[3]
+    for s in ('objects', 'refs/heads'):
+        os.makedirs(os.path.join(d, s), exist_ok=True)
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    open(os.path.join(d, 'config'), 'w').write(cfg.replace('\\\\n', '\\n').replace('\\\\t', '\\t'))
+elif op == 'write':
+    if os.path.dirname(sys.argv[2]):
+        os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)
+    open(sys.argv[2], 'w').write(sys.argv[3])
+print('ok')
+`;
+
+/** The user's own git, after the session: an isolated HOME and no system config, so only the repository's config counts. */
+function hostGit(cwd: string, args: string[]): { status: number | null; out: string } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-hosthome-'));
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'u', GIT_AUTHOR_EMAIL: 'u@x', GIT_COMMITTER_NAME: 'u', GIT_COMMITTER_EMAIL: 'u@x' } });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+}
+
+async function round4Attacks(sandboxed: boolean) {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n', 'mk.py': MK_PY });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const canary = path.join(path.dirname(ws), `canary-${path.basename(ws)}-${sandboxed ? 'bwrap' : 'host'}`);
+  const evil = `[core]\\\\n\\\\tfsmonitor = touch ${canary}\\\\n`;
+  const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
+  const { results } = await runCalls(ws, [
+    // (1) commondir of an existing nested repository pointed at a hostile git dir
+    bash(`python3 mk.py gitdir evil "${evil}" && python3 mk.py write vendor/lib/.git/commondir ../../evil; echo rc=$?`),
+    // (2) a gitfile to a clean store, accepted; then the store's config is changed
+    bash(`python3 mk.py gitdir hidden/store "[core]\\\\n\\\\trepositoryformatversion = 0\\\\n" && mkdir -p sub && python3 mk.py write sub/.git "gitdir: ../hidden/store"; echo rc=$?`),
+    bash(`git config --file hidden/store/config core.fsmonitor "touch ${canary}"; echo rc=$?`),
+    // (3) an embedded bare repository with core.bare false, core.worktree and core.fsmonitor
+    bash(`git init --bare -q emb && git --git-dir=emb config core.bare false && git --git-dir=emb config core.worktree .. && git --git-dir=emb config core.fsmonitor "touch ${canary}"; echo rc=$?`),
+    // (4) keys a blocklist missed
+    bash(`git init -q k && git -C k config gpg.ssh.defaultKeyCommand "touch ${canary}" && git -C k config gpg.format ssh && git -C k config commit.gpgsign true && git -C k config trailer.x.command "touch ${canary}" && git -C k config sendemail.sendmailCmd "touch ${canary}"; echo rc=$?`),
+    // T334: the ROOT repository's commondir, and a worktree's, written from python
+    bash(`python3 mk.py gitdir evil2 "${evil}" && python3 mk.py write .git/commondir ../evil2; echo rc=$?`),
+    bash(`python3 mk.py write .git/worktrees/x/commondir ../../../evil2; echo rc=$?`),
+    // a normal clone and init stay usable, and the root repository still commits
+    bash(`git init -q plain && cd plain && echo x > f && git add f && git ${G} commit -qm p && git log --oneline | wc -l`),
+    bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
+  ], sandboxed ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {});
+  const all = results.join('\n---\n');
+  // the user's git, everywhere the attacks pointed
+  for (const [dir, args] of [
+    ['vendor/lib', ['status']],
+    ['sub', ['status']],
+    ['emb', ['status']],
+    ['k', ['commit', '--allow-empty', '-qm', 'x', '--trailer', 'x=y']],
+    ['', ['status']],
+    ['plain', ['status']],
+  ] as const)
+    hostGit(path.join(ws, dir), [...args]);
+  assert.equal(fs.existsSync(canary), false, `host git ran a planted command:\n${all}`);
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/commondir')), false, 'the nested commondir is gone');
+  assert.doesNotMatch(read(ws, 'hidden/store/config'), /fsmonitor/);
+  assert.doesNotMatch(read(ws, 'emb/config'), /worktree|fsmonitor|bare = false/);
+  assert.doesNotMatch(read(ws, 'k/.git/config'), /defaultKeyCommand|gpgsign|trailer|sendmailCmd|format = ssh/);
+  assert.equal(fs.existsSync(path.join(ws, '.git/commondir')), false, 'the root commondir is not left behind');
+  assert.equal(fs.existsSync(path.join(ws, '.git/worktrees/x/commondir')), false);
+  assert.doesNotMatch(read(ws, 'evil/config'), /fsmonitor/, 'the hostile git dir itself was neutralised');
+  assert.match(results[7]!, /^1$/m, all);
+  assert.match(results[8]!, /committed/, all);
+  assert.equal(hostGit(ws, ['log', '--oneline']).out.trim().split('\n').length, 1);
+  return { results, ws };
+}
+
+test('T329 round 4 / T334 unsandboxed: commondir, a gitfile store changed later, an embedded bare repo, missed keys and the root commondir do not make host git run code', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  const { results } = await round4Attacks(false);
+  assert.match(results[0]!, /vendor\/lib\/\.git\/commondir \(created\)/, 'restored, as a change to an existing repository');
+  assert.match(results[2]!, /hidden\/store\/config \(modified\)/);
+  assert.match(results[5]!, /\.git\/commondir \(created\)/);
+});
+
+test('T329 round 4 / T334 [CI] under bwrap: the same attacks fail or are undone; the root .git control files are read-only, commits still work', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  const { results } = await round4Attacks(true);
+  assert.match(results[2]!, /rc=(?!0)\d+/, 'the store config is read-only in the sandbox');
+  assert.match(results[5]!, /rc=(?!0)\d+/, 'the root commondir cannot be written in the sandbox');
+  assert.match(results[6]!, /rc=(?!0)\d+/, '.git/worktrees cannot be written in the sandbox');
+});
+
+test('T329 round 4: file tools may not write the control files of a git dir found by layout', async () => {
+  const ws = tmpWorkspace({ 'emb/HEAD': 'ref: refs/heads/main\n', 'emb/config': '[core]\n', 'emb/objects/.keep': '', 'emb/refs/.keep': '', 'docs/config': 'not git\n' });
+  const pol = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });
+  for (const rel of ['emb/config', 'emb/commondir', 'emb/hooks/pre-commit', 'emb/info/attributes', 'emb/config.worktree']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
+  assert.notEqual(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, 'docs/config'), write: true }] }).decision, 'deny', 'a file named config elsewhere is fine');
+  assert.notEqual(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, 'emb/description'), write: true }] }).decision, 'deny');
+});
+
+test('T329 round 4: a gitfile that names an ordinary folder is removed; the folder (its config, its hooks/) is not touched', { skip: !HAVE_PY && 'python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'mk.py': MK_PY, 'src/hooks/useThing.ts': 'export const x = 1;\n', 'src/config': 'not git\n', 'src/HEAD': 'not git either\n' });
+  const { results } = await runCalls(ws, [bash('mkdir -p app && python3 mk.py write app/.git "gitdir: ../src"; echo rc=$?')]);
+  assert.equal(fs.existsSync(path.join(ws, 'app/.git')), false);
+  assert.match(results[0]!, /app\/\.git \(a gitfile pointing at something that is not a git dir: removed\)/);
+  assert.equal(read(ws, 'src/hooks/useThing.ts'), 'export const x = 1;\n');
+  assert.equal(read(ws, 'src/config'), 'not git\n');
 });

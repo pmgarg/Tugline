@@ -118,7 +118,9 @@ export const DEFAULT_SANDBOX: SandboxConfig = {
   allowDomainsPreset: ['npm', 'pypi', 'cargo', 'go', 'maven', 'github-releases'],
   network: 'auto',
   allowWrite: ['~/.cache', '~/.npm', '~/.yarn', '~/.pnpm-store', '~/.cargo/registry', '~/go/pkg/mod', '~/.m2', '~/.gradle', '~/.nuget/packages'],
-  readOnlyPaths: ['.git/hooks', '.git/config', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'],
+  // T334: the root repository's other control files too (commondir, config.worktree, info/attributes, worktrees/), while
+  // what a commit writes (objects, refs, index, HEAD, logs, packed-refs …) stays writable
+  readOnlyPaths: ['.git/hooks', '.git/config', '.git/config.worktree', '.git/commondir', '.git/info/attributes', '.git/worktrees', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'],
   upstreamProxy: 'env',
   required: false,
   filesystem: 'workspace-write',
@@ -452,7 +454,23 @@ export function childSandboxArgs(cfg: HarnessConfig, o: { workspace: string; arg
 /** Files among the read-only paths (an extension, or .envrc / config); everything else is a directory. */
 function placeholderIsFile(p: string): boolean {
   const b = path.basename(p);
-  return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config';
+  return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config' || b === 'commondir' || b === 'gitdir';
+}
+
+/** The first ancestor of `abs` below `workspace` that exists and is not a directory (a linked worktree's `.git` file). */
+function nonDirAncestor(workspace: string, abs: string): string | undefined {
+  const rel = path.relative(workspace, abs);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+  const parts = rel.split(path.sep);
+  for (let i = 1; i < parts.length; i++) {
+    const p = path.join(workspace, ...parts.slice(0, i));
+    try {
+      if (!fs.statSync(p).isDirectory()) return p;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function lexists(p: string): boolean {
@@ -475,7 +493,7 @@ export function placeholderTargets(workspace: string, readOnly: string[]): Map<s
   for (const r of readOnly) {
     let abs = path.resolve(workspace, r);
     const parent = path.dirname(abs);
-    if (parent !== workspace && fs.existsSync(parent) && !fs.statSync(parent).isDirectory()) continue; // N48: worktree .git file
+    if (nonDirAncestor(workspace, abs)) continue; // N48: a linked worktree's .git is a file (.git/info/attributes too)
     if (!within(abs, workspace) || abs === workspace || lexists(abs)) continue;
     if (!fs.existsSync(parent)) {
       const top = path.join(workspace, path.relative(workspace, abs).split(path.sep)[0]!);
@@ -579,7 +597,16 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
   const placeholders = placeholderTargets(opts.workspace, opts.readOnly);
   for (const [abs, kind] of placeholders) {
     noteSandboxPlaceholder(abs); // the guard and the wrapper remove the empty mount point bwrap leaves
-    if (kind === 'file') a.push('--ro-bind', '/dev/null', abs);
+    if (kind === 'file' && path.basename(abs) === 'commondir') {
+      // T334: git refuses an EMPTY commondir ("failed to read"), in the sandbox and on the host while the command runs;
+      // "." (the git dir itself) means the same as no commondir. Written here, bound read-only, removed afterwards.
+      try {
+        fs.writeFileSync(abs, '.', { flag: 'wx' });
+      } catch {
+        /* raced into existence: bound read-only as it is */
+      }
+      a.push('--ro-bind', abs, abs);
+    } else if (kind === 'file') a.push('--ro-bind', '/dev/null', abs);
     else a.push('--tmpfs', abs, '--remount-ro', abs);
   }
   // Persistence vectors, protected paths and agent-control files stay read-only even inside the writable workspace.
@@ -588,8 +615,7 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     // WS24 (N48): in a linked git worktree `.git` is a FILE (gitdir: …), so `.git/hooks` cannot be bound (bwrap fails
     // with ENOTDIR and no command runs); the hooks live in the common git dir, already read-only (outside the
     // workspace). Bind the `.git` file itself read-only instead, so the agent cannot repoint the worktree's gitdir.
-    const parent = path.dirname(abs);
-    if (parent !== opts.workspace && fs.existsSync(parent) && !fs.statSync(parent).isDirectory()) abs = parent;
+    abs = nonDirAncestor(opts.workspace, abs) ?? abs; // deeper paths too (.git/info/attributes, T334)
     if (a.includes(abs) || [...placeholders.keys()].some((ph) => within(abs, ph))) continue;
     // T171 (round 2): a path that exists now is bound with --ro-bind, not -try: if it disappears before bwrap mounts
     // it (another session removing its placeholder), the command fails instead of running with the path writable.

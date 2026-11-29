@@ -50,7 +50,7 @@ import { ProtectedContentStore, diffProtected, fingerprintProtected, MAX_ENTRIES
 import { recordSecurityEvent } from './audit.js';
 import { harnessWrites } from './harnessWrites.js';
 import { judgeGitConfigChange, sha256Buf } from './gitConfigAdopt.js';
-import { isNestedGitEntry, neutralizeNestedRepo } from './nestedGit.js';
+import { checkNewGitPointer, isNestedGitEntry, neutralizeGitDir, pointerTarget, sanitizeGitConfig } from './nestedGit.js';
 import { GUARD_ENV, killProcessesWithGuardId, newCommandId, processesWithGuardId, PROCESS_TOKEN } from './agentProcs.js';
 
 /** The guarded globs for a config: protected paths plus agent-control files. */
@@ -153,6 +153,7 @@ function readAccepted(homeDir: string, ws: string): Record<string, string> {
 
 function snapshot(s: WsState, a?: AgentApi): ProtectedFingerprint {
   const { fp, truncated } = fingerprintProtected(s.ws, s.set, s.maxEntries);
+  dropPlaceholders(s.ws, fp);
   s.overCap = truncated;
   s.store ??= new ProtectedContentStore();
   const skipped = s.store.ensure(s.ws, fp);
@@ -265,7 +266,7 @@ export function reapSandboxPlaceholders(ws: string): void {
     if (busy.has(abs)) continue;
     try {
       const st = fs.lstatSync(abs);
-      if (st.isFile() && st.size === 0) fs.unlinkSync(abs);
+      if (st.isFile() && (st.size === 0 || (path.basename(abs) === 'commondir' && looksLikePlaceholder(abs)))) fs.unlinkSync(abs);
       else if (st.isDirectory() && fs.readdirSync(abs).length === 0) fs.rmdirSync(abs);
       else continue;
     } catch {
@@ -279,31 +280,52 @@ export function reapSandboxPlaceholders(ws: string): void {
 export function checkAndRestore(s: WsState, what: string, against: ProtectedFingerprint | undefined = s.trusted, adoptAbs: string[] = [], o: { userEdit?: boolean } = {}): GuardViolation | null {
   if (!against) return null;
   reapSandboxPlaceholders(s.ws);
-  let now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
+  let now = guardFingerprint(s);
   let changes = diffProtected(against, now);
   if (!changes.length) {
     s.trusted = now;
     return null;
   }
-  // T329: a nested repository the command created (`vendor/lib/.git`, a clone or `git init`) is kept, but everything in
-  // it that would make the user's git run a program is removed first (nestedGit.ts); its files are then accepted.
-  // Existing nested repositories stay protected: a changed config or hook there is restored below.
-  const newRepos = changes.filter((c) => c.kind === 'created' && isNestedGitEntry(c.rel)).map((c) => c.rel);
+  // T329: a git dir the command created (a nested `.git` from a clone or `git init`, an embedded bare repository, the
+  // store a new gitfile points at: protectFs.ts recognises them by layout) is kept, but neutralised first (nestedGit.ts:
+  // its config keeps only an allow-list of inert keys, hooks only samples, attributes no drivers, commondir only into
+  // the root .git); its files are then accepted. A new `.git` symlink, or a gitfile that does not point at a git dir
+  // inside the workspace, is removed. Existing git dirs stay protected: a change there is restored below.
+  const before: ProtectedFingerprint = against;
+  const newRepos = [...now].filter(([rel, e]) => e.gitDir && !before.get(rel)?.gitDir).map(([rel]) => rel);
+  const newPointers = changes.filter((c) => c.kind === 'created' && isNestedGitEntry(c.rel) && now.get(c.rel)?.type !== 'dir').map((c) => c.rel);
+  // T334: a linked worktree the command added to the root repository (`.git/worktrees/<n>/…`): kept when its commondir
+  // points back into the root .git; its config.worktree is neutralised like a new repository's config
+  const newRootWorktrees = changes.filter((c) => c.kind === 'created' && /^\.git\/worktrees\/[^/]+\/commondir$/.test(c.rel) && rootWorktreeOk(s.ws, c.rel)).map((c) => path.posix.dirname(c.rel));
   const neutralised: string[] = [];
-  if (newRepos.length) {
+  if (newRepos.length || newPointers.length || newRootWorktrees.length) {
     for (const r of newRepos) {
       try {
-        neutralised.push(...neutralizeNestedRepo(s.ws, r));
+        neutralizeGitDir(s.ws, path.join(s.ws, r), neutralised);
       } catch (e) {
         // cannot neutralise it: remove it (fail closed)
         fs.rmSync(path.join(s.ws, r), { recursive: true, force: true });
         neutralised.push(`${r} (could not be checked: ${(e as Error).message}; removed)`);
       }
     }
-    now = fingerprintProtected(s.ws, s.set, s.maxEntries).fp;
+    for (const r of newPointers) neutralised.push(...checkNewGitPointer(s.ws, r));
+    for (const w of newRootWorktrees) {
+      const cw = path.join(s.ws, w, 'config.worktree');
+      if (!fs.existsSync(cw)) continue;
+      const r = sanitizeGitConfig(fs.readFileSync(cw, 'utf8'));
+      if (r.removed.length) {
+        fs.writeFileSync(cw, r.text);
+        neutralised.push(`${w}/config.worktree: ${r.removed.join(', ')}`);
+      }
+    }
+    now = guardFingerprint(s);
     changes = diffProtected(against, now);
   }
-  const inNewRepo = (rel: string) => newRepos.some((r) => rel === r || rel.startsWith(r + '/'));
+  const keptPointers = newPointers.filter((r) => now.has(r));
+  // a linked worktree's admin files going away (`git worktree remove`, the harness's own cleanup) or its gitdir (a path
+  // back to the worktree, for `git worktree prune`) changing plants nothing
+  const benignWorktree = (c: ProtectedChange) => /^\.git\/worktrees\/[^/]+\/(?:commondir|gitdir|config\.worktree)$/.test(c.rel) && (c.kind === 'deleted' || c.rel.endsWith('/gitdir'));
+  const inNewRepo = (rel: string) => newRepos.some((r) => rel === r || rel.startsWith(r + '/')) || keptPointers.includes(rel) || newRootWorktrees.some((w) => rel.startsWith(w + '/')) || changes.some((c) => c.rel === rel && benignWorktree(c));
   // Accepted changes: files the harness wrote itself (a tool reported them, or noteHarnessWrite with the same
   // content), and files the user accepted explicitly (/protect accept, with the same content). Everything else
   // is restored.
@@ -359,7 +381,7 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
     if (!changes.length) {
       s.trusted = snapshot(s);
       pinJudged();
-      return neutralised.length ? neutralisedReport(what, newRepos, neutralised) : null;
+      return neutralised.length ? neutralisedReport(what, [...newRepos, ...newPointers, ...newRootWorktrees], neutralised) : null;
     }
   }
   const backup = backupChanged(s, changes);
@@ -368,7 +390,7 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
   s.trusted = snapshot(s);
   pinJudged();
   const message =
-    (neutralised.length ? `${neutralisedReport(what, newRepos, neutralised).message}\n` : '') +
+    (neutralised.length ? `${neutralisedReport(what, [...newRepos, ...newPointers, ...newRootWorktrees], neutralised).message}\n` : '') +
     `[harness] ERROR: ${what} changed protected files: ${describe(changes)}. ` +
     (failed.length ? `They could NOT all be restored (${failed.slice(0, 8).join(', ')}); tell the user. ` : 'They were restored. ') +
     (backup ? `The changed versions were kept in ${backup} (to keep a change you made yourself: /protect accept <path>). ` : '') +
@@ -376,12 +398,52 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
   return { changes, failed, backup, message };
 }
 
+/**
+ * The guard's fingerprint, without the sandbox placeholders that are still mounted (an empty file or directory, or a
+ * `.git/commondir` holding "."): they are the sandbox's, not a change, and removing one while a sandbox has it mounted
+ * would detach that mount there.
+ */
+function guardFingerprint(s: WsState): ProtectedFingerprint {
+  return dropPlaceholders(s.ws, fingerprintProtected(s.ws, s.set, s.maxEntries).fp);
+}
+
+function dropPlaceholders(ws: string, fp: ProtectedFingerprint): ProtectedFingerprint {
+  for (const abs of sandboxPlaceholders) {
+    if (!abs.startsWith(ws + path.sep)) continue;
+    const rel = path.relative(ws, abs).split(path.sep).join('/');
+    if (fp.has(rel) && looksLikePlaceholder(abs)) fp.delete(rel);
+  }
+  return fp;
+}
+
+function looksLikePlaceholder(abs: string): boolean {
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isFile()) return st.size === 0 || (path.basename(abs) === 'commondir' && st.size <= 2 && fs.readFileSync(abs, 'utf8').trim() === '.');
+    return st.isDirectory() && fs.readdirSync(abs).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** T334: a new `.git/worktrees/<n>/commondir` is fine when it points back into the root repository's .git. */
+function rootWorktreeOk(ws: string, rel: string): boolean {
+  const t = pointerTarget(path.join(ws, rel));
+  if (!t) return false;
+  try {
+    const r = path.relative(fs.realpathSync(path.join(ws, '.git')), fs.realpathSync(t));
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+  } catch {
+    return false;
+  }
+}
+
 /** T329: the guard report for a nested repository that was kept but had code-running settings removed. */
 function neutralisedReport(what: string, repos: string[], removed: string[]): GuardViolation {
   return {
     changes: repos.map((rel) => ({ rel, kind: 'created' as const })),
     failed: [],
-    message: `[harness] ERROR: ${what} created a nested git repository (${repos.join(', ')}). It was kept, but what would make your git run a program there was removed: ${removed.slice(0, 12).join('; ')}${removed.length > 12 ? `; and ${removed.length - 12} more` : ''}. Hooks, fsmonitor, filters, pagers, credential helpers and includes cannot be set in nested repositories from a command; the user can set them in a terminal.`,
+    message: `[harness] ERROR: ${what} created git control structures (${repos.join(', ')}). They were kept, but what would make your git run a program there was removed: ${removed.slice(0, 12).join('; ')}${removed.length > 12 ? `; and ${removed.length - 12} more` : ''}. Hooks, fsmonitor, filters, pagers, credential helpers and includes cannot be set in nested repositories from a command; the user can set them in a terminal.`,
   };
 }
 

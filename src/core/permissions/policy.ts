@@ -35,6 +35,7 @@ import type { PermissionMode, ToolKind } from '../types.js';
 import { ignoreIndexFor, type IgnoreIndex } from './ignore.js';
 import { shellWriteTargets, UNKNOWN_CWD, type ShellWrite } from './shellWrites.js';
 import { firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
+import { isGitControlPath } from './nestedGit.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
@@ -121,7 +122,7 @@ const SECRET_FILE = picomatch(['**/.env', '**/.env.*', '**/*.pem', '**/*.key', '
  * point at a planted git dir), its config, hooks and info/attributes run code when the user's git later runs there.
  * Also in the default protectedPaths (config.ts NESTED_GIT_PROTECTED), so file tools hard-deny them.
  */
-export const NESTED_GIT_CONTROL = ['*/**/.git', '*/**/.git/config', '*/**/.git/hooks/**', '*/**/.git/info/attributes'];
+export const NESTED_GIT_CONTROL = ['*/**/.git', '*/**/.git/config', '*/**/.git/config.worktree', '*/**/.git/hooks/**', '*/**/.git/info/attributes', '**/commondir'];
 
 /**
  * Files that control the agent itself (its config, MCP servers, hooks, memory,
@@ -573,6 +574,8 @@ export class PermissionPolicy {
     const rel = this.rel(abs);
     if (rel === null) return null;
     for (const pat of this.opts.protectedPaths) if (picomatch(pat, { dot: true, nocase: true })(rel)) return pat;
+    // T329: the control files of any git dir found by layout (an embedded bare repository, a gitfile's store …)
+    if (isGitControlPath(realResolve(abs))) return '<git control file>';
     return null;
   }
 
