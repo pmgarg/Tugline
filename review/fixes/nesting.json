@@ -57,5 +57,33 @@
       "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider"
     ],
     "note": "the R13 backstop after Agent.create now also refuses a child whose network mode (none < proxy < host, sandbox.network 'auto' resolved by the allowlist) is wider than the parent's, and one whose sandbox-writable directories (config permissions.additionalDirectories) are not inside the parent's policy directories (real paths). The test tampers with the options Agent.create receives at depth 2 and 3 (simulating a regression in the narrowing) and fails on the old code"
+  },
+  "T432": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/writeScope.ts", "src/core/sandbox/index.ts", "src/core/sandbox/landlock.ts", "src/core/tools/shell.ts", "src/core/agent/agent.ts", "src/core/docs/sync.ts", "test/sandbox-writescope.test.ts", "test/fixtures/sandbox-writescope/w.js"],
+    "tests": ["test/sandbox-writescope.test.ts::T432: scopeTargets derives each glob", "test/sandbox-writescope.test.ts::T432: resolveWriteScope maps globs to existing real paths inside the workspace", "test/sandbox-writescope.test.ts::T432: writeScopeOf: the config carries a fixed list or a live view of the policy", "test/sandbox-writescope.test.ts::T432 [args]: bwrap binds the workspace read-only and re-binds the scope after it", "test/sandbox-writescope.test.ts::T432 [args]: worktree isolation composes with a write scope", "test/sandbox-writescope.test.ts::T432/T435 [profile]: Seatbelt denies writes to a scoped or read-only workspace", "test/sandbox-writescope.test.ts::T432/T435 [spec]: Landlock grants write only to the scope inside the workspace", "test/sandbox-writescope.test.ts::T432 [args]: per-command containers mount the workspace read-only and the scope writable", "test/sandbox-writescope.test.ts::T432 [wrapper]: the sandbox wrapper of a scoped config confines the workspace", "test/sandbox-writescope.test.ts::T432 [bwrap]: a child narrowed by roots [\"sub\"] writes sub/ through `node w.js`", "test/sandbox-writescope.test.ts::T432 [bwrap]: an agent at the root with permissions.writeOnly is confined the same way", "test/sandbox-writescope.test.ts::T432 [bwrap]: a worktree-isolated child narrowed by roots writes only its scope", "test/sandbox-writescope.test.ts::commands may write only the documentation paths (docs/, README.md"],
+    "note": "the config now carries the write scope (withWriteScope: a live view of the child's policy from spawnChild, docs.sync.writeOnly for doc-sync; permissions.writeOnly in config for a root agent; writeScopeOf intersects them). At each spawn the sandbox resolves it to the globs' longest literal directories (plus existing top-level files for *.md-style and literal-file globs) and keeps the workspace read-only except those: bwrap ro-binds the workspace and re-binds the scope after the isolation binds (protected paths and placeholders after it, read-only), Landlock grants only the scope, Seatbelt denies the workspace and re-allows the scope, docker/podman mount :ro plus the scope. A leading-wildcard or negated glob is not narrowable: policy only, with a warning; runner none: policy only (documented). The spawnChild backstop refuses a child whose policy scope its config does not carry. Under real bwrap the end-to-end tests fail on the old code: depth-1/2 children narrowed to sub/ and the root with writeOnly sub/** wrote the top level and sibling/, the doc-sync agent's commands wrote src/ and new top-level files"
+  },
+  "T433": {
+    "status": "deferred",
+    "note": "a policy semantics change (writeOnly would have to cover only workspace paths while the reviewer/verifier writeOnly [] must still forbid everything); it fails closed (file-tool writes refused), so it is recorded and left for the owner of the policy. The sandbox follows T430: a non-empty scope keeps the narrowed extra directories writable to commands, writeOnly [] drops them"
+  },
+  "T434": {
+    "status": "fixed",
+    "files": ["src/core/docs/register.ts", "test/sandbox-writescope.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T434/T436: a child keeps a write scope narrower than its parent"],
+    "note": "ws12-write-only now only narrows (an existing policy scope keeps the globs within the config's list, globWithin) and honours an empty list; the test fails on the old code (the child narrowed to sub/** got ['sub/**','docs/**'] back at run start)"
+  },
+  "T435": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/index.ts", "src/core/sandbox/landlock.ts", "test/sandbox-writescope.test.ts", "test/safety-sandbox-n36.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T432/T435 [profile]: Seatbelt denies writes to a scoped or read-only workspace", "test/sandbox-writescope.test.ts::T432/T435 [spec]: Landlock grants write only to the scope inside the workspace"],
+    "note": "the same code path as T432: Seatbelt adds (deny file-write* (subpath ws)) after every allow for a read-only or scoped workspace; Landlock splits writable directories around the workspace and drops those inside it. Both tests fail on the old code; the N36 Seatbelt unit test now expects the deny"
+  },
+  "T436": {
+    "status": "fixed",
+    "files": ["src/core/permissions/authority.ts", "src/core/agent/agent.ts", "src/core/docs/register.ts", "src/core/sandbox/writeScope.ts", "test/sandbox-writescope.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T434/T436: a child keeps a write scope narrower than its parent", "test/sandbox-writescope.test.ts::T432 [bwrap]: a child narrowed by roots [\"sub\"] writes sub/ through `node w.js`"],
+    "note": "globWithin (a glob is within a parent's <literal dir>/** or **, else only an equal glob) replaces string equality in policyFor, broaderThan, ws12-write-only and writeScopeOf; the depth-2 child narrowed to sub/deep had writeOnly [] (found by the T432 end-to-end test, D2)"
   }
 }

@@ -49,7 +49,15 @@ import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { isolationOf, type WorktreeIsolation } from './isolation.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
+import { writeScopeOf, resolveWriteScope, type ResolvedWriteScope } from './writeScope.js';
 export { DEFAULT_DENY_READ, requestedRunner, runtimeSocketDirs, sandboxRequired } from './settings.js';
+export { withWriteScope, writeScopeOf, resolveWriteScope, scopeTargets, expandBraces } from './writeScope.js';
+
+/** v1.8 T432: the paths inside a read-only workspace that stay writable (an agent's write scope, see writeScope.ts). */
+export interface WriteScopePaths {
+  dirs: string[];
+  files: string[];
+}
 
 export interface SandboxConfig {
   /** Hosts reachable through the proxy: "github.com", "*.npmjs.org", "*" (everything, but still via the proxy). */
@@ -339,9 +347,36 @@ function networkMode(sb: SandboxConfig): 'none' | 'proxy' | 'host' {
   return sb.network;
 }
 
-function writableDirs(cfg: HarnessConfig, sb: SandboxConfig): string[] {
-  const dirs = [...sb.allowWrite.map(expandHome), ...cfg.permissions.additionalDirectories];
+function writableDirs(cfg: HarnessConfig, sb: SandboxConfig, o: { extras?: boolean } = {}): string[] {
+  const dirs = [...sb.allowWrite.map(expandHome), ...(o.extras === false ? [] : cfg.permissions.additionalDirectories)];
   return [...new Set(dirs.map((d) => path.resolve(d)))];
+}
+
+/**
+ * v1.8 T432: the write scope a config's commands get in workspace `ws` (undefined: none, or one that cannot be
+ * narrowed, so the workspace stays writable and only the policy enforces it). A read-only workspace
+ * (sandbox.filesystem) needs no scope: nothing in it is writable anyway.
+ */
+export function commandWriteScope(cfg: HarnessConfig, ws: string, sb: SandboxConfig = sandboxConfig(cfg)): (ResolvedWriteScope & { globs: string[] }) | undefined {
+  if (sb.filesystem === 'read-only') return undefined;
+  const s = writeScopeOf(cfg);
+  if (!s) return undefined;
+  const r = resolveWriteScope(ws, s.globs, s.root ?? ws);
+  return r.narrowable ? { ...r, globs: s.globs } : undefined;
+}
+
+/**
+ * T432: the extra writable directories that stay writable under a write scope: none inside the workspace unless
+ * inside the scope (bwrap covers them with the read-only workspace anyway; Landlock and Seatbelt would grant them),
+ * and with an empty scope (writeOnly []: the policy allows no path at all) no extra directory either, only caches.
+ */
+function scopedWritable(cfg: HarnessConfig, sb: SandboxConfig, ws: string, scope: WriteScopePaths & { globs: string[] }, keep: (w: string) => boolean): string[] {
+  return writableDirs(cfg, sb, { extras: scope.globs.length > 0 })
+    .filter(keep)
+    .filter((w) => {
+      const r = realOr(w);
+      return !within(r, ws) || scope.dirs.some((d) => within(r, d));
+    });
 }
 
 // ------------------------------------------------------------ bwrap
@@ -375,6 +410,12 @@ export interface HardenedBaseOptions {
    */
   readOnlyOver?: string[];
   rebind?: string[];
+  /**
+   * v1.8 T432: an agent with a write scope (permissions.writeOnly): the workspace is bound READ-ONLY and only these
+   * paths inside it (existing directories and files, real paths) are bound writable again, after the workspace and
+   * the isolation binds (so isolation root ∩ write scope). Ignored with filesystem "read-only".
+   */
+  writeScope?: WriteScopePaths;
 }
 
 /** Files under /run that must stay readable when /run is hidden (the resolver configuration /etc/resolv.conf points at). */
@@ -428,12 +469,19 @@ export function hardenedBwrapBase(o: HardenedBaseOptions): string[] {
     for (const d of hidden) a.push('--remount-ro', d);
   }
   for (const d of o.writable ?? []) a.push('--bind-try', d, d);
-  a.push(o.filesystem === 'read-only' ? '--ro-bind' : '--bind', o.workspace, o.workspace);
+  const scope = o.filesystem === 'read-only' ? undefined : o.writeScope;
+  const wsRo = o.filesystem === 'read-only' || !!scope;
+  a.push(wsRo ? '--ro-bind' : '--bind', o.workspace, o.workspace);
   // v1.8 F024: the main checkout (and other members' worktree directory) stays read-only, whatever was bound writable
   // above (an extra directory or cache that contains it); the member's own worktree and temp stay writable
   const over = (o.readOnlyOver ?? []).filter((d) => fs.existsSync(d) && d !== o.workspace);
   for (const d of over) a.push('--ro-bind', d, d);
-  for (const d of o.rebind ?? []) if (fs.existsSync(d) && over.some((r) => within(d, r))) a.push(o.filesystem === 'read-only' && d === o.workspace ? '--ro-bind' : '--bind', d, d);
+  for (const d of o.rebind ?? []) if (fs.existsSync(d) && over.some((r) => within(d, r))) a.push(wsRo && d === o.workspace ? '--ro-bind' : '--bind', d, d);
+  // v1.8 T432: the write scope's directories and files, writable again inside the read-only workspace. After the
+  // workspace and the isolation binds (bound before them, as `writable` is, they would be covered read-only); only
+  // paths inside the workspace (an isolated agent's workspace is its own worktree: isolation root ∩ write scope).
+  // The protected paths and placeholders the caller binds afterwards stay read-only inside them.
+  for (const d of [...(scope?.dirs ?? []), ...(scope?.files ?? [])]) if (within(d, o.workspace) && d !== o.workspace) a.push('--bind-try', d, d);
   // N36: credential stores are hidden after the workspace and writable binds, so a workspace that contains one (the
   // home directory as workspace) cannot re-expose it; maskedPaths already split any store that contains the workspace.
   for (const d of o.denyRead ?? []) {
@@ -599,9 +647,10 @@ function holdPlaceholders(ws: string, held: string[]): () => void {
 
 const GIT_INIT_HINT = /\.git\b[^\n]*(Read-only file system|Permission denied)|cannot mkdir[^\n]*\.git/;
 
-export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation }): string[] {
+export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation; writeScope?: WriteScopePaths }): string[] {
   const iso = opts.isolation;
-  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host', ...(iso ? { readOnlyOver: iso.readOnly, rebind: [iso.root, iso.tmp] } : {}) });
+  const scope = opts.filesystem === 'read-only' ? undefined : opts.writeScope;
+  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host', writeScope: scope, ...(iso ? { readOnlyOver: iso.readOnly, rebind: [iso.root, iso.tmp] } : {}) });
   // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
   // .envrc, .vscode/, .git/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null for a
   // file, an empty read-only tmpfs for a directory (and a missing .git, see placeholderTargets). bwrap leaves the
@@ -609,7 +658,8 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
   // T380: with a read-only workspace a missing protected path cannot be created anyway, and bwrap cannot create its
   // mount point there either ("Can't create file … Read-only file system": every command failed). Placeholders are
   // only needed inside the directories this command can write: a member's own worktree and temp (N48).
-  const writableInside = opts.filesystem === 'read-only' ? [iso?.tmp, iso && iso.root !== opts.workspace ? iso.root : undefined].filter((d): d is string => !!d) : undefined;
+  // T432: the same with a write scope: only inside the scope's directories (and the member's temp).
+  const writableInside = opts.filesystem === 'read-only' ? [iso?.tmp, iso && iso.root !== opts.workspace ? iso.root : undefined].filter((d): d is string => !!d) : scope ? [...scope.dirs, iso?.tmp].filter((d): d is string => !!d) : undefined;
   const placeholders = new Map([...placeholderTargets(opts.workspace, opts.readOnly)].filter(([abs]) => !writableInside || writableInside.some((w) => within(abs, w))));
   for (const [abs, kind] of placeholders) {
     noteSandboxPlaceholder(abs); // the guard and the wrapper remove the empty mount point bwrap leaves
@@ -626,13 +676,15 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     else a.push('--tmpfs', abs, '--remount-ro', abs);
   }
   // Persistence vectors, protected paths and agent-control files stay read-only even inside the writable workspace.
+  const scopePaths = new Set([...(scope?.dirs ?? []), ...(scope?.files ?? [])]);
   for (const r of opts.readOnly) {
     let abs = path.resolve(opts.workspace, r);
     // WS24 (N48): in a linked git worktree `.git` is a FILE (gitdir: …), so `.git/hooks` cannot be bound (bwrap fails
     // with ENOTDIR and no command runs); the hooks live in the common git dir, already read-only (outside the
     // workspace). Bind the `.git` file itself read-only instead, so the agent cannot repoint the worktree's gitdir.
     abs = nonDirAncestor(opts.workspace, abs) ?? abs; // deeper paths too (.git/info/attributes, T334)
-    if (a.includes(abs) || [...placeholders.keys()].some((ph) => within(abs, ph))) continue;
+    // (T432: a write-scope path that is also a protected path is still bound read-only over the scope's writable bind)
+    if ((a.includes(abs) && (!scopePaths.has(abs) || (opts.denyRead ?? []).includes(abs))) || [...placeholders.keys()].some((ph) => within(abs, ph))) continue;
     // T171 (round 2): a path that exists now is bound with --ro-bind, not -try: if it disappears before bwrap mounts
     // it (another session removing its placeholder), the command fails instead of running with the path writable.
     a.push(fs.existsSync(abs) ? '--ro-bind' : '--ro-bind-try', abs, abs);
@@ -677,8 +729,10 @@ const RESTRICTIVE_BASE = [
  * dirs (persistence paths re-denied), network only to the proxy port (or none).
  * In SBPL the last matching rule wins, so the denies after the allows take effect.
  */
-export function seatbeltProfile(opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxyPort?: number; tmpDirs?: string[]; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; style?: 'permissive' | 'restrictive'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation }): string {
+export function seatbeltProfile(opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxyPort?: number; tmpDirs?: string[]; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; style?: 'permissive' | 'restrictive'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation; writeScope?: WriteScopePaths }): string {
   const ws = realOr(opts.workspace);
+  const scope = opts.filesystem === 'read-only' ? undefined : opts.writeScope;
+  const wsRo = opts.filesystem === 'read-only' || !!scope;
   const tmp = [...new Set(['/private/tmp', '/private/var/folders', ...(opts.tmpDirs ?? []).map(realOr)])];
   const restrictive = opts.style === 'restrictive';
   const lines = [
@@ -687,7 +741,7 @@ export function seatbeltProfile(opts: { workspace: string; writable: string[]; r
     ...(restrictive ? RESTRICTIVE_BASE : ['(allow default)']),
     '(deny file-write*)',
     '(allow file-write*',
-    ...(opts.filesystem === 'read-only' ? [] : [`  (subpath ${sbplString(ws)})`]),
+    ...(wsRo ? [] : [`  (subpath ${sbplString(ws)})`]),
     ...tmp.map((t) => `  (subpath ${sbplString(t)})`),
     ...opts.writable.map((d) => `  (subpath ${sbplString(realOr(d))})`),
     '  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")',
@@ -699,7 +753,15 @@ export function seatbeltProfile(opts: { workspace: string; writable: string[]; r
   if (iso) {
     const esc = (x: string) => x.replace(/[\\^$.|?*+()[\]{}"]/g, (c) => `\\${c}`);
     lines.push(`(deny file-write*\n${[...iso.readOnly.map((d) => `  (subpath ${sbplString(realOr(d))})`), ...iso.foreignPrefixes.map((p) => `  (regex #"^${esc(p)}")`)].join('\n')})`);
-    lines.push(`(allow file-write*\n${[...(opts.filesystem === 'read-only' ? [] : [iso.root]), iso.tmp].map((d) => `  (subpath ${sbplString(realOr(d))})`).join('\n')})`);
+    lines.push(`(allow file-write*\n${[...(wsRo ? [] : [iso.root]), iso.tmp].map((d) => `  (subpath ${sbplString(realOr(d))})`).join('\n')})`);
+  }
+  // v1.8 T432 (and T435 for sandbox.filesystem "read-only"): a read-only workspace stays read-only even where an
+  // allow above covers it (the workspace under the temp directory, an extra directory or cache that contains it); a
+  // write scope's directories and files are writable again (last rule wins), the protected paths re-denied below
+  if (wsRo) {
+    lines.push(`(deny file-write*\n  (subpath ${sbplString(ws)}))`);
+    const allow = [...(scope?.dirs ?? []).map((d) => `  (subpath ${sbplString(realOr(d))})`), ...(scope?.files ?? []).map((f) => `  (literal ${sbplString(realOr(f))})`), ...(iso && within(realOr(iso.tmp), ws) ? [`  (subpath ${sbplString(realOr(iso.tmp))})`] : [])];
+    if (allow.length) lines.push(`(allow file-write*\n${allow.join('\n')})`);
   }
   if (opts.readOnly.length) lines.push(`(deny file-write*\n${opts.readOnly.map((r) => `  (subpath ${sbplString(path.resolve(ws, r))})`).join('\n')})`);
   // N36: credential stores are unreadable (and unwritable), not just read-only
@@ -850,10 +912,14 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     const r = realOr(w);
     return !within(tmpReal, r) && !iso.readOnly.some((ro) => within(ro, r) || within(r, ro));
   };
-  const writable = [...writableDirs(cfg, sb).filter(keepWritable), ...(iso ? [iso.tmp] : [])];
+  const unscopedWritable = [...writableDirs(cfg, sb).filter(keepWritable), ...(iso ? [iso.tmp] : [])];
   return (spec0) => {
     const spec = iso ? { ...spec0, env: { ...spec0.env, TMPDIR: iso.tmp, TMP: iso.tmp, TEMP: iso.tmp } } : spec0;
     const ws = iso ? realOr(iso.root) : realOr(workspace ?? workspaceOf.get(cfg) ?? spec.cwd);
+    // v1.8 T432: the agent's write scope (permissions.writeOnly), resolved now (it is a live view of the agent's policy,
+    // and its directories must exist): the workspace is read-only except the scope's directories and files
+    const writeScope = commandWriteScope(cfg, ws, sb);
+    const writable = writeScope ? [...scopedWritable(cfg, sb, ws, writeScope, keepWritable), ...(iso ? [iso.tmp] : [])] : unscopedWritable;
     // R1 layer 3: protected paths and agent-control files, expanded now (globs match what exists at spawn time).
     const readOnly = [...new Set([...sb.readOnlyPaths, ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))])];
     const denyRead = maskedPaths(cfg, sb, [ws, spec.cwd, ...writable.filter((w) => fs.existsSync(w))]);
@@ -861,8 +927,10 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
       // T171 (round 2): the placeholders bwrap creates for missing read-only paths are removed when the command ends
-      const targets = placeholderTargets(ws, readOnly);
-      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets, isolation: iso });
+      // (T380/T432: with a read-only or scoped workspace only those inside a writable part are created)
+      const inside = sb.filesystem === 'read-only' ? [iso?.tmp, iso && iso.root !== ws ? iso.root : undefined] : writeScope ? [...writeScope.dirs, iso?.tmp] : undefined;
+      const targets = new Map([...placeholderTargets(ws, readOnly)].filter(([abs]) => !inside || inside.some((w) => !!w && within(abs, w))));
+      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets, isolation: iso, writeScope });
       // the placeholders this spawn creates, and those an earlier one left that it now binds as existing paths
       const held = [...new Set([...targets.keys(), ...sandboxPlaceholderPaths().filter((p) => within(p, ws))])];
       const release = holdPlaceholders(ws, held);
@@ -885,11 +953,11 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
       if (!scratch || !fs.existsSync(scratch)) scratchOf.set(cfg, (scratch = makeScratch()));
       // a PTY run: the helper allocates the terminal itself before it confines (no /dev/pts grant)
       const inner = spec.ptyInner ? { ...spec, file: spec.ptyInner.file, args: spec.ptyInner.args, ptyInner: undefined } : spec;
-      return landlockSpec({ ...inner, env, runner: 'landlock' }, { pty: !!spec.ptyInner, workspace: ws, writable: writable.filter((w) => fs.existsSync(w)), denyRead, filesystem: sb.filesystem, network: net, proxyPort: port, scratch, maxAbi: sb.landlock?.maxAbi, requireNetwork: sb.required, unixSockets: sb.unixSockets ?? 'deny' });
+      return landlockSpec({ ...inner, env, runner: 'landlock' }, { pty: !!spec.ptyInner, workspace: ws, writable: writable.filter((w) => fs.existsSync(w)), denyRead, filesystem: sb.filesystem, network: net, proxyPort: port, scratch, maxAbi: sb.landlock?.maxAbi, requireNetwork: sb.required, unixSockets: sb.unixSockets ?? 'deny', writeScope });
     }
     const port = net === 'proxy' ? proxyFor(cfg).proxy.listenTcpSync() : undefined;
     const env = port ? proxyEnv(spec.env, `http://127.0.0.1:${port}`) : spec.env;
-    const profile = seatbeltProfile({ workspace: ws, writable, readOnly, network: net, proxyPort: port, tmpDirs: [os.tmpdir()], denyRead, filesystem: sb.filesystem, style: sb.seatbelt, unixSockets: sb.unixSockets, isolation: iso });
+    const profile = seatbeltProfile({ workspace: ws, writable, readOnly, network: net, proxyPort: port, tmpDirs: [os.tmpdir()], denyRead, filesystem: sb.filesystem, style: sb.seatbelt, unixSockets: sb.unixSockets, isolation: iso, writeScope });
     return { ...spec, file: '/usr/bin/sandbox-exec', args: ['-p', profile, spec.file, ...spec.args], env, runner: 'seatbelt' };
   };
 }
@@ -924,12 +992,15 @@ setContainerReadOnlyHook((cfg, root) => {
   const sb = sandboxConfig(cfg);
   const ws = realOr(root);
   const rel = [...sb.readOnlyPaths.map((r) => path.resolve(ws, r)).filter((p) => fs.existsSync(p)), ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))];
-  return { readOnly: [...new Set(rel)], readOnlyWorkspace: sb.filesystem === 'read-only' };
+  // v1.8 T432: a write scope: the workspace is mounted read-only and only the scope's paths writable inside it
+  const scope = commandWriteScope(cfg, ws, sb);
+  return { readOnly: [...new Set(rel)], readOnlyWorkspace: sb.filesystem === 'read-only' || !!scope, ...(scope ? { writable: [...scope.dirs, ...scope.files] } : {}) };
 });
 
 // ------------------------------------------------------------ agent extension
 
 const warned = new WeakSet<object>();
+const scopeWarned = new WeakSet<object>();
 /** The workspace a config's commands run for (the wrapper only sees the spawn spec, whose cwd may be a subdirectory). */
 const workspaceOf = new WeakMap<object, string>();
 const shellStart = new WeakMap<object, number>();
@@ -951,6 +1022,13 @@ registerAgentExtension({
       for (const c of clamped) recordSecurityEvent(a, { type: 'policy_violation', category: 'project_config', decision: 'override', by: 'config', reason: c });
     }
     const want = requestedRunner(a.config);
+    // v1.8 T432: a write scope the sandbox cannot narrow to directories (a leading wildcard, a negation): say so once
+    const scope = writeScopeOf(a.config);
+    if (scope && want !== 'none' && !scopeWarned.has(a.config)) {
+      scopeWarned.add(a.config);
+      const r = resolveWriteScope(a.workspace, scope.globs, scope.root ?? a.workspace);
+      if (!r.narrowable) a.notice('warn', `sandbox: this agent's write scope (${scope.globs.join(', ')}) cannot be narrowed to directories (${r.notes.filter((n) => /not narrowable/.test(n)).join('; ')}): its commands can write the whole workspace, and only the permission policy refuses the writes it detects. Use globs with a literal directory prefix (docs/**) to have the sandbox enforce it.`);
+    }
     if (want === 'none' || want === 'docker' || warned.has(a.config)) return;
     const sel = selectRunner(a.config);
     warned.add(a.config);

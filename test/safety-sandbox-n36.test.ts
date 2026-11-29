@@ -140,7 +140,10 @@ test('N36 AC1 (bar 2): the Seatbelt profile denies reads of the credential store
   assert.doesNotMatch(r, /\(allow default\)/);
   assert.match(r, /\(deny network\*\)/);
   const ro = seatbeltProfile({ workspace: '/Users/me/proj', writable: [], readOnly: [], network: 'none', filesystem: 'read-only' });
-  assert.doesNotMatch(ro, /subpath "\/Users\/me\/proj"/, 'read-only workspace: no write grant');
+  // T435: and an explicit deny of it after the temp-dir allows (a workspace under the temp dir stayed writable)
+  const roDeny = '(deny file-write*\n  (subpath "/Users/me/proj"))';
+  assert.ok(ro.includes(roDeny), ro);
+  assert.doesNotMatch(ro.replace(roDeny, ''), /subpath "\/Users\/me\/proj"/, 'read-only workspace: no write grant');
 });
 
 test('N36 AC1: the Landlock helper refuses to run the command when the ruleset cannot be enforced (no unconfined fallback)', { skip: needLL }, () => {

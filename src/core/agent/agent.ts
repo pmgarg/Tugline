@@ -23,7 +23,7 @@ import { LLMClient, LLMError, costOf, newToolCallId, type CompletionRequest, typ
 import { PermissionPolicy, type CheckInput, type Decision } from '../permissions/policy.js';
 import { denyReadPaths } from '../sandbox/settings.js';
 import { ensurePublishedPricing } from '../llm/pricing.js';
-import { authorityOf, broaderThan, modeWithin, narrowTools, type Authority } from '../permissions/authority.js';
+import { authorityOf, broaderThan, globWithin, modeWithin, narrowTools, type Authority } from '../permissions/authority.js';
 
 declare module '../permissions/policy.js' {
   interface CheckInput {
@@ -75,6 +75,7 @@ import { verifyCommandTool } from '../context/goalVerifier.js';
 import { fileChanged } from '../nav/servers.js';
 import { chargeToolCall, deadlinePassed, depthRefusalText, newWorkPool, workRemaining, type WorkPool } from './nesting.js'; // v1.8 F021/F022
 import { isolationOf, makeIsolation, withIsolation, type WorktreeIsolation } from '../sandbox/isolation.js'; // v1.8 F023/F024
+import { withWriteScope, writeScopeOf } from '../sandbox/writeScope.js'; // v1.8 T432
 import { mergeQueueFor } from '../context/mergeQueue.js'; // v1.8 F023
 
 export interface AgentUI {
@@ -3082,6 +3083,10 @@ export class Agent {
     // parent's whole list (a child narrowed to extra/sub could otherwise write the rest of extra/ through any command)
     const childDirs = policy.opts.additionalDirectories;
     if (childDirs.length !== config.permissions.additionalDirectories.length || childDirs.some((d, i) => d !== config.permissions.additionalDirectories[i])) config = { ...config, permissions: { ...config.permissions, additionalDirectories: [...childDirs] } };
+    // T432: the OS sandbox enforces the child's write scope too (the workspace read-only except the scope's
+    // directories), so a script the policy cannot see into writes nowhere else: the config carries a live view of the
+    // child's policy (writeOnly may still narrow at run start) and the workspace its globs are relative to
+    if (policy.opts.writeOnly) config = withWriteScope(config, () => policy.opts.writeOnly, workspace);
     // N18: per-agent hooks: a subset of the parent's (user, managed or approved project hooks), plus hooks
     // an agent definition defines inline only when the user wrote it (user scope) or the project hook is trusted
     const defHooks = metaValue(def?.meta?.hooks);
@@ -3235,6 +3240,12 @@ export class Agent {
     if (extraWritable.length) broader.push(`sandbox-writable directories the parent may not write: ${extraWritable.join(', ')}`);
     const myIso = this.policy.opts.isolation;
     if (myIso && !child.policy.opts.isolation) broader.push(`the parent works in its own ${myIso.label}; the child would not be isolated`);
+    // T432: a write scope in the child's policy that its commands' sandbox does not carry (or carries wider)
+    const childScope = child.policy.opts.writeOnly;
+    if (childScope) {
+      const sbScope = writeScopeOf(child.config)?.globs;
+      if (!sbScope || sbScope.some((g) => !childScope.includes(g))) broader.push(`the child may only write ${childScope.join(', ') || 'nothing'}, but its command sandbox would allow ${sbScope ? sbScope.join(', ') || 'nothing' : 'the whole workspace'}`);
+    }
     if (broader.length) {
       this.activeChildren.delete(child);
       if (wt) {
@@ -3316,7 +3327,8 @@ export class Agent {
   private policyFor(workspace: string, narrow: { mode?: PermissionMode; roots?: string[]; writeOnly?: string[]; planExit?: boolean; isolation?: WorktreeIsolation } = {}): PermissionPolicy {
     const o = this.policy.opts;
     // N18: roots and write globs only ever narrow (clampChild already removed anything outside the parent's)
-    const writeOnly = narrow.writeOnly ? (o.writeOnly ? narrow.writeOnly.filter((g) => o.writeOnly!.includes(g)) : [...narrow.writeOnly]) : o.writeOnly ? [...o.writeOnly] : undefined;
+    // T436: a narrower glob inside one of the parent's (`sub/deep/**` under `sub/**`) is kept, not dropped
+    const writeOnly = narrow.writeOnly ? (o.writeOnly ? narrow.writeOnly.filter((g) => globWithin(g, o.writeOnly!)) : [...narrow.writeOnly]) : o.writeOnly ? [...o.writeOnly] : undefined;
     const p = new PermissionPolicy({ ...o, workspace, allow: [...o.allow], deny: [...o.deny], ask: [...(o.ask ?? [])], protectedPaths: [...o.protectedPaths], additionalDirectories: narrow.roots ? [...narrow.roots] : [...o.additionalDirectories], writeOnly, ...(narrow.isolation ?? o.isolation ? { isolation: narrow.isolation ?? o.isolation } : {}) });
     // R13: the child follows the parent's mode (a parent switched to plan mid-run narrows its running children too)
     const parent = this.policy;

@@ -290,6 +290,8 @@ export interface ContainerSandbox {
   readOnly?: string[];
   /** N36: the whole workspace read-only (sandbox.filesystem) */
   readOnlyWorkspace?: boolean;
+  /** v1.8 T432: with a read-only workspace, paths under mountRoot mounted writable again (an agent's write scope) */
+  writable?: string[];
 }
 
 /**
@@ -306,7 +308,7 @@ export function expectedRunnerFor(cfg: HarnessConfig): { runner: string; refusin
 }
 
 /** N36: the sandbox module supplies the read-only paths for container runs (a seam: shell.ts must not import it). */
-let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean }) | undefined;
+let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean; writable?: string[] }) | undefined;
 export function setContainerReadOnlyHook(f: typeof containerReadOnly): void {
   containerReadOnly = f;
 }
@@ -316,7 +318,7 @@ export function containerSandboxFor(cfg: HarnessConfig, workspace: string): Cont
   const runner = requestedRunner(cfg);
   if (runner !== 'docker' && runner !== 'podman') return null;
   const ro = containerReadOnly?.(cfg, workspace) ?? { readOnly: [], readOnlyWorkspace: false };
-  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace };
+  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace, ...(ro.writable ? { writable: ro.writable } : {}) };
 }
 
 /**
@@ -390,6 +392,16 @@ export function containerRunArgs(sb: ContainerSandbox, cwd: string, inner: strin
   // rootless podman: the user's files stay the user's (keep-id is refused by rootful podman)
   if (engine === 'podman' && typeof process.getuid === 'function' && process.getuid() !== 0) args.push('--userns=keep-id');
   args.push('-v', `${root}:/workspace${sb.readOnlyWorkspace ? ':ro' : ''}`);
+  // v1.8 T432: an agent's write scope inside the read-only workspace (the engine orders mounts by depth, so the
+  // read-only protected paths below still cover their part of it; one that IS a protected path stays read-only)
+  const inRoot = (r: string): string | undefined => {
+    const rr = path.relative(root, r).split(path.sep).join('/');
+    return !rr || rr.startsWith('..') || path.isAbsolute(rr) ? undefined : rr;
+  };
+  if (sb.readOnlyWorkspace) for (const w of sb.writable ?? []) {
+    const rr = inRoot(w);
+    if (rr && !(sb.readOnly ?? []).includes(w)) args.push('-v', `${w}:/workspace/${rr}`);
+  }
   for (const r of sb.readOnly ?? []) {
     const rr = path.relative(root, r).split(path.sep).join('/');
     if (!rr || rr.startsWith('..') || path.isAbsolute(rr)) continue;
