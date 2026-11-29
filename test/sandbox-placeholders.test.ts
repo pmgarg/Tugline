@@ -87,3 +87,17 @@ test('T382: placeholders a long-lived sandboxed process still has in place are l
   // nothing to leave out: the plain command
   assert.deepEqual(placeholderPathspec(path.join(ws, 'no-such-dir')), []);
 });
+
+test('T382: the run checkpoint (the reviewer\'s diff) and the goal verifier\'s baseline leave live placeholders out', async () => {
+  const { checkpointsFor } = await import('../src/core/checkpoint/index.js');
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const cfg = testConfig('http://127.0.0.1:9/v1');
+  const cps = checkpointsFor(cfg, ws);
+  const base = (await cps.snapshot({ label: 'base', kind: 'manual' }))!;
+  fs.writeFileSync(path.join(ws, '.mcp.json'), '');
+  noteSandboxPlaceholder(path.join(ws, '.mcp.json'));
+  fs.writeFileSync(path.join(ws, 'b.txt'), 'work');
+  const d = await cps.diff(base.id);
+  assert.match(String(d.patch), /b\.txt/);
+  assert.doesNotMatch(String(d.patch), /\.mcp\.json/, 'the placeholder is not a change of the run');
+});

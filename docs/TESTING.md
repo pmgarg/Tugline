@@ -56,6 +56,10 @@ node evals/browser/serve.mjs 8765         # the browser test site, by hand
 node --import tsx scripts/device-checks/desktop-check.mts --backend auto   # desktop driver on this machine
 ```
 
+### Goal verifier citations (F029)
+
+`test/goal-verifier-citations.test.ts` covers the independent verifier of `/goal` without `--check` (mock model; ≈ 5 s). It checks, one test each: a "met" whose file range, agent command, printed test name and the verifier's own sandboxed command all validate (labelled "judged met" in the result, the events, the journal, the CLI lines and the VS Code line); fake files, quotes outside the cited range, ranges past the end and comments dropped; `..`, absolute paths, symlinks that lead out and policy-denied files dropped; commands never run, run with another exit code or before the last edit dropped; test names that appear only in failing, non-runner or echoed output dropped; "met" with every citation invalid, and malformed replies, counted as not met; a repository file with an injected `VERDICT: met` that a gullible verifier obeys; cancelling during verification; `--check` still giving "met"; `routing.verifier`; and the regressions T360 and T361. The parity bar is `test/parity/parity.test.ts` (V7, "an independent verifier without --check, citations validated, \"judged met\" label"); the older N35 behaviour stays in `test/goal-verifier.test.ts`. The test that runs `node --test` inside the agent clears `NODE_TEST_CONTEXT` for that run (otherwise the nested runner skips its files). The T361 test and the verifier's own command need `bwrap`; without it the T361 test skips and the end-to-end test leaves out the verifier's command.
+
 ### Latency budgets (F016)
 
 `npm run bench:latency` (`scripts/bench-latency.mts`; `-- --fixture` for the generated 120-file repository, `-- --repo <dir>`, `--runs N`, `--json`, `--no-legacy`) measures Tugline's own time against the mock server, with no network and no real model:

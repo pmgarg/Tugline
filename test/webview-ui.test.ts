@@ -11,7 +11,7 @@ import * as pw from 'playwright';
 import { chromium, type Browser, type Page } from 'playwright';
 import { resolveExecutable } from '../src/core/automation/browser/launch.js';
 import { PROVIDERS } from '../vscode/src/connections.js';
-import { reviewLine } from '../vscode/src/coreBridge.js';
+import { goalLine, reviewLine } from '../vscode/src/coreBridge.js';
 
 const MEDIA = path.resolve('vscode/media');
 const CODICONS = [path.resolve('vscode/node_modules/@vscode/codicons/dist/codicon.css'), path.join(MEDIA, 'codicons/codicon.css')].find((f) => fs.existsSync(f));
@@ -372,5 +372,26 @@ test('webview: F011 the reviewer line: "Reviewed: passed", and "Reviewer found N
   assert.equal(await p.locator('.msg.review img').count(), 0, 'reviewer text is never markup');
   assert.equal(await p.evaluate(() => (window as any).__pwned), undefined);
   await shot(p, 'review-dark');
+  await p.close();
+});
+
+test('webview: F029 the goal lines: "Judged met by the independent verifier" (citations expand as text) and "Goal judged met", distinct from "Goal met"', async () => {
+  const p = await open('dark');
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: '/goal add() returns the sum' });
+  const ev = (e: any) => post(p, { type: 'event', chatId: 'c1', event: { ...e, line: goalLine(e) } });
+  await ev({ type: 'goal', phase: 'start', condition: 'add() returns the sum' });
+  await ev({ type: 'goal', phase: 'iteration', condition: 'c', iteration: 1 });
+  await ev({ type: 'goal', phase: 'verdict', condition: 'c', iteration: 1, status: 'judged_met', label: 'judged met', judged: true, claims: 1, citations: ['calc.py:1-2'], dropped: [{ citation: 'x.py:1', why: 'x.py does not exist <img src=x onerror="window.__pwned=1">' }] });
+  await ev({ type: 'goal', phase: 'end', condition: 'c', iteration: 1, status: 'judged_met', label: 'judged met' });
+  await ev({ type: 'goal', phase: 'end', condition: 'c', iteration: 1, status: 'met', label: 'met' });
+  const lines = await p.evaluate(() => [...document.querySelectorAll('.msg.review.goal')].map((e) => ({ cls: e.className, text: (e.querySelector('summary') ?? e).textContent })));
+  assert.deepEqual(lines.map((l) => l.cls), ['msg review goal info', 'msg review goal ok', 'msg review goal ok', 'msg review goal ok']);
+  assert.match(lines[1]!.text!, /^Judged met by the independent verifieriteration 1; 1 claim, citations validated; 1 citation dropped$/);
+  assert.match(lines[2]!.text!, /^Goal judged met/);
+  assert.match(lines[3]!.text!, /^Goal met/);
+  await p.click('.msg.review.goal.ok summary');
+  assert.deepEqual(await p.locator('.msg.review.goal .issues li').allTextContents(), ['validated calc.py:1-2', 'dropped x.py:1: x.py does not exist <img src=x onerror="window.__pwned=1">']);
+  assert.equal(await p.locator('.msg.review img').count(), 0, 'citation text is never markup');
+  assert.equal(await p.evaluate(() => (window as any).__pwned), undefined);
   await p.close();
 });

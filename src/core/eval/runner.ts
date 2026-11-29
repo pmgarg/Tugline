@@ -44,7 +44,7 @@ export interface TaskSpec {
   verification: string[];
   protected: string[];
   timeout_s?: number;
-  /** v1.2 N35: run the task as a goal (the label, "verified" or "judged met (independent verifier)", goes in the report) */
+  /** v1.2 N35: run the task as a goal (the label, "met" by its check or "judged met" by the verifier, goes in the report) */
   goal?: { condition?: string; check?: string; verify?: boolean; max_turns?: number };
   dir: string;
   /** Host directory of material the agent must not see (hidden tests); `{{HIDDEN}}` in commands points at it. */
@@ -281,7 +281,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
           try {
             if (setupError) throw new Error(setupError);
             if (task.goal) {
-              // N35: a goal task: the check decides ("verified"), or the independent verifier ("judged met")
+              // N35: a goal task: the check decides ("met"), or the independent verifier ("judged met")
               const { runGoal } = await import('../context/goal.js');
               const g = await runGoal(agent, task.goal.condition ?? task.prompt, { check: task.goal.check, verify: task.goal.verify, maxTurns: task.goal.max_turns });
               goal = { status: g.status, label: g.label, reason: g.reason, iterations: g.iterations };
@@ -431,7 +431,7 @@ export function rescore(outDir: string): ScoredRun[] {
 
 function writeReport(outDir: string, rows: ScoredRun[]): void {
   fs.writeFileSync(path.join(outDir, 'scores.json'), JSON.stringify(rows, null, 2));
-  // N35: goal tasks show their label; "verified" (harness check) and "judged met (independent verifier)" never merge
+  // N35 / F029: goal tasks show their status and label; "met" (harness check) and "judged met" (independent verifier) never merge
   const goals = rows.filter((r) => r.goal).map((r) => `| ${r.task} | ${r.arm} | ${r.repeat} | ${r.goal!.status} | ${r.goal!.label} |`);
   const goalTable = goals.length ? `\n\n## Goals\n| task | arm | repeat | status | label |\n|---|---|---|---|---|\n${goals.join('\n')}` : '';
   fs.writeFileSync(path.join(outDir, 'report.md'), `# Evaluation report\n\nUnder this manifest (see runs/*.json → manifest), we observed:\n\n${summarizeScores(rows)}${goalTable}\n\nRaw records are in runs/. Re-score without calling a model: \`tug rescore ${outDir}\`.\n`);

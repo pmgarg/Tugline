@@ -371,8 +371,8 @@ test('N47 RC0 (F19 wired): `--verify-goal` runs WS17\'s N35 goal verifier per co
       verifierCalls++;
       const user = body.messages.filter((m: any) => m.role === 'user').map((m: any) => String(m.content)).join('\n');
       return /\+\s+return a \+ b/.test(user)
-        ? { content: JSON.stringify({ met: true, reasons: [], evidence: [{ file: 'mathx.py', line: 2, quote: 'return a + b' }] }) }
-        : { content: JSON.stringify({ met: false, reasons: ['add() still subtracts'], evidence: [] }) };
+        ? { content: JSON.stringify({ verdict: 'met', claims: [{ claim: 'add() sums', evidence: [{ kind: 'file', path: 'mathx.py', lines: [2, 2], quote: 'return a + b' }] }], missing: [] }) }
+        : { content: JSON.stringify({ verdict: 'not_met', claims: [], missing: ['add() still subtracts'] }) };
     }
     return base(body);
   });
@@ -381,6 +381,7 @@ test('N47 RC0 (F19 wired): `--verify-goal` runs WS17\'s N35 goal verifier per co
   const r = await runArena({ config, workspace: ws, models: ['meh', 'good'], prompt: 'Fix add() in mathx.py', mode: 'yolo', discard: true, verifyGoal: true });
   const by = Object.fromEntries(r.entries.map((e) => [e.model, e]));
   assert.equal(by.good.goal?.verdict, 'met', JSON.stringify(by.good.goal));
+  assert.equal(by.good.goal?.label, 'judged met', 'F029: the N35 verifier\'s met is "judged met" in the report');
   assert.match(by.good.goal?.reason ?? '', /mathx\.py:2/);
   assert.equal(by.meh.goal?.verdict, 'unmet', JSON.stringify(by.meh.goal));
   assert.equal(verifierCalls >= 2, true);

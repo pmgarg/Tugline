@@ -2494,6 +2494,21 @@ export class Agent {
     return this.reviewRun;
   }
 
+  /** F029: the current (or last) run's commands with exit codes and output tails, as the harness recorded them (a copy). */
+  get runCommandLog(): readonly ReviewCommand[] {
+    return this.runCommands.map((c) => ({ ...c }));
+  }
+
+  /** F029: cancellation was requested for the current run, or after the last one ended (until the next run starts). */
+  get abortRequested(): boolean {
+    return this.abortCtl?.signal.aborted ?? false;
+  }
+
+  /** F029: a one-shot child this agent spawned (the goal verifier) has finished: stop tracking it (abort, taint). */
+  releaseChild(child: Agent): void {
+    this.activeChildren.delete(child);
+  }
+
   private logRunCommand(c: ReviewCommand): void {
     this.runCommands.push(c);
     if (this.runCommands.length > 40) this.runCommands.splice(0, this.runCommands.length - 40);

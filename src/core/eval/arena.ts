@@ -95,6 +95,8 @@ export interface ArenaEntry {
 export interface GoalVerdict {
   verdict: 'met' | 'unmet' | 'unknown';
   reason: string;
+  /** F029: how the report names a "met" (the N35 verifier: "judged met", never plain "met") */
+  label?: string;
 }
 export interface ArenaGoalVerifier {
   verify(o: { config: HarnessConfig; workspace: string; prompt: string; diff: string; check: { outcome: ArenaEntry['outcome']; command?: string; output?: string } }): Promise<GoalVerdict>;
@@ -111,11 +113,11 @@ export function setArenaGoalVerifier(v: ArenaGoalVerifier | undefined): void {
 export const N35_GOAL_VERIFIER: ArenaGoalVerifier = {
   async verify(o) {
     const { Agent } = await import('../agent/agent.js');
-    const { runVerifier } = await import('../context/goalVerifier.js');
+    const { runVerifier, JUDGED_LABEL } = await import('../context/goalVerifier.js');
     const parent = await Agent.create({ workspace: o.workspace, config: o.config, mcp: false, surface: 'model arena goal verification (headless)' });
     try {
       const v = await runVerifier(parent, { condition: o.prompt, diff: o.diff, finalText: '', commands: o.check.command ? [{ command: o.check.command, exitCode: o.check.outcome === 'pass' ? 0 : 1, byHarness: true, output: o.check.output }] : [] });
-      return { verdict: v.met ? 'met' : 'unmet', reason: (v.met ? v.evidence.map((e) => `${e.file}:${e.line}`).join(', ') : v.reasons.join('; ') || v.downgraded) ?? '' };
+      return { verdict: v.met ? 'met' : 'unmet', ...(v.met ? { label: JUDGED_LABEL } : {}), reason: (v.met ? v.evidence.map((e) => `${e.file}:${e.line}`).join(', ') : v.reasons.join('; ') || v.downgraded) ?? '' };
     } finally {
       await parent.dispose().catch(() => undefined);
     }
@@ -415,7 +417,7 @@ export function arenaReport(r: Omit<ArenaResult, 'report'>): string {
   const lines = ['# Model arena', '', `**Task:** ${r.prompt.replace(/\n/g, ' ').slice(0, 300)}`, ''];
   lines.push('| rank | model | outcome | judge | files | +/- | cost $ | tokens | s | stop | branch |', '|---|---|---|---|---|---|---|---|---|---|---|');
   r.ranking.forEach((e, i) =>
-    lines.push(`| ${i + 1} | ${e.model} | ${e.outcome}${e.goal ? ` (goal ${e.goal.verdict})` : ''} | ${e.judge ? (e.judge.score === null ? 'unparseable' : `${e.judge.score.toFixed(2)}${e.judge.pass ? ' ✓' : ''}`) : '-'} | ${e.files} | +${e.added}/-${e.removed} | ${e.costUsd.toFixed(4)} | ${e.tokens} | ${e.seconds} | ${e.error ? `error: ${e.error.slice(0, 60)}` : e.stopReason} | ${e.branch ? `\`${e.branch}\`` : '-'} |`),
+    lines.push(`| ${i + 1} | ${e.model} | ${e.outcome}${e.goal ? ` (goal ${e.goal.label ?? e.goal.verdict})` : ''} | ${e.judge ? (e.judge.score === null ? 'unparseable' : `${e.judge.score.toFixed(2)}${e.judge.pass ? ' ✓' : ''}`) : '-'} | ${e.files} | +${e.added}/-${e.removed} | ${e.costUsd.toFixed(4)} | ${e.tokens} | ${e.seconds} | ${e.error ? `error: ${e.error.slice(0, 60)}` : e.stopReason} | ${e.branch ? `\`${e.branch}\`` : '-'} |`),
   );
   lines.push('');
   if (r.judge) lines.push(`Judge: profile \`${r.judge.profile}\`${r.judge.selfJudged ? ' (**self-judged**: the judge is also a candidate)' : ''}, cost $${r.judge.costUsd.toFixed(4)}. Rubric: ${RUBRIC.map((c) => `${c.key}${c.weight > 1 ? `×${c.weight}` : ''}`).join(', ')}; pass ≥ ${PASS_THRESHOLD} with every criterion ≥ ${CRITERION_FLOOR}.`, '');

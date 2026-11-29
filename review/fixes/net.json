@@ -358,12 +358,15 @@
       "src/core/context/worktree.ts",
       "src/core/eval/arena.ts",
       "src/core/docs/sync.ts",
-      "test/sandbox-placeholders.test.ts"
+      "test/sandbox-placeholders.test.ts",
+      "src/core/checkpoint/shadow.ts",
+      "src/core/context/goalVerifier.ts"
     ],
     "tests": [
       "test/sandbox-placeholders.test.ts::T382: placeholders a long-lived sandboxed process still has in place",
-      "test/arena-live.test.ts::N47 AC1: 3 mock models run in parallel worktrees"
+      "test/arena-live.test.ts::N47 AC1: 3 mock models run in parallel worktrees",
+      "test/sandbox-placeholders.test.ts::T382: the run checkpoint (the reviewer"
     ],
-    "note": "livePlaceholders/placeholderPathspec: the noted placeholders still empty under a root are excluded (pathspec :(exclude,literal)) from git add -A in board baselines, card trees and commits, subagent worktree commits, arena scoring and doc-sync (whose non-doc status check also skips them). A file with content at that path is not a placeholder and is still staged and judged by the protected-path rules. arena-live AC1/SAC2/limits failed on feat/1.8 after the pyright merge and pass now."
+    "note": "livePlaceholders/placeholderPathspec: the noted placeholders still empty under a root are excluded (pathspec :(exclude,literal)) from git add -A in board baselines, card trees and commits, subagent worktree commits, arena scoring and doc-sync (whose non-doc status check also skips them). A file with content at that path is not a placeholder and is still staged and judged by the protected-path rules. arena-live AC1/SAC2/limits failed on feat/1.8 after the pyright merge and pass now. Also the shadow checkpoint's add (so the reviewer's diff and auto review don't see a placeholder as a change) and the goal verifier's baseline tree."
   }
 }

@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ignoreIndexFor, escapeIgnorePath } from '../permissions/ignore.js';
 import { ALWAYS_EXCLUDE, type CheckpointBackend, type CheckpointKind, type CheckpointMeta, type FileChange, type RestoreResult, type SnapshotInput } from './types.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 
 const REF = 'refs/heads/checkpoints';
 
@@ -185,7 +186,9 @@ export class ShadowGitBackend implements CheckpointBackend {
       // An already-tracked file that grew past the cap leaves the index (its old version stays in older checkpoints).
       await this.git(['rm', '--cached', '-q', '--ignore-unmatch', '--', ...big]);
     }
-    const add = await this.git(['add', '-A', '--ignore-errors', '--', '.']);
+    // T382: a placeholder a sandboxed process still has mounted (an empty .mcp.json …) is not a change of the run
+    const ps = placeholderPathspec(this.workspace);
+    const add = await this.git(['add', '-A', '--ignore-errors', ...(ps.length ? ps : ['--', '.'])]);
     const nested = [...add.stderr.matchAll(/adding embedded git repository: (.+)/g)].map((m) => m[1].trim());
     if (nested.length) {
       state.nested = [...new Set([...state.nested, ...nested])];

@@ -375,7 +375,61 @@ test('V7 parity: goals (Qwen packages/core/src/goals: keep working until met): /
   await srv.close();
   assert.equal(r.status, 'met');
   assert.equal(r.iterations, 3);
-  await t.test('bar: an independent verifier without --check, citations validated, "judged met" label', { todo: 'N35 (WS17)' }, () => assert.fail('pending N35'));
+  // N35 / F029: without --check an independent, read-only verifier session in its own context judges the goal; every
+  // claim cites evidence and the harness validates each citation; the result is "judged met", never plain "met"
+  await t.test('bar: an independent verifier without --check, citations validated, "judged met" label', async () => {
+    const isV = (b: any) => String(b.messages[0]?.content ?? '').includes('You are an independent goal verifier');
+    const tools = (b: any) => b.messages.filter((m: any) => m.role === 'tool').length;
+    const fileCite = { kind: 'file', path: 'calc.py', lines: [1, 2], quote: 'def add(a, b): return a + b' };
+    const forged = [{ kind: 'file', path: '../../etc/passwd', lines: [1, 1], quote: 'root' }, { kind: 'command', command: 'pytest', exitCode: 0 }, { kind: 'test', name: 'test_add' }, { kind: 'command', command: 'grep -c "a + b" calc.py', exitCode: 1 }];
+    let honest = true;
+    const srv2 = await startMockServer((b) => {
+      if (isV(b)) {
+        const claims = honest
+          ? [{ claim: 'add() returns the sum', evidence: [fileCite, { kind: 'command', command: 'grep -c "a + b" calc.py', exitCode: 0 }] }, { claim: 'the tests pass', evidence: forged }]
+          : [{ claim: 'the tests pass', evidence: forged }];
+        return { content: JSON.stringify({ verdict: 'met', claims, missing: [] }) };
+      }
+      const n = tools(b);
+      if (n === 0) return { toolCalls: [{ name: 'read_file', arguments: { path: 'calc.py' } }] };
+      if (n === 1) return { toolCalls: [{ name: 'write_file', arguments: { path: 'calc.py', content: 'def add(a, b):\n    return a + b\n' } }] };
+      if (n === 2) return { toolCalls: [{ name: 'bash', arguments: { command: 'grep -c "a + b" calc.py' } }] };
+      return { content: 'fixed add()' };
+    });
+    const cfg = testConfig(srv2.url, { permissionMode: 'yolo', agent: { repoMapTokens: 0, requireVerification: false, harnessCheck: 'off' }, checkpoints: { enabled: false } });
+    try {
+      for (const h of [true, false]) {
+        honest = h;
+        const ws2 = tmpWorkspace({ 'calc.py': 'def add(a, b):\n    return a - b\n' });
+        const a2 = await Agent.create({ workspace: ws2, config: cfg, mcp: false });
+        try {
+          const before = srv2.requests.length;
+          const g = await runGoal(a2, 'add() in calc.py returns the sum', { maxTurns: 1 });
+          const vreq = srv2.requests.slice(before).find(isV);
+          // independent: a separate session with its own system prompt, only read-only tools, no write or web tool
+          assert.ok(vreq && !String(vreq.messages[0].content).includes('fixed add()'));
+          const vt = (vreq.tools ?? []).map((x: any) => x.function.name);
+          assert.ok(!vt.some((n: string) => ['write_file', 'edit_file', 'multi_edit', 'apply_patch', 'web_fetch', 'task'].includes(n)), vt.join(','));
+          const why = g.verdict!.dropped.map((d) => d.why);
+          assert.deepEqual(why, ['../../etc/passwd is outside the workspace', '`pytest` was not run in this goal iteration (not by the agent, the harness or the verifier)', 'no command of this goal iteration (after the agent\'s last edit) printed the test "test_add"', '`grep -c "a + b" calc.py` ran with exit code 0, not 1'], 'every unvalidated citation is dropped, with why');
+          if (h) {
+            // validated: the file range holds the quote, the command really ran in this run with that exit code
+            assert.deepEqual([g.status, g.label], ['judged_met', 'judged met']);
+            assert.notEqual(g.label, 'met', '"met" is reserved for a harness-run check');
+            assert.deepEqual(g.verdict!.claims.map((c) => c.evidence.map((e) => e.kind)), [['file', 'command']]);
+          } else {
+            // a verdict resting only on unvalidated citations is "not met"
+            assert.deepEqual([g.status, g.label, g.verdict!.met], ['max_turns', 'not met', false]);
+            assert.match(g.verdict!.downgraded!, /^no valid citation/);
+          }
+        } finally {
+          await a2.dispose();
+        }
+      }
+    } finally {
+      await srv2.close();
+    }
+  });
 });
 
 // ------------------------------------------------------------ V8 SDKs

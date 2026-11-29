@@ -1898,6 +1898,11 @@
         // open with a native <details>, so the strict CSP needs no handler.
         if (e.line) add(cid, `review ${e.line.cls}`, reviewHtml(e.line));
         break;
+      case 'goal':
+        // v1.8 F029: /goal lines (computed by the host: goalLine). "Judged met" (independent verifier) and "Goal met" (a
+        // passing check) are different lines; the validated and dropped citations open with a native <details>, as text.
+        if (e.line) add(cid, `review goal ${e.line.cls}`, reviewHtml(e.line));
+        break;
       case 'approval_auto':
         add(cid, 'notice auto', `${ic(e.decision === 'allow' ? 'shield' : 'circle-slash')}<span>${e.decision === 'allow' ? 'Allowed' : esc(e.decision)} ${esc(e.tool)} automatically (${esc(e.by)}${e.reason ? `: ${esc(e.reason)}` : ''})</span>`);
         break;

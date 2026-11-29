@@ -84,7 +84,7 @@ export interface RawRunRecord {
 }
 
 export interface ScoredRun {
-  /** v1.2 N35: goal tasks: status and label ("verified" or "judged met (independent verifier)") */
+  /** v1.2 N35 / F029: goal tasks: status ("met" by a check, "judged_met" by the verifier, …) and label ("met" or "judged met") */
   goal?: { status: string; label: string; reason?: string; iterations: number };
   runId: string;
   task: string;
