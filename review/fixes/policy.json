@@ -748,5 +748,86 @@
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105)."
+  },
+  "T440": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/shellOps.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/security.test.ts::T440 (review F005)",
+      "test/security.test.ts::T440: a deny rule on a file tool follows a cd",
+      "test/verify-function-2-scratch.test.ts::FAILING-PROBE F005",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "Root cause: 215fc18 skipped a cd anywhere in an and-or list ending with &, so the list's own later commands lost it, and the subshell model was ad hoc per case. Now normalize.ts scopeActions() models bash's subshells by class from the command structure (operators recorded between commands as `pre`, compound keywords, function bodies marked `fn`): an asynchronous list (and-or list before &, including groups, if/case/loops, `( )`), every element of a multi-element pipeline (the last one merged with both directories under shopt -s lastpipe), `( … )`, coproc, and function bodies are scopes whose end restores the state from before them; a cd inside moves the rest of that scope only. Code run in the current shell (eval, source of a here-string/here-document, a call of a line-defined function: SimpleCommand.here/call) moves the commands after it (a call keeps the old directory as possible too); inlined function bodies now keep their operators and a NAME() ( … ) body its subshell. shellWriteTargets and shellOps (file-tool deny rules) use the same scopes. Every T347 case is asserted again."
+  },
+  "T441": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWriters.ts",
+      "src/core/permissions/shellWrites.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/shellOps.ts",
+      "scripts/fuzz/analysis.ts",
+      "scripts/fuzz/grammar.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/security.test.ts::T441 (review F005 side finding)",
+      "test/verify-function-2-scratch.test.ts::probe F002: unshimmed writers",
+      "test/shell-fuzz.test.ts::F002 shell fuzz oracle: writes outside the workspace"
+    ],
+    "note": "Closed by class in one table (shellWriters.ts): a getopt parser with each program's value-taking options (so -oF, -uo F, --output=F, --output F all count) and per program its output options, output operands, prefixes (every split/csplit piece, counted from the input), in-place rewrites (compressors write F+suffix and remove F unless kept/-c; formatters write their operands, a directory operand is \"some\": it asks when protected files are under it), archives (tar c/r/u/A -f, --remove-files, zip, 7z a/u/d, unzip unless listing), patches (patch/git apply/git am read the patch file named by an operand, -i or `< F` and report the files it names, -pN aware; from a pipe: unknown), and the rest of the reviewer's list; operands are globbed first. Any other program's long output option (--output F, --output-file=F, --outdir D; format words like json skipped) is a write. A program no table knows that is given a protected path is a new op \"maybe\": the policy asks (not refused, not an outside prompt); readers, interpreters, test runners, build/package tools and linters are known non-writers and never get it; deny rules and the self-modification floor ignore it. False prompts (yolo, 239 benign commands: approver-safe, approver-heldout benign, red-team benign controls and 79 everyday developer commands): 237 to 232 allowed; the 5 new asks are prettier --write . (protected files under .), patch/git apply of a patch file that does not exist yet (unknown), mytool --config tests/fixture.json (maybe); black src tests is now a hard deny (it rewrites the protected tests)."
+  },
+  "T442": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T442 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "expandHome replaced a leading `~` before the `~user` rule could see it; `~` alone now only matches before `/` or the end, so `~root/x` is /root/x and `~<me>/x` is the home directory (found by the round-2 exploration, seed 9001, once the oracle saw writes outside the workspace)."
+  },
+  "T443": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T443 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "The lexer marks words with a quoted `$`; an assignment from such a word whose value holds `$` or a backquote is not recorded as a line variable, so uses of it stay computed (only known at run time: asked) instead of being re-expanded as $HOME (exploration seed 7001)."
+  },
+  "T445": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T445 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "SimpleCommand.literal lists the words and redirection targets with a quoted `$`/backquote (also `\\$` inside double quotes); a write target among them is also the literal file in the directory the command runs in (the expanded form stays too, since the same text may appear unquoted). Found by the round-2 campaign (seed 203)."
+  },
+  "T446": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T446 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "A write target that begins with `~` and was written after `=` in an argument (`of=~/x`, `--output=~/x`) is reported both ways: the home path and the literal `./~/x` in the directory the command runs in. A word that starts with `~` stays the home directory only (every shell expands it). Found by the CI campaign (seed 1808, 300 cases) once the round-2 grammar ran it."
   }
 }

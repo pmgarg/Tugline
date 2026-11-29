@@ -1610,3 +1610,20 @@ test('T445 (fuzz): a target whose `$` was quoted (`tee \'$HOME/.bashrc\'`) is th
   hardDeny(pol(ws, 'yolo'), `cd tests && touch '$X'`);
   has('tee $HOME/.bashrc < /dev/null', path.join(os.homedir(), '.bashrc'));
 });
+
+test('T446 (fuzz): `~` after `=` in an argument (`dd of=~/x`) is expanded by bash but not by sh: the literal ./~/x is a target too', async () => {
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const ws = outsideWs();
+  const paths = (c: string) => shellWriteTargets(c, ws).map((w) => w.path);
+  for (const c of ['dd of=~/x', 'sort --output=~/x notes.txt', `sh -c 'dd of=~/x'`]) {
+    assert.ok(paths(c).includes(path.join(ws, '~/x')), `${c}: ${JSON.stringify(paths(c))}`);
+    assert.ok(paths(c).includes(path.join(os.homedir(), 'x')), c);
+  }
+  // the CI campaign's case: run by sh two directories up, it wrote <fuzz root>/~/.profile
+  const up = path.dirname(path.dirname(ws));
+  assert.ok(paths('{ cd ../..; P2=sh; $P2 -ec "\\"dd\\" of=~/.profile status=none"; }').includes(path.join(up, '~/.profile')));
+  // a word that starts with ~ is the home directory only (both shells expand it)
+  assert.deepEqual(paths('tee ~/x < /dev/null'), [path.join(os.homedir(), 'x')]);
+  // and in a protected directory the literal one is refused
+  hardDeny(pol(ws, 'yolo'), 'cd tests && dd of=~/x');
+});

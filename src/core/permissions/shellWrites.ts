@@ -122,6 +122,9 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
     // T445 (fuzz): a word whose `$` was quoted (`tee '$HOME/.bashrc'`) names that literal file (as well: the same text
     // may also be written unquoted elsewhere on the line)
     if (p && op !== 'maybe' && c.literal?.includes(p)) out.push({ path: path.resolve(cwd, p), op, by: `${by} (literal name)` });
+    // T446 (fuzz): after `=` in an argument (`dd of=~/x`, `--output=~/x`) bash expands `~` but sh (dash) does not, so
+    // the literal `./~/x` is a target too
+    if (p && op !== 'maybe' && /^~/.test(p) && (c.rawArgv ?? c.argv).slice(1).some((w) => w.endsWith(`=${p}`))) out.push({ path: path.resolve(cwd, p), op, by: `${by} (if ~ is not expanded)` });
     const forms = p ? braceExpand(p) : [];
     if (p && (forms.length > 1 || (!shellWord && /[*?[]/.test(p))) && !computedTarget(p)) out.push({ path: path.resolve(cwd, expandHome(p)), op, by });
     if (forms.length > 1) return forms.forEach((f) => add(f, op, by));
