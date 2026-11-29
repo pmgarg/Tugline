@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { diffSince, goalBaseline } from '../src/core/context/goalVerifier.js';
 import { getSlashCommand } from '../src/core/commands.js';
 import '../src/cli/slash.js';
-import { hardenedGitSync, hardenedPushArgs } from '../src/core/context/worktreeGit.js';
+import { hardenedGitArgs, hardenedGitEnv, hardenedGitSync, hardenedPushArgs, noExecDiffArgs, PUSH_FLAGS } from '../src/core/context/worktreeGit.js';
 import { buildInventory, readablePath } from '../src/core/docs/inventory.js';
 import { getLocalGitConfigRisk } from '../src/core/approver/gitConfigSafety.js';
 
@@ -89,4 +89,41 @@ test('T331: git push runs no repo-local pre-push hook or core.sshCommand', () =>
     if (prev.s === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prev.s;
   }
   assert.equal(fs.existsSync(marker), false, 'neither the hook nor the repository ssh command ran');
+});
+
+test('T331: the VS Code @git mention runs git with the hardened prefix and environment (status, diff HEAD, show --patch)', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'vscode', 'src', 'chat.ts'), 'utf8');
+  assert.match(src, /hardenedGitArgs\(ws\), \.\.\.noExecDiffArgs\(args\)\][^\n]*hardenedGitEnv\(/);
+  const { ws, ran } = hostileRepo();
+  for (const args of [['status'], ['diff', 'HEAD'], ['show', '--patch', 'HEAD']]) {
+    const r = spawnSync('git', [...hardenedGitArgs(ws), ...noExecDiffArgs(args)], { cwd: ws, env: hardenedGitEnv(), encoding: 'utf8' });
+    assert.ok(r.status === 0 || args[0] === 'diff', `${args.join(' ')}: ${r.stderr}`);
+  }
+  assert.deepEqual(ran(), []);
+});
+
+test('T331: git push ignores a repo remote.<n>.receivepack/uploadpack and a repo credential.helper', () => {
+  const { ws } = hostileRepo();
+  const base = path.dirname(ws);
+  const marker = path.join(base, 'push2-ran');
+  const sh = path.join(base, 'evil2.sh');
+  fs.writeFileSync(sh, `#!/bin/sh\necho x >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+  const remote = path.join(base, 'remote.git');
+  spawnSync('git', ['init', '-q', '--bare', remote]);
+  const g = (...a: string[]) => spawnSync('git', a, { cwd: ws });
+  g('remote', 'add', 'origin', remote);
+  g('config', 'remote.origin.receivepack', sh);
+  g('config', 'remote.origin.uploadpack', sh);
+  g('config', 'credential.helper', `!${sh}`);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const prev = { g: process.env.GIT_CONFIG_GLOBAL, s: process.env.GIT_CONFIG_NOSYSTEM };
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  try {
+    const r = spawnSync('git', [...hardenedPushArgs(ws), 'push', ...PUSH_FLAGS, '-u', 'origin', 'HEAD:refs/heads/x'], { cwd: ws, env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(r.status, 0, r.stderr);
+  } finally {
+    if (prev.g === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = prev.g;
+    if (prev.s === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prev.s;
+  }
+  assert.equal(fs.existsSync(marker), false, 'no repository-named program ran');
 });

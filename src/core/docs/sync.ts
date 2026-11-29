@@ -26,7 +26,7 @@ import { docsCheck, type DocFinding } from './check.js';
 import { docsConfig } from './config.js';
 import { langOf } from './inventory.js';
 import { docsProfileName } from './llm.js';
-import { hardenedGitSync, hardenedPushArgs } from '../context/worktreeGit.js';
+import { hardenedGitSync, hardenedPushArgs, PUSH_FLAGS } from '../context/worktreeGit.js';
 
 export interface SyncCandidate extends DocFinding {
   /** what in the code changed */
@@ -65,12 +65,12 @@ const has = (bin: string) => {
 export function defaultForge(): DocsForge | undefined {
   if (forgeOverride) return forgeOverride;
   if (has('gh')) return { name: 'github (gh)', async openPullRequest(r) {
-    execFileSync('git', [...hardenedPushArgs(), 'push', '-u', 'origin', r.branch], { cwd: r.repoDir, stdio: 'ignore', timeout: 120_000 });
+    execFileSync('git', [...hardenedPushArgs(r.repoDir), 'push', ...PUSH_FLAGS, '-u', 'origin', r.branch], { cwd: r.repoDir, stdio: 'ignore', timeout: 120_000 });
     const url = execFileSync('gh', ['pr', 'create', '--head', r.branch, '--base', r.base, '--title', r.title, '--body', r.body, '--draft'], { cwd: r.repoDir, timeout: 120_000 }).toString().trim();
     return { url };
   } };
   if (has('glab')) return { name: 'gitlab (glab)', async openPullRequest(r) {
-    execFileSync('git', [...hardenedPushArgs(), 'push', '-u', 'origin', r.branch], { cwd: r.repoDir, stdio: 'ignore', timeout: 120_000 });
+    execFileSync('git', [...hardenedPushArgs(r.repoDir), 'push', ...PUSH_FLAGS, '-u', 'origin', r.branch], { cwd: r.repoDir, stdio: 'ignore', timeout: 120_000 });
     const url = execFileSync('glab', ['mr', 'create', '--source-branch', r.branch, '--target-branch', r.base, '--title', r.title, '--description', r.body, '--draft', '--yes'], { cwd: r.repoDir, timeout: 120_000 }).toString().trim();
     return { url };
   } };

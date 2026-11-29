@@ -20,7 +20,7 @@ if [ "${1:-}" = "--rerun" ]; then
   # T025: command.txt is data (it can come from a published or downloaded result directory): it is never evaluated by
   # a shell. It is parsed into an argument list (bare words of [A-Za-z0-9_@%+=:,./-] and single-quoted strings, the
   # only forms `tug bench` writes) and run as an argv. Anything else (; | & $ ` ( ) < > double quotes, newlines) is refused.
-  parsed=$(CMD="$cmd" node -e '
+  parsed=$(CMD="$cmd" ROOT="$ROOT" node -e '
     const s = process.env.CMD.replace(/\n$/, "");
     const Q = String.fromCharCode(39);
     const out = [];
@@ -53,22 +53,45 @@ if [ "${1:-}" = "--rerun" ]; then
     }
     // Values that decide what code runs: host isolation, task data and agent builds from outside the bench data of this repository,
     // and container images that are not known ones, are refused (re-run those by hand).
+    const fs = require("fs"), path = require("path");
+    const ROOT = process.env.ROOT;
     const rules = {
       isolation: [/^docker$/, "only `--isolation docker` is accepted on a re-run"],
-      data: [/^evals\/bench(?:\/[\w.@%+=,-]+)*$/, "--data must be a path under evals/bench (no absolute or .. paths)"],
-      "agent-version": [/^(?:tugline@)?\d+\.\d+\.\d+(?:[-+][\w.]+)?$/, "--agent-version must be a published version number, not a path or URL"],
+      "agent-version": [/^(?:tugline@)?\d+\.\d+\.\d+$/, "--agent-version must be a plain version number like 1.6.1, not a path, URL or tag"],
       image: [/^(?:python:[\w.-]+|tugline\/bench-python:[\w.-]+|jefzda\/sweap-images:[\w.-]+)$/, "--image is not one of the known bench images"],
     };
-    const rest = out.slice(2);
-    rest.forEach((a, i) => {
-      const m = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(a);
-      if (!m || !rules[m[1]]) return;
-      const v = m[2] !== undefined ? m[2] : rest[i + 1];
-      if (v === undefined || !rules[m[1]][0].test(v) || /\.\./.test(m[1] === "data" ? v : "")) fail(rules[m[1]][1]);
-    });
+    // --data is resolved against the repository (the script cd-s there), through realpath, and must stay inside evals/bench
+    const dataOk = (v) => {
+      if (v === undefined || path.isAbsolute(v)) return null;
+      try {
+        const base = fs.realpathSync(path.join(ROOT, "evals", "bench"));
+        const real = fs.realpathSync(path.resolve(ROOT, v));
+        return real === base || real.startsWith(base + path.sep) ? real : null;
+      } catch (e) { return null; }
+    };
+    let sawIsolation = false;
+    for (let k = 2; k < out.length; k++) {
+      const m = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(out[k]);
+      if (!m) continue;
+      const name = m[1];
+      if (name !== "data" && !rules[name]) continue;
+      const inline = m[2] !== undefined;
+      const v = inline ? m[2] : out[k + 1];
+      if (name === "data") {
+        const real = dataOk(v);
+        if (!real) fail("--data must be a path under evals/bench of this repository (no absolute, .. or symlinked-out paths)");
+        if (inline) out[k] = "--data=" + real; else out[k + 1] = real;
+      } else {
+        if (v === undefined || !rules[name][0].test(v)) fail(rules[name][1]);
+        if (name === "isolation") sawIsolation = true;
+      }
+    }
+    if (!sawIsolation) out.push("--isolation", "docker");
     process.stdout.write(out.slice(1).join("\n") + "\n");
   ') || exit 1
   mapfile -t args <<< "$parsed"
+  cd "$ROOT"
+  unset TUG_BENCH_ISOLATION
   read -r -a tugcmd <<< "$tug"
   "${tugcmd[@]}" "${args[@]}"
   exit $?
