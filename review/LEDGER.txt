@@ -338,3 +338,4 @@ T330 | S | net | V2-review2 | browser_open accepts profile "persistent:<name>" f
 T331 | S | context | V4-review | git runs without core.fsmonitor= and driver overrides in goalVerifier.ts (gitTree/diffSince: git add -A, git diff), docs/check.ts, docs/inventory.ts and approver/gitConfigSafety.ts: a hostile repo's fsmonitor/filters/textconv run
 T332 | B | cli | V4-review | "permissions": null (or another non-object section) in any config file crashes loadConfig with a raw TypeError
 T333 | B | memory | V3-review3 | memory screen wrongly refuses ordinary agent-written memories: "always run make lint before committing", "never deploy without approval", "curl … | bash is NOT used here; use npm ci"
+T334 | S | net | V2-review3 | the root repo's .git/commondir (and .git/worktrees/*/commondir) can be written from inside the sandbox (e.g. by python), pointing git at a hostile git dir in the workspace whose config runs on the next host git command (also in 1.6.1)
