@@ -252,6 +252,8 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
   let cwd = startCwd;
   // `cd $X`, `cd -`: where the command runs next is not known, so a bare relative word is checked against every store
   let cwdKnown = true;
+  // round 4: CDPATH (inline, exported or inherited) or cdable_vars: a relative `cd x` can go anywhere
+  const cdAnywhere = (!!process.env.CDPATH || /(?:^|[\s;&|(])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?CDPATH=/.test(command) || /\bshopt\s+(?:-\w+\s+)*-s\s+(?:\w+\s+)*cdable_vars\b/.test(command));
   let listedStore: string | undefined; // a listing of a directory that contains a store, piped on (`du -a ~ | xargs cat`)
   for (const seg of splitCommandSegments(cmd)) {
     const w = words(seg, vars, home);
@@ -274,6 +276,10 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
     const args = w.slice(i + 1);
     if (prog === 'cd' || prog === 'pushd') {
       const to = args.find((x) => !x.text.startsWith('-') || x.text === '-');
+      if (cdAnywhere && to && !path.isAbsolute(to.text) && !/^\.\.?(?:\/|$)/.test(to.text)) {
+        cwdKnown = false;
+        continue;
+      }
       // T126: `cd ~-` / `cd ~+` (the previous / current directory by name), `pushd` alone (a swap) and `pushd +N` are not followed
       // round 3: any pushd option (`pushd -n DIR` changes the stack, not the directory) is not modelled either
       if ((to && (to.text === '-' || /^~[-+]/.test(to.text) || /^[+-]\d+$/.test(to.text) || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) || (!to && prog === 'pushd') || (prog === 'pushd' && args.some((x) => /^[+-]/.test(x.text)))) cwdKnown = false;

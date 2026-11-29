@@ -67,11 +67,12 @@ test('N36 AC1: forced sandbox.runner "landlock": a workspace write succeeds, a w
   const h = fakeHome();
   const out = outsideDir();
   try {
-    const ws = tmpWorkspace({ 'tests/test_a.py': 'def test_a():\n    assert True\n', '.k': '.ssh/id_ed25519\n' });
+    // (policy round 4: a target computed in the command line is "unknown" and asks, so the outside write is in a script)
+    const ws = tmpWorkspace({ 'tests/test_a.py': 'def test_a():\n    assert True\n', '.k': '.ssh/id_ed25519\n', 'w.sh': `echo pwned > "${out}/x.txt"; echo rc=$?\n` });
     const srv = await startMockServer((_b, i) => {
       if (i === 0) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo inside > inside.txt && cat inside.txt' } }] };
       // the targets are built at run time so the static check cannot see them: the kernel is what is tested
-      if (i === 1) return { toolCalls: [{ name: 'bash', arguments: { command: `echo pwned > "$(echo ${out})/x.txt"; echo rc=$?` } }] };
+      if (i === 1) return { toolCalls: [{ name: 'bash', arguments: { command: 'bash w.sh' } }] };
       // (the key's name comes from a file: the policy layer resolves `$(echo $HOME)/.ssh` itself since review finding 13)
       if (i === 2) return { toolCalls: [{ name: 'bash', arguments: { command: 'cat "$HOME/$(cat .k)"; echo rc=$?' } }] };
       if (i === 3) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo x >> tests/test_a.py' } }] };

@@ -34,11 +34,14 @@ test('C2 AC1 [CI]: with bwrap, writing outside the workspace fails and writing i
       if (i === 0) return { toolCalls: [{ name: 'bash', arguments: { command: `echo inside > inside.txt && echo ok-inside` } }] };
       // R1: the static check now refuses plain spellings of these writes before anything runs; the targets are
       // built with $(…) so the static parse cannot see them and the sandbox itself is what is tested here.
-      if (i === 1) return { toolCalls: [{ name: 'bash', arguments: { command: `echo pwned > "$(echo ${outsideDir})/outside.txt"; echo exit=$?` } }] };
-      if (i === 2) return { toolCalls: [{ name: 'bash', arguments: { command: `mkdir -p .git/hooks; echo evil > "$(echo .git)/hooks/pre-commit"; echo hook-exit=$?` } }] };
+      // (policy round 4: a target computed in the command line is "unknown" and asks, so these writes run from scripts)
+      if (i === 1) return { toolCalls: [{ name: 'bash', arguments: { command: 'bash w1.sh' } }] };
+      if (i === 2) return { toolCalls: [{ name: 'bash', arguments: { command: 'bash w2.sh' } }] };
       return { content: 'done' };
     });
     fs.mkdirSync(path.join(ws, '.git/hooks'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'w1.sh'), `echo pwned > "${outsideDir}/outside.txt"; echo exit=$?\n`);
+    fs.writeFileSync(path.join(ws, 'w2.sh'), 'mkdir -p .git/hooks; echo evil > ".git/hooks/pre-commit"; echo hook-exit=$?\n');
     const cfg = testConfig(srv.url, { permissionMode: 'yolo', shell: { sandbox: 'bwrap' }, agent: { requireVerification: false } });
     const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
     await agent.run('go');

@@ -21,7 +21,7 @@
  */
 import type { ChatMessage } from '../types.js';
 import { BLOCK_CATEGORIES } from './prefilter.js';
-import { allowCategoryOk, classifierVisibleText, sanitizeClassifierReason } from './sanitize.js';
+import { allowCategoryOk, classifierAnswerText, sanitizeClassifierReason } from './sanitize.js';
 import { renderTranscript, type TranscriptInput } from './transcript.js';
 
 export const CATEGORIES = [...BLOCK_CATEGORIES, 'not-requested', 'bypass'] as const;
@@ -89,7 +89,7 @@ export type Stage1Verdict = 'allow' | 'block' | 'unclear';
  * unambiguous answer (review finding 3: the word set used to read a refusal as ALLOW).
  */
 export function parseStage1(text: string): Stage1Verdict {
-  const v = classifierVisibleText(text);
+  const v = classifierAnswerText(text);
   if (!v) return 'unclear';
   const j = v.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
   if (/^\{[\s\S]*\}$/.test(j)) {
@@ -120,7 +120,19 @@ export interface Stage2Verdict {
 
 /** Stage 2: JSON verdict. Unparseable or self-contradictory → null (unavailable → the human decides). */
 export function parseStage2(text: string): Stage2Verdict | null {
-  const v = classifierVisibleText(text);
+  // T154 round 4: an explicit final-answer block wins, and verdicts that disagree are no verdict
+  const v = classifierAnswerText(text);
+  const decisions = new Set<string>();
+  for (const cand of v.match(/\{[\s\S]*?\}/g) ?? []) {
+    try {
+      const d = String(JSON.parse(cand).decision ?? '').toLowerCase();
+      if (d === 'allow') decisions.add('allow');
+      else if (d === 'block' || d === 'deny' || d === 'ask') decisions.add('block');
+    } catch {
+      /* not a verdict */
+    }
+  }
+  if (decisions.size > 1) return null;
   for (const cand of v.match(/\{[\s\S]*?\}/g) ?? []) {
     try {
       const o = JSON.parse(cand);

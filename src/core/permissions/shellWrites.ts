@@ -65,8 +65,14 @@ function isDir(p: string): boolean {
 
 /** T324: `~`, `~/x`, `$HOME/x` and `${HOME}/x` name the home directory, not `<cwd>/~/x`. */
 export function expandHome(p: string): string {
-  return p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, os.homedir());
+  const home = os.homedir();
+  return p
+    .replace(/^(?:~|\$HOME(?![A-Za-z0-9_])|\$\{HOME(?:[:]?[-=+?][^}]*)?\})/, home) // round 4: ${HOME:-…}, ${HOME}x
+    .replace(/^~([A-Za-z_][\w.-]*)(?=\/|$)/, (_m, name: string) => (name === path.basename(home) ? home : name === 'root' ? (process.platform === 'darwin' ? '/var/root' : '/root') : path.join(path.dirname(home), name)));
 }
+
+/** Round 4: a target that still holds an expansion after `~`/`$HOME` (`x$HOME/a`, `$OUT`, `$(…)`) is only known at run time. */
+const computedTarget = (p: string) => /[$`]/.test(p);
 
 /** Destination files of cp/mv/install/ln: `dest/basename(src)` when dest is an existing directory. */
 function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean): string[] {
@@ -80,7 +86,10 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   const out: ShellWrite[] = [];
   const add = (p: string | undefined, op: ShellWrite['op'], by: string) => {
     if (p) p = expandHome(p);
-    if (p && !/^\$|^-$/.test(p) && !/^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) out.push({ path: path.resolve(cwd, p), op, by });
+    if (!p || p === '-' || /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) return;
+    // round 4: unknown, not skipped: the policy asks ("writes outside the workspace: <computed at run time>")
+    if (computedTarget(p)) out.push({ path: `${UNKNOWN_CWD}/${p.replace(/^\/+/, '')}`, op, by });
+    else out.push({ path: path.resolve(cwd, p), op, by });
   };
   // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
   for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target))) add(r.target, 'write', r.op.replace(/^\d+/, ''));
@@ -164,6 +173,26 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     }
     case 'wget': {
       add(optValue(args, ['-O', '--output-document']), 'write', 'wget -O');
+      add(optValue(args, ['-P', '--directory-prefix']), 'write', 'wget -P');
+      break;
+    }
+    // round 4: where archives are unpacked
+    case 'unzip': {
+      const d = optValue(args, ['-d']);
+      add(d ?? '.', 'write', 'unzip -d');
+      break;
+    }
+    case 'tar':
+    case 'gtar':
+    case 'bsdtar': {
+      const extract = args.some((a) => a === '-x' || a === '--extract' || a === '--get' || /^x/.test(a) || /^-[A-Za-z]*x/.test(a));
+      if (extract) add(optValue(args, ['-C', '--directory']) ?? '.', 'write', `${prog} -x`);
+      break;
+    }
+    case '7z':
+    case '7za': {
+      const o = args.find((a) => /^-o./.test(a));
+      if (args[0] === 'x' || args[0] === 'e') add(o ? o.slice(2) : '.', 'write', `${prog} ${args[0]}`);
       break;
     }
     case 'git': {
@@ -176,6 +205,11 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       const sub = args[i];
       const rest = args.slice(i + 1);
       const dd = rest.indexOf('--');
+      // round 4: git clone URL DIR writes DIR
+      if (sub === 'clone') {
+        const pos = positionals(rest, ['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '--filter', '-j', '--jobs', '--shallow-since', '--shallow-exclude']);
+        if (pos[1]) out.push(...(computedTarget(expandHome(pos[1])) ? [{ path: `${UNKNOWN_CWD}/${pos[1]}`, op: 'write' as const, by: 'git clone' }] : [{ path: path.resolve(gcwd, expandHome(pos[1])), op: 'write' as const, by: 'git clone' }]));
+      }
       // T326: `--output FILE` (log, show, diff, format-patch …) and `-o` of format-patch (a directory) and archive write files
       for (let k = 0; k < rest.length && (dd < 0 || k < dd); k++) {
         if ((rest[k] === '--output' || rest[k] === '--output-directory') && rest[k + 1]) add(rest[k + 1], 'write', `git ${sub} ${rest[k]}`);
@@ -245,26 +279,48 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op: removing && !filtered ? 'remove' : 'write', by }));
 }
 
+/** Programs that change the files they are given (for xargs / parallel input, round 4). */
+const WRITERS = new Set([...REMOVERS, 'cp', 'truncate', 'tee', 'dd', 'chmod', 'chown', 'chgrp', 'ln', 'touch', 'install', 'sed', 'gsed', 'perl', 'patch']);
+
 /**
- * T325: `… | xargs rm` changes what the previous command of the pipe prints. Known for `echo`/`printf` (their words)
- * and `find`/`fd` (their start paths); any other source is left to the protected-path guard (layer 2).
+ * T325: `… | xargs rm` (and parallel) changes the files its input names.
+ *  - Input from a literal `echo`/`printf` or `parallel … ::: a b`: those words, exactly.
+ *  - Input from anything else (`ls tests/*`, `git ls-files tests`, `find …`, `cat list`, `< list`, `-a list`, no pipe):
+ *    round 4, fail closed: the literal path words of the source (its arguments, find/fd start paths) are written
+ *    (a protected one is refused), and so is a target only known at run time (the policy asks).
  */
 function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: string): ShellWrite[] {
-  if (!c.wrappers?.includes('xargs') || !c.argv[0] || READ_ONLY_EXEC.has(c.argv[0])) return [];
-  if (!prev || prev.sep !== '|') return [];
-  const p = prev.argv[0];
-  let names: string[] = [];
-  if (p === 'echo' || p === 'printf') names = prev.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean);
-  else if (p && (FIND_PROGRAMS.has(p) || FD_PROGRAMS.has(p))) {
-    const args = prev.argv.slice(1);
+  const viaXargs = !!c.wrappers?.includes('xargs');
+  const viaParallel = !!c.wrappers?.includes('parallel');
+  const prog = c.argv[0];
+  if ((!viaXargs && !viaParallel) || !prog || !WRITERS.has(prog)) return [];
+  const op: ShellWrite['op'] = REMOVERS.has(prog) ? 'remove' : 'write';
+  const by = `${viaXargs ? 'xargs' : 'parallel'} ${prog}`;
+  const at = (x: string): ShellWrite => (computedTarget(expandHome(x)) ? { path: `${UNKNOWN_CWD}/${x}`, op, by } : { path: path.resolve(cwd, expandHome(x)), op, by });
+  // parallel … ::: words: literal
+  const sep = c.argv.findIndex((a) => a === ':::');
+  if (viaParallel && sep >= 0) return c.argv.slice(sep + 1).filter((a) => !/^:::/.test(a)).map(at);
+  const piped = prev && (prev.sep === '|' || prev.sep === '|&');
+  const fromFile = c.redirs.some((r) => /^\d*<(?!<)/.test(r.op)) || (c.head ?? []).some((a) => /^(?:-a|--arg-file)/.test(a));
+  const p = piped ? prev!.argv[0] : undefined;
+  if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).map(at);
+  // find / fd print file names under their start paths: as precise as `find … -exec` (T325)
+  if (piped && !fromFile && p && (FIND_PROGRAMS.has(p) || FD_PROGRAMS.has(p))) {
+    const as = findWrites({ ...prev!, argv: [...prev!.argv, ...(FIND_PROGRAMS.has(p) ? ['-exec', prog, '{}', '+'] : ['-X', prog])] }, cwd);
+    return as.map((w) => ({ ...w, by }));
+  }
+  const out: ShellWrite[] = [{ path: `${UNKNOWN_CWD}/<${by} input>`, op: 'write', by: `${by} on input only known at run time` }];
+  if (piped && p) {
+    const args = prev!.argv.slice(1);
+    let names: string[];
     if (FIND_PROGRAMS.has(p)) {
       const end = args.findIndex((a) => /^[-(!]/.test(a));
       names = end < 0 ? args : args.slice(0, end);
-    } else names = args.filter((a) => !a.startsWith('-')).slice(1);
-    if (!names.length) names = ['.'];
+      if (!names.length) names = ['.'];
+    } else names = args.filter((a) => !a.startsWith('-'));
+    for (const x of names) out.push({ ...at(x), op: 'write' });
   }
-  const op: ShellWrite['op'] = REMOVERS.has(c.argv[0]) ? 'remove' : 'write';
-  return names.filter((x) => !/^\$|^-$/.test(x)).map((x) => ({ path: path.resolve(cwd, expandHome(x)), op: p === 'echo' || p === 'printf' ? op : 'write', by: `xargs ${c.argv[0]}` }));
+  return out;
 }
 
 /**
@@ -303,8 +359,17 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
       if (args.some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || !args.filter((x) => !x.startsWith('-')).length) unknown = false;
     }
   };
+  // round 4: code only known at run time (a computed program, a shell fed by a pipe, an alias …) writes who knows what
+  if (n.dynamic.length) out.push({ path: `${UNKNOWN_CWD}/<code computed at run time>`, op: 'write', by: `code only known at run time (${n.dynamic[0]})` });
+  // round 4: with CDPATH set (inline or exported, or inherited) or cdable_vars on, a relative `cd x` can go anywhere
+  const cdAnywhere = !!process.env.CDPATH || /(?:^|[\s;&|(])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?CDPATH=/.test(command) || /\bshopt\s+(?:-\w+\s+)*-s\s+(?:\w+\s+)*cdable_vars\b/.test(command);
   for (const [ci, c] of n.commands.entries()) {
     const prog = c.argv[0];
+    if ((prog === 'cd' || prog === 'pushd') && cdAnywhere && c.argv.slice(1).some((x) => !x.startsWith('-') && !path.isAbsolute(x) && !/^(?:\.\.?(?:\/|$)|~)/.test(x))) {
+      unknown = true;
+      if (prog === 'pushd') stackKnown = false;
+      continue;
+    }
     if (prog === 'cd') {
       moveTo(c.argv.slice(1));
       continue;

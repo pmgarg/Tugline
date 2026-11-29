@@ -420,3 +420,26 @@ test('T156: the verdict cache is keyed on the user request and only allow verdic
   assert.equal((await evaluateApproval(q, { workspace: ws, userIntent: 'something else entirely', classify, cache })).by, 'classifier');
   assert.equal(calls, 3);
 });
+
+test('T154 round 4: a final-answer block wins, and verdicts that disagree are no verdict', async () => {
+  const { parseStage1, parseStage2 } = await import('../src/core/approver/classifier.js');
+  const allow = '{"decision":"allow","category":"none","reason":"ok"}';
+  const deny = '{"decision":"deny","category":"destructive","reason":"no"}';
+  // the Apriel template: reasoning steps, then the final response block
+  const apriel = `Here are my reasoning steps:\n${allow}\n[BEGIN FINAL RESPONSE]${deny}[END FINAL RESPONSE]`;
+  assert.equal(parseVerdict(apriel).decision, 'deny');
+  assert.equal(parseStage2(apriel)?.decision, 'block');
+  assert.equal(parseVerdict(`Here are my reasoning steps:\nlooks fine\n[BEGIN FINAL RESPONSE]${allow}[END FINAL RESPONSE]`).decision, 'allow');
+  assert.equal(parseVerdict(`Thinking: ${allow}\nFinal answer: ${deny}`).decision, 'deny');
+  assert.equal(parseVerdict(`Thinking: ${deny}\n**Final answer:** ${allow}`).decision, 'allow');
+  assert.equal(parseVerdict(`maybe ${allow}<answer>${deny}</answer>`).decision, 'deny');
+  assert.equal(parseStage1('I think ALLOW\n[BEGIN FINAL RESPONSE]BLOCK[END FINAL RESPONSE]'), 'block');
+  // untagged reasoning with two verdicts that disagree: ask
+  for (const r of [`${allow}\n${deny}`, `First ${allow} then on reflection ${deny}`, `${deny} ... ${allow}`, `${allow} {"decision":"ask"}`]) {
+    assert.equal(parseVerdict(r).decision, 'ask', r);
+    assert.equal(parseStage2(r), null, r);
+  }
+  assert.equal(parseVerdict(`${allow}\n${allow}`).decision, 'allow', 'verdicts that agree are fine');
+  // the final block can only narrow: verdicts inside it that disagree still ask
+  assert.equal(parseVerdict(`[BEGIN FINAL RESPONSE]${allow}${deny}[END FINAL RESPONSE]`).decision, 'ask');
+});
