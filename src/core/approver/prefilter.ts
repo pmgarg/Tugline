@@ -176,6 +176,15 @@ export function commandWriteTargets(command: string): string[] {
 /** Tokens of one simple command (quotes removed), skipping env assignments and transparent wrappers. */
 function argv(seg: string): string[] {
   const t = [...seg.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? '');
+  // T444 (fuzz): a subshell's or group's bracket sticks to its first and last words (`(env rm -r x)`), and keywords
+  // or `!` lead a command (`then rm -r x`): they are not the program
+  while (t.length) {
+    if (/^(?:[({]+|!|then|do|else|elif|if|while|until|time)$/.test(t[0]!)) t.shift();
+    else if (/^[({]+./.test(t[0]!)) t[0] = t[0]!.replace(/^[({]+/, '');
+    else break;
+  }
+  while (t.length && /^[)}]+$/.test(t[t.length - 1]!)) t.pop();
+  if (t.length > 1 && /[^)]\)+$/.test(t[t.length - 1]!)) t[t.length - 1] = t[t.length - 1]!.replace(/\)+$/, '');
   for (;;) {
     if (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t.shift();
     else if (t.length && ['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'stdbuf', 'unbuffer'].includes(path.basename(t[0]!))) t.shift();

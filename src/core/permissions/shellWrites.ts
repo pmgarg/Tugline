@@ -298,7 +298,8 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
   // T441: the files other programs write because the command line names them (output options, output operands,
   // prefixes, in-place rewrites, archives, patches): one table (shellWriters.ts); a program no table knows that gets a
   // long output option (`--output F`) writes F too
-  const raw = c.rawArgv?.length ? c.rawArgv : c.argv;
+  // (bash expands globs before the program sees them: `bzip2 tests/*.ts` compresses each match)
+  const raw = (c.rawArgv?.length ? c.rawArgv : c.argv).flatMap((w, k) => (k > 0 && /[*?[]/.test(w) && !/[\s{}$]/.test(w) ? globNames(cwd, w) : [w]));
   const stdin = c.redirs.find((r) => r.op === '<')?.target;
   const named = NAMED_WRITERS.has(prog) ? namedWrites(raw, cwd, stdin) : undefined;
   for (const x of named?.writes ?? []) add(x.path, x.op, x.by);
@@ -495,17 +496,30 @@ export function inlineFileWrites(code: string): { targets: { path: string; op: S
 
 /** T345: the names a glob operand expands to in `cwd` (its last segment; directories as written), or the word itself. */
 function globNames(cwd: string, w: string): string[] {
-  const base = path.basename(w);
-  if (!/[*?[]/.test(base) || /[*?[]/.test(path.dirname(w))) return [w];
-  const dir = path.dirname(w);
-  let names: string[] = [];
-  try {
-    const m = picomatch(base, { dot: base.startsWith('.') });
-    names = fs.readdirSync(path.resolve(cwd, expandHome(dir))).filter((n) => m(n)).slice(0, 500);
-  } catch {
-    /* not a directory */
+  if (!/[*?[]/.test(w)) return [w];
+  // each segment in turn (`t*s/a.test.ts`, `*/sub/*.ts`): directories as written, glob segments matched against
+  // what exists (round 2: a glob in a directory part used to be taken literally)
+  const segs = w.split('/');
+  let partial: string[] = [w.startsWith('/') ? '/' : ''];
+  for (const [k, seg] of segs.entries()) {
+    if (k === 0 && seg === '') continue;
+    const next: string[] = [];
+    for (const pre of partial) {
+      if (!/[*?[]/.test(seg)) {
+        next.push(pre ? path.join(pre, seg) : seg);
+        continue;
+      }
+      try {
+        const m = picomatch(seg, { dot: seg.startsWith('.') });
+        for (const n of fs.readdirSync(path.resolve(cwd, expandHome(pre || '.')))) if (m(n)) next.push(pre ? path.join(pre, n) : n);
+      } catch {
+        /* not a directory */
+      }
+    }
+    partial = next.slice(0, 500);
+    if (!partial.length) return [w];
   }
-  return names.length ? names.map((n) => (dir === '.' && !w.startsWith('./') ? n : path.join(dir, n))) : [w];
+  return partial.length ? partial : [w];
 }
 
 /** T352: the file name a download of `url` is saved under (the last path segment; index.html when there is none). */

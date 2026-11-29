@@ -22,7 +22,7 @@ import path from 'node:path';
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
 /** `lit` (T362): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
-type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
+type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean; qd?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -354,6 +354,8 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     }
     const tok: Extract<Tok, { k: 'word' }> = nested.length > n0 ? { k: 'word', v: w, subs: nested.slice(n0) } : { k: 'word', v: w };
     if (quotedDollar && live0() === quotedCount) tok.lit = true;
+    // T443: some `$` of the word is literal text (quoted)
+    if (quotedDollar) tok.qd = true;
     out.push(tok);
     if (awaiting) {
       pending.push({ ...awaiting, delim: w });
@@ -1007,6 +1009,7 @@ export function normalizeCommand(command: string): Normalized {
     const redirs: string[] = [];
     const rawRedirs: { op: string; target: string }[] = [];
     const heredocs: string[] = [];
+    const literalDollar = new Set<number>();
     for (let k = 0; k < cmd.length; k++) {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
@@ -1026,13 +1029,17 @@ export function normalizeCommand(command: string): Normalized {
         if (tk.subs) wordSubs.push(...tk.subs);
         // expansion of a known variable is split into words, as the shell does for unquoted ones
         const e = tk.lit ? tk.v : expand(tk.v);
+        if (tk.qd) literalDollar.add(words.length);
         words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
     if (words.length && words.every((w) => ASSIGN.test(w))) {
-      for (const w of words) {
+      for (const [k, w] of words.entries()) {
         const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w);
-        if (m) vars.set(m[1]!, m[2]!);
+        // T443 (fuzz): a value with a literal (quoted) `$` or backquote (`T='${HOME}/x'`) is not expanded again where
+        // the variable is used: substituting its text would turn it into `$HOME/x`; the variable stays computed
+        if (m && literalDollar.has(k) && /[$`]/.test(m[2]!)) vars.delete(m[1]!);
+        else if (m) vars.set(m[1]!, m[2]!);
       }
     }
     if (words.length || redirs.length) {

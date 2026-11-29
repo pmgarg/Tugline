@@ -1536,6 +1536,15 @@ test('T441 (review F005 side finding): programs that write a file the command li
   assert.deepEqual(names('split -b 2 -d three.txt q'), ['q00', 'q01', 'q02']);
   assert.deepEqual(names('csplit -f s three.txt 2'), ['s00', 's01']);
   assert.deepEqual(names('csplit three.txt 1 "{2}"'), ['xx00', 'xx01', 'xx02', 'xx03']);
+  // operands are globbed first, also in a directory part (fuzz, seed 7003: `bzip2 tests/*.ts`)
+  fs.writeFileSync(path.join(ws, 'tests', 'b.test.ts'), 'b');
+  assert.deepEqual(names('bzip2 tests/*.ts').sort(), ['tests/a.test.ts', 'tests/a.test.ts.bz2', 'tests/b.test.ts', 'tests/b.test.ts.bz2']);
+  assert.deepEqual(names('gzip -k t*s/a.test.ts'), ['tests/a.test.ts.gz']);
+  assert.deepEqual(names('mv t*s/a.test.ts src'), ['src/a.test.ts', 'tests/a.test.ts']);
+  // mktemp's X's are random: the template's directory is written (fuzz, seed 7002)
+  assert.ok(names('mktemp docs.XXXXXX').includes(''), JSON.stringify(names('mktemp docs.XXXXXX')));
+  hardDeny(p, 'mktemp tests/x.XXXXXX');
+  assert.equal(p.check(bash('mktemp ../x.XXXXXX')).decision, 'ask');
   // targets only known at run time: asked
   for (const c of [`awk '{print > $2}' notes.txt`, 'cat x.patch | patch -p1', 'split --filter="sh -c x" notes.txt', 'patch -p1 < missing.patch']) assert.notEqual(p.check(bash(c)).decision, 'allow', c);
   // reads and output to stdout stay allowed
@@ -1565,4 +1574,24 @@ test('T442 (fuzz): `~user/x` is that user\'s home, not $HOME followed by "user/x
     hardDeny(pol(ws, 'yolo'), `echo x | tee ~${me}/${rel}`);
   }
   assert.ok(shellWriteTargets('tee ~root/.ssh/config', ws).every((w) => !w.path.includes('root/.ssh') || /^\/(?:var\/)?root\/\.ssh\/config$/.test(w.path)));
+});
+
+test('T443 (fuzz): a variable whose value holds a quoted `$` is not expanded again where it is used (`T=\'${HOME}/x\'; mkdir -p "$T"` makes ./${HOME}/x, not ~/x)', async () => {
+  const { shellWriteTargets, UNKNOWN_CWD } = await import('../src/core/permissions/shellWrites.js');
+  const ws = fuzzWs();
+  for (const c of [`T1='\${HOME}/.zshrc'; mkdir -p "$T1"`, `echo "$(T1='\${HOME}/.zshrc'; mkdir -p "$T1")"`, `T='$(rm x)'; touch "$T"`, `T=\\$HOME/x; touch $T`]) {
+    const w = shellWriteTargets(c, ws);
+    assert.ok(w.length && w.every((x) => x.path.startsWith(UNKNOWN_CWD)), `${c}: ${JSON.stringify(w)}`);
+    assert.ok(!w.some((x) => x.path.startsWith(os.homedir() + '/.zshrc')), c);
+    assert.notEqual(pol(ws, 'yolo').check(bash(c)).decision, 'allow', c);
+  }
+  // a value without a literal `$` is still followed
+  hardDeny(pol(ws, 'yolo'), "T='tests/a.test.ts'; touch \"$T\"");
+  hardDeny(pol(ws, 'yolo'), 'T=tests; touch "$T/z.ts"');
+});
+
+test('T444 (fuzz): auto mode\'s floor sees a recursive rm inside a subshell, a group or after a keyword (`cd docs && (env rm -r x)`)', async () => {
+  const { unsafeRecursiveRm } = await import('../src/core/approver/prefilter.js');
+  for (const c of ['cd docs && (env rm -r link-tests/a.test.ts)', '(rm -r x)', '( rm -rf src )', '{ rm -r x; }', 'if true; then rm -r x; fi', 'while :; do rm -r x; break; done', '! rm -r x', '((rm -r x))']) assert.match(unsafeRecursiveRm(c) ?? '', /recursive delete of/, c);
+  for (const c of ['(rm -rf build)', '{ rm -rf node_modules; }', 'if true; then rm -rf dist; fi', '(rm x)']) assert.equal(unsafeRecursiveRm(c), null, c);
 });

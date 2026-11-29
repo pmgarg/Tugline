@@ -522,7 +522,10 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
       const t = p.pos[0];
       if (t === undefined) break;
       const dir = vals(p, '-p', '--tmpdir')[0];
-      w(dir !== undefined ? path.join(dir, t) : t, 'mktemp');
+      const at = dir !== undefined ? path.join(dir, t) : t;
+      // the X's become random characters: the new entry is somewhere in the template's directory
+      w(at, 'mktemp');
+      w(path.dirname(at), 'mktemp (a new name in this directory)');
       break;
     }
     case 'mkfifo':
