@@ -25,6 +25,7 @@ import type { BrowserAction, DesktopAction, Expect } from '../types.js';
 import { validateExpect } from '../expect/evaluate.js';
 import { withUntrustedMeta, wrapUntrusted } from '../../util/untrusted.js';
 import { onKill } from '../policy/index.js';
+import { experimentalEnabled } from '../../experimental.js';
 import { perceptionConfig } from '../browser/config.js';
 import { drawMarks, markCandidates } from '../perception/marks.js';
 import { centre, ocrRegions, renderRegions } from '../perception/ocr.js';
@@ -631,7 +632,7 @@ const PROVIDED_TOOLS = DESKTOP_TOOLS.map(withUntrustedMeta);
 
 registerToolProvider({
   id: 'desktop',
-  tools: (cfg, env) => (desktopConfig(cfg).enabled && env.depth === 0 ? PROVIDED_TOOLS : []),
+  tools: (cfg, env) => (experimentalEnabled(cfg, 'desktop') && desktopConfig(cfg).enabled && env.depth === 0 ? PROVIDED_TOOLS : []),
 });
 
 // ------------------------------------------------------------ loop integration
@@ -653,7 +654,7 @@ registerAgentExtension({
   id: 'desktop',
   onRunStart: (a) => {
     const cfg = desktopConfig(a.config);
-    if (!cfg.enabled) return;
+    if (!cfg.enabled || !experimentalEnabled(a.config, 'desktop')) return;
     const ag = a.agent as { abort?: () => void };
     if (typeof ag?.abort === 'function') runningAgents.set(`${a.sessionId}:${a.depth}`, ag as { abort(): void });
     // Watch the STOP file for the whole run, not only while a desktop call is in flight.

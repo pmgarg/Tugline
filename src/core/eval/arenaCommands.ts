@@ -10,6 +10,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import type { HarnessConfig } from '../config.js';
 import { registerSlashCommand } from '../commands.js';
+import { experimentalBlocked } from '../experimental.js';
 import type { BoardUI } from '../context/worktreeBoard.js';
 import { splitArgs } from '../context/worktreeCommands.js';
 import type { PermissionMode } from '../types.js';
@@ -182,6 +183,8 @@ export async function arenaCli(argv: string[], ctx: { config: HarnessConfig; wor
 
 /** `tug arena` entry used by the CLI registration (eval/commands.ts). */
 export async function arenaCliCommand(argv: string[], ctx: { config: HarnessConfig; workspace: string; write: (t: string) => void }): Promise<number> {
+  // v1.8 F017/F018: the arena is experimental and off by default
+  if (experimentalBlocked(ctx.config, 'arena', (t) => ctx.write(t))) return 2;
   let rl: readline.Interface | undefined;
   const ask = process.stdin.isTTY
     ? async (q: string, options?: string[]) => {
@@ -214,6 +217,7 @@ registerSlashCommand({
   description: 'several models or agents on one task, side by side in parallel worktrees; pick the winner',
   usage: 'start --models a,b [--agents cline] "<prompt>" | status | steer <label> <text> | stop [label] | pick <label> | discard',
   async run(args, ctx) {
+    if (experimentalBlocked(ctx.config, 'arena', (t) => ctx.write(t))) return;
     const argv = splitArgs(args);
     const key = ctx.workspace;
     const cur = live.get(key);

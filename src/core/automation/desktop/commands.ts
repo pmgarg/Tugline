@@ -19,6 +19,7 @@ import { isKilled } from '../policy/index.js';
 import { readTrajectory } from '../recorder/trajectory.js';
 import { SecretVault } from '../../secrets/vault.js';
 import { desktopConfig, type DesktopConfig } from './config.js';
+import { experimentalBlocked } from '../../experimental.js';
 import { clearStop, emergencyStop, stopFileExists, stopFilePath } from './killswitch.js';
 import { closeAllDesktopSessions, createBackend, DesktopSession, peekDesktopSession } from './session.js';
 import { ScanActVerifyDriver } from './driver.js';
@@ -92,6 +93,7 @@ registerCliCommand({
   usage: 'up [--build] | down | status',
   needsModel: false,
   async run(argv, ctx) {
+    if (experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return 2;
     const sub = argv[0] ?? 'status';
     if (sub === 'up') {
       const r = await sandboxUp(ctx.config, { build: argv.includes('--build'), log: (s) => ctx.write(`${s}\n`) });
@@ -116,6 +118,7 @@ registerCliCommand({
   usage: '<runDir> [--check] [--dry-run]',
   needsModel: false,
   async run(argv, ctx) {
+    if (experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return 2;
     const dir = argv.find((a) => !a.startsWith('--'));
     if (!dir) {
       ctx.write('usage: tug desktop-replay <runDir> [--check] [--dry-run]\n');
@@ -183,6 +186,8 @@ registerSlashCommand({
   async run(args, ctx) {
     const sub = args.trim().split(/\s+/)[0];
     const cfg = desktopConfig(ctx.config);
+    // the kill switch (stop / resume) works whatever the flag says; only the status is the experimental part
+    if (sub !== 'stop' && sub !== 'resume' && experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return;
     if (sub === 'stop') {
       const f = emergencyStop(ctx.config.homeDir, 'stopped by the user (/desktop stop)', cfg.stopFile);
       await closeAllDesktopSessions();
