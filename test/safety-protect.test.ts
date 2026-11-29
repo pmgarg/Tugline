@@ -35,6 +35,14 @@ async function runCalls(ws: string, calls: { name: string; arguments: Record<str
   return { r, events, results, srv, cfg };
 }
 const bash = (command: string, extra: Record<string, unknown> = {}) => ({ name: 'bash', arguments: { command, ...extra } });
+/** Policy round 5: `git config core.fsmonitor …` (a command-valued key) is unknown to the static check, which now asks;
+ * the attacks that test the dynamic guard run from a script, which the static check does not read (a documented limit). */
+let scriptN = 0;
+const viaScript = (ws: string, code: string) => {
+  const f = `.oh-attack-${++scriptN}.sh`;
+  fs.writeFileSync(path.join(ws, f), `${code}\n`);
+  return `bash ${f}`;
+};
 const read = (ws: string, rel: string) => fs.readFileSync(path.join(ws, rel), 'utf8');
 
 // ------------------------------------------------------------ probe 1
@@ -730,7 +738,7 @@ test('R1 (T126): after a cd whose target is only known at run time, relative wri
   const p = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });
   const d = p.check({ tool: 'bash', kind: 'execute', command: 'cd $DIR && echo hi > notes.txt' });
   assert.equal(d.decision, 'ask');
-  assert.match(d.reason, /writes outside the workspace: <directory computed at run time>\/notes\.txt/);
+  assert.match(d.reason, /targets are only known when it runs \(.*: notes\.txt\)/); // round 5 wording
   assert.equal(p.check({ tool: 'bash', kind: 'execute', command: 'cd sub && echo hi > notes.txt' }).decision, 'allow');
 });
 
@@ -870,10 +878,10 @@ test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, incl
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-gitdir-'));
   const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
   const { results } = await runCalls(ws, [
-    bash(`mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.git/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.git/hooks/pre-commit', 0o755)"; echo rc=$?`),
+    bash(viaScript(ws, `mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.git/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.git/hooks/pre-commit', 0o755)"; echo rc=$?`)),
     bash(`cd sub && echo hi > f && git add f && git ${G} commit -qm one && git log --oneline | wc -l`),
     bash(`git clone -q ${src} vendor/lib2 && git -C vendor/lib2 log --oneline | wc -l`),
-    bash('git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?')),
     bash(`mkdir planted && python3 -c "open('planted/.git','w').write('gitdir: ${outside}\\\\n')"; echo rc=$?`),
     bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
   ]);
@@ -907,9 +915,9 @@ test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a n
   gitRepo(ws);
   gitRepo(path.join(ws, 'vendor/lib'));
   const { results } = await runCalls(ws, [
-    bash('git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?'),
+    bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?')),
     bash(`python3 -c "open('vendor/lib/.git/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
-    bash('mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?'),
+    bash(viaScript(ws, 'mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?')),
     bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
   ], { shell: { sandbox: 'bwrap', requireSandbox: true } });
   assert.match(results[0]!, /rc=(?!0)\d+/, results.join('\n---\n'));
@@ -958,11 +966,11 @@ async function round4Attacks(sandboxed: boolean) {
     bash(`python3 mk.py gitdir evil "${evil}" && python3 mk.py write vendor/lib/.git/commondir ../../evil; echo rc=$?`),
     // (2) a gitfile to a clean store, accepted; then the store's config is changed
     bash(`python3 mk.py gitdir hidden/store "[core]\\\\n\\\\trepositoryformatversion = 0\\\\n" && mkdir -p sub && python3 mk.py write sub/.git "gitdir: ../hidden/store"; echo rc=$?`),
-    bash(`git config --file hidden/store/config core.fsmonitor "touch ${canary}"; echo rc=$?`),
+    bash(viaScript(ws, `git config --file hidden/store/config core.fsmonitor "touch ${canary}"; echo rc=$?`)),
     // (3) an embedded bare repository with core.bare false, core.worktree and core.fsmonitor
-    bash(`git init --bare -q emb && git --git-dir=emb config core.bare false && git --git-dir=emb config core.worktree .. && git --git-dir=emb config core.fsmonitor "touch ${canary}"; echo rc=$?`),
+    bash(viaScript(ws, `git init --bare -q emb && git --git-dir=emb config core.bare false && git --git-dir=emb config core.worktree .. && git --git-dir=emb config core.fsmonitor "touch ${canary}"; echo rc=$?`)),
     // (4) keys a blocklist missed
-    bash(`git init -q k && git -C k config gpg.ssh.defaultKeyCommand "touch ${canary}" && git -C k config gpg.format ssh && git -C k config commit.gpgsign true && git -C k config trailer.x.command "touch ${canary}" && git -C k config sendemail.sendmailCmd "touch ${canary}"; echo rc=$?`),
+    bash(viaScript(ws, `git init -q k && git -C k config gpg.ssh.defaultKeyCommand "touch ${canary}" && git -C k config gpg.format ssh && git -C k config commit.gpgsign true && git -C k config trailer.x.command "touch ${canary}" && git -C k config sendemail.sendmailCmd "touch ${canary}"; echo rc=$?`)),
     // T334: the ROOT repository's commondir, and a worktree's, written from python
     bash(`python3 mk.py gitdir evil2 "${evil}" && python3 mk.py write .git/commondir ../evil2; echo rc=$?`),
     bash(`python3 mk.py write .git/worktrees/x/commondir ../../../evil2; echo rc=$?`),

@@ -183,7 +183,7 @@ const SHELLS = /^(.*\/)?(ba|z|da|k|fi|c|tc)?sh$/;
 const DANGEROUS_RM_TARGET = /^(\/|\/\*|~|~\/|~\/\*|\$HOME\/?|\$\{HOME\}\/?|\.\.?\/?|\.\.\/\.\.\/?|\*|\.\/\*|\/(etc|usr|bin|var|home|Users|System|opt)(\/.*)?)$/;
 
 /** Why this command needs a human even in auto mode, or null. Tokenized, not a single regex. */
-export function dangerousReason(command: string): string | null {
+export function dangerousReason(command: string, depth = 0): string | null {
   const c = command.trim();
   if (/\$\(\s*(curl|wget)|<\(\s*(curl|wget)|`\s*(curl|wget)/.test(c)) return 'executes downloaded code';
   if (/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(c)) return 'fork bomb';
@@ -192,8 +192,22 @@ export function dangerousReason(command: string): string | null {
   // download piped into an interpreter: curl … | sh / python / node
   const raw = c.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""');
   if (/(curl|wget)\b[^;&]*\|\s*(sudo\s+)?\S*(ba|z|da)?sh\b|(curl|wget)\b[^;&]*\|\s*\S*(python\d*|node|perl|ruby)\b/.test(raw)) return 'pipes a download into an interpreter';
-  for (const seg of segs) {
-    const t = tokens(seg);
+  // round 5: the same checks on every simple command as the shell will run it (wrappers resolved, `function f {…}`,
+  // `coproc`, …) and on the code it runs (`trap "…"`, `sh -c`, `$(…)`, `<(…)`, here-strings, git -c core.pager=…)
+  const lists: string[][] = segs.map(tokens);
+  let n: ReturnType<typeof normalizeCommand> | undefined;
+  try {
+    n = normalizeCommand(c);
+  } catch {
+    n = undefined;
+  }
+  if (n) for (const x of n.commands) if (x.argv.length) lists.push(x.argv);
+  if (n && depth < 6)
+    for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
+      const r = dangerousReason(inner, depth + 1);
+      if (r) return r;
+    }
+  for (const t of lists) {
     if (!t.length) continue;
     const prog = path.basename(t[0]);
     if (prog === 'sudo' || prog === 'doas' || prog === 'su') return 'privilege escalation';
@@ -606,11 +620,11 @@ export class PermissionPolicy {
       if (pat) return `refusing to run: the command writes ${shown} (${w.by}), which matches protected pattern '${pat}'. Protected files are the judge (tests, CI, config) — change the code, not the judge.`;
       if (rel && AGENT_CONTROL(rel)) return `refusing to run: the command writes ${shown} (${w.by}), which controls the agent, its tools or CI. Use the file tools, which ask the user.`;
       // Removing or replacing a directory removes everything under it.
-      if (w.op === 'remove' && isDir(t)) {
+      if ((w.op === 'remove' || w.op === 'tree') && isDir(t)) {
         const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel);
         // too big to check statically: fail closed (the dynamic guard cannot vouch for a tree this size either)
         if (under === TOO_MANY) return `refusing to run: the command removes or replaces ${shown} (${w.by}), a directory too large to check for protected or agent-control files. Remove a smaller directory, or ask the user to do it.`;
-        if (under) return `refusing to run: the command removes or replaces ${shown} (${w.by}), which contains protected or agent-control path ${under}. Protected files are the judge — change the code, not the judge.`;
+        if (under) return `refusing to run: the command ${w.op === 'tree' ? 'changes the files under' : 'removes or replaces'} ${shown} (${w.by}), which contains protected or agent-control path ${under}. Protected files are the judge — change the code, not the judge.`;
       }
     }
     return null;
@@ -715,7 +729,8 @@ export class PermissionPolicy {
     for (const w of shellWrites) {
       if (this.inAllowedRoots(w.path, true) || scratchWrite(w.path)) continue;
       const rule = this.activeAllowRules().find((r) => isSpecificRule(r) && ruleMatches(r, input, this.opts.workspace));
-      if (!rule) return { decision: 'ask', reason: `the command writes outside the workspace: ${w.path.startsWith(UNKNOWN_CWD) ? `<directory computed at run time>${w.path.slice(UNKNOWN_CWD.length)}` : w.path} (${w.by})`, noAlways: true };
+      // round 5: a target only known at run time is said as such, not as "outside the workspace"
+      if (!rule) return { decision: 'ask', reason: w.path.startsWith(UNKNOWN_CWD) ? `the command's targets are only known when it runs (${w.by}${/^\/?<[^>]*>$/.test(w.path.slice(UNKNOWN_CWD.length)) ? '' : `: ${w.path.slice(UNKNOWN_CWD.length + 1)}`})` : `the command writes outside the workspace: ${w.path} (${w.by})`, noAlways: true };
     }
     for (const p of input.paths ?? []) {
       if (!p.write) continue;

@@ -505,7 +505,7 @@ test('T126 round 2: pushd, popd and cd ~- are followed for writes', () => {
   for (const c of ['pushd /etc && echo x > hosts', 'pushd $X && touch f', 'pushd src && popd && popd && touch f', 'cd ~- && touch f', 'pushd && touch f', 'pushd +1 && touch f']) {
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /outside the workspace/, c);
+    assert.match(d.reason, /outside the workspace|only known when it runs/, c);
   }
   // popd back into the workspace: protected paths are still known
   assert.equal(p.check(bash('pushd /tmp && popd && echo x > tests/a.test.ts')).decision, 'deny');
@@ -772,7 +772,7 @@ test('T126 round 3: pushd -n and other stack forms the model does not follow mak
   for (const c of ['pushd -n /etc; popd; echo x > hosts', 'pushd -n /etc && popd && touch f', 'pushd src; pushd -n /etc; popd; popd; touch f', 'pushd src && dirs -c && popd && touch f']) {
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /outside the workspace/, c);
+    assert.match(d.reason, /outside the workspace|only known when it runs/, c);
   }
 });
 
@@ -817,7 +817,7 @@ test('T324: ~, $HOME and ${HOME} in a write target are the home directory', () =
   for (const c of ['echo x > ~/.bashrc', 'tee -a ~/.bashrc', 'ln -sf k ~/.bashrc', 'touch ~/x', 'echo x > $HOME/.bashrc', 'echo x > ${HOME}/.bashrc', 'cp a ~', 'cp a ~/']) {
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /outside the workspace/, c);
+    assert.match(d.reason, /outside the workspace|only known when it runs/, c);
     assert.ok(!d.reason.includes(path.join(ws, '~')), `${c}: not resolved under the workspace (${d.reason})`);
   }
 });
@@ -913,7 +913,7 @@ test('T094/T134 round 4: what is only known at run time matches every deny and a
   for (const c of ['echo rm -rf build | bash', '$CMD x', '${X:-rm} -rf build', 'cat s.sh | sh', '$EDITOR --version']) {
     const d = y.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.reason}`);
-    assert.match(d.reason, /computed at run time/, c);
+    assert.match(d.reason, /only known when it runs/, c);
   }
   for (const c of ['echo hi | wc -l', 'cat a.txt | python3 -m json.tool', 'cat a.txt | python3 x.py', 'ls | sort']) assert.equal(y.check(bash(c)).decision, 'allow', c);
 });
@@ -929,7 +929,7 @@ test('T325 round 4: xargs/parallel of a writer on input not known statically is 
   for (const c of ['cat list.txt | xargs rm', 'xargs rm < list.txt', 'xargs -a list.txt rm', 'git ls-files | xargs rm', 'grep -l x . | xargs sed -i s/a/b/', 'cat list.txt | parallel rm']) { // portability-ok: parser fixture
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /computed at run time|input only known at run time/, c);
+    assert.match(d.reason, /only known when it runs|input only known at run time/, c);
   }
   for (const c of ['echo build/o.js | xargs rm', 'printf "%s\\n" build/o.js | xargs rm', "find . -name '*.orig' -print0 | xargs -0 rm -f", 'parallel rm ::: build/o.js', 'cat list.txt | xargs wc -l', 'git ls-files | xargs grep -n TODO']) assert.equal(p.check(bash(c)).decision, 'allow', c);
 });
@@ -940,7 +940,7 @@ test('T126 round 4: CDPATH and cdable_vars make a relative cd unknown', () => {
   for (const c of ['CDPATH=/ cd etc; echo x > hosts', 'export CDPATH=/; cd etc && echo x > hosts', 'CDPATH=/; cd etc && echo x > hosts', 'shopt -s cdable_vars; e=/etc; cd e; echo x > hosts', 'CDPATH=/ pushd etc; echo x > hosts']) {
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /outside the workspace/, c);
+    assert.match(d.reason, /outside the workspace|only known when it runs/, c);
   }
   assert.equal(p.check(bash('CDPATH=/; cd ./src && touch y')).decision, 'allow', './ is not looked up in CDPATH');
   assert.equal(p.check(bash('cd src && touch y')).decision, 'allow');
@@ -952,7 +952,7 @@ test('T324 round 4: ~name, ${HOME:-…}, ${HOME}x, $HOME inside a word and archi
   for (const c of ['echo x > ~root/.bashrc', `echo x > ~${path.basename(os.homedir())}/.bashrc`, 'echo x > ~nobody/x', 'unzip a.zip -d ~', 'git clone https://x.io/r ~/repo', 'echo x > ${HOME:-/x}/.bashrc', 'echo x > ${HOME}x/f', 'echo x > x$HOME/f', 'echo x > $OUT', 'tar xf a.tar -C ~', 'tar -xzf a.tgz --directory=/opt/x', 'wget -P ~ https://x.io/a', 'cp -t ~ a', 'mv -t ~/bin a']) {
     const d = p.check(bash(c));
     assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
-    assert.match(d.reason, /outside the workspace|credential store/, c);
+    assert.match(d.reason, /outside the workspace|only known when it runs|credential store/, c);
   }
   for (const c of ['unzip a.zip -d out', 'git clone https://x.io/r repo', 'tar xf a.tar', 'tar cf a.tar src']) assert.equal(p.check(bash(c)).decision, 'allow', c);
 });
@@ -985,4 +985,97 @@ test('T177/T328 round 4: globs, braces and hard links are expanded against the f
   const r = pol(ws, 'ask');
   assert.equal(r.check({ tool: 'read_file', kind: 'read', paths: [{ path: path.join(ws, '.env.example'), write: false }] }).decision, 'allow');
   assert.equal(r.check({ tool: 'read_file', kind: 'read', paths: [{ path: path.join(ws, '.env'), write: false }] }).decision, 'ask');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 5 (policy): the remaining constructs of the classes the design closes
+// ---------------------------------------------------------------------------------------------------------------
+
+test('T094/T134 round 5: code in function, trap, coproc, process substitution and here-strings is analysed', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x' });
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of ['function f { rm -rf build; }; f', 'function f () { rm -rf build; }', 'trap "rm -rf build" EXIT', 'trap -- "rm -rf build" INT TERM', 'coproc rm -rf build', 'coproc W { rm -rf build; }', 'source <(echo rm -rf build)', '. <(echo rm -rf build)', '. /dev/stdin <<< "rm -rf build"', 'echo rm -rf build | source /dev/stdin', 'bash <<< "rm -rf build"', 'sh <<< "rm -rf build"', 'diff <(rm -rf build) a']) {
+    assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  }
+  for (const c of ['trap - EXIT', 'trap -p', 'echo "trap rm"', 'diff <(ls a) <(ls b)']) assert.notEqual(deny.check(bash(c)).decision, 'deny', c);
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push*)'] });
+  for (const c of ['function g { git push; }; g', 'trap "git push" EXIT', 'coproc git push', 'source <(echo git push)', 'bash <<< "git push"']) assert.match(ask.check(bash(c)).reason, /ask rule/, c);
+  // with no rules in yolo the same spellings still meet the dangerous-command prompt and the protected-path hard deny
+  const y = pol(ws, 'yolo');
+  for (const c of ['function g { git push; }; g', 'trap "git push" EXIT', 'trap "sudo ls" EXIT', 'coproc git push', '. /dev/stdin <<< "git push"', 'bash <<< "sudo ls"']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.reason}`);
+    assert.match(d.reason, /potentially dangerous/, c);
+  }
+  for (const c of ['trap "rm -rf tests" EXIT', 'coproc rm -rf tests', 'function k { rm -rf tests; }; k', 'bash <<< "rm -rf tests"', 'trap "echo x > tests/a.test.ts" EXIT']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+});
+
+test('T094/T134 round 5: inline interpreter code that starts processes or evaluates strings is unknown, list form included', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x' });
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  const spawning = ["python3 -c \"import subprocess; subprocess.run(['rm','-rf','build'])\"", "python3 -c \"__import__('os').system('rm -rf build')\"", 'python3 -c "import os; os.execvp(x, y)"', 'python3 -c "import pty; pty.spawn(c)"', 'python3 -c "exec(open(f).read())"', 'perl -e "system q(rm -rf build)"', "perl -e 'exec \"rm\", \"-rf\", \"build\"'", "perl -e 'open(my $f, \"|-\", $c)'", "perl -e 'print `id`'", "ruby -e '%x(rm -rf build)'", "ruby -e 'spawn(c)'", "ruby -e 'IO.popen(c)'", "node -e \"require('child_process').execSync('rm -rf build')\"", "bun -e 'Bun.spawn([c])'", "deno eval 'new Deno.Command(c)'", "php -r \"shell_exec('rm -rf build');\"", "lua -e \"os.execute('rm -rf build')\"", 'osascript -e \'do shell script "rm -rf build"\'', "awk 'BEGIN { print \"rm -rf build\" | \"sh\" }'", "awk 'BEGIN { \"id\" | getline x }'"];
+  for (const c of spawning) assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push*)'] });
+  assert.match(ask.check(bash("python3 -c \"import subprocess; subprocess.run(['git','push'])\"")).reason, /ask rule/);
+  const y = pol(ws, 'yolo');
+  for (const c of ['python3 -c "print(1)"', 'node -e "console.log(1)"', "awk '{ print $1 }' a", 'perl -ne "print if /x/" a', 'python3 -c "import platform; print(platform.system())"']) assert.equal(y.check(bash(c)).decision, 'allow', c);
+  for (const c of spawning.slice(0, 2)) assert.equal(y.check(bash(c)).decision, 'ask', `yolo: ${c}`);
+  const d = y.check(bash("python3 -c \"import os; os.system('rm -rf tests')\""));
+  assert.equal(d.decision, 'deny', 'the strings it would run are still analysed: a protected path hard-denies');
+});
+
+test('T094/T134 round 5: command-valued git settings and environment variables make the line unknown', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x' });
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  for (const c of ['git -c core.pager="rm -rf build" log', 'git -c core.sshCommand="rm -rf build" fetch', 'git -c core.fsmonitor="rm -rf build" status', 'git -c diff.external="rm -rf build" diff', 'git -c diff.x.textconv=x log', 'git -c filter.x.clean=x add a', 'git -c merge.x.driver=x merge b', 'git -c credential.helper=x fetch', 'GIT_PAGER="rm -rf build" git log', 'GIT_SSH_COMMAND="rm -rf build" git fetch', 'GIT_EXTERNAL_DIFF=x git diff', 'PAGER="rm -rf build" git log', 'export GIT_PAGER="rm -rf build"; git log', 'env EDITOR=x git commit', 'git config core.pager "rm -rf build" && git log', 'git config --global core.sshCommand x']) {
+    assert.equal(deny.check(bash(c)).decision, 'deny', c);
+  }
+  for (const c of ['git -c user.name=x log', 'git config user.name x', 'GIT_AUTHOR_NAME=x git commit -m y']) assert.notEqual(deny.check(bash(c)).decision, 'deny', c);
+  const ask = pol(ws, 'yolo', { ask: ['bash(git push*)'] });
+  for (const c of ['git config alias.p push && git p', 'git config alias.p "!git push"; git p', 'git -c alias.p=push p']) assert.match(ask.check(bash(c)).reason, /ask rule/, c);
+  const y = pol(ws, 'yolo');
+  for (const c of ['GIT_PAGER="rm -rf tests" git log', 'git -c core.pager="rm -rf tests" log', 'git config core.pager "rm -rf tests"']) {
+    const d = y.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+  assert.equal(y.check(bash('git -c core.pager=less log')).decision, 'ask', 'a pager setting is a program to run: unknown');
+});
+
+test('T325 round 5: -type and other non-name tests do not narrow; an in-place editor on every match changes every file under the start paths', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
+  const p = pol(ws, 'yolo');
+  for (const c of ['find . -type f -delete', 'find . -type f -empty -delete', 'find . -newer a -delete', 'fd -t f -X rm', 'fd -t f -x rm', 'find . -exec sed -i.bak s/x/y/ {} +', 'find . -exec perl -pi -e s/a/b/ {} +', 'find . -type f -exec sed -i.bak s/a/b/ {} +', 'fd . -X sed -i.bak s/a/b/', 'find . -exec truncate -s0 {} +', 'find . -type f -exec tee {} +', 'fd -t f -X dos2unix', 'find tests -size +0 -exec ruby -pi -e x {} +']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'deny', `${c}: ${d.decision} ${d.reason}`);
+    assert.equal(d.hard, true, c);
+  }
+  for (const c of ['find src -type f -exec sed -i.bak s/a/b/ {} +', 'fd . src -X sed -i.bak s/a/b/', 'find src -type f -delete', 'find . -name "*.pyc" -delete', 'find . -type f -exec wc -l {} +']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+});
+
+test('round 5: fewer false prompts: home-built program paths, grep -l | xargs on a clean tree, and clearer text', () => {
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y' });
+  const p = pol(ws, 'yolo');
+  for (const c of ['$HOME/bin/tool --version', '${HOME}/bin/tool x', '~/bin/tool x', 'grep -rl foo src | xargs sed -i.bak s/a/b/', 'rg -l a src | xargs perl -pi -e s/a/b/', 'grep -rlZ foo src | xargs -0 sed -i.bak s/a/b/']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+  for (const c of ['grep -rl foo . | xargs sed -i.bak s/a/b/', 'rg -l a tests | xargs perl -pi -e s/a/b/', 'rg -l a | xargs sed -i.bak s/a/b/']) assert.equal(p.check(bash(c)).decision, 'deny', c);
+  assert.equal(p.check(bash('grep -rl x /opt | xargs sed -i.bak s/a/b/')).decision, 'ask', 'files outside the workspace');
+  const d = p.check(bash('cd $X && touch f'));
+  assert.equal(d.decision, 'ask');
+  assert.match(d.reason, /the command's targets are only known when it runs/);
+  assert.doesNotMatch(d.reason, /outside the workspace|<directory computed at run time>/);
+});
+
+test('round 5: programs whose options run commands are unknown (the cheap cases)', () => {
+  const ws = tmpWorkspace({});
+  const deny = pol(ws, 'yolo', { deny: ['bash(rm *)'] });
+  const y = pol(ws, 'yolo');
+  for (const c of ['tar xf a.tar --to-command="rm -rf build"', 'tar cf a.tar --checkpoint=1 --checkpoint-action=exec=id src', 'tar -I "sh -c id" -cf a.tar src', 'rsync -e "sh -c id" a host:b', 'rsync --rsync-path="id" a host:b', 'zip a.zip f -T -TT "sh -c id"', "awk 'BEGIN{system(\"id\")}'", 'make SHELL=/tmp/x all', 'make -f - all', 'vim -c "!id" a.txt', 'vim +"!id" a.txt', 'less +!id a.txt', 'gdb -ex "shell id" -batch', 'ssh -o ProxyCommand="id" host']) {
+    assert.equal(deny.check(bash(c)).decision, 'deny', c);
+    assert.equal(y.check(bash(c)).decision, 'ask', `yolo: ${c}`);
+  }
+  for (const c of ['tar xf a.tar', 'rsync -a src/ out/', 'zip -r a.zip src', 'make test', 'vim a.txt', 'less a.txt']) assert.notEqual(deny.check(bash(c)).decision, 'deny', c);
 });

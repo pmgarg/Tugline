@@ -13,6 +13,7 @@
  * double quotes only so that later quote-aware passes (`splitCommandSegments`,
  * `argv`) still see one argument as one argument.
  */
+import os from 'node:os';
 import path from 'node:path';
 
 /**
@@ -150,6 +151,18 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     }
     if (c === '#') {
       while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    // round 5: process substitution `<(…)` / `>(…)` runs its command; the word stands for a file descriptor path
+    if ((c === '<' || c === '>') && s[i + 1] === '(') {
+      const [text, body, end] = readSubst(s, i);
+      nested.push(body);
+      out.push({ k: 'word', v: text });
+      i = end + 1;
+      if (awaiting) {
+        pending.push({ ...awaiting, delim: text });
+        awaiting = null;
+      }
       continue;
     }
     const r = REDIR.exec(s.slice(i));
@@ -421,6 +434,9 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
     positions.push(i);
     const p = progName(w);
     if (SHELL_WORDS.has(p)) i++;
+    // round 5: `function NAME { …; }` (keyword form) and `coproc [NAME] COMMAND` run the command after them
+    else if (p === 'function') i += 2;
+    else if (p === 'coproc') i += t[i + 2] === '{' ? 2 : 1;
     else if (p === 'command') {
       // `command -v x` / `-V` only looks x up; it does not run it.
       let j = i + 1;
@@ -510,6 +526,12 @@ function shellCode(argv: string[]): string | undefined {
   const p = argv[0];
   if (!p) return undefined;
   if (p === 'eval') return argv.slice(1).join(' ');
+  // round 5: `trap CODE SIGNAL…` runs CODE later in the same shell (`trap - SIG` / `trap -p` / `trap -l` run nothing)
+  if (p === 'trap') {
+    const k = argv.findIndex((a, x) => x > 0 && a !== '--');
+    const code = k > 0 ? argv[k] : undefined;
+    return code !== undefined && code !== '-' && !/^-[pl]+$/.test(code) && argv.length > k + 1 ? code : undefined;
+  }
   // `script [options] [file]` runs `-c CODE` / `--command CODE` in a shell
   if (p === 'script') {
     const k = argv.findIndex((a, x) => x > 0 && (a === '-c' || a === '--command'));
@@ -543,6 +565,13 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
   const p = argv[0];
   if (!p) return undefined;
   if (p === 'alias' && argv.slice(1).some((a) => a.includes('='))) return 'an alias definition';
+  // round 5: `source <(…)`, `. <(…)`, `source /dev/stdin` with piped or redirected input: the code is that output
+  if (p === 'source' || p === '.') {
+    const f = argv[1] ?? '';
+    if (/^[<>]\(/.test(f)) return `${p} runs the output of a command`;
+    if (/^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+|-)$/.test(f) && (prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op)))) return `${p} runs its input`;
+    return undefined;
+  }
   if (p === 'git' && argv.some((a, k) => (argv[k - 1] === '-c' || argv[k - 1] === '--config-env') && /^alias\./i.test(a))) return 'a git alias set on the command line';
   const shell = SHELLS.test(p);
   if (!shell && !INTERPRETER.test(p)) return undefined;
@@ -552,31 +581,110 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
   const operand = args.find((a) => !a.startsWith('-') || a === '-');
   const stdinScript = operand === undefined || operand === '-' || (shell && args.includes('-s'));
   if (!stdinScript) return undefined;
-  const fed = prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op) || r.op === '<<<');
+  const fed = prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op));
   return fed ? `${p} reads its program from its input` : undefined;
 }
 
-const SPAWN_API = /\bos\.system\b|(?<![\w.])system\s*\(|\bpopen\b|\bsubprocess\b|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bOpen3\b|\bqx\b|`|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn|\$)|\bdo shell script\b/;
+/** A shell with no -c and no script operand, an interpreter given `-` or nothing, or `source /dev/stdin`: reads its program from stdin. */
+function readsProgramFromStdin(argv: string[]): boolean {
+  const p = argv[0];
+  if (!p) return false;
+  if (p === 'source' || p === '.') return /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|-)$/.test(argv[1] ?? '');
+  const shell = SHELLS.test(p);
+  if (!shell && !INTERPRETER.test(p)) return false;
+  const args = argv.slice(1);
+  const operand = args.find((a) => !a.startsWith('-') || a === '-');
+  return operand === undefined || operand === '-' || (shell && args.includes('-s'));
+}
+
+/** Round 5: environment variables whose value is a program some tool runs (set inline, exported, or via env). */
+const CMD_ENV = /^(GIT_PAGER|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)|PAGER|MANPAGER|EDITOR|VISUAL|LESSOPEN|LESSCLOSE|BROWSER|SYSTEMD_PAGER|BASH_ENV|ENV|PROMPT_COMMAND)=([\s\S]*)$/;
+
+/** git config keys whose value is a command (or decides which program runs). */
+const GIT_CMD_KEY = /^(?:core\.(?:pager|sshcommand|fsmonitor|editor|hookspath|askpass|gitproxy)|sequence\.editor|diff\.external|diff\.[^=]+\.(?:command|textconv)|filter\.[^=]+|merge\.[^=]+\.driver|credential\.(?:[^=]+\.)?helper|alias\.[^=]+|pager\.[^=]+|gpg\.(?:[^=]+\.)?program|gpg\.ssh\.defaultkeycommand|trailer\.[^=]+\.(?:command|cmd)|sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd)|remote\.[^=]+\.(?:uploadpack|receivepack|vcs)|core\.(?:alternaterefscommand|gitproxy)|uploadpack\.packobjectshook|interactive\.difffilter|ssh\.variant|web\.browser|browser\.[^=]+\.(?:cmd|path)|man\.[^=]+\.(?:cmd|path)|include\.path|includeif\..+)$/i;
 
 /**
- * Round 4: inline interpreter code (`python -c`, `node -e`, `perl -e`, an awk program …) that starts processes runs
- * the commands in its string literals: those strings, as command lines. Null when it starts processes but has no
- * string literal to look at (unknown); [] when it starts none.
+ * Round 5: `git -c KEY=VALUE …` / `git --config-env KEY=ENV` and `git config [opts] KEY VALUE` with a command-valued
+ * key: the value is code (analysed), and the line is unknown (a later git command in it may run that code).
  */
-function spawnedStrings(argv: string[]): string[] | null {
+function gitCommandSettings(argv: string[]): { why: string; code: string[] } | undefined {
+  if (argv[0] !== 'git') return undefined;
+  const code: string[] = [];
+  let hit: string | undefined;
+  const sub = 1 + gitSubcommandIndex(argv.slice(1));
+  for (let k = 1; k < sub; k++) {
+    if ((argv[k] === '-c' || argv[k] === '--config-env') && argv[k + 1]) {
+      const [key, ...v] = argv[k + 1]!.split('=');
+      if (GIT_CMD_KEY.test(key!)) {
+        hit ??= `git -c ${key} names a program to run`;
+        const val = v.join('=').replace(/^!/, '');
+        if (val) code.push(val);
+      }
+    }
+  }
+  if (argv[sub] === 'config') {
+    const rest = argv.slice(sub + 1).filter((a) => !/^--(?:global|system|local|worktree|add|replace-all|unset|unset-all|type|bool|int|path)$/.test(a) && !/^--type=/.test(a));
+    const fileAt = rest.findIndex((a) => a === '-f' || a === '--file' || a === '--blob');
+    const words = fileAt >= 0 ? rest.filter((_, k) => k !== fileAt && k !== fileAt + 1) : rest;
+    const key = words[0] && !words[0].startsWith('-') ? words[0] : undefined;
+    if (key && GIT_CMD_KEY.test(key) && words.length > 1) {
+      hit ??= `git config ${key} names a program to run`;
+      code.push(words.slice(1).join(' ').replace(/^!/, ''));
+    }
+  }
+  return hit ? { why: hit, code: code.filter((c) => c.trim()) } : undefined;
+}
+
+/**
+ * Round 5 (cheap cases of programs whose options run commands): tar --to-command / --checkpoint-action / -I /
+ * --use-compress-program / --info-script, rsync -e / --rsh / --rsync-path, zip -TT / --unzip-command, make SHELL= /
+ * -f - / --eval, vim/ex -c / --cmd / +cmd / -S, less +cmd, gdb -ex / -x / --command, expect -c, ssh ProxyCommand /
+ * LocalCommand. Unknown: the OS sandbox is what holds there.
+ */
+function optionRunsCommand(argv: string[], raw: string[]): string | undefined {
   const p = argv[0];
-  if (!p) return [];
+  if (!p) return undefined;
+  const all = [...argv.slice(1), ...raw];
+  const has = (re: RegExp) => all.some((a) => re.test(a));
+  const why = (o: string) => `${p} ${o} runs a command`;
+  if (/^(?:g|bsd)?tar$/.test(p) && has(/^--(?:to-command|checkpoint-action|use-compress-program|info-script|new-volume-script|rsh-command)(?:=|$)|^-I$|^-F$/)) return why('option');
+  if (p === 'rsync' && has(/^(?:-e|--rsh|--rsync-path)(?:=|$)|^-[A-Za-z]*e$/)) return why('-e / --rsync-path');
+  if (p === 'zip' && has(/^(?:-TT|--unzip-command)(?:=|$)/)) return why('-TT');
+  if (/^g?make$/.test(p) && (has(/^SHELL=/) || has(/^--eval(?:=|$)/) || all.some((a, k) => (a === '-f' || a === '--file' || a === '--makefile') && all[k + 1] === '-'))) return why('SHELL= / --eval / -f -');
+  if (/^(?:n?vim?|view|ex|vimdiff|gvim)$/.test(p) && has(/^(?:-c|--cmd|-S|-s|-u)$|^\+./)) return why('command option');
+  if (p === 'less' && has(/^\+/)) return why('+command');
+  if (p === 'gdb' && has(/^(?:-ex|-x|--command|-eval-command|--eval-command|-iex|-ix)(?:=|$)/)) return why('-ex');
+  if (p === 'expect' && has(/^-[cf]$/)) return why('-c');
+  if ((p === 'ssh' || p === 'scp' || p === 'sftp') && has(/^(?:ProxyCommand|LocalCommand|PermitLocalCommand|KnownHostsCommand)=|^-oProxyCommand|^-oLocalCommand/i)) return why('-o ProxyCommand');
+  return undefined;
+}
+
+const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\b|\bsubprocess\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\b|\bimportlib\b|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|\bcompile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
+/** awk also runs commands through `print | "cmd"`, `|&` and `"cmd" | getline`. */
+const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline/;
+
+/**
+ * Inline interpreter code (`python -c`, `node -e`, `perl -e`, an awk program …) that starts processes, evaluates
+ * strings or imports modules dynamically: undefined when it does none of that; otherwise its string literals (round 5:
+ * the line is unknown in any case, list-form arguments `['rm','-rf','x']` and `__import__` included; the strings are
+ * analysed too so a protected path or a deny rule they name still decides).
+ */
+function spawnedStrings(argv: string[]): string[] | undefined {
+  const p = argv[0];
+  if (!p) return undefined;
   let code: string | undefined;
   if (/^(?:g|m|n)?awk$/.test(p)) {
-    if (argv.includes('-f')) return [];
+    if (argv.includes('-f')) return undefined;
     code = argv.slice(1).find((a, k, rest) => !a.startsWith('-') && !['-F', '-v'].includes(rest[k - 1] ?? ''));
   } else if (INTERPRETER.test(p)) {
-    const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ce]|-r|--eval|--print|-p|-Command)$/.test(a));
-    code = k > 0 ? argv[k + 1] : undefined;
+    const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(a));
+    code = k > 0 ? argv[k + 1] : (p === 'deno' || p === 'bun') && argv[1] === 'eval' ? argv[2] : undefined;
   }
-  if (!code || !SPAWN_API.test(code)) return [];
-  const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)].map((m) => (m[1] ?? m[2] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
-  return strings.length ? strings : null;
+  if (!code || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)))) return undefined;
+  const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\bq[qxw]?\(([^)]*)\)/g)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
+  // list-form arguments (`['rm','-rf','x']`): the joined words are a command line too
+  for (const list of code.matchAll(/\[\s*((?:["'][^"']*["']\s*,\s*)+["'][^"']*["'])\s*\]/g)) strings.push([...list[1]!.matchAll(/["']([^"']*)["']/g)].map((m) => m[1]).join(' '));
+  return strings;
 }
 
 /** Programs of the find family, whose `-exec`/`-execdir`/`-ok`/`-okdir` run a command per match. */
@@ -702,19 +810,42 @@ export function normalizeCommand(command: string): Normalized {
       const positions: number[] = [];
       const at = resolveProgram(words, nested, positions);
       const progAt = new Set(positions);
+      // round 5: a program path built from the home directory (`$HOME/bin/x`, `${HOME}/x`, `~/x`) is a literal path
+      if (words[at] !== undefined) words[at] = words[at]!.replace(/^(?:\$HOME|\$\{HOME\}|~)(?=\/)/, os.homedir());
       const prog = words[at] !== undefined ? progName(words[at]!) : '';
       // round 4: a program from any expansion (`$X`, `${X:-rm}`, `$(…)`) is only known at run time
       if (/[$`]/.test(prog)) dynamic.push(prog);
+      // round 5: command-valued environment variables set on the line (GIT_PAGER=…, PAGER=…, EDITOR=…): their value
+      // is code some program runs later, so it is analysed, and the rest of the line is unknown
+      for (const w of /^(?:export|declare|typeset|readonly|local)$/.test(prog) ? words : words.slice(0, at)) {
+        const m = CMD_ENV.exec(w);
+        if (!m) continue;
+        if (m[2]) nested.push(m[2]);
+        dynamic.push(`${m[1]} names a program to run`);
+      }
       const head = words.slice(0, at).map((w, k) => (progAt.has(k) ? progName(w) : w));
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
       const why = dynamicInput(real, rawRedirs, prevSep, code);
       if (why) dynamic.push(why);
-      // inline interpreter code that starts processes: its string literals are commands too (none: unknown)
+      // round 5: a here-string fed to a shell (or to `source /dev/stdin`) is its code: analysed
+      const hereString = rawRedirs.find((r) => r.op === '<<<');
+      if (hereString && code === undefined && readsProgramFromStdin(real)) nested.push(hereString.target);
+      // inline interpreter code that starts processes: unknown (round 5: full stop), its string literals analysed too
       const spawned = spawnedStrings(real);
-      if (spawned === null) dynamic.push(`${prog} code that starts a process`);
-      else nested.push(...spawned);
+      if (spawned) {
+        dynamic.push(`${prog} code that starts a process`);
+        nested.push(...spawned);
+      }
+      // round 5: git settings and options whose value is a command (core.pager, core.sshCommand, alias.*, …)
+      const gitCode = gitCommandSettings(real);
+      if (gitCode) {
+        dynamic.push(gitCode.why);
+        nested.push(...gitCode.code);
+      }
+      const opt = optionRunsCommand(real, words.slice(at + 1));
+      if (opt) dynamic.push(opt);
       // T094/T134/T187: commands that find -exec, fd -x and watch run (they never pass through the line's own lexing)
       execs.push(...execCommands(real));
       const watched = watchCode(real);
