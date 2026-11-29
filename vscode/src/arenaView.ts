@@ -4,9 +4,14 @@
  * their own budget, sandbox and protected paths; the pick is applied through the task board's merge (conflict
  * check, dirty-work check, the permission engine, verify). Webview: strict CSP, nonce script, text only (no HTML
  * from model output is ever rendered).
+ *
+ * v1.8 F028: Tugline agent arms (JSON contestant specs), external agents and models as contestants, `trials` per
+ * contestant, and the result's pass rates with 95% Wilson intervals and which differences are significant. The form
+ * and the result message are built by arenaModel.ts (pure, tested in node); every start re-checks experimental.arena.
  */
 import * as vscode from 'vscode';
 import { applyArenaWinner, runArena, type ArenaControl, type ArenaResult } from '../../src/core/eval/arena.js';
+import { arenaResultMessage, planArenaStart } from './arenaModel.js';
 import type { HarnessConfig } from '../../src/core/config.js';
 import type { PermissionAnswer, PermissionRequest } from '../../src/core/types.js';
 import { makeNonce, webviewShell, THEMED_CONTROLS } from './webviewHtml.js';
@@ -23,11 +28,26 @@ const STYLE = `body{font:13px var(--vscode-font-family);color:var(--vscode-foreg
 #cols{display:flex;gap:8px;align-items:stretch}.col{flex:1;min-width:0;border:1px solid var(--vscode-panel-border);padding:4px}
 .col h3{margin:2px 0;font-size:13px}.col pre{white-space:pre-wrap;max-height:50vh;overflow:auto;font-size:12px}
 input,textarea{width:100%;box-sizing:border-box;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border)}
-button{margin:4px 4px 0 0}.pass{color:var(--vscode-testing-iconPassed)}.fail{color:var(--vscode-testing-iconFailed)}`;
+button{margin:4px 4px 0 0}.pass{color:var(--vscode-testing-iconPassed)}.fail{color:var(--vscode-testing-iconFailed)}
+#stats table{border-collapse:collapse;margin:6px 0}#stats td,#stats th{border:1px solid var(--vscode-panel-border);padding:2px 6px;text-align:left}.sig{font-weight:bold}`;
 
 const SCRIPT = `const vscode = acquireVsCodeApi();
 const $ = (id) => document.getElementById(id);
 const cols = {};
+const armOf = (l) => String(l).replace(/[0-9]+$/, '');
+function cell(tr, text, tag) { const c = document.createElement(tag || 'td'); c.textContent = String(text); tr.appendChild(c); }
+function stats(m) {
+  const box = $('stats'); box.textContent = '';
+  const t = document.createElement('table'); const h = document.createElement('tr');
+  for (const k of ['contestant', 'kind', 'passes / trials', 'pass rate', '95% interval', 'cost $', 'tokens', 's']) cell(h, k, 'th');
+  t.appendChild(h);
+  for (const a of m.arms) { const tr = document.createElement('tr'); for (const v of [a.label + ' ' + a.name, a.kind, a.passes + '/' + a.trials, a.rate, a.ci, Number(a.costUsd).toFixed(4), a.tokens, a.seconds]) cell(tr, v); t.appendChild(tr); }
+  box.appendChild(t);
+  const ul = document.createElement('ul');
+  for (const p of m.pairs) { const li = document.createElement('li'); li.textContent = p.pair + ': ' + p.text; if (p.significant) li.className = 'sig'; ul.appendChild(li); }
+  box.appendChild(ul);
+  const rule = document.createElement('div'); rule.textContent = m.rule; box.appendChild(rule);
+}
 function col(label, name) {
   if (cols[label]) return cols[label];
   const d = document.createElement('div'); d.className = 'col';
@@ -40,14 +60,18 @@ function col(label, name) {
   $('cols').appendChild(d);
   return (cols[label] = { d, h, st, pre, pick });
 }
-$('start').onclick = () => vscode.postMessage({ type: 'start', prompt: $('prompt').value, models: $('models').value, agents: $('agents').value, check: $('check').value });
+$('start').onclick = () => vscode.postMessage({ type: 'start', prompt: $('prompt').value, models: $('models').value, agents: $('agents').value, contestants: $('contestants').value, trials: $('trials').value, check: $('check').value });
 $('stop').onclick = () => vscode.postMessage({ type: 'stop' });
 window.addEventListener('message', (ev) => {
   const m = ev.data;
-  if (m.type === 'started') { $('cols').textContent = ''; for (const k of Object.keys(cols)) delete cols[k]; for (const c of m.contestants) col(c.label, c.name); }
-  if (m.type === 'stream') { const c = col(m.label, ''); c.pre.textContent += m.text; c.pre.scrollTop = c.pre.scrollHeight; }
-  if (m.type === 'status') { const c = col(m.label, ''); c.st.textContent = m.text; }
-  if (m.type === 'result') for (const e of m.entries) { const c = col(e.label, e.model); c.st.textContent = e.outcome + ' · ' + e.files + ' file(s) +' + e.added + '/-' + e.removed + ' · ' + e.tokens + ' tok'; c.st.className = 'status ' + e.outcome; c.pick.disabled = !e.branch; }
+  if (m.type === 'started') { $('cols').textContent = ''; $('stats').textContent = ''; for (const k of Object.keys(cols)) delete cols[k]; for (const c of m.contestants) col(c.label, c.name); }
+  if (m.type === 'stream') { const c = col(armOf(m.label), ''); c.pre.textContent += m.text; c.pre.scrollTop = c.pre.scrollHeight; }
+  if (m.type === 'status') { const c = col(armOf(m.label), ''); c.st.textContent = (m.label !== armOf(m.label) ? m.label + ': ' : '') + m.text; }
+  if (m.type === 'result') {
+    for (const e of m.entries) { const c = col(e.arm, e.model); if (e.branch) c.pick.disabled = false; }
+    for (const a of m.arms) { const c = col(a.label, a.name); c.st.textContent = a.passes + '/' + a.trials + ' passed · ' + a.rate + (a.ci !== '–' ? ' (95% ' + a.ci + ')' : '') + ' · ' + a.tokens + ' tok'; c.st.className = 'status ' + (a.passes === a.trials && a.trials ? 'pass' : a.passes ? '' : 'fail'); }
+    stats(m);
+  }
   if (m.type === 'picked') $('msg').textContent = m.message;
   if (m.type === 'error') $('msg').textContent = 'Error: ' + m.message;
 });
@@ -56,8 +80,10 @@ vscode.postMessage({ type: 'ready' });`;
 const BODY = `<label>Task<textarea id="prompt" rows="3"></textarea></label>
 <label>Models (comma separated: profiles or model ids)<input id="models"></label>
 <label>External agents (optional: cline, aider, …)<input id="agents"></label>
+<label>Tugline agent arms (optional JSON: [{"kind":"agent","name":"compact","profile":"…","config":{"agent":{"promptStyle":"compact"}}}])<textarea id="contestants" rows="2"></textarea></label>
+<label>Trials per contestant (pass rates with 95% Wilson intervals)<input id="trials" value="1"></label>
 <label>Check command (optional; default: the project's check)<input id="check"></label>
-<button id="start" class="primary">Start</button><button id="stop">Stop</button><div id="msg"></div><div id="cols"></div>`;
+<button id="start" class="primary">Start</button><button id="stop">Stop</button><div id="msg"></div><div id="stats"></div><div id="cols"></div>`;
 
 export class ArenaPanel {
   static current: ArenaPanel | undefined;
@@ -108,11 +134,15 @@ export class ArenaPanel {
   private async start(m: any): Promise<ArenaResult | undefined> {
     const ws = this.host.workspace();
     if (!ws) throw new Error('open a folder first');
-    const split = (s: unknown) => String(s ?? '').split(',').map((x) => x.trim()).filter(Boolean);
-    const models = split(m.models);
-    const agents = split(m.agents);
     const config = await this.host.config();
-    this.post({ type: 'started', contestants: [...models, ...agents].map((name, i) => ({ label: String.fromCharCode(65 + i), name })) });
+    // F017/F028: refused while the arena is off (re-checked here: the config can change while the panel is open)
+    const planned = planArenaStart(config, ws, m);
+    if ('error' in planned) {
+      this.post({ type: 'error', message: planned.error });
+      return undefined;
+    }
+    const { models, agents, contestants, trials } = planned.plan;
+    this.post({ type: 'started', contestants: planned.plan.columns });
     this.abort = new AbortController();
     this.control = {};
     try {
@@ -121,8 +151,10 @@ export class ArenaPanel {
         workspace: ws,
         models,
         agents,
-        prompt: String(m.prompt ?? ''),
-        check: m.check ? String(m.check) : undefined,
+        contestants,
+        trials,
+        prompt: planned.plan.prompt,
+        check: planned.plan.check,
         mode: 'acceptEdits',
         signal: this.abort.signal,
         control: this.control,
@@ -136,7 +168,7 @@ export class ArenaPanel {
         log: (s) => this.host.log(`[arena] ${s}`),
       });
       this.result = r;
-      this.post({ type: 'result', run: r.run, entries: r.ranking.map((e) => ({ label: e.label, model: e.model, outcome: e.outcome, files: e.files, added: e.added, removed: e.removed, tokens: e.tokens, branch: e.branch, error: e.error })) });
+      this.post(arenaResultMessage(r));
       return r;
     } catch (e) {
       this.post({ type: 'error', message: (e as Error).message });

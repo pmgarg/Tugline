@@ -361,7 +361,50 @@ test('V6 parity: arena (Qwen Arena, multi-model): compares agents as well as mod
   assert.equal(fs.readFileSync(path.join(ws, 'mathx.py'), 'utf8'), 'def add(a, b):\n    return a - b\n', "the user's tree is untouched");
   const [lo, hi] = wilson(7, 10);
   assert.ok(lo > 0.39 && lo < 0.40 && hi > 0.89 && hi < 0.90, `Wilson 95% for 7/10: [${lo}, ${hi}]`);
-  await t.test('bar: agents (not only models) as arena arms, with Wilson intervals in the arena report', { todo: 'N47 (WS24): arms are models today; agent arms run through `tug bench suite --arm` (R10)' }, () => assert.fail('pending N47'));
+  // F028: whole agents are arena arms (a Tugline agent with its own profile and behaviour, an external agent CLI
+  // through the gate and the sandbox) next to a model, repeated trials, metered alike; Wilson intervals in the report
+  await t.test('bar: agents (not only models) as arena arms, with Wilson intervals in the arena report', { timeout: 300_000 }, async () => {
+    const aws = repo({ 'mathx.py': 'def add(a, b):\n    return a - b\n' });
+    const m2 = await startMockServer((body) => {
+      if (body.messages.some((m: any) => m.role === 'tool')) return { content: 'done' };
+      if (body.model === 'good') return { toolCalls: [{ name: 'bash', arguments: { command: "printf 'def add(a, b):\\n    return a + b\\n' > mathx.py" } }] };
+      return { content: 'nothing to do' };
+    });
+    // a stand-in Cline speaking the preset's command lines (outside /tmp: bwrap mounts a fresh /tmp)
+    const bin = trackTmp(fs.mkdtempSync(path.join(os.homedir(), '.oh-parity-cline-')));
+    fs.writeFileSync(path.join(bin, 'cline.mjs'), `import fs from 'node:fs';
+const a = process.argv.slice(2);
+const get = (f) => (a.indexOf(f) >= 0 ? a[a.indexOf(f) + 1] : undefined);
+if (a[0] === '--version') { console.log('fake'); process.exit(0); }
+if (a[0] === 'auth') { fs.mkdirSync(get('--config'), { recursive: true }); fs.writeFileSync(get('--config') + '/base.txt', get('-b')); process.exit(0); }
+const r = await fetch(fs.readFileSync(get('--config') + '/base.txt', 'utf8') + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: get('-m'), messages: [{ role: 'user', content: 'fix' }] }) });
+if (r.status >= 400) process.exit(1);
+fs.writeFileSync(get('-c') + '/mathx.py', 'def add(a, b):\\n    return a + b\\n');
+`);
+    fs.writeFileSync(path.join(bin, 'cline'), `#!/bin/sh\nexec node ${path.join(bin, 'cline.mjs')} "$@"\n`, { mode: 0o755 });
+    const bwrap = runnerAvailable('bwrap');
+    const pricing = { inputPerM: 1, outputPerM: 2 };
+    const acfg = testConfig(m2.url, { agent: { harnessCheck: 'off' }, profiles: { default: { pricing }, good: { baseUrl: m2.url, model: 'good', pricing, maxOutputTokens: 1024, timeoutMs: 20_000 } }, ...(bwrap ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {}) });
+    if (!bwrap) fs.writeFileSync(path.join(acfg.homeDir, 'config.json'), JSON.stringify({ external: { allowUnsandboxed: true } }));
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    try {
+      const ar = await runArena({ config: acfg, workspace: aws, contestants: [{ kind: 'model', model: 'lazy' }, { kind: 'agent', name: 'tug-good', profile: 'good', config: { agent: { promptStyle: 'compact' } } }, { kind: 'external', preset: 'cline' }], trials: 3, prompt: 'Fix add()', check: 'python3 -c "import mathx; assert mathx.add(2, 3) == 5"', mode: 'yolo', parallel: 3, discard: true });
+      assert.deepEqual(ar.arms!.map((a) => [a.kind, a.passes, a.trials]), [['model', 0, 3], ['agent', 3, 3], ['external', 3, 3]], JSON.stringify(ar.entries.map((e) => [e.label, e.outcome, e.error])));
+      // metered the same way: tokens and the profile's pricing for every arm, the external CLI included
+      assert.ok(ar.entries.every((e) => e.tokens > 0 && e.costUsd > 0), JSON.stringify(ar.entries.map((e) => [e.label, e.tokens, e.costUsd])));
+      // Wilson 95% intervals in the report, and 0/3 vs 3/3 marked "not significant" (the intervals overlap)
+      const [lo, hi] = wilson(3, 3);
+      assert.ok(lo > 0.43 && lo < 0.44 && hi === 1);
+      assert.match(ar.report, /\| B tug-good \| agent \| 3\/3 \| 100% \| 44%–100% \|/);
+      assert.match(ar.report, /\| C cline \| external \| 3\/3 \| 100% \| 44%–100% \|/);
+      assert.match(ar.report, /\| A vs B \| not significant: the intervals overlap \(0%–56% and 44%–100%\) \|/);
+      assert.match(ar.report, /No difference between contestants is significant\./);
+    } finally {
+      process.env.PATH = oldPath;
+      await m2.close();
+    }
+  });
 });
 
 // ------------------------------------------------------------ V7 goals

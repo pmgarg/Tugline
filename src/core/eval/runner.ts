@@ -210,6 +210,10 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
         // `__withoutTools`: drop these tools from the full set; `__ablation`: the feature switches the arm stands for (R18).
         const { __guard, __tools, __withoutTools, __ablation, external, gpuShare: armGpuShare, ...rest } = armOverrides;
         cfg = deepMerge(cfg, rest);
+        // T390: an arm's own `profiles` (e.g. `tug arena --models <id> --suite`) were merged after loadConfig applied the
+        // managed lockedProfile; force the locked fields onto every profile again, as applyManagedPolicy does
+        const { name: _locked, ...locked } = (o.baseConfig.managed?.policy?.lockedProfile ?? {}) as { name?: string } & Record<string, unknown>;
+        if (Object.keys(locked).length) cfg = { ...cfg, profiles: Object.fromEntries(Object.entries(cfg.profiles).map(([n, p]) => [n, { ...p, ...locked }])) };
         const ext = external ? resolveExternal(external) : undefined;
         const gpuShare = typeof armGpuShare === 'number' ? armGpuShare : o.gpuShare;
         // The command wrapper keys on evalContainer; the OS sandbox stays off (commands already run in the container).

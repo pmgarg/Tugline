@@ -388,6 +388,8 @@ function run(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: nu
       kill();
     }, timeoutMs);
     signal?.addEventListener('abort', kill, { once: true });
+    // T392: a signal that fired before the spawn never fires the listener
+    if (signal?.aborted) kill();
     const onData = (d: Buffer) => {
       log?.write(d);
       onOutput?.(d.toString());
@@ -430,6 +432,12 @@ export interface ExternalRunOptions {
   /** label for refusals */
   name?: string;
   onOutput?: (chunk: string) => void;
+  /**
+   * v1.8 F028/T391: admission for every model call the agent makes through the metering proxy (the arena's
+   * per-contestant budget, the C7 day/session limits and the usage ledger); a refused call is answered 429.
+   * Default: every call is admitted and nothing is recorded (bench arms, which meter only).
+   */
+  gate?: Pick<ProxyGate, 'admit' | 'settle' | 'prepare'>;
 }
 
 export async function runExternal(o: ExternalRunOptions): Promise<ExternalRunResult> {
@@ -439,7 +447,7 @@ export async function runExternal(o: ExternalRunOptions): Promise<ExternalRunRes
   // real credentials on the way out, so the key is never in its argv, env, state dir, output or workspace.
   const dummyKey = `oh-ext-${crypto.randomBytes(12).toString('hex')}`;
   const realHeaders: Record<string, string> = { ...(o.profile.headers ?? {}), ...(o.profile.apiKey ? { authorization: `Bearer ${o.profile.apiKey}` } : {}) };
-  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: () => undefined, settle: () => undefined });
+  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: o.gate?.admit ?? (() => undefined), settle: o.gate?.settle ?? (() => undefined), ...(o.gate?.prepare ? { prepare: o.gate.prepare } : {}) });
   let bridge: net.Server | undefined;
   try {
     fs.mkdirSync(o.stateDir, { recursive: true, mode: 0o700 });
