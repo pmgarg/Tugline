@@ -89,6 +89,11 @@ if (/embed/.test(a[a.length - 1])) {
     if (r.status >= 400) { console.log('cline: ' + p + ' refused: ' + r.status + ' ' + (await r.text()).slice(0, 300)); process.exit(1); }
   }
 }
+// T391 round 3: "parallel" in the prompt: five concurrent model calls of up to 400 output tokens each
+if (/parallel/.test(a[a.length - 1])) {
+  const st = await Promise.all([0, 1, 2, 3, 4].map((i) => fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), max_tokens: 400, messages: [{ role: 'user', content: 'p' + i }] }) }).then(async (r) => (await r.text(), r.status))));
+  console.log('cline: parallel admitted ' + st.filter((x) => x < 400).length + ' of 5');
+}
 for (let i = 0; i < calls; i++) {
   const r = await fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), messages: [{ role: 'user', content: a[a.length - 1] + ' #' + i }] }) });
   if (r.status >= 400) { console.log('cline: model call refused: ' + r.status + ' ' + (await r.text()).slice(0, 300)); process.exit(1); }
@@ -509,6 +514,49 @@ test('T391 an external contestant\'s model calls go through the admission point:
     assert.equal(lines[0]!.session, c3.sessionId);
     assert.ok(lines[0]!.promptTokens > 0);
   });
+});
+
+test('T391 round 3: an external contestant\'s concurrent model calls each reserve their worst case (prompt + max_tokens) until they settle: five parallel 400-token calls under a 1000-token budget, only two reach the endpoint', { timeout: 240_000 }, async () => {
+  const ws = repo();
+  const http = await import('node:http');
+  // a slow endpoint: every call is still in flight when the next is admitted
+  const seen: any[] = [];
+  const slow = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+        return;
+      }
+      const body = JSON.parse(raw || '{}');
+      seen.push(body);
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'nothing to do' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 10 } }));
+      }, 400);
+    });
+  });
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(slow.address() as any).port}/v1`;
+  try {
+    const config = externalReady({ url });
+    await withCline(async () => {
+      const r = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'parallel, then fix add() in mathx.py', mode: 'yolo', discard: true, budget: { maxTokens: 1000 } });
+      const c = r.entries.find((e) => e.kind === 'external')!;
+      const n = Number(/parallel admitted (\d) of 5/.exec(c.finalText)?.[1]);
+      assert.ok(n >= 1 && n <= 2, `${n} of 5 concurrent ~410-token calls admitted under a 1000-token budget: ${c.finalText}`);
+      const forwarded = seen.filter((b) => b.max_tokens === 400).length;
+      assert.equal(forwarded, n, 'a refused call never reached the endpoint');
+      // the reservations are given back as the calls settle: the contestant's later call is admitted against its actual usage
+      assert.ok(c.usage && c.usage.promptTokens + c.usage.completionTokens <= 1000, JSON.stringify(c.usage));
+      const lines = readLedger(config.homeDir, localDate()).filter((l) => (l as any).kind === 'arena' && l.session === c.sessionId);
+      assert.ok(lines.length >= n, JSON.stringify(lines));
+    });
+  } finally {
+    await new Promise<void>((r) => slow.close(() => r()));
+  }
 });
 
 test('T462 an external contestant\'s embedding and rerank requests are admitted and metered too: a refusing budget stops them before the endpoint, --max-turns counts them, and each is a ledger line priced per input token', { timeout: 240_000 }, async () => {

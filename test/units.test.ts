@@ -399,6 +399,99 @@ test('T461: the detector stays linear on long and adversarial input', () => {
   }
 });
 
+/**
+ * T461 round 3: adversarial inputs for every pattern: a long run of each single character, and of each pattern's
+ * prefix (vendor prefixes, PEM armour, keys, flags) followed by each separator. A pattern that is tried at every
+ * position and can consume the rest of the run (`-{3,}` before BEGIN, `eyJ[\w-]{6,}` on "eyJ-eyJ-…", an unbounded
+ * lastIndexOf per match) is quadratic and goes far past the bound; a linear one takes a few milliseconds.
+ */
+function adversarialUnits(): string[] {
+  const chars = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).concat(['\t', '\n', '\r']);
+  const prefixes = [
+    'eyJ', 'eyJaaaaaa.', 'eyJaaaaaa.eyJaaaaaa.', join('gh', 'o_'), join('github', '_pat_'), join('gl', 'pat-'), join('xo', 'xb-'), join('xa', 'pp-1-'), join('AI', 'za'), join('GOC', 'SPX-'), join('ya', '29.'), join('sk', '_live_'), 'whsec_', 'sk-', join('np', 'm_'), 'gsk_', 'hf_', 'SG.', 'SG.aaaaaaaaaaaaaaaaaaaaaa.', 'AKIA',
+    'aws_secret_access_key=', join('-----BEG', 'IN '), join('---BEG', 'IN RSA PRIV', 'ATE KEY---'), 'BEGIN ', 'PRIVATE KEY', 'PuTTY-User-Key-File-2', 'Private-Lines: 1', join('AGE-SEC', 'RET-KEY-1'), 'aaa1Q~', 'hooks.slack.com/services/',
+    'Authorization: ', 'Authorization: Bearer ', 'Bearer ', 'a://', 'a://u:', 'AccountKey=', '?sig=', 'password=', 'password: ', 'password: a', 'password="', 'password=\\"', 'aToken=', 'PGPASSWORD=', 'export ', 'export A_KEY=', 'A_TOKEN=', 'A_KEY=ab',
+    '-u ', '-u a:', '--user ', '--password ', '-p ', '-p', 'curl -u ', 'docker login -p ', 'mysql -p', 'sshpass -p ', 'curl ', 'mysql ', '\\n',
+  ];
+  const seps = ['', '-', '.', '_', ' ', ':', '=', '/', 'a', '0', '"', '\\', '\n', '~'];
+  return [...chars, ...prefixes.flatMap((p) => seps.map((s) => p + s))];
+}
+
+test('T461 round 3: every pattern of the detector stays linear on adversarial input (a run of any character or of any pattern prefix, 256 kB each; redactSecrets and the approver at 1 MB)', async () => {
+  const { secretShapePatterns, secretLiteralKind } = await import('../src/core/util/text.js');
+  const { secretLiteral } = await import('../src/core/approver/callChecks.js');
+  const slow: string[] = [];
+  const units = adversarialUnits();
+  for (const u of units) {
+    const s = u.repeat(Math.ceil(256_000 / u.length));
+    for (const p of secretShapePatterns()) {
+      const t = performance.now();
+      s.replace(p.re, '');
+      const dt = performance.now() - t;
+      if (dt > 400) slow.push(`${p.what} on ${JSON.stringify(u)} x 256 kB: ${Math.round(dt)} ms`);
+    }
+  }
+  assert.deepEqual(slow, []);
+  // the whole detector, as the journal, the telemetry Redactor and the approver run it, on 1 MB
+  const big = ['-', ' ', 'a', 'eyJ-', 'A_KEY=ab ', 'password: a ', '-u a:b ', join('-----BEG', 'IN '), 'sk--', 'Bearer ', 'a://u:', '\\n'];
+  for (const u of big) {
+    const s = u.repeat(Math.ceil(1_000_000 / u.length));
+    for (const [name, f] of [['redactSecrets', redactSecrets], ['secretLiteralKind', secretLiteralKind], ['secretLiteral (approver)', secretLiteral]] as const) {
+      const t = performance.now();
+      f(s);
+      const dt = performance.now() - t;
+      assert.ok(dt < 3000, `${name} on ${JSON.stringify(u)} x 1 MB: ${Math.round(dt)} ms`);
+    }
+  }
+});
+
+test('T461 round 3: env names that END in a secret word (PGPASSWORD, MYSQL_PWD, NPMTOKEN, SMTPPASS, MYAPIKEY) anywhere on a line, passphrases after password:, and command-line passwords (curl -u/--user, docker/podman login -p/--password, sshpass -p, mysql -pPW, --password VALUE) are redacted; the key, user and flag stay', () => {
+  const pw = rnd(14);
+  const cases: [string, string, string][] = [
+    ['PGPASSWORD= at the line start', `PGPASSWORD=${pw} psql -h db`, `PGPASSWORD=[REDACTED] psql -h db`],
+    ['env PGPASSWORD= mid-line, a plain word', 'env PGPASSWORD=hunterhunter psql', 'env PGPASSWORD=[REDACTED] psql'],
+    ['MYSQL_PWD', `MYSQL_PWD=${pw} mysql`, 'MYSQL_PWD=[REDACTED] mysql'],
+    ['NPMTOKEN', `NPMTOKEN=${pw}`, 'NPMTOKEN=[REDACTED]'],
+    ['docker -e DB_PASS', `docker run -e DB_PASS=${pw} img`, 'docker run -e DB_PASS=[REDACTED] img'],
+    ['SMTPPASS', `SMTPPASS=${pw}`, 'SMTPPASS=[REDACTED]'],
+    ['MYAPIKEY', `MYAPIKEY=${pw}`, 'MYAPIKEY=[REDACTED]'],
+    ['YAML passphrase', 'password: correct horse battery staple', 'password: [REDACTED]'],
+    ['passphrase in a JSON string', JSON.stringify({ line: 'password: correct horse battery staple' }), JSON.stringify({ line: 'password: [REDACTED]' })],
+    ['INI passphrase on its own line', '  password = correct horse battery staple', '  password = [REDACTED]'],
+    ['curl -u', `curl -u admin:${pw} https://x`, 'curl -u admin:[REDACTED] https://x'],
+    ['curl --user', `curl --user me@example.com:${pw} https://x`, 'curl --user me@example.com:[REDACTED] https://x'],
+    ['curl --user=', `curl -s --user=admin:${pw} https://x`, 'curl -s --user=admin:[REDACTED] https://x'],
+    ['curl -uUSER:PASS', `curl -uadmin:${pw} https://x`, 'curl -uadmin:[REDACTED] https://x'],
+    ['curl -u "USER:PASS"', `curl -u "admin:${pw}" https://x`, 'curl -u "admin:[REDACTED]" https://x'],
+    ['docker login -p', `docker login -u me -p ${pw} registry.example.com`, 'docker login -u me -p [REDACTED] registry.example.com'],
+    ['docker login --password', `docker login --password ${pw} -u me`, 'docker login --password [REDACTED] -u me'],
+    ['podman login -p', `podman login -p ${pw} quay.io`, 'podman login -p [REDACTED] quay.io'],
+    ['mysql -pPW', `mysql -u root -p${pw} db`, 'mysql -u root -p[REDACTED] db'],
+    ['mysqldump -pPW', `mysqldump -uroot -p${pw} db > d.sql`, 'mysqldump -uroot -p[REDACTED] db > d.sql'],
+    ['mysql -pPW in a JSON record, after an escaped line break', JSON.stringify({ out: `ok\nmysql -p${pw} db` }), JSON.stringify({ out: 'ok\nmysql -p[REDACTED] db' })],
+    ['sshpass -p', `sshpass -p ${pw} ssh -p 22 host`, 'sshpass -p [REDACTED] ssh -p 22 host'],
+    ['--password VALUE (any other program)', `az login -u me --password ${pw}`, 'az login -u me --password [REDACTED]'],
+  ];
+  assert.deepEqual(cases.filter(([, t, want]) => redactSecrets(t) !== want).map(([k, t]) => `${k}: ${redactSecrets(t)}`), []);
+});
+
+test('T461 round 3: no false redaction of sk- words (CSS classes, package names), scheme words after auth:, paths in PWD, uid:gid, mysql -p (a prompt), mkdir -p, docker login --password-stdin, or code after password:; real sk- key shapes still redacted and flagged', async () => {
+  const { secretLiteral } = await import('../src/core/approver/callChecks.js');
+  const keep = [
+    'sk-fading-circle', 'sk-chasing-dots-bounce1', 'npm i sk-react-native-ui-kit-pro', '<div class="sk-folding-cube-grid">',
+    'auth: oauth2-client-credentials', 'auth: aws-sigv4', 'credentials: service-account', "token: 'bearer-header'",
+    'PWD=/home/me/x', 'OLDPWD=/tmp/a', 'BYPASS_CACHE=yes', 'HOTKEY=ctrl+s', 'COMPASS=north',
+    'git push -u origin main', 'docker run -u 1000:1000 img', 'docker run -u root:root img', 'sort -u a:b', 'curl -u $USER:$PASS https://x', 'curl -u user https://x',
+    'mysql -p db', 'mysql -u root -p mydb', 'mkdir -p src/a', 'ssh -p 2222 host', 'cp -p a b', 'tar -p -xf a.tar', 'docker login --password-stdin', 'docker login -u me -p $PW', 'docker login -u me --password "$(cat pw)" r', 'rsync --password-file=/x a b', '  -p, --password string   Password',
+    'password: string | undefined', 'password: isProd ? a : b', 'password: required', 'password: Optional[str] = None', 'def f(password: str = "x"):', 'Password: <hidden>', 'password: ${{ secrets.PW }}', 'const password = await prompt();', 'if password == expected and user:',
+  ];
+  assert.deepEqual(keep.filter((t) => redactSecrets(t) !== t).map((t) => `${t} -> ${redactSecrets(t)}`), []);
+  assert.deepEqual(keep.filter((t) => secretLiteral(t) !== null), []);
+  const keys = [join('sk-', 'proj-', rnd(45), '305'), join('sk-', rnd(45), '418'), join('sk-', 'ant-api03-', rnd(93), 'AA'), join('sk-', crypto.randomBytes(16).toString('hex')), join('sk-', 'or-v1-', crypto.randomBytes(32).toString('hex'))];
+  assert.deepEqual(keys.filter((k) => redactSecrets(`key ${k} end`) !== 'key [REDACTED] end'), []);
+  assert.deepEqual(keys.filter((k) => secretLiteral(`curl -H "x-api-key: ${k}" https://api.example.com`) !== 'an API secret key'), []);
+});
+
 test('T461: the telemetry Redactor (includeContent) and the approver use the same detector: the approver flags self-identifying tokens (now JWTs too), not ordinary password= text', async () => {
   const { Redactor } = await import('../src/core/telemetry/redact.js');
   const { secretLiteral } = await import('../src/core/approver/callChecks.js');

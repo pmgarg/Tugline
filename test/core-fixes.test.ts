@@ -243,6 +243,45 @@ test('T012: the run budget is checked even when no limits policy is registered',
   assert.ok(withAdmissionScope(roomy, () => admitCall(profile('http://x'), { messages: [{ role: 'user', content: 'hi' }] }, (m) => { throw new Error(m); })));
 });
 
+test('T391 round 3: the run budget counts what in-flight calls hold: concurrent calls reserve their worst case until they settle (a stable held object or the run object itself), and a proxied request\'s output limit is read and bounded', async () => {
+  const { settleCall, requestOutputTokens, MAX_OUTPUT_RESERVE, DEFAULT_OUTPUT_RESERVE } = await import('../src/core/llm/admission.js');
+  setAdmissionPolicy(undefined);
+  const cfg = defaultConfig();
+  const p = { ...profile('http://x'), maxOutputTokens: 400 };
+  const req = { messages: [{ role: 'user' as const, content: 'x' }], maxTokens: 400 };
+  const admit = (scope: any) => {
+    try {
+      return withAdmissionScope(scope, () => admitCall(p, req, (m) => { throw new Error(m); }));
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  for (const held of [undefined, { tokens: 0, costUsd: 0 }]) {
+    let spent = 0;
+    const run = { maxTokens: 1000, spent: () => ({ costUsd: 0, tokens: spent }), ...(held ? { held } : {}) };
+    // the agent rebuilds its scope for every call: with a held object, two scope objects share the reservation
+    const scope = () => ({ config: cfg, sessionId: 's391', depth: 0, run: held ? { ...run } : run });
+    const tickets = [0, 1, 2, 3, 4].map(() => admit(scope()));
+    const ok = tickets.filter((t) => typeof t === 'object');
+    assert.equal(ok.length, 2, `two ~405-token calls fit in 1000: ${JSON.stringify(tickets)}`);
+    assert.match(String(tickets[2]), /calls in flight hold up to \d+ tokens/);
+    // one settles with its actual usage: its reservation is given back and its spend counted
+    settleCall(ok[0] as any, { promptTokens: 5, completionTokens: 45 }, 'm', p);
+    spent += 50;
+    assert.equal(typeof admit(scope()), 'object', 'admitted against 50 spent + one in flight');
+    assert.equal(typeof admit(scope()), 'string', 'and the next refused again');
+    if (held) assert.ok(held.tokens > 800 && held.tokens <= 1000, JSON.stringify(held));
+  }
+  assert.equal(requestOutputTokens({ max_tokens: 300 }, { maxOutputTokens: 100 }), 300, "the request's own limit, not cut to the profile's");
+  assert.equal(requestOutputTokens({ max_completion_tokens: 50 }, {}), 50);
+  assert.equal(requestOutputTokens({ max_output_tokens: '70' }, {}), 70);
+  assert.equal(requestOutputTokens({ options: { num_predict: -1 } }, {}), MAX_OUTPUT_RESERVE, 'Ollama "until the context is full" is the most');
+  assert.equal(requestOutputTokens({ max_tokens: 1e12 }, {}), MAX_OUTPUT_RESERVE);
+  assert.equal(requestOutputTokens({ max_tokens: 'lots' }, {}), MAX_OUTPUT_RESERVE, 'an unreadable limit fails closed');
+  assert.equal(requestOutputTokens({}, { maxOutputTokens: 2048 }), 2048, "no limit in the request: the profile's");
+  assert.equal(requestOutputTokens(undefined, {}), DEFAULT_OUTPUT_RESERVE);
+});
+
 // ------------------------------------------------------------------ coerceArgs
 
 test('T005 + T133: coerceArgs reads True/yes as true, and pretty-prints an object given for a string parameter', () => {
@@ -331,17 +370,18 @@ test('T073: compaction does not drop message 0 when the history has no system pr
 // ------------------------------------------------------------------ transcript
 
 test('T162: clipping and secret redaction reach objects nested deeper than four levels', () => {
-  const secret = 'sk-' + 'a'.repeat(30);
+  // T461 round 3: a key-shaped body (letters and digits); `sk-` and letters only is a CSS class or a package name
+  const secret = 'sk-' + 'a1B2c3D4'.repeat(4);
   const deep = { a: { b: { c: { d: { e: { f: { g: `token ${secret}` } } } } } } };
   const out = JSON.stringify(projectArgs('x', deep));
-  assert.doesNotMatch(out, /sk-a{30}/);
+  assert.ok(!out.includes(secret));
   assert.match(out, /REDACTED/);
   const long = JSON.stringify(projectArgs('x', { a: { b: { c: { d: { e: { f: 'y'.repeat(5000) } } } } } }, 100));
   assert.match(long, /more chars/);
   // very deep values neither overflow the stack nor leak
   let v: any = `k ${secret}`;
   for (let i = 0; i < 20_000; i++) v = { n: v };
-  assert.doesNotMatch(JSON.stringify(projectArgs('x', { v })).slice(0, 100_000), /sk-a{30}/);
+  assert.ok(!JSON.stringify(projectArgs('x', { v })).slice(0, 100_000).includes(secret));
 });
 
 // ------------------------------------------------------------------ --max-tool-calls
@@ -946,13 +986,13 @@ test('T313: a peer string is wrapped whatever its shape: a "[user] " prefix or b
 });
 
 test('T321: secrets in object keys are redacted at any depth (top level, nested objects, arrays)', () => {
-  const secret = 'sk-' + 'b'.repeat(30);
+  const secret = 'sk-' + 'b5C6d7E8'.repeat(4);
   const args = { [secret]: 'v', a: { b: [{ [`token ${secret}`]: 1 }], c: { d: { e: { [secret]: { [secret]: 2 } } } } } };
   const out = JSON.stringify(projectArgs('x', args));
-  assert.doesNotMatch(out, /sk-b{30}/);
+  assert.ok(!out.includes(secret));
   assert.match(out, /REDACTED/);
   // two keys that redact to the same text both survive (no value is hidden by an overwrite)
-  const two = projectArgs('x', { k: { [secret]: 'one', ['sk-' + 'c'.repeat(30)]: 'two' } }) as any;
+  const two = projectArgs('x', { k: { [secret]: 'one', ['sk-' + 'c9D0e1F2'.repeat(4)]: 'two' } }) as any;
   assert.deepEqual(Object.values(two.k).sort(), ['one', 'two']);
 });
 

@@ -850,6 +850,94 @@ test('T464: the spawnChild backstop compares every sandbox and shell security se
   }
 });
 
+test('T431/T464 round 3: hostEntryWithin covers a child host-list entry only by a parent entry that admits every host AND port it does', async () => {
+  const { hostEntryWithin } = await import('../src/core/sandbox/narrows.js');
+  const yes: [string, string[], boolean?][] = [
+    ['api.example.org:443', ['api.example.org:443']],
+    ['api.example.org:443', ['api.example.org']],
+    ['API.example.org.:443', ['api.example.org:443']],
+    ['a.example.org', ['*.example.org']],
+    ['*.a.example.org', ['*.example.org']],
+    ['example.org', ['.example.org']],
+    ['*.example.org:443', ['.example.org']],
+    ['example.org', ['*.example.org'], true],
+    ['[::1]:8080', ['[::1]:8080']],
+    ['x.org:443', ['*']],
+    ['*:443', ['*:443']],
+    ['', []],
+  ];
+  const no: [string, string[], boolean?][] = [
+    ['api.example.org', ['api.example.org:443']],
+    ['api.example.org:8443', ['api.example.org:443']],
+    ['*', ['*.example.org']],
+    ['*', ['*:443']],
+    ['*:443', ['example.org']],
+    ['example.org', ['*.example.org']],
+    ['.example.org', ['*.example.org']],
+    ['*.example.org', ['a.example.org']],
+    ['evil-example.org', ['*.example.org']],
+    ['example.org.evil', ['example.org']],
+    ['[::1]', ['[::1]:8080']],
+    ['a.example.org', ['.example.org'], true],
+  ];
+  assert.deepEqual(yes.filter(([c, p, apex]) => !hostEntryWithin(c, p, apex)), []);
+  assert.deepEqual(no.filter(([c, p, apex]) => hostEntryWithin(c, p, apex)), []);
+  // the narrowing itself (clampChild) uses the same rule: a port-less request under a port-limited parent is cut, not granted
+  const { clampChild } = await import('../src/core/agent/workflow/clamp.js');
+  const g = clampChild({ domains: ['api.example.org', 'api.example.org:443', 'api.example.org:22', 'img.cdn.example.org'] }, { tools: [], mode: 'yolo', roots: [], domains: ['api.example.org:443', '*.cdn.example.org'], profiles: [], remaining: {} });
+  assert.deepEqual(g.domains, ['api.example.org:443', 'img.cdn.example.org']);
+  assert.match(g.clamps.find((c) => c.field === 'domains')!.reason, /removed: api\.example\.org, api\.example\.org:22/);
+});
+
+test('T431/T464 round 3: the spawnChild backstop refuses a depth-2 or depth-3 child whose config drops protected paths (the sandbox mounts them read-only from the config), loses an allowlist port, or widens web.allowHosts or browser.attachedAllowDomains; one that narrows them starts', async () => {
+  const srv = await startMockServer(() => ({ content: 'ok' }));
+  const ws = tmpWorkspace({ 'tests/a.test.ts': 'test\n' });
+  const cfgOf = (o: any, key: string, over: object) => ({ ...o, config: { ...o.config, [key]: { ...o.config[key], ...over } } });
+  const root = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...BASE, sandbox: { ...NOPRESET, allowDomains: ['api.example.org:443', '*.cdn.example.org'] }, permissions: { protectedPaths: ['tests/**', 'ci/**'] }, web: { allowHosts: ['wiki.corp.example'] }, browser: { attachedAllowDomains: ['*.example.com'] } } as any), mcp: false });
+  const strict: [string, (o: any) => any, RegExp][] = [
+    ['permissions.protectedPaths []', (o) => cfgOf(o, 'permissions', { protectedPaths: [] }), /protected paths the child's sandbox would make writable: tests\/\*\*, ci\/\*\*/],
+    ['permissions.protectedPaths without one', (o) => cfgOf(o, 'permissions', { protectedPaths: ['tests/**'] }), /protected paths the child's sandbox would make writable: ci\/\*\*/],
+    ['allowDomains api.example.org (every port) under :443', (o) => cfgOf(o, 'sandbox', { allowDomains: ['api.example.org', '*.cdn.example.org'] }), /network domains the parent may not reach: api\.example\.org$|network domains the parent may not reach: api\.example\.org[;)]/],
+    ['allowDomains api.example.org:22', (o) => cfgOf(o, 'sandbox', { allowDomains: ['api.example.org:22'] }), /network domains the parent may not reach: api\.example\.org:22/],
+    ['allowDomains *:443', (o) => cfgOf(o, 'sandbox', { allowDomains: ['*:443'] }), /network domains the parent may not reach: \*:443/],
+    ['allowDomains .cdn.example.org (the apex too)', (o) => cfgOf(o, 'sandbox', { allowDomains: ['.cdn.example.org'] }), /network domains the parent may not reach: \.cdn\.example\.org/],
+    ['web.allowHosts ["*"]', (o) => cfgOf(o, 'web', { allowHosts: ['*'] }), /web\.allowHosts private hosts the parent's web_fetch may not reach: \*/],
+    ['web.allowHosts + metadata.google.internal', (o) => cfgOf(o, 'web', { allowHosts: ['wiki.corp.example', 'metadata.google.internal'] }), /web\.allowHosts .*: metadata\.google\.internal/],
+    ['browser.attachedAllowDomains + bank.example.net', (o) => cfgOf(o, 'browser', { attachedAllowDomains: ['*.example.com', 'bank.example.net'] }), /browser\.attachedAllowDomains sites the parent's browser may not visit: bank\.example\.net/],
+  ];
+  const narrowing: [string, (o: any) => any][] = [
+    ['more protected paths', (o) => cfgOf(o, 'permissions', { protectedPaths: ['tests/**', 'ci/**', 'src/**'] })],
+    ['one host of a wildcard, on one port', (o) => cfgOf(o, 'sandbox', { allowDomains: ['img.cdn.example.org:443'] })],
+    ['no web.allowHosts', (o) => cfgOf(o, 'web', { allowHosts: [] })],
+    ['the apex of a browser wildcard (hostMatches admits it)', (o) => cfgOf(o, 'browser', { attachedAllowDomains: ['example.com'] })],
+  ];
+  try {
+    const c1 = (await root.spawnChild({ agentType: 'general', description: 'd1' })).agent;
+    for (const depth of [2, 3]) {
+      const parent = depth === 2 ? c1 : (await c1.spawnChild({ agentType: 'general', description: 'd2' })).agent;
+      for (const [what, tamper, why] of strict) {
+        const before = children(parent);
+        await withTamperedChildren(depth, tamper, () =>
+          assert.rejects(parent.spawnChild({ agentType: 'general', description: `d${depth}` }), (e: Error) => {
+            assert.match(e.message, /would have broader authority than this agent/, `${what} at depth ${depth}`);
+            assert.match(e.message, why, `${what} at depth ${depth}: ${e.message}`);
+            return true;
+          }),
+        );
+        assert.equal(children(parent), before, `${what} at depth ${depth}: nothing left running`);
+      }
+      for (const [what, tamper] of narrowing) {
+        const r = await withTamperedChildren(depth, tamper, () => parent.spawnChild({ agentType: 'general', description: `n${depth} ${what}` }));
+        assert.ok(r.agent, `${what} at depth ${depth}`);
+        await r.agent.dispose();
+      }
+    }
+  } finally {
+    await root.dispose();
+    await srv.close();
+  }
+});
+
 test('F022: the spawnChild backstop refuses a depth-2 or depth-3 child of a worktree-isolated parent that would not be isolated, and removes a worktree it made for it', async () => {
   const srv = await startMockServer(() => ({ content: 'ok' }));
   const ws = gitRepo({ 'a.txt': 'main\n' });

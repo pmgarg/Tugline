@@ -529,6 +529,22 @@ test('F031 https enforcement: http is refused from config and env (loopback only
   await e.shutdown(10);
 });
 
+test('F031 round 3: GCP\'s IPv6 metadata address fd20:ce::254 is never a collector, even with allowPrivateNetwork (any spelling), and web_fetch\'s guard refuses it; a neighbouring ULA address stays a private-network collector', async () => {
+  const { forbiddenCollectorAddress } = await import('../src/core/telemetry/exporter.js');
+  const { isPrivateAddress } = await import('../src/core/tools/web.js');
+  const gcp = ['fd20:ce::254', 'FD20:CE::254', 'fd20:00ce:0000:0000:0000:0000:0000:0254', '[fd20:ce::254]', 'fd20:ce:0:0:0:0:0:254'];
+  assert.deepEqual(gcp.filter((a) => !forbiddenCollectorAddress(a)), []);
+  assert.deepEqual(gcp.filter((a) => !isPrivateAddress(a)), []);
+  assert.equal(forbiddenCollectorAddress('fd20:ce::253'), false, 'another unique-local address is a private collector, allowed with allowPrivateNetwork');
+  const home = tmpHome();
+  const ex = new TelemetryExporter({ settings: resolveTelemetry({ homeDir: home, telemetry: { enabled: true, endpoint: 'https://[fd20:ce::254]', allowPrivateNetwork: true } } as any, {}), homeDir: home });
+  const rr = await ex.send('traces', '{}');
+  assert.equal(rr.ok, false);
+  assert.equal((rr as any).retriable, false, 'refused, not retried');
+  assert.match((rr as any).error, /SSRF guard|loopback, link-local or metadata/);
+  await ex.shutdown(10);
+});
+
 /** An exporter for transport tests: spans built with the native tracer, sent to `c`. */
 function exporterFor(c: Collector, over: any = {}, home = tmpHome()) {
   const settings = resolveTelemetry({ homeDir: home, telemetry: { enabled: true, endpoint: c.url, batch: { maxSpans: 1000, intervalMs: 3_600_000 }, metricsIntervalMs: 3_600_000, ...over } } as any, {});

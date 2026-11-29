@@ -47,15 +47,25 @@
     "status": "fixed",
     "files": [
       "src/core/eval/arena.ts",
-      "src/core/eval/external.ts"
+      "src/core/eval/external.ts",
+      "src/core/llm/admission.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/team/external.ts",
+      "test/arena-arms.test.ts",
+      "test/core-fixes.test.ts",
+      "test/verify-sec3-scratch.test.ts",
+      "docs/USER_GUIDE.md"
     ],
     "tests": [
       "test/arena-arms.test.ts::T391 an external contestant",
       "test/arena-arms.test.ts::T462 an external contestant",
       "test/arena-arms.test.ts::T462 the metering proxy fails closed",
-      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391"
+      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391",
+      "test/arena-arms.test.ts::T391 round 3: an external contestant",
+      "test/core-fixes.test.ts::T391 round 3: the run budget counts what in-flight calls hold",
+      "test/verify-sec3-scratch.test.ts::FIXED T391: an external contestant"
     ],
-    "note": "runExternal takes an optional gate (admit/settle/prepare) for its metering proxy; the arena passes externalGate: admitCall under an AdmissionScope (kind arena, role = the contestant, run = the arm's maxTokens/maxCostUsd with its own spend), --max-turns as a cap on admitted model requests, settleCall writes the ledger line; a refused call is a 429 never forwarded and the entry stops with 'budget'. round 2 (v18-security-2): only chat-style paths were admitted, while embeddings, rerank and Ollama's native API were forwarded unmetered; T462 classifies every path and admits every billed one."
+    "note": "runExternal takes an optional gate (admit/settle/prepare) for its metering proxy; the arena passes externalGate: admitCall under an AdmissionScope (kind arena, role = the contestant, run = the arm's maxTokens/maxCostUsd with its own spend), --max-turns as a cap on admitted model requests, settleCall writes the ledger line; a refused call is a 429 never forwarded and the entry stops with 'budget'. round 2 (v18-security-2): only chat-style paths were admitted, while embeddings, rerank and Ollama's native API were forwarded unmetered; T462 classifies every path and admits every billed one. round 3 (v18-security-3): admitCall checked scope.run against spent() only, which moves at settle, so N concurrent calls were each admitted against the same unspent budget (5 of 5 ~400-token calls under 1000). The run now holds reservations like the pools do: each admitted call's worst case (prompt estimate + output limit) is added to the run's in-flight total (run.held, one stable object per Agent since its scope is rebuilt per call; otherwise a WeakMap on the run object), checked as spent + held + this call, and released in settleCall; the refusal says what calls in flight hold. The metering proxies (arena externalGate, team external member) take the output limit from requestOutputTokens: the request's own max_tokens / max_completion_tokens / max_output_tokens / Ollama options.num_predict (not cut to the profile's: the upstream may honour more), else the profile's maxOutputTokens, else 8192; clamped to [1, 1e6], an unreadable or 'until full' limit counts as the most. End to end: a fake external CLI sends 5 parallel max_tokens-400 calls to a slow endpoint under --budget-tokens 1000: 2 admitted and forwarded, 3 answered 429 (5 of 5 without the run reservation). Known limit: the proxy pairs settles with tickets FIFO, so out-of-order completions swap reservations between in-flight calls (the totals are right once all settle)."
   },
   "T392": {
     "status": "fixed",

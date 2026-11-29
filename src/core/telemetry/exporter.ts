@@ -199,6 +199,8 @@ export function forbiddenCollectorAddress(ip: string): boolean {
   const bytes = ipv6Bytes(v);
   if (!bytes) return true; // not an address that can be checked
   if (bytes[0] === 0xfd && bytes[1] === 0 && bytes[2] === 0x0e && bytes[3] === 0xc2) return true; // AWS fd00:ec2::/32 (IMDS, ECS/EKS)
+  // F031 round 3: GCP's IPv6 metadata server fd20:ce::254 (the floor's shared metadata-address list will replace these two)
+  if (bytes.every((x, i) => x === [0xfd, 0x20, 0, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54][i])) return true;
   // T463: the IPv4 an IPv6 form embeds (::, ::1, mapped, compatible, translated, NAT64 incl. local-use, 6to4, Teredo)
   if (embeddedIPv4(v).some(forbiddenCollectorAddress)) return true;
   const first = (bytes[0]! << 8) | bytes[1]!;

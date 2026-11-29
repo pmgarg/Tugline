@@ -174,7 +174,7 @@ test('HOLDS T335-T339: ordinary commands stay with the classifier (no false asks
 
 // ------------------------------------------------------------ T461: the shared secret detector
 
-test('BROKEN T461: credentials the criterion names leak (PGPASSWORD=, a YAML password with spaces), and common command-line passwords (curl -u, --password VALUE)', () => {
+test('FIXED T461: credentials the criterion names leak (PGPASSWORD=, a YAML password with spaces), and common command-line passwords (curl -u, --password VALUE)', () => {
   const pw = j('S3cr3t', 'P4ssw0rd', 'x9');
   const cases = {
     'PGPASSWORD=… (a KEY=value line whose key names a secret)': `PGPASSWORD=${pw} psql -h db`,
@@ -186,7 +186,7 @@ test('BROKEN T461: credentials the criterion names leak (PGPASSWORD=, a YAML pas
   assert.deepEqual(leaks, []);
 });
 
-test('BROKEN T461: the detector is quadratic on a run of dashes (PEM_HEAD `-{3,}` at every start: util/text.ts:183): 30,000 dashes take seconds, in every redaction and in the approver', () => {
+test('FIXED T461: the detector is quadratic on a run of dashes (PEM_HEAD `-{3,}` at every start: util/text.ts:183): 30,000 dashes take seconds, in every redaction and in the approver', () => {
   const s = '-'.repeat(30_000);
   let t = Date.now();
   redactSecrets(s);
@@ -204,7 +204,7 @@ test('HOLDS T461: ordinary text stays as it is', () => {
 
 // ------------------------------------------------------------ T391 / T462: the metering proxy
 
-test('BROKEN T391: an external contestant\'s concurrent requests are all admitted against the same unspent run budget (the arena gate\'s run.spent() moves only at settle; scope.run holds no reservation: admission.ts:200-206, arena.ts:316)', async () => {
+test('FIXED T391: an external contestant\'s concurrent requests are all admitted against the same unspent run budget (the arena gate\'s run.spent() moves only at settle; scope.run holds no reservation: admission.ts:200-206, arena.ts:316)', async () => {
   const { admitCall, withAdmissionScope } = await import('../src/core/llm/admission.js');
   const cfg = testConfig('http://127.0.0.1:9/v1') as HarnessConfig;
   const settled = { tokens: 0, costUsd: 0 };
@@ -302,7 +302,7 @@ test('HOLDS T460: nested and escaped "__proto__" keys, constructor.prototype and
 
 // ------------------------------------------------------------ T465: citation paths
 
-test('BROKEN T465: through a symlink inside the workspace, the reason still tells which outside files exist ("outside" vs "does not exist": goalVerifier.ts:398-404)', async () => {
+test('FIXED T465: through a symlink inside the workspace, the reason still tells which outside files exist ("outside" vs "does not exist": goalVerifier.ts:398-404)', async () => {
   const { validateEvidence } = await import('../src/core/context/goalVerifier.js');
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vs3-t465-')));
   const ws = path.join(base, 'ws');
@@ -368,7 +368,7 @@ const viaLink = (parent: string) => {
   return link;
 };
 
-test('BROKEN T435/T432 [landlock]: a writable directory named through a symlink that contains the workspace is granted whole (the split around the workspace is lexical: landlock.ts:161-164; writableDirs keeps the unresolved path: sandbox/index.ts:351), so a scoped or read-only workspace is writable to commands', { skip: !runnerAvailable('landlock') && 'landlock not available', timeout: 120_000 }, async () => {
+test('FIXED T435/T432 [landlock]: a writable directory named through a symlink that contains the workspace is granted whole (the split around the workspace is lexical: landlock.ts:161-164; writableDirs keeps the unresolved path: sandbox/index.ts:351), so a scoped or read-only workspace is writable to commands', { skip: !runnerAvailable('landlock') && 'landlock not available', timeout: 120_000 }, async () => {
   assert.deepEqual(await containingWritable('landlock', (p) => p), [], 'control: the real path is split around the workspace');
   assert.deepEqual(await containingWritable('landlock', viaLink), []);
 });
@@ -389,7 +389,7 @@ async function withTampered<T>(depth: number, tamper: (o: any) => any, fn: () =>
   }
 }
 
-test('BROKEN T464/F022: the backstop starts a depth-2 child whose config drops the protected paths the sandbox mounts read-only (bwrap reads cfg.permissions.protectedPaths: sandbox/index.ts:924), loses an allowlist port, or widens web.allowHosts', { skip: !runnerAvailable('bwrap') && 'bwrap not available', timeout: 120_000 }, async () => {
+test('FIXED T464/F022: the backstop starts a depth-2 child whose config drops the protected paths the sandbox mounts read-only (bwrap reads cfg.permissions.protectedPaths: sandbox/index.ts:924), loses an allowlist port, or widens web.allowHosts', { skip: !runnerAvailable('bwrap') && 'bwrap not available', timeout: 120_000 }, async () => {
   const srv = await startMockServer(() => ({ content: 'ok' }));
   const ws = fs.realpathSync(tmpWorkspace({ 'tests/a.test.ts': 'test\n', 'src/x.ts': 'x\n' }));
   const root = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...NEST_BASE, shell: { sandbox: 'bwrap', requireSandbox: true }, sandbox: { ...SB, allowDomains: ['api.example.org:443'] }, permissions: { protectedPaths: ['tests/**'] } }), mcp: false });

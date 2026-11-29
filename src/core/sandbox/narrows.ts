@@ -22,7 +22,13 @@
  *   shell             processLifetime session < off; dockerNetwork none < bridge; mode allowlist < shell (and the
  *                     allowlist a subset); scrubEnv a superset
  *
- * Network (allowDomains, sandbox.network) and the policy's writable directories are compared by the caller (T431).
+ *   protectedPaths    the child keeps every permissions.protectedPaths entry of the parent's config (bwrap, Landlock and
+ *                     Seatbelt mount them read-only from the CONFIG, not from the policy: T464 round 3)
+ *   host lists        sandbox.allowDomains (resolved, with its preset), web.allowHosts (web_fetch and the browser's SSRF
+ *                     allow list) and browser.attachedAllowDomains: every child entry is covered by one parent entry,
+ *                     host AND port (a host without a port is every port: wider than host:443; `*` only under `*`)
+ *
+ * The network mode (sandbox.network) and the policy's writable directories are compared by the caller (T431).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,6 +37,14 @@ import { globWithin } from '../permissions/authority.js';
 import { sandboxConfig, selectRunner, type SandboxConfig } from './index.js';
 import { denyReadPaths, expandTilde, requestedRunner, sandboxRequired, within, type RunnerName } from './settings.js';
 import { writeScopeOf } from './writeScope.js';
+import { hostEntryWithin } from './proxy.js';
+
+export { hostEntryWithin };
+
+/** The entries of `child` no entry of `parent` covers (hostEntryWithin). */
+function widerHosts(parent: readonly string[] | undefined, child: readonly string[] | undefined, apexWildcard = false): string[] {
+  return (child ?? []).filter((e) => !hostEntryWithin(e, parent ?? [], apexWildcard));
+}
 
 /** Runner strength (config.ts RUNNER_STRENGTH): "auto" may fall back to none; Landlock has no PID namespace or kernel protected paths. */
 const STRENGTH: Record<string, number> = { none: 0, auto: 1, landlock: 2, bwrap: 3, seatbelt: 3, docker: 4, podman: 4 };
@@ -87,6 +101,16 @@ export function sandboxWidenings(parent: HarnessConfig, child: HarnessConfig, ef
   const extra = c.allowWrite.filter((d) => !pw.some((q) => within(abs(d), q)));
   if (extra.length) out.push(`sandbox.allowWrite directories the parent may not write: ${extra.join(', ')}`);
   const lost = (mine: string[], theirs: string[]) => mine.filter((x) => !theirs.includes(x));
+  // T464 round 3: the sandbox wrappers mount the config's protected paths read-only
+  const pp = lost(parent.permissions?.protectedPaths ?? [], child.permissions?.protectedPaths ?? []);
+  if (pp.length) out.push(`protected paths the child's sandbox would make writable: ${pp.join(', ')}`);
+  // T431/T464 round 3: every host list, host and port
+  const nd = widerHosts(p.allowDomains, c.allowDomains);
+  if (nd.length) out.push(`network domains the parent may not reach: ${nd.join(', ')}`);
+  const wh = widerHosts(parent.web?.allowHosts, child.web?.allowHosts, true);
+  if (wh.length) out.push(`web.allowHosts private hosts the parent's web_fetch may not reach: ${wh.join(', ')}`);
+  const bh = widerHosts(parent.browser?.attachedAllowDomains, child.browser?.attachedAllowDomains, true);
+  if (bh.length) out.push(`browser.attachedAllowDomains sites the parent's browser may not visit: ${bh.join(', ')}`);
   const ro = lost(p.readOnlyPaths, c.readOnlyPaths);
   if (ro.length) out.push(`read-only paths the child's sandbox would make writable: ${ro.join(', ')}`);
   const dr = lost(denyReadPaths(parent), denyReadPaths(child));

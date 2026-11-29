@@ -107,7 +107,8 @@ test('E2 AC5 (unit): password values render as ••• and secrets are masked'
   assert.match(text, /textbox "Password" \[ref=e1\] \[password\] \[value=•••\]/);
   assert.ok(!text.includes('hunter2'));
   const mask = makeMasker(() => ['tok-SECRET-123']);
-  assert.equal(mask('key is tok-SECRET-123 and sk-abcdefghijklmnopqrstuv'), 'key is ••• and [REDACTED]');
+  // T461 round 3: a key-shaped body (letters and digits): `sk-` and only letters is a CSS class or a package name
+  assert.equal(mask(`key is tok-SECRET-123 and ${['s', 'k-'].join('')}abcdefgh12ijklmn34opqrstuv`), 'key is ••• and [REDACTED]');
 });
 
 // ------------------------------------------------------------ Expect

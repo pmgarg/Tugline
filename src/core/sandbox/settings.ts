@@ -10,6 +10,7 @@
  *   denyRead    credential paths unreadable inside every runner (~ = the user's home); adds to the defaults at every scope
  *   allowRead   default credential paths the USER lets commands read (user/managed scope only; projects cannot set it)
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -86,6 +87,29 @@ export function denyReadPaths(cfg: { homeDir: string; sandbox?: { denyRead?: unk
   const allow = new Set(strs(cfg.sandbox?.allowRead).map(abs));
   const list = [...DEFAULT_DENY_READ, ...strs(cfg.sandbox?.denyRead)].map(abs).filter((p) => !allow.has(p));
   return [...new Set([...list, path.resolve(cfg.homeDir)])];
+}
+
+/**
+ * T432/T435 round 3: the real path of `p` (absolute), symlinks resolved; for a path that does not exist (yet), the
+ * real path of its deepest existing ancestor with the rest appended. Every writable and read-only path is compared,
+ * split and bound in this form: an allowWrite entry that reaches the workspace's parent through a symlink is no
+ * longer a different directory as text (Landlock opens the path and follows the link; bwrap mounts it at the link's
+ * own location, a second way into the workspace).
+ */
+export function realPathOf(p: string): string {
+  let cur = path.resolve(p);
+  const rest: string[] = [];
+  for (let i = 0; i < 256; i++) {
+    try {
+      return rest.length ? path.join(fs.realpathSync(cur), ...rest.reverse()) : fs.realpathSync(cur);
+    } catch {
+      const up = path.dirname(cur);
+      if (up === cur) break;
+      rest.push(path.basename(cur));
+      cur = up;
+    }
+  }
+  return path.resolve(p);
 }
 
 /** Is `child` equal to or inside `parent`? */

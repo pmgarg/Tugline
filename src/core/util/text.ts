@@ -137,10 +137,67 @@ function secretValue(v: string, quoted: boolean, weak: boolean, envLine = false)
 }
 
 /**
+ * T461 round 3: a value that is only scheme or mode words (`auth: oauth2-client-credentials`, `credentials: aws-iam`,
+ * `token: bearer-header`) names how to authenticate, not a credential. Split on - _ . / :, every part a known word
+ * (a version number allowed: oauth2, sigv4, saml2).
+ */
+const SCHEME_WORDS = new Set(
+  (
+    'basic bearer digest negotiate ntlm kerberos gssapi spnego oauth oidc openid saml ldap ldaps sso mtls tls ssl x509 cert certificate ' +
+    'jwt jws jwe hmac sigv aws iam gcp gke azure entra ad aad msi github gitlab google microsoft okta auth0 keycloak cognito vault ' +
+    'client credentials credential grant code authorization authorize implicit password device refresh access id token tokens key keys api apikey ' +
+    'user username service account workload managed identity federated assumed role web app application public private shared secret secrets ' +
+    'header headers query cookie cookies session form body param params none anonymous anon default env environment file files keychain keyring ' +
+    'helper store cache local remote static dynamic auto manual interactive browser cli pkce flow s2s m2m machine instance metadata profile chain ' +
+    'required optional enabled disabled true false on off yes no plain login sasl scram sha md cram external http https'
+  ).split(' '),
+);
+function schemeWords(v: string): boolean {
+  return v
+    .toLowerCase()
+    .split(/[-_./:]/)
+    .every((p) => p !== '' && (SCHEME_WORDS.has(p) || SCHEME_WORDS.has(p.replace(/\d{1,3}$/, ''))));
+}
+
+/**
+ * T461 round 3: an `sk-` key body (OpenAI sk-…/sk-proj-…/sk-svcacct-…, Anthropic sk-ant-api03-…, DeepSeek hex, OpenRouter
+ * sk-or-v1-…): a piece (between - and _) of 16+ characters with letters and at least two digits, or a body of 40+ with
+ * letters and 3+ digits. Words and dashes (sk-fading-circle, sk-react-native-…) are not a key.
+ */
+function keyShaped(body: string): boolean {
+  if (body.length < 16) return false;
+  const digits = (s: string) => (s.match(/\d/g) ?? []).length;
+  if (body.length >= 40 && digits(body) >= 3 && /[A-Za-z]/.test(body)) return true;
+  return body.split(/[-_]/).some((p) => p.length >= 16 && /[A-Za-z]/.test(p) && digits(p) >= 2);
+}
+
+/**
+ * T461 round 3: the command a match at `offset` belongs to: the text before it back to the last line break, `;`, `|`
+ * or `&`, at most 400 characters (bounded, so a dense input stays linear).
+ */
+function commandBefore(all: string, offset: number): string {
+  const s = all.slice(Math.max(0, offset - 400), offset);
+  const esc = s.lastIndexOf('\\n');
+  const cut = Math.max(s.lastIndexOf('\n') + 1, esc >= 0 ? esc + 2 : 0, s.lastIndexOf(';') + 1, s.lastIndexOf('|') + 1, s.lastIndexOf('&') + 1);
+  return s.slice(cut);
+}
+const MYSQL_CMD = /(?:^|[\s/"'])(?:mysql|mariadb|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlpump|mysqlsh|mariadb-dump|mariadb-admin)(?:\s|$)/;
+const LOGIN_CMD = /(?:^|[\s/"'])(?:docker|podman|nerdctl|buildah|skopeo|oras|crane|helm|finch)\s(?:[^\n]*\s)?login(?:\s|$)/;
+const SSHPASS_CMD = /(?:^|[\s/"'])sshpass(?:\s|$)/;
+const CURL_CMD = /(?:^|[\s/"'])curl(?:\s|$)/;
+/** a command-line password value: a literal (not a reference, a placeholder or an option), 3+ characters */
+const cliSecret = (v: string) => !v.startsWith('-') && secretValue(v, true, false);
+
+/**
  * The value after an assignment, as 4 groups: "double", 'single', \"JSON-escaped\" or bare (it stops at a quote,
  * backslash, whitespace, `,;&|<>(){}[]` or a backtick, so it never takes a quote or an escape apart).
  */
 const VALUE = String.raw`(?:"((?:[^"\\\r\n]|\\[^\r\n]){0,1024})"|'((?:[^'\\\r\n]|\\[^\r\n]){0,1024})'|\\"((?:[^"\\]|\\[^"]){0,1024})\\"|([^\s"'\x60\\,;&|<>(){}\[\]]{1,1024}))`;
+/**
+ * T461 round 3: more words of an unquoted value, as 1 group: each after a space or a tab, up to 16, and only when they run
+ * to the end of the line or to a closing quote (a passphrase; code has an operator, a bracket or a comma on the way).
+ */
+const MORE_WORDS = String.raw`((?:[ \t]{1,4}[^\s"'\x60\\,;&|<>(){}\[\]=?:#]{1,256}){1,16}(?=[ \t]{0,8}(?:[\r\n"']|\\[nr"]|$)))?`;
 /** The separator after a key, as 1 group: an optional (escaped) closing quote, then = : := => (not ::). */
 const SEP = String.raw`((?:\\?["'])?\s{0,8}(?::=|=>|=|:(?!:))\s{0,8})`;
 
@@ -175,45 +232,56 @@ function envSecretKey(key: string): boolean {
   const words = key.split('_').filter(Boolean);
   const last = words[words.length - 1] ?? '';
   if (!words.length || ENV_META_LAST.test(last) || words.some((w) => ENV_NOT_SECRET.test(w))) return false;
-  return words.some((w) => ENV_SECRET_WORD.test(w)) || (words.length > 1 && (last === 'KEY' || last === 'KEYS' || last === 'AUTH' || last === 'PASS'));
+  return words.some((w) => ENV_SECRET_WORD.test(w) || ENV_SECRET_SUFFIX.test(w)) || (words.length > 1 && (last === 'KEY' || last === 'KEYS' || last === 'AUTH' || last === 'PASS')) || ENV_LAST_SUFFIX.test(last);
 }
+/**
+ * T461 round 3: a word that ENDS in a secret word names one too (PGPASSWORD, MYSQL_PWD's DBPWD, NPMTOKEN, JWTSECRET),
+ * and a last word ending in PASS or KEY after a prefix that makes it a credential (PGPASS, SMTPPASS, APIKEY, SECRETKEY;
+ * not BYPASS, COMPASS, HOTKEY, PUBKEY, MONKEY).
+ */
+const ENV_SECRET_SUFFIX = /^[A-Z0-9]{1,40}(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|PWD)$/;
+const ENV_LAST_SUFFIX = /^(?:(?![A-Z]*(?:BY|COM|SUR|TRES|OVER|UNDER|MULTI|ENCOM|ONE|TWO|FIRST|SECOND|SINGLE)PASS$)[A-Z0-9]{1,40}PASS|[A-Z0-9]{0,20}(?:API|SECRET|ACCESS|PRIVATE|MASTER|LICENSE|SIGNING|ENCRYPTION|AUTH|SESSION|CLIENT|SERVICE|ADMIN|DEPLOY)KEY)$/;
 
 /** before `://`: a scheme (the lookahead first, so the lookbehind runs only at a `://`) */
 const SCHEME_BEFORE = String.raw`(?=:\/\/)(?<=\b[A-Za-z][A-Za-z0-9+.-]{0,30})`;
-const PEM_HEAD = String.raw`-{3,}\s{0,4}BEGIN\s{1,4}(?:[A-Z0-9]+\s{1,4}){0,6}PRIVATE\s{1,4}KEY(?:\s{1,4}[A-Z0-9]+){0,3}\s{0,4}-{3,}`;
-const PEM_TAIL = String.raw`-{3,}\s{0,4}END\s{1,4}(?:[A-Z0-9]+\s{1,4}){0,6}PRIVATE\s{1,4}KEY(?:\s{1,4}[A-Z0-9]+){0,3}\s{0,4}-{3,}`;
+// T461 round 3: the leading dash run starts only at the FIRST dash of a run ((?<!-)): `-{3,}` tried at every dash of a
+// long run made every redaction quadratic (40 kB of dashes 4.6 s, 160 kB never finished); words are bounded
+const PEM_HEAD = String.raw`(?<!-)-{3,}\s{0,4}BEGIN\s{1,4}(?:[A-Z0-9]{1,24}\s{1,4}){0,6}PRIVATE\s{1,4}KEY(?:\s{1,4}[A-Z0-9]{1,24}){0,3}\s{0,4}-{3,}`;
+const PEM_TAIL = String.raw`-{3,}\s{0,4}END\s{1,4}(?:[A-Z0-9]{1,24}\s{1,4}){0,6}PRIVATE\s{1,4}KEY(?:\s{1,4}[A-Z0-9]{1,24}){0,3}\s{0,4}-{3,}`;
 /** a line break, real or JSON-escaped */
 const NL = String.raw`(?:\r?\n|\\r\\n|\\n)`;
 
 const SECRET_SHAPES: SecretShape[] = [
   // a whole private-key block (also inside a JSON string: no quote, and no other `---` line, in between), or a header with the key lines that follow it (a cut-off block)
   { what: 'a private key', literal: true, re: new RegExp(String.raw`${PEM_HEAD}(?:(?:[^"-]|-(?!--)){0,16384}?${PEM_TAIL}|(?:${NL}(?:[A-Za-z][\w-]{0,40}: [^\r\n\\"]{0,200}|[A-Za-z0-9+/=]{16,128}))*(?:${NL}[A-Za-z0-9+/=]{1,128})?)`, 'gi') },
-  { what: 'a private key', literal: true, re: /\bPuTTY-User-Key-File-\d+\s*:|\bAGE-SECRET-KEY-1[0-9A-Z]{20,}/g },
-  { what: 'a private key', literal: false, re: new RegExp(String.raw`(Private-Lines:\s*\d+)((?:${NL}[A-Za-z0-9+/=]{1,128})+)`, 'g'), redact: (_m, head: string) => `${head} ${REDACTED}` },
+  { what: 'a private key', literal: true, re: /\bPuTTY-User-Key-File-\d{1,4}\s{0,8}:|(?<![\w-])AGE-SECRET-KEY-1[0-9A-Z]{20,}/g },
+  { what: 'a private key', literal: false, re: new RegExp(String.raw`(Private-Lines:\s{0,8}\d{1,6})((?:${NL}[A-Za-z0-9+/=]{1,128})+)`, 'g'), redact: (_m, head: string) => `${head} ${REDACTED}` },
   { what: 'an AWS access key id', literal: true, re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
-  { what: 'an AWS secret access key', literal: true, re: /\b(aws_secret_access_key(?:\\?["'])?\s*[=:]\s*(?:\\?["'])?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi, redact: (_m, head: string) => `${head}${REDACTED}` },
-  { what: 'a JSON Web Token', literal: true, re: /\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}/g },
+  { what: 'an AWS secret access key', literal: true, re: /\b(aws_secret_access_key(?:\\?["'])?\s{0,8}[=:]\s{0,8}(?:\\?["'])?)[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/gi, redact: (_m, head: string) => `${head}${REDACTED}` },
+  { what: 'a JSON Web Token', literal: true, re: /(?<![\w-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}/g },
   { what: 'a GitHub token', literal: true, re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
-  { what: 'a GitLab token', literal: true, re: /\bgl(?:pat|dt|rt|ptt|cbt|soat|ft|imt|agent)-[A-Za-z0-9_-]{20,}/g },
-  { what: 'a Slack token', literal: true, re: /\bxox[abposr]-[A-Za-z0-9-]{10,}|\bxapp-\d-[A-Za-z0-9-]{10,}/g },
-  { what: 'a Google API key', literal: true, re: /\bAIza[0-9A-Za-z_-]{30,}|\bGOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[0-9A-Za-z_-]{20,}/g },
+  { what: 'a GitLab token', literal: true, re: /(?<![\w-])gl(?:pat|dt|rt|ptt|cbt|soat|ft|imt|agent)-[A-Za-z0-9_-]{20,}/g },
+  { what: 'a Slack token', literal: true, re: /(?<![\w-])xox[abposr]-[A-Za-z0-9-]{10,}|(?<![\w-])xapp-\d-[A-Za-z0-9-]{10,}/g },
+  { what: 'a Google API key', literal: true, re: /(?<![\w-])AIza[0-9A-Za-z_-]{30,}|(?<![\w-])GOCSPX-[A-Za-z0-9_-]{20,}|(?<![\w.-])ya29\.[0-9A-Za-z_-]{20,}/g },
   { what: 'a Stripe key', literal: true, re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}|\bwhsec_[A-Za-z0-9]{24,}/g },
-  { what: 'an API secret key', literal: true, re: /\bsk-[A-Za-z0-9_-]{16,}\b/g },
+  // T461 round 3: `sk-` and a key-shaped body (a run of 16+ with letters and digits: OpenAI, Anthropic, DeepSeek, OpenRouter
+  // keys), not any 16 letters and dashes (SpinKit CSS classes sk-fading-circle, npm package names)
+  { what: 'an API secret key', literal: true, re: /(?<![\w-])sk-[A-Za-z0-9_-]{16,1024}/g, redact: (m) => (keyShaped(m.slice(3)) ? REDACTED : m) },
   { what: 'an npm token', literal: true, re: /\bnpm_[A-Za-z0-9]{36}\b/g },
-  { what: 'an API secret key', literal: true, re: /\bgsk_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{30,}\b|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/g },
+  { what: 'an API secret key', literal: true, re: /\bgsk_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{30,}\b|(?<![\w.-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/g },
   { what: 'an Azure client secret', literal: false, re: /(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])/g },
   { what: 'a Slack webhook', literal: false, re: /(hooks\.slack\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9_/-]{20,}/g, redact: (_m, head: string) => `${head}${REDACTED}` },
   // context: the value of an Authorization header (any scheme), a Bearer token anywhere
   {
     what: 'an Authorization header',
     literal: false,
-    re: new RegExp(String.raw`(\b(?:${ci('proxy')}-)?${ci('authorization')}(?:\\?["'])?\s{0,8}[:=]\s{0,8}(?:\\?["'])?)(?:(${['bearer', 'basic', 'token', 'bot', 'digest', 'negotiate', 'apikey', 'sso-key'].map(ci).join('|')})(\s+))?([^\s"'\\,;]{6,2048})`, 'g'),
+    re: new RegExp(String.raw`(\b(?:${ci('proxy')}-)?${ci('authorization')}(?:\\?["'])?\s{0,8}[:=]\s{0,8}(?:\\?["'])?)(?:(${['bearer', 'basic', 'token', 'bot', 'digest', 'negotiate', 'apikey', 'sso-key'].map(ci).join('|')})(\s{1,8}))?([^\s"'\\,;]{6,2048})`, 'g'),
     redact: (m, head: string, scheme: string | undefined, sp: string | undefined, v: string) => {
-      const ok = scheme ? v.length >= 8 && !REFERENCE.test(v) && !PLACEHOLDER.test(v) && !v.includes(REDACTED) : secretValue(v, false, true);
+      const ok = scheme ? v.length >= 8 && !REFERENCE.test(v) && !PLACEHOLDER.test(v) && !v.includes(REDACTED) : secretValue(v, false, true) && !schemeWords(v);
       return ok ? `${head}${scheme ?? ''}${sp ?? ''}${REDACTED}` : m;
     },
   },
-  { what: 'a bearer token', literal: false, re: /\b([Bb]earer|BEARER)(\s+)([A-Za-z0-9._~+/=-]{16,2048})/g, redact: (m, b: string, sp: string, v: string) => (/\d/.test(v) ? `${b}${sp}${REDACTED}` : m) },
+  { what: 'a bearer token', literal: false, re: /\b([Bb]earer|BEARER)(\s{1,8})([A-Za-z0-9._~+/=-]{16,2048})/g, redact: (m, b: string, sp: string, v: string) => (/\d/.test(v) ? `${b}${sp}${REDACTED}` : m) },
   // context: a URL's password (scheme://user:PASS@host, DSNs), or a token as its user (https://TOKEN@host)
   { what: 'a URL password', literal: false, re: new RegExp(String.raw`${SCHEME_BEFORE}(:\/\/[^\s:@/?#"'<>\\]{0,256}:)([^\s@/?#"'<>\\]{1,256})(?=@)`, 'g'), redact: (m, head: string, v: string) => (!REFERENCE.test(v) && !PLACEHOLDER.test(v) && !/^(?:pass|pw|pwd)$/i.test(v) ? `${head}${REDACTED}` : m) },
   { what: 'a URL token', literal: false, re: new RegExp(String.raw`${SCHEME_BEFORE}(:\/\/)([A-Za-z0-9_-]{20,256})(?=@)`, 'g'), redact: (m, head: string, v: string) => (/\d/.test(v) && /[A-Za-z]/.test(v) ? `${head}${REDACTED}` : m) },
@@ -224,30 +292,72 @@ const SECRET_SHAPES: SecretShape[] = [
   {
     what: 'a secret assignment',
     literal: false,
-    re: new RegExp(String.raw`(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))(${KEY_WORDS})${SEP}${VALUE}`, 'g'),
-    redact: (m: string, key: string, sep: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+    re: new RegExp(String.raw`(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))(${KEY_WORDS})${SEP}${VALUE}${MORE_WORDS}`, 'g'),
+    redact: (m: string, key: string, sep: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, more: string | undefined, offset: number, all: string) => {
       const k = key.toLowerCase().replace(/[_-]/g, '');
       const weak = k === 'token' || k === 'auth' || k === 'credential' || k === 'credentials';
-      const after = all.slice(offset + m.length, offset + m.length + 1);
-      // `pwd: /home/me/project` is the working directory
-      const ok = (v: string, quoted: boolean) => !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak);
-      return assignment(key + sep, dq, sq, jq, bare, after, ok) ?? m;
+      const valueEnd = offset + m.length - (more?.length ?? 0);
+      const after = all.slice(valueEnd, valueEnd + 1);
+      // `pwd: /home/me/project` is the working directory; `auth: oauth2-client-credentials` names a scheme
+      const ok = (v: string, quoted: boolean) => !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak) && !(weak && schemeWords(v));
+      // T461 round 3: a password that is a passphrase (`password: correct horse battery staple`) is the rest of the
+      // line (or of the quoted string): after `password:` or on a `password = …` line of its own, when its first word
+      // is not code (a type, a reference, a placeholder, a member chain)
+      if (more !== undefined && bare !== undefined && /^pass(?:word|wd|phrase)$/.test(k) && (/:(?!=)/.test(sep) || lineHead(all, offset))) {
+        const first = bare;
+        const phrase = first + more;
+        if (!REFERENCE.test(first) && !PLACEHOLDER.test(first) && !TYPE_NAME.test(first) && !(MEMBER_CHAIN.test(first) && !/\d/.test(first)) && phrase.trim().length >= 8 && !phrase.includes(REDACTED)) return `${key}${sep}${REDACTED}`;
+      }
+      return (assignment(key + sep, dq, sq, jq, bare, after, ok) ?? m.slice(0, m.length - (more?.length ?? 0))) + (more ?? '');
     },
   },
   // context: KEY=value / KEY: value with an upper-case key that names a secret (env files, compose files, CI logs)
   {
     what: 'a secret environment variable',
     literal: false,
-    re: new RegExp(String.raw`(?<![\w.$-])((?:export\s+)?)([A-Z][A-Z0-9_]{1,80})${SEP}${VALUE}`, 'g'),
+    re: new RegExp(String.raw`(?<![\w.$-])((?:export\s{1,8})?)([A-Z][A-Z0-9_]{1,80})${SEP}${VALUE}`, 'g'),
     redact: (m: string, exp: string, key: string, sep: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
       if (!envSecretKey(key)) return m;
-      const lineStart = all.lastIndexOf('\n', offset - 1) + 1;
-      const envLine = /^\s*$/.test(all.slice(lineStart, offset));
+      // T461 round 3: an assignment written KEY=value (no spaces) is a shell or env assignment wherever it stands
+      // (`PGPASSWORD=… psql`, `env X=… cmd`, `docker run -e X=…`): its bare word is a value, not a code identifier.
+      // The line test looks back a bounded distance (an unbounded lastIndexOf per match was quadratic on one long line).
+      const envLine = sep === '=' || lineHead(all, offset);
       const after = all.slice(offset + m.length, offset + m.length + 1);
-      return assignment(exp + key + sep, dq, sq, jq, bare, after, (v, quoted) => secretValue(v, quoted, false, envLine)) ?? m;
+      // PWD / OLDPWD (and …PWD) holding a path is the working directory
+      return assignment(exp + key + sep, dq, sq, jq, bare, after, (v, quoted) => !(/PWD$/.test(key) && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, false, envLine)) ?? m;
+    },
+  },
+  // T461 round 3: passwords on common command lines. curl -u/--user USER:PASS; docker/podman/… login -p/--password
+  // PASS; sshpass -p PASS; mysql (and its tools) -pPASS (attached: `mysql -p db` prompts, db is not a password);
+  // `--password VALUE` / `--passwd VALUE` of any other program (`--password=VALUE` is an assignment above)
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: /(?<![\w-])(-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))((?:\\?["'])?)([^\s:"'\\]{1,256}):([^\s"'\\]{1,256})/g,
+    redact: (m: string, flag: string, q: string, user: string, pw: string, offset: number, all: string) =>
+      CURL_CMD.test(commandBefore(all, offset)) && cliSecret(pw) && !REFERENCE.test(user) ? `${flag}${q}${user}:${REDACTED}` : m,
+  },
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(--pass(?:word|wd)?(?![\w-])[ \t]{1,8}|-p[ \t]{1,8}|-p(?=[^\s-]))(?!-)${VALUE}`, 'g'),
+    redact: (m: string, flag: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      const cmd = commandBefore(all, offset);
+      const mysql = MYSQL_CMD.test(cmd);
+      const ok = flag.startsWith('--') ? !mysql : flag === '-p' ? mysql || SSHPASS_CMD.test(cmd) : LOGIN_CMD.test(cmd) || SSHPASS_CMD.test(cmd);
+      if (!ok) return m;
+      const after = all.slice(offset + m.length, offset + m.length + 1);
+      return assignment(flag, dq, sq, jq, bare, after, (v) => cliSecret(v)) ?? m;
     },
   },
 ];
+
+/** Is `offset` at the start of its line (only spaces, tabs or a YAML list dash before it)? Looks back at most 256 characters. */
+function lineHead(all: string, offset: number): boolean {
+  const before = all.slice(Math.max(0, offset - 256), offset);
+  const nl = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\\n') >= 0 ? before.lastIndexOf('\\n') + 1 : -1);
+  return /^[ \t]*(?:-[ \t]{1,8})?["']?$/.test(before.slice(nl + 1));
+}
 
 /** Redact things that look like credentials (SECRET_SHAPES) and the `extra` known values, before they reach logs, journals, telemetry or output. */
 export function redactSecrets(s: string, extra: string[] = []): string {
@@ -274,4 +384,9 @@ export function secretLiteralKind(text: string): string | null {
     }
   }
   return null;
+}
+
+/** The detector's patterns, for the adversarial-input timing test (T461 round 3). Copies: the catalogue cannot be changed through them. */
+export function secretShapePatterns(): { what: string; re: RegExp }[] {
+  return SECRET_SHAPES.map((s) => ({ what: s.what, re: new RegExp(s.re.source, s.re.flags) }));
 }

@@ -163,7 +163,7 @@ export function isPrivateAddress(ip: string): boolean {
   // :: and ::1 (as 0.0.0.0 / 0.0.0.1), mapped, compatible, translated, NAT64, 6to4, Teredo: checked as that IPv4
   if (embeddedIPv4(ip).some((a4) => isPrivateAddress(a4))) return true;
   const first = (bytes[0]! << 8) | bytes[1]!;
-  // fc00::/7 unique local (AWS fd00:ec2::254 is one), fe80::/10 link-local, fec0::/10 site-local (deprecated), ff00::/8 multicast
+  // fc00::/7 unique local (the AWS fd00:ec2::254 and GCP fd20:ce::254 metadata servers are in it: F031 round 3), fe80::/10 link-local, fec0::/10 site-local (deprecated), ff00::/8 multicast
   return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0 || (first & 0xff00) === 0xff00;
 }
 

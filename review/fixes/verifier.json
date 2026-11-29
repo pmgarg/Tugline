@@ -60,11 +60,14 @@
     "status": "fixed",
     "files": [
       "src/core/context/goalVerifier.ts",
-      "test/goal-verifier-citations.test.ts"
+      "test/goal-verifier-citations.test.ts",
+      "test/verify-sec3-scratch.test.ts"
     ],
     "tests": [
-      "test/goal-verifier-citations.test.ts::T465: a citation path that leaves the workspace is reported as outside"
+      "test/goal-verifier-citations.test.ts::T465: a citation path that leaves the workspace is reported as outside",
+      "test/goal-verifier-citations.test.ts::T465 round 3: through a symlink inside the workspace",
+      "test/verify-sec3-scratch.test.ts::FIXED T465"
     ],
-    "note": "checkFile now rejects a path that leaves the workspace lexically (relative to the workspace, ../ or absolute elsewhere) before touching the file system; symlinks that lead out are still caught by the real-path check after it. The test fails on the old code (an outside path that does not exist said 'does not exist')."
+    "note": "checkFile now rejects a path that leaves the workspace lexically (relative to the workspace, ../ or absolute elsewhere) before touching the file system; symlinks that lead out are still caught by the real-path check after it. The test fails on the old code (an outside path that does not exist said 'does not exist'). round 3 (v18-security-3): through a symlink inside the workspace (ws/l -> the parent) a missing file said 'does not exist' while an existing one said 'outside'. When the real path fails, checkFile now resolves where the path would be (wouldResolveTo: the deepest existing ancestor's real path plus the rest, following a dangling symlink to its target, bounded) and says 'outside the workspace' unless that lies inside; a dangling link to a missing outside file is outside too, a missing file inside (also through an inside link) still does not exist."
   }
 }

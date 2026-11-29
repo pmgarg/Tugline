@@ -569,3 +569,25 @@ test('T465: a citation path that leaves the workspace is reported as outside whe
   }
   assert.match(why('missing-inside.txt'), /does not exist$/);
 });
+
+test('T465 round 3: through a symlink inside the workspace (to the parent, or a dangling one to a missing outside path), a missing file gets the same "outside" reason as an existing one; a missing file inside (also through an inside link) does not exist', async () => {
+  const { validateEvidence } = await import('../src/core/context/goalVerifier.js');
+  const fsm = await import('node:fs');
+  const osm = await import('node:os');
+  const pathm = await import('node:path');
+  const base = fsm.realpathSync(fsm.mkdtempSync(pathm.join(osm.tmpdir(), 'oh-t465r3-')));
+  const ws = pathm.join(base, 'ws');
+  fsm.mkdirSync(pathm.join(ws, 'src'), { recursive: true });
+  fsm.writeFileSync(pathm.join(base, 'outside.txt'), 'secret line here\n');
+  fsm.symlinkSync(base, pathm.join(ws, 'l'));
+  fsm.symlinkSync(pathm.join(base, 'gone', 'missing.txt'), pathm.join(ws, 'dangling'));
+  fsm.symlinkSync(pathm.join(base, 'outside.txt'), pathm.join(ws, 'present'));
+  fsm.symlinkSync(pathm.join(ws, 'src'), pathm.join(ws, 'in'));
+  fsm.symlinkSync('src/nope.ts', pathm.join(ws, 'dangling-in'));
+  const why = (p: string) => {
+    const r = validateEvidence(ws, { kind: 'file', path: p, lines: [1, 1], quote: 'secret line here' });
+    return r.ok ? 'ok' : r.why;
+  };
+  for (const p of ['l/outside.txt', 'l/no-such-file.txt', 'l/no/such/dir/f.txt', 'present', 'dangling', 'dangling/x', 'l/ws/../outside.txt']) assert.match(why(p), /is outside the workspace$/, p);
+  for (const p of ['src/missing.ts', 'in/missing.ts', 'dangling-in', 'l/ws/src/missing.ts']) assert.match(why(p), /does not exist$/, p);
+});
