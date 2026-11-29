@@ -20,7 +20,7 @@ import { assertPublicUrl } from '../../tools/web.js';
 import { registerSecretValues } from '../../tools/shell.js';
 import { SecretVault } from '../../secrets/vault.js';
 import { makeMasker } from '../snapshot/mask.js';
-import { ActionLimiter, FenceTracker, assertNotKilled, destructiveCheck, domainAllowed, handoffCheck, onKill, type FenceTarget, type PolicyVerdict } from '../policy/index.js';
+import { ActionLimiter, FenceTracker, assertNotKilled, destructiveCheck, domainAllowed, handoffCheck, isSubmitKey, onKill, type FenceTarget, type PolicyVerdict } from '../policy/index.js';
 import { detectCaptcha, detectPrecondition, type Precondition } from '../cascade/preconditions.js';
 import { stopFileExists, stopFilePath } from '../desktop/killswitch.js';
 import { TrajectoryRecorder, formatPathStats, pathStats } from '../recorder/trajectory.js';
@@ -171,7 +171,7 @@ export class BrowserSession {
       if (!h.ok) return h;
       return this.limiter.take(`${kind}:${action}:${++this.passiveActions}`);
     }
-    const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : kind === 'key' ? /Enter|Return/.test(action) && (facts.cardFields || facts.otpField) : false;
+    const submit = kind === 'act' ? !!t?.info?.submit && action === 'click' : kind === 'type' ? action === 'submit' : kind === 'key' ? isSubmitKey(action) && (facts.cardFields || facts.otpField) : false;
     const h = handoffCheck({ kind, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
     if (!h.ok) return h;
     if (kind === 'act') {
@@ -204,7 +204,7 @@ export class BrowserSession {
     if (stopFileExists(stop)) return { ok: false, code: 'killed', message: `the STOP file ${stop} exists: all automation is stopped until a human removes it` };
     const facts = await this.driver.pageFacts();
     const k = kind;
-    const submit = k === 'act' ? !!t?.info?.submit && action === 'click' : k === 'type' ? action === 'submit' : k === 'key' ? /Enter|Return/.test(action) && (facts.cardFields || facts.otpField) : false;
+    const submit = k === 'act' ? !!t?.info?.submit && action === 'click' : k === 'type' ? action === 'submit' : k === 'key' ? isSubmitKey(action) && (facts.cardFields || facts.otpField) : false;
     const h = handoffCheck({ kind: k, name: t?.node.name, submit, fieldKind: t?.info?.fieldKind }, { cardFields: facts.cardFields, otpField: facts.otpField, captcha: detectCaptcha({ iframes: facts.iframes, title: facts.title, text: facts.text }) }, { allowPayments: this.cfg.allowPayments });
     if (!h.ok) return h;
     if (k === 'act') {

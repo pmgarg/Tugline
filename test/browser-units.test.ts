@@ -572,17 +572,20 @@ test('B24-ch02: handoffCheck reads otpField, and a pay/checkout control needs th
   assert.ok(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, none, { allowPayments: true }).ok);
 });
 
-test('T281 round 2: purchase intents match by meaning and word order; on an OTP page OK / Done / Enter need the human', () => {
+test('T281 round 2: purchase intents match by meaning and word order; on an OTP page OK / Done / Enter need the human', async () => {
   const none = { cardFields: false, otpField: false };
   const off = { allowPayments: false };
-  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase'])
+  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase', 'Start for $9.99', 'Get it for €5', 'Join 9.99/mo', 'Only £3', '₹499', 'Renew', 'Upgrade', 'Rent', 'Pledge', 'Enroll', 'Bestellen', 'Zahlungspflichtig bestellen', 'Kasse', 'Comprar', 'Pagar', 'Acheter', 'Payer', 'Commander', 'Acquista', 'Paga', 'Kopen', 'Betalen', 'Купить', 'Оплатить', '購入', '支付', 'खरीदें', 'भुगतान'])
     assert.equal(handoffCheck({ kind: 'act', name }, none, off).code, 'needs_human', name);
   for (const name of ['Show help', 'Open the menu', 'Read the book review'])
     assert.ok(handoffCheck({ kind: 'act', name }, none, off).ok, name);
   const otp = { cardFields: false, otpField: true };
-  for (const name of ['OK', 'Done', 'Continue', 'Verify', 'Proceed'])
+  for (const name of ['OK', 'Done', 'Continue', 'Verify', 'Proceed', 'Unlock', 'Approve', 'Allow', 'Accept', 'Yes', 'Let me in'])
     assert.equal(handoffCheck({ kind: 'act', name }, otp, { allowPayments: true }).code, 'needs_human', `OTP page: ${name}`);
   assert.equal(handoffCheck({ kind: 'key', submit: true }, otp, { allowPayments: true }).code, 'needs_human', 'Enter on an OTP page');
+  const { isSubmitKey } = await import('../src/core/automation/policy/index.js');
+  for (const k of ['Enter', 'Return', 'KP_Enter', '{ENTER}', '~', 'space', ' ']) assert.ok(isSubmitKey(k), k);
+  assert.ok(!isSubmitKey('Tab') && !isSubmitKey('a'));
 });
 
 test('B24-ch02: decodePng caps the inflated size and checks every chunk CRC', () => {

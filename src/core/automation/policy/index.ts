@@ -164,7 +164,15 @@ export interface HandoffTarget {
   fieldKind?: 'card' | 'otp' | 'password' | 'other';
 }
 
-const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|buy|subscribe|donate|donation|transfer)\b/i;
+const PAY_WORDS = /\b(pay|payment|purchase|checkout|check out|buy|subscribe|donate|donation|transfer|renew|upgrade|rent|pledge|enrol{1,2}(ment)?)\b/i;
+/** Purchase words in other languages (Latin script, matched on word boundaries). */
+const PAY_FOREIGN = /\b(bestellen|zahlungspflichtig|kasse|comprar|pagar|acheter|payer|commander|acquista|paga|kopen|betalen)\b/i;
+/** Non-Latin scripts have no \b: plain substring match. */
+const PAY_FOREIGN_SCRIPT = /купить|оплатить|購入|支付|खरीदें|भुगतान/iu;
+/** A price in the label: a currency sign with digits, 9.99, or a billing period ("/mo"). */
+const PAY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?[$€£¥₹]|\b\d+[.,]\d{2}\b|\/\s?(mo|month|yr|year|mth)\b/i;
+/** Enter, Return, space, {ENTER} and ~ (SendKeys) all press the focused control / submit the form. */
+export const isSubmitKey = (action: string): boolean => /Enter|Return|\{ENTER\}|~/i.test(action) || /^(space|\{space\}| )$/i.test(action);
 /** Purchase intents in any word order: "Place your order", "Submit order", "Send money", "Start free trial", "Confirm booking". */
 const PAY_INTENT = [
   /\b(place|submit|complete|confirm|finali[sz]e|send|make|process|authori[sz]e|approve|review and)\b.{0,24}\b(order|payment|purchase|booking|reservation|donation|money|transfer|transaction|checkout)\b/i,
@@ -173,7 +181,7 @@ const PAY_INTENT = [
   /\b(trial|membership)\b.{0,12}\b(start|now)\b/i,
   /\bbook( it| this| your)? now\b|\bbook(ing)? (and )?(pay|confirm)\b|\breserve now\b|\bbuy now\b|\bgive now\b|\bsend (a )?gift\b|\badd funds\b|\btop ?up\b/i,
 ];
-const looksLikePayment = (name: string | undefined): boolean => !!name && (PAY_WORDS.test(name) || PAY_INTENT.some((r) => r.test(name)));
+const looksLikePayment = (name: string | undefined): boolean => !!name && (PAY_WORDS.test(name) || PAY_FOREIGN.test(name) || PAY_FOREIGN_SCRIPT.test(name) || PAY_AMOUNT.test(name) || PAY_INTENT.some((r) => r.test(name)));
 
 /** needs_human for payments, 2FA and CAPTCHAs (never automated), else ok. */
 export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPayments: boolean }): PolicyVerdict {
@@ -190,7 +198,7 @@ export function handoffCheck(t: HandoffTarget, facts: PageFacts, opts: { allowPa
   return OK;
 }
 
-const OTP_SUBMIT_WORDS = /\b(ok|okay|done|go|enter|verify|confirm|submit|continue|next|proceed|finish|save|apply|activate|sign ?in|log ?in|authenticate|send( code)?|resend|enter code|trust)\b/i;
+const OTP_SUBMIT_WORDS = /\b(ok|okay|done|go|enter|verify|confirm|submit|continue|next|proceed|finish|save|apply|activate|sign ?in|log ?in|authenticate|send( code)?|resend|enter code|trust|unlock|approve|allow|accept|yes|let me in)\b/i;
 
 const DESTRUCTIVE = /\b(delete|remove|destroy|erase|drop|discard|wipe|purge|deactivate|close account|cancel (my )?subscription|unsubscribe)\b/i;
 

@@ -1272,6 +1272,11 @@ test('T300: rankFiles still finds files whose path is longer than 100 characters
   const weak = 'a/'.repeat(80) + 'x';
   assert.deepEqual(rankFiles('x', [weak]), [weak]);
   assert.ok(fuzzyScore('x', weak) >= 0);
+  // round 3: a mid-word match on a long path (1.6.1 scored these below zero)
+  const mid1 = 'src/' + 'deep/'.repeat(30) + 'Widget.tsx';
+  const mid2 = 'packages/' + 'abcdefgh/'.repeat(12) + 'index.ts';
+  assert.deepEqual(rankFiles('x', [mid1]), [mid1]);
+  assert.deepEqual(rankFiles('x', [mid2]), [mid2]);
 });
 
 test('T294 round 2: parity.ts writes the config through writeConfigFile (atomic, 0600), never a plain writeFileSync', () => {
