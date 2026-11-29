@@ -894,6 +894,9 @@ export function gitSubcommandIndex(args: string[]): number {
 /** Re-quote a word for the canonical form (only so later quote-aware passes keep it one word). */
 function quoteWord(w: string): string {
   if (w === '') return '""';
+  // T341 (fuzz): a word with a backslash keeps it exactly in single quotes (the double-quote form changed the text of
+  // a `$(…)` inside it: `sh -c 'echo "$(r\<newline>m x)"'` run by find -exec lost its rm)
+  if (/\\/.test(w)) return `'${w.replace(/'/g, `'\\''`)}'`;
   return /[\s;&|<>()"'\\]/.test(w) ? `"${w.replace(/[\\"]/g, '\\$&')}"` : w;
 }
 
@@ -1104,7 +1107,7 @@ export function normalizeCommand(command: string): Normalized {
     const index = commands.length - (words.length ? 1 : 0);
     if (fnOpen) {
       // a definition inside the body (`f() { g() { …; }; g; }`): the body is not inlined
-      if ((words.length === 1 && sep === '(' && /^[A-Za-z_][\w.:-]*$/.test(words[0]!)) || words.includes('function')) fnOpen.complex = true;
+      if ((sep === '(' && /^[A-Za-z_][\w.:-]*$/.test(words[words.length - 1] ?? '')) || words.includes('function')) fnOpen.complex = true;
       if (fnOpen.paren !== undefined) {
         if (sep === ')' && paren - 1 === fnOpen.paren) {
           fns.set(fnOpen.name, commands.slice(fnOpen.start));

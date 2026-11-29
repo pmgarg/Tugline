@@ -253,8 +253,8 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       const sub = args[i];
       const rest = args.slice(i + 1);
       const dd = rest.indexOf('--');
-      // T342 (fuzz): `git config KEY VALUE` (and --unset, --add, -e …) writes the repository's config (.git/config,
-      // protected by default), `--global` ~/.gitconfig, `--file F` F
+      // T342 (fuzz): `git config --global KEY VALUE` writes ~/.gitconfig, `--file F` F, `--system` /etc/gitconfig (and
+      // --unset, --add, -e … too); the repository's own config is the adoption guard's (see gitConfigTarget)
       if (sub === 'config') {
         const t = gitConfigTarget(rest, gcwd, globalGitDir(args.slice(0, i), cwd));
         if (t) add(t, 'write', 'git config');
@@ -464,7 +464,8 @@ function findGitDir(dir: string): string | undefined {
 }
 
 /**
- * T342: the file `git config ARGS` writes, or undefined when it only reads (`--get*`, `--list`, `-l`, a key with no
+ * T342: the file `git config ARGS` writes outside the repository's own config (--global, --system, --file F), or
+ * undefined when it only reads (`--get*`, `--list`, `-l`, a key with no
  * value, `git config get/list`).
  */
 function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined): string | undefined {
@@ -488,12 +489,20 @@ function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined
   if (words[0] === 'get' || words[0] === 'list') return undefined;
   if (/^(?:set|unset|rename-section|remove-section|edit)$/.test(words[0] ?? '')) writeOp = true;
   if (!writeOp && words.length < 2) return undefined;
-  if (file !== undefined) return path.resolve(cwd, expandHome(file));
+  // the repository's own config is not reported: identity and tracking edits (`git config user.name x`) are kept by
+  // design (permissions/gitConfigAdopt.ts), a key that runs a program is analysed as that program or unknown
+  // (approver/normalize.ts gitCommandSettings), and the adoption guard restores such keys after the command
+  const own = (f: string) => {
+    const g = gitDir ?? findGitDir(cwd);
+    return !!g && (f === path.join(g, 'config') || f === path.join(g, 'config.worktree'));
+  };
+  if (file !== undefined) {
+    const f = path.resolve(cwd, expandHome(file));
+    return own(f) ? undefined : f;
+  }
   if (scope === 'global') return path.join(os.homedir(), '.gitconfig');
   if (scope === 'system') return '/etc/gitconfig';
-  const g = gitDir ?? findGitDir(cwd);
-  if (!g) return undefined;
-  return path.join(g, scope === 'worktree' ? 'config.worktree' : 'config');
+  return undefined;
 }
 
 /** Programs that find -exec / fd -x / xargs may run on the found files without changing them (as the floor's list). */

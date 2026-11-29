@@ -71,7 +71,7 @@ test('R1 static: write targets are derived from redirections, tee, cp/mv/install
   assert.deepEqual(t('ln -s ../x tests/l'), ['write:tests/l']);
   assert.deepEqual(t('rsync -a --delete empty/ tests/'), ['remove:tests']);
   assert.deepEqual(t("sed -i 's/a/b/' t.py u.py"), ['write:t.py', 'write:u.py']); // portability-ok: parser fixture, not executed
-  assert.deepEqual(t("sed -e 's/a/b/' -i.bak t.py"), ['write:t.py']);
+  assert.deepEqual(t("sed -e 's/a/b/' -i.bak t.py"), ['write:t.py', 'write:t.py.bak'], 'T356: the backup is written too');
   assert.deepEqual(t("perl -pi -e 's/a/b/' t.pl"), ['write:t.pl']);
   assert.deepEqual(t('truncate -s 0 log'), ['write:log']);
   assert.deepEqual(t('rm -rf tests; unlink x; rmdir d'), ['remove:tests', 'remove:x', 'remove:d']);

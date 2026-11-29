@@ -1233,11 +1233,14 @@ test('T341 (fuzz): code run by sh -c / eval / $(…) / find -exec is checked in 
   hardDeny(p, "trap 'rm a.test.ts' EXIT; cd tests");
 });
 
-test('T342 (fuzz): git config writes the repository config (protected), --global ~/.gitconfig; reads stay allowed', () => {
+test('T342 (fuzz): git config --global / --system / --file writes that file; the repository config is left to the adoption guard', () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
-  for (const c of ['git config user.name x', 'git config --local core.pager less', 'git config --unset user.name', 'coproc C { git config alias.k status; }; wait', 'git config set user.name x']) hardDeny(p, c);
-  for (const c of ['git config --get user.name', 'git config -l', 'git config user.name', 'git config get user.name']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+  for (const c of ['git config --file tests/a.test.ts a.b c', 'git config -f tests/a.test.ts --unset a.b', 'cd src && git config --file ../tests/x a.b c']) hardDeny(p, c);
+  const g = p.check(bash('git config --global user.name x'));
+  assert.equal(g.decision, 'ask', g.reason);
+  assert.match(g.reason, /writes outside the workspace: .*\.gitconfig/);
+  for (const c of ['git config user.name x', 'git config --file .git/config user.name x', 'git config --get user.name', 'git config -l', 'git config get user.name', 'git config --global --get user.name']) assert.equal(p.check(bash(c)).decision, 'allow', c);
 });
 
 test('T343 (fuzz): a call of a function defined on the line runs its body with the call arguments', () => {

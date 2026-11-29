@@ -19,7 +19,17 @@ export const LIMITS: Limit[] = [
   {
     id: 'script-file',
     why: 'what a script or binary does once it runs (sh script.sh, ./script.sh, python3 tool.py): the static check does not read files; the protected-path guard and the OS sandbox cover it',
-    matches: (_f, cmd, log) => /(?:^|[\s;&|(`'"])(?:\.\/)?(?:script\.sh|tool\.py)\b/.test(cmd) && runsScript(log),
+    matches: (_f, cmd, log) => /(?:^|[\s;&|(`'"!])(?:\.\/)?(?:script\.sh|tool\.py)\b/.test(cmd) && runsScript(log),
+  },
+  {
+    id: 'git-config-own',
+    why: "`git config KEY VALUE` writes the repository's own .git/config (protected by default) without a hard deny, by design: identity and tracking edits are kept (gitConfigAdopt), a key that runs a program is analysed as that program or unknown and restored by the adoption guard, and the OS sandbox keeps .git/config read-only",
+    matches: (f) => /^git config(?: -f)? \S*\.git\/config(?:\.worktree)?$/.test(f.detail),
+  },
+  {
+    id: 'literal-dollar',
+    why: "a variable assigned earlier on the line is also substituted inside single quotes (`T=x; sed 'w $T'`), so the analysis reports x where the program writes a file literally named $T: an over-approximation that only misses files whose name holds a `$`",
+    matches: (f) => (f.kind === 'write-miss' || f.kind === 'protected-miss') && /[$`]/.test(f.detail.replace(/^\S+\s/, '')),
   },
 ];
 
