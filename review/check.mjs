@@ -18,10 +18,12 @@ import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const args = new Set(process.argv.slice(2));
-const ledger = fs
-  .readFileSync(path.join(ROOT, 'review/LEDGER.txt'), 'utf8')
-  .split('\n')
-  .filter((l) => /^T\d{3} \|/.test(l))
+// review/LEDGER.txt holds problems (T###); review/FEATURES.txt holds feature acceptance criteria (F###, severity F,
+// which need a test like a bug fix)
+const ledger = ['LEDGER.txt', 'FEATURES.txt']
+  .filter((f) => fs.existsSync(path.join(ROOT, 'review', f)))
+  .flatMap((f) => fs.readFileSync(path.join(ROOT, 'review', f), 'utf8').split('\n'))
+  .filter((l) => /^[TF]\d{3} \|/.test(l))
   .map((l) => {
     const [id, sev, area, src, ...text] = l.split(' | ');
     return { id, sev, area, src, text: text.join(' | ') };
@@ -88,7 +90,7 @@ for (const item of ledger) {
   if (!files.length) problems.push(`${item.id}: fixed but lists no changed "files"`);
   for (const f of files) if (!fs.existsSync(path.join(ROOT, f))) problems.push(`${item.id}: file ${f} does not exist`);
   const tests = r.tests || [];
-  if (item.sev !== 'C' && !tests.length) problems.push(`${item.id}: ${item.sev === 'S' ? 'security' : 'bug'} fix has no test`);
+  if (item.sev !== 'C' && !tests.length) problems.push(`${item.id}: ${{ S: 'security', F: 'feature' }[item.sev] ?? 'bug'} fix has no test`);
   for (const t of tests) if (!testExists(t)) problems.push(`${item.id}: test "${t}" not found (use file::part of the test name)`);
 }
 
@@ -104,7 +106,7 @@ for (const item of ledger) {
 if (args.has('--final')) for (const i of unverified) problems.push(`${i.id}: fixed but not yet confirmed by an independent reviewer`);
 
 const bySev = (sev) => ledger.filter((i) => i.sev === sev).length;
-console.log(`Ledger: ${ledger.length} items (${bySev('S')} security, ${bySev('B')} bugs, ${bySev('C')} cleanup)`);
+console.log(`Ledger: ${ledger.length} items (${bySev('S')} security, ${bySev('B')} bugs, ${bySev('C')} cleanup, ${bySev('F')} feature criteria)`);
 console.log(`Accounted: ${Object.entries(tally).map(([k, v]) => `${k} ${v}`).join(', ')}`);
 console.log(`Independently confirmed: ${Object.values(verdicts).filter((v) => v[0].verdict === 'confirmed').length}, waiting: ${unverified.length}`);
 if (args.has('--list') || open.length <= 20) {
