@@ -502,3 +502,47 @@ Details, commands and the device checks are in [TESTING.md](TESTING.md). In shor
 | Tree-sitter | Supported as an optional lazy dependency for post-edit checks and the repo map, but not installed by default |
 | Copilot Chat bridge | `registerLanguageModelChatProvider` bridge not built |
 | Signed registries | No signature checks for MCP servers or plugins beyond content hashes |
+
+## v1.8 F032/F033: org remote config (N50)
+
+`src/core/org/`: `bundle.ts` (format, canonical signing, strict settings schema), `merge.ts` (tighten-only merge per
+setting), `policy.ts` (the managed `org` section), `transport.ts` (the hardened HTTPS client), `state.ts` (atomic 0600
+state, high-water mark, file lock), `sync.ts` (fetch and judge), `audit.ts` (signed member reports, bounded queue,
+retry), `apply.ts` (the load-time layer, status, the periodic fetch and live tightening extension), `server.ts` (the
+reference `tug org serve`), `cli.ts` (`tug org`), `startup.ts` (the pre-config fetch).
+
+- **Trust root.** The org id, endpoint and pinned Ed25519 keys come only from local managed files (`validate` in
+  policy/managed.ts); `combinePolicies` keeps the first source's org whole; an N22 remote policy has `org` deleted like
+  `remote`. Bundles are signed over `"tugline org bundle v1\n" + canonicalJson({format, org, version, issuedAt,
+  expiresAt, keyId, settings})` (the context prefix separates them from member reports and N22 documents); the hash is
+  sha256 of those bytes. `keyId` selects the pinned key, so rotation is listing two keys.
+- **Layering.** `applyGovernance` loads the floor (local files + N22), then `loadOrgLayer` re-verifies the stored bundle
+  (synchronously; loadConfig stays sync), `policyAdditions` compiles the bundle's mode ceiling, bans, deny rules,
+  protected paths and sandbox requirement into managed-policy fields (so every existing runtime check applies: `setMode`,
+  the managed extension's `beforeTurn`/`onModeChange`, `checkManaged` for CLI flags, server sessions), the combined
+  policy is applied, and `applyOrgSettings` applies the config-level settings (ask rules, ceilings on allow rules,
+  domains, programs, runner strength, network, filesystem, review) tighten-only onto the governed config.
+  `ManagedPolicy.maxPermissionMode` is new: `forbiddenModes` adds every mode outside it, `safeMode` is the fallback
+  (`ask`, or `plan` under a plan ceiling).
+- **Decisions.** Clamp per setting, refuse per bundle: a bundle with an unknown key or a bad type is refused whole (it
+  is malformed or hostile), but a well-formed bundle whose value is looser than the floor has that one value ignored and
+  reported, so a fleet-wide bundle still tightens a machine with a stricter floor. A bundle has no key that grants (no
+  allow rules, no writable roots, no readable credential stores): a stolen org key can lock members down, not open them.
+- **Rollback.** The highest accepted version and its hash are kept apart from the state (and in an optional MDM path);
+  `version < highest` is refused, `version == highest` with another hash is tamper, a stored bundle older than the mark
+  is a detected rollback and fails closed at load.
+- **Expiry.** Expiry gates acceptance only. An expired bundle in force stays in force (warning, one `expired` report),
+  because the alternative, falling back to the looser local config when the endpoint is unreachable, would let a
+  network outage (or an attacker who blocks the endpoint) loosen every member.
+- **Availability vs safety.** `requireBundle` defaults to true: no accepted bundle means no start. This also closes
+  "delete ~/.tugline/org" and "point --home at an empty directory": both just fetch the current bundle again.
+- **Runtime.** The `org-config` agent extension starts a per-process interval (unref'd) at session start and, before each
+  turn, takes a newer stored bundle onto the live config and permission policy with `tightenLive` (union/intersection
+  only, so a session never loosens mid-run).
+- **Audit.** Reports are signed per member (TOFU key registration on the reference server, or `--enroll-only`); the
+  queue is bounded and sent oldest first (sequence-numbered), retried with exponential backoff, and a 4xx other than 408/429 drops the report (the
+  server refused it; retrying forever would block the queue).
+- **Known limits.** No proxy support for the org client (it connects directly, as `web_fetch` does). The reference
+  server is single-process and keeps state in files; it is a reference, not a product. All of this runs on a machine
+  the user controls (see §6): root on the machine, or write access to the managed file, is outside the model.
+

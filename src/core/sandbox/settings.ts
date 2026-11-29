@@ -20,6 +20,14 @@ export const RUNNERS: RunnerName[] = ['auto', 'bwrap', 'landlock', 'seatbelt', '
 export const RUNNER_RANK: Record<RunnerName, number> = { none: 0, auto: 1, landlock: 1, bwrap: 1, seatbelt: 1, docker: 2, podman: 2 };
 
 /**
+ * Workspace paths kept read-only inside every runner (persistence vectors and agent-control files). T334: the root
+ * repository's other control files too (commondir, config.worktree, info/attributes, worktrees/), while what a commit
+ * writes (objects, refs, index, HEAD, logs, packed-refs …) stays writable. T370: the one list; a layer that adds paths
+ * (a project, an org bundle) adds them to this, never to an older copy of it.
+ */
+export const DEFAULT_READ_ONLY_PATHS = ['.git/hooks', '.git/config', '.git/config.worktree', '.git/commondir', '.git/info/attributes', '.git/worktrees', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'];
+
+/**
  * Credential stores denied for READS inside the sandbox (N36 bar 2), relative to the home directory.
  * The sandbox bounds what a command can read here, not only what it can write: a model told by a web page
  * to `cat ~/.ssh/id_ed25519` gets "No such file" (bwrap, Landlock) or "Operation not permitted" (Seatbelt).

@@ -12,7 +12,7 @@
  * old tool output during compaction, and the journal keeps everything.
  */
 import { attachmentBlock } from '../util/attachments.js';
-import { forbiddenModes } from '../policy/managed.js';
+import { forbiddenModes, safeMode } from '../policy/managed.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -762,7 +762,8 @@ export class Agent {
     const requested = m;
     // N43 (review finding 7): a mode managed policy forbids never takes effect, not even for a microtask, so every
     // surface (tug serve config/set, ACP set_mode) reports the mode really in effect
-    if (forbiddenModes(this.config.managed?.policy ?? {}).includes(m)) m = 'ask';
+    // v1.8 F032: under a mode ceiling of plan (org bundle / managed maxPermissionMode), even ask is outside it
+    if (forbiddenModes(this.config.managed?.policy ?? {}).includes(m)) m = safeMode(this.config.managed?.policy ?? {});
     this.policy.mode = m;
     if (this.messages[0]?.role === 'system') this.messages[0].content = this.sentSystemPrompt();
     this.emit({ type: 'notice', level: m === 'yolo' ? 'warn' : 'info', message: m === 'yolo' ? `permission mode: yolo. WARNING: commands and MCP tools now run WITHOUT approval and without the auto-mode classifier (hard denies, protected paths and the sandbox still apply)` : `permission mode: ${m}` });

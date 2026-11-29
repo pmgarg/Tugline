@@ -46,7 +46,7 @@ import { DomainProxy, type ProxyLogEntry } from './proxy.js';
 import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
 import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, sandboxPlaceholderPaths, setGitConfigSandboxedHook, setPlaceholderBusyHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
-import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
+import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
 export { DEFAULT_DENY_READ, requestedRunner, runtimeSocketDirs, sandboxRequired } from './settings.js';
 
@@ -118,9 +118,8 @@ export const DEFAULT_SANDBOX: SandboxConfig = {
   allowDomainsPreset: ['npm', 'pypi', 'cargo', 'go', 'maven', 'github-releases'],
   network: 'auto',
   allowWrite: ['~/.cache', '~/.npm', '~/.yarn', '~/.pnpm-store', '~/.cargo/registry', '~/go/pkg/mod', '~/.m2', '~/.gradle', '~/.nuget/packages'],
-  // T334: the root repository's other control files too (commondir, config.worktree, info/attributes, worktrees/), while
-  // what a commit writes (objects, refs, index, HEAD, logs, packed-refs …) stays writable
-  readOnlyPaths: ['.git/hooks', '.git/config', '.git/config.worktree', '.git/commondir', '.git/info/attributes', '.git/worktrees', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'],
+  // T334/T370: the root repository's other control files too (settings.ts DEFAULT_READ_ONLY_PATHS)
+  readOnlyPaths: [...DEFAULT_READ_ONLY_PATHS],
   upstreamProxy: 'env',
   required: false,
   filesystem: 'workspace-write',

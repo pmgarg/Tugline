@@ -20,6 +20,9 @@ import '../core/tools/providers.js';
 import './batch.js';
 import './memoryCli.js';
 import '../server/register.js'; // WS7: tug serve, tug remote, tug acp
+import '../core/org/cli.js'; // v1.8 F032: tug org
+import { OrgBundleRequiredError, describeOrg, orgNeedsAttention } from '../core/org/apply.js';
+import { startupOrgSync } from '../core/org/startup.js';
 import { statusLineText } from '../core/plugins/statusLine.js'; // WS7 G7
 import { costReport, hitPercent } from '../core/cache/meter.js'; // WS10 N10
 import fs from 'node:fs';
@@ -635,6 +638,8 @@ async function cmdDoctor(cfg: HarnessConfig, workspace: string): Promise<void> {
   // C4/N22: the managed policy, and what an admin should fix about it
   stdout.write(`${c.bold('managed')}     ${describeManaged(cfg)}\n`);
   for (const w of managedWarnings(cfg)) stdout.write(`${c.bold('managed')}     ${c.yellow(`warning: ${w}`)}\n`);
+  // v1.8 F032: the org bundle in force (version, hash, expiry), the last fetch and the last refusal
+  if (cfg.managed?.org) stdout.write(`${c.bold('org')}         ${orgNeedsAttention(cfg.managed.org) ? c.yellow(describeOrg(cfg.managed.org)) : c.green(describeOrg(cfg.managed.org))}\n`);
   const agent = await Agent.create({ workspace, config: cfg, journal: false, ...dirs() });
   for (const s of agent.mcp?.status() ?? []) stdout.write(`${c.bold('mcp')} ${s.name}: ${s.status === 'connected' ? c.green(`connected (${s.tools} tools)`) : c.red(`${s.status} ${s.error ?? ''}`)}\n`);
   stdout.write(`${c.bold('skills')}      ${agent.skills.list().map((s) => s.name).join(', ') || '(none)'}\n`);
@@ -958,7 +963,23 @@ async function main(): Promise<void> {
   const sub = a.acp ? 'acp' : a._[0]; // WS7 G1: `tug --acp` = `tug acp`
   if (sub === 'setup') return cmdSetup(a);
   if (sub === 'completion') return void stdout.write(completionScript(a._[1] ?? 'bash'));
-  let cfg = buildConfig(a, workspace);
+  let cfg: HarnessConfig;
+  try {
+    cfg = buildConfig(a, workspace);
+  } catch (e) {
+    // v1.8 F033: the managed policy requires an org bundle and none is in force: fetch it, then build again (fail closed)
+    if (!(e instanceof OrgBundleRequiredError)) throw e;
+    applySystemCa(!a['no-system-ca']);
+    await startupOrgSync({ homeDir: defaultConfig().homeDir, force: true, version: VERSION });
+    try {
+      cfg = buildConfig(a, workspace);
+    } catch (e2) {
+      // `tug org status` / `tug org sync` must still work: they read the managed file and the org state themselves
+      if (!(e2 instanceof OrgBundleRequiredError) || sub !== 'org') throw e2;
+      process.stderr.write(`warning: ${e2.message}\n`);
+      cfg = defaultConfig();
+    }
+  }
   c = palette(resolveTheme({ flag: a.theme as string, config: cfg.cli?.theme, tty: isTTY, screenReader: !!a['screen-reader'] }));
   // review F13: the CLI's runtime log (TUG_LOG_ENABLED / TUG_LOG_LEVEL / TUG_LOG_PATH)
   rlog = new RuntimeLog(runtimeLogSettings(cfg.homeDir), Object.values(cfg.profiles).map((p) => p.apiKey ?? '').filter((k) => k.length >= 8));
@@ -968,6 +989,13 @@ async function main(): Promise<void> {
   caStatus = ca;
   if (process.env.TUG_DEBUG) process.stderr.write(`certificates: ${ca.applied ? `${ca.system} from the system store, ${ca.total} in all` : ca.reason}\n`);
   rlog.write('debug', 'certificates', { ...ca });
+  // v1.8 F032: bring the org bundle up to date when it is due (the periodic fetch then runs in the session)
+  if (cfg.managed?.org && sub !== 'org') {
+    const r = await startupOrgSync({ homeDir: cfg.homeDir, version: VERSION });
+    if (r?.outcome === 'applied') cfg = buildConfig(a, workspace);
+    else if (r && r.outcome !== 'unchanged') process.stderr.write(c.yellow(`warning: org config ${r.outcome}: ${r.reason}${r.applied ? `; bundle v${r.applied.version} stays in force` : ''}\n`));
+    rlog.write('info', 'org sync', { outcome: r?.outcome ?? 'not due', version: r?.applied?.version });
+  }
   // N49 SAC1: loosening flags are announced, and refused when managed policy forbids them
   const loosening = looseningFlags(a, { subcommandYes: SUBCOMMAND_YES.has(String(sub ?? '')) });
   try {
@@ -1179,6 +1207,12 @@ main().catch((e) => {
   // review F17: a wrong flag value is the user's typo, not a crash: the message alone, exit 2
   if (e instanceof UsageError) {
     console.error(c.red(`error: ${e.message}`));
+    process.exit(2);
+  }
+  // v1.8 F033: no org bundle in force where the managed policy requires one: a refusal to start, not a crash
+  if (e instanceof OrgBundleRequiredError) {
+    rlog?.write('error', e.message, { code: e.code });
+    console.error(c.red(`error [${e.code}]: ${e.message}`));
     process.exit(2);
   }
   rlog.write('error', `fatal: ${(e as Error).message ?? e}`, { stack: (e as Error).stack });

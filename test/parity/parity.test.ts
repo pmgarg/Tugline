@@ -499,7 +499,41 @@ test('V12 parity: remote config and managed policy (Cline Enterprise remote conf
   assert.equal(typeof cfg2.shell, 'object');
   assert.deepEqual(cfg2.permissions.allow, []);
   assert.deepEqual(cfg2.permissions.additionalDirectories, []);
-  await t.test('bar: org remote config pushes sandbox and approval settings to every member, audited centrally', { todo: 'N50 (wave 2)' }, () => assert.fail('pending N50'));
+  await t.test('bar: org remote config pushes sandbox and approval settings to every member, audited centrally', async () => {
+    // v1.8 F032/F033 (test/orgconfig.test.ts has each refusal): the reference server publishes one signed bundle; every
+    // member fetches it over the hardened client, applies it as the managed layer and reports, signed, to the audit
+    const { signBundle, publicKeyBase64 } = await import('../../src/core/org/bundle.js');
+    const { startOrgServer, adminRequest } = await import('../../src/core/org/server.js');
+    const { syncOrg } = await import('../../src/core/org/sync.js');
+    const { __setOrgTransportTestHooks } = await import('../../src/core/org/transport.js');
+    const { policyForConfig } = await import('../../src/core/permissions/fromConfig.js');
+    const { sandboxRequired } = await import('../../src/core/sandbox/settings.js');
+    __setOrgTransportTestHooks({ allowLoopbackHttp: true });
+    const org = crypto.generateKeyPairSync('ed25519');
+    const srv = await startOrgServer({ dir: trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'parity-org-'))), org: 'acme', publicKeys: [publicKeyBase64(org.publicKey)] });
+    try {
+      srv.publish(signBundle({ permissionMode: 'ask', permissions: { deny: ['bash(curl*)'] }, sandbox: { required: true, network: 'none' } }, org.privateKey, { org: 'acme', version: 1, expiresAt: new Date(Date.now() + 86_400_000) }));
+      for (const member of ['alice@laptop', 'bob@desk']) {
+        const home = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'parity-member-')));
+        const pol = { id: 'acme', url: `${srv.url}/bundle`, auditUrl: `${srv.url}/audit`, publicKeys: [publicKeyBase64(org.publicKey)], memberId: member };
+        const mf = path.join(home, 'managed.json');
+        fs.writeFileSync(mf, JSON.stringify({ org: pol }));
+        assert.equal((await syncOrg(pol, home)).outcome, 'applied');
+        const mws = tmpWorkspace({});
+        const cfg = loadConfig({ workspace: mws, noUserConfig: true, env: { TUG_MANAGED_POLICY: mf }, overrides: { homeDir: home, permissionMode: 'yolo', shell: { sandbox: 'none', requireSandbox: false }, sandbox: { network: 'host' } } });
+        assert.equal(cfg.permissionMode, 'ask', `${member}: approval mode pushed`);
+        assert.equal(sandboxRequired(cfg), true, `${member}: sandbox required`);
+        assert.equal((cfg.sandbox as any).network, 'none');
+        assert.equal(policyForConfig(cfg, mws).check({ tool: 'bash', kind: 'execute', command: 'curl https://example.com' }).decision, 'deny');
+      }
+      const log = (await adminRequest(`${srv.url}/audit`, { token: fs.readFileSync(srv.adminTokenFile, 'utf8').trim() })).json as any[];
+      const applied = log.filter((e) => e.kind === 'report' && e.report.event === 'applied' && e.report.bundleVersion === 1).map((e) => e.memberId);
+      assert.deepEqual(applied.sort(), ['alice@laptop', 'bob@desk'], 'every member reported the applied bundle centrally');
+    } finally {
+      __setOrgTransportTestHooks({ allowLoopbackHttp: false });
+      await srv.close();
+    }
+  });
 });
 
 // ------------------------------------------------------------ V13 checkpoints

@@ -191,6 +191,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug ask "<question>" [--json] [--k 8]` | answer from code, docs and wiki with validated citations, or "not found" (exit 3) |
 | `tug changelog --since <tag> [--until HEAD] [--format keepachangelog\|github] [--version X] [--summarize] [--repo-url URL] [--forge github\|gitlab\|gitea\|bitbucket] [--out CHANGELOG.md]` | release notes from git history |
 | `tug doc <file>[:<line>\|#<symbol>] [--all] [--dry-run] [-y]` | add or refresh docstrings (only comment/docstring bytes change) |
+| `tug org keygen \| sign \| verify \| serve \| publish \| audit` (admin), `tug org status \| sync` (member) | org remote config: signed bundles of sandbox and approval settings, the reference server, the central audit ([§5](#org-remote-config-administrators)) |
 
 Run a subcommand with no arguments (for example `tug schedule` or `tug channels`) to see its full usage.
 
@@ -499,6 +500,87 @@ The policy is applied after every other layer (files, env, flags, VS Code settin
 - **`audit.sink`** is forced as the external anchor for journals and security events.
 - A minimal reference server is in `examples/policy-server/server.mjs` (`node examples/policy-server/server.mjs --policy policy.json`).
 - **Honest boundary:** all of this runs on a machine the user controls, so it is defence in depth. The company's model gateway is the authority for model access and shared budgets, because it sees every request; enforce hard limits there.
+
+### Org remote config (administrators)
+
+v1.8 (F032/F033). Push **sandbox and approval settings to every member** as one signed bundle, and see centrally which bundle each member runs and every refusal. The managed file on each machine (root-owned, placed by MDM) names the org and pins its key(s); nothing else can:
+
+```json
+{
+  "org": {
+    "id": "acme",
+    "url": "https://tugline.acme.example/org/bundle",
+    "auditUrl": "https://tugline.acme.example/org/audit",
+    "publicKeys": ["<base64 raw Ed25519 public key, or SPKI PEM>"],
+    "refreshSeconds": 3600,
+    "requireBundle": true,
+    "highWaterFile": "/var/lib/tugline/org.hwm",
+    "headers": { "Authorization": "Bearer <token for your org endpoint>" }
+  }
+}
+```
+
+- **Only the managed file** sets `org`: user and project config, environment variables, CLI flags, an N22 `remote` policy and the bundle itself can neither set nor change the endpoint or the pinned keys. If both the system file and `TUG_MANAGED_POLICY` name an org, the system file's org wins whole (a second file cannot add a key). List several keys in `publicKeys` to rotate: sign with the new key, then remove the old one.
+- **HTTPS only**, through the hardened web client: TLS verification on (refused when `NODE_TLS_REJECT_UNAUTHORIZED=0`), no credentials in the URL (use `headers`; they are never printed), the resolved address pinned for the request, no redirect to another origin, a 256 KB response cap and a timeout (`timeoutMs`, default 10 s). In `tug` the OS certificate store is trusted too (as for model endpoints). There is no proxy support for these requests.
+- **When it is fetched:** `tug` and VS Code fetch before building the config when the last fetch is older than `refreshSeconds` (bounded by the timeout), and a running session fetches every `refreshSeconds`. A newer bundle accepted mid-session tightens that session at its next turn; anything it loosens takes effect from the next session.
+
+**The bundle** is made and published with the reference tooling:
+
+```bash
+tug org keygen --out ~/org-keys                     # org-signing-key.pem (0600, never printed), org-public.pem, the key id
+cat > settings.json <<'EOF'
+{ "permissionMode": "ask",
+  "permissions": { "deny": ["bash(curl*)", "web_fetch(domain:*.pastebin.com)"], "ask": ["bash(git push*)"] },
+  "sandbox": { "required": true, "network": "none" } }
+EOF
+tug org sign settings.json --org acme --bundle-version 7 --expires 30d --key ~/org-keys/org-signing-key.pem --out bundle.json
+tug org verify bundle.json --org acme --public-key ~/org-keys/org-public.pem
+tug org serve --dir /srv/tugline-org --org acme --public-key ~/org-keys/org-public.pem --bundle bundle.json \
+              --tls-cert cert.pem --tls-key key.pem --port 8443        # or plain HTTP on 127.0.0.1 behind your TLS proxy
+tug org publish bundle-v8.json --server https://tugline.acme.example/org --token-file /srv/tugline-org/admin-token
+tug org audit --server https://tugline.acme.example/org --token-file /srv/tugline-org/admin-token [--since ISO] [--json]
+```
+
+A bundle is `{format, org, version, issuedAt, expiresAt, keyId, settings, signature}`, signed with Ed25519 over the canonical JSON (sorted keys) of everything but the signature. `tug org sign` refuses settings a member would refuse. `tug org serve` is a reference: it verifies what you publish (signature, org, not expired, a higher version), serves `GET /bundle`, verifies member reports on `POST /audit` (a member's first report registers its key; `--enroll-only` takes only members listed in `members.json`), and shows the log on `GET /audit` with the admin token (`<dir>/admin-token`, 0600; only its path is printed).
+
+**What a bundle can set: it only ever tightens.** It is the managed layer, applied after every other layer and after the machine's own managed file (the floor), and it cannot loosen either:
+
+| Setting | Effect |
+|---|---|
+| `permissionMode` | the loosest mode allowed (a ceiling): a member in a looser or sideways mode runs in `ask` (`plan` under a `plan` ceiling); `/mode` switches outside it are refused. A ceiling other than `yolo` also forbids yolo, one other than `auto`/`yolo` forbids auto and the classifier approver |
+| `disableAutoMode`, `disableYoloMode` | `true` adds the ban; `false` cannot lift one |
+| `review` | the stricter of the member's and the bundle's (`off` < `auto` < `always`) |
+| `approver.enabled` | `false` turns the classifier approver off; `true` is ignored |
+| `permissions.deny`, `.ask`, `.protectedPaths` | added to every member's |
+| `permissions.allowOnly` | allow rules not in this list are dropped; it never adds one. A bundle has no way to add an allow rule (`permissions.allow` refuses the bundle) |
+| `sandbox.required`, `shell.requireSandbox` | `true` requires a sandbox (like `forceSandbox: true`); `false` is ignored |
+| `sandbox.runner` | a minimum strength (`auto` < `landlock` < `bwrap` = `seatbelt` < `docker` = `podman`) |
+| `sandbox.network` | the stricter (`host` < `auto` = `proxy` < `none`) |
+| `sandbox.allowDomains`, `sandbox.allowDomainsPreset`, `shell.allowlist` | ceilings: hosts, presets and programs not listed are removed; none are added |
+| `sandbox.denyRead`, `sandbox.readOnlyPaths` | added (to the defaults) |
+| `sandbox.filesystem` | `read-only` forces it |
+| `shell.mode`, `shell.dockerNetwork` | `allowlist` / `none` force it |
+
+Any other key, or a wrong type, refuses the whole bundle. A loosening value the floor overrides is reported as a violation at session start and in the member's `applied` audit event; one the member's own stricter setting overrides is listed by `tug org status` (`kept`).
+
+**Refusals (the last good bundle stays in force; each is reported):**
+
+| Served | Outcome |
+|---|---|
+| unsigned, signed by a key that is not pinned, for another org, unknown/invalid settings, issued in the future, not JSON | `refused` |
+| a signature that does not match the content (edited after signing, or forged with a pinned key id) | `tamper` |
+| past `expiresAt` | `expired` |
+| a version below the highest accepted (a replay or rollback) | `refused` |
+| the same version with a different hash | `tamper` |
+| network error, non-200, `http://`, a redirect to another origin, more than 256 KB, a timeout | `fetch_failed` |
+
+**Fail closed.** The accepted bundle is kept in `~/.tugline/org/state.json` and the highest accepted version in `~/.tugline/org/<org>.hwm` (and `highWaterFile`, which should be a path MDM manages and users cannot write); both are written atomically with mode 0600, and the stored bundle is re-verified on every start. With no bundle accepted yet and `requireBundle` (the default), Tugline refuses to start until one is fetched. Once a bundle was in force, a stored copy that no longer verifies, or an older state put back (a rollback), refuses to start whatever `requireBundle` says: it never silently falls back to the looser local config. A bundle in force that **expires** (no newer one could be fetched) **keeps its restrictions**: Tugline warns at every start and reports `expired` once; an expiry only stops a bundle from being accepted, it never lifts restrictions.
+
+**The central audit.** Each member reports `{memberId, bundle version, hash, event (applied | refused | tamper | expired | fetch_failed), reason, time}` (plus the bundle in force, a sequence number and how many reports it dropped) to `auditUrl`, signed with its own Ed25519 key (generated locally, `~/.tugline/org/member-key.pem`, 0600; only the public half is sent). Reports carry no secrets and no file contents (reasons are short, redacted, URL queries and credentials removed). They wait in a bounded queue (`~/.tugline/org/audit-queue.json`, 200 reports; a fetch failure is dropped before anything else; identical fetch failures are folded) and are sent oldest first with retry and backoff (1 minute doubling to 1 hour); each carries a sequence number. `memberId` defaults to `user@host`.
+
+**Member side:** `tug org status` shows the pinned key ids, the bundle in force (version, hash, key, issued, expiry), the last fetch, the last refusal and the audit queue; `tug org sync` fetches now. `tug doctor` prints the same in one line (`org`), and in VS Code the sandbox status bar item shows `org vN` (warning colour when none is in force, it expired, or a refusal came after it) with the details in its tooltip.
+
+**Honest boundary:** like the rest of managed policy, this runs on a machine the user controls: a user with root (or one who edits the managed file) is outside it. The signatures stop a compromised network, server or user-writable file from loosening it; `highWaterFile` on an MDM path stops a user from rolling back the version mark.
 
 ### Security events and audit export
 
@@ -1595,6 +1677,7 @@ Per schedule (stored in `~/.tugline/schedule/`, set by `tug schedule add`): `mod
 
 ### Managed policy (separate file, see [§5](#managed-policy-administrators))
 `lockedProfile`, `deny`, `protectedPaths`, `allowMcpServers`, `allowSkills`, `disableAutoMode`, `maxCostUsdPerDay`, `forceSandbox` (`true`, `auto`, `bwrap`, `seatbelt`, `docker`), `review` (`off`, `auto`, `always`: replaces every user's `agent.review`; two files combine to the stricter).
+v1.8: `maxPermissionMode` (`plan`, `ask`, `acceptEdits`, `auto`, `yolo`: a ceiling; two files combine to the stricter), `org` (org remote config, see [§5](#org-remote-config-administrators)).
 
 ---
 

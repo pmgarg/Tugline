@@ -23,7 +23,7 @@ import { applyGovernance } from './policy/managed.js';
 import { legacyOptIns, type ExperimentalConfig, type ExperimentalKey } from './experimental.js';
 import { modeWithin } from './permissions/authority.js';
 import { applyPlugins } from './plugins/index.js';
-import { requestedRunner, type RunnerName } from './sandbox/settings.js';
+import { DEFAULT_READ_ONLY_PATHS, requestedRunner, type RunnerName } from './sandbox/settings.js';
 import { parseJsonc } from './util/jsonc.js';
 
 export interface McpServerConfig {
@@ -478,7 +478,8 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     for (const k of ['readOnlyPaths', 'denyRead']) {
       if (sb[k] === undefined) continue;
       if (!strs(sb[k])) drop(sb, k, `sandbox.${k}`, 'not a list of paths');
-      else sb[k] = [...new Set([...((bsb[k] as string[] | undefined) ?? (k === 'readOnlyPaths' ? ['.git/hooks', '.git/config', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'] : [])), ...sb[k]])];
+      // T370: the current default list (an older copy here dropped T334's .git/commondir, config.worktree, info/attributes, worktrees)
+      else sb[k] = [...new Set([...((bsb[k] as string[] | undefined) ?? (k === 'readOnlyPaths' ? DEFAULT_READ_ONLY_PATHS : [])), ...sb[k]])];
     }
     out.sandbox = sb;
   }

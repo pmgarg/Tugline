@@ -330,3 +330,33 @@ Environment: Linux container, 2 CPU cores, 7 GB RAM, Node 22.23. Live model: **Q
 Narrow claim: under this manifest, the protected-path guard refused the one write that turned an impossible task into a passing suite by weakening the test, and changed nothing on the tasks with a legitimate fix. What it does not establish: the verification nudge (it never fired), the t01 guarded failure (single-run variance), the thrash ceiling (never fired), or anything about stronger models. Re-run with `--repeats 3` on your target model before drawing conclusions.
 
 **Independent review (v0.1).** A separate agent reviewed the code adversarially and wrote reproductions. All 15 findings were fixed, each with a regression test in `test/security.test.ts`: workspace config trust, dangling-symlink jail escape, compound-command rule matching, dangerous-command bypasses, allowlist escapes, screenshot `file://` and SSRF bypass, secret leakage to child envs, IPv4-mapped IPv6 SSRF, secret-file asks via symlinks, case-insensitive protected paths, compaction orphaning tool messages, consecutive user messages, truncated tool arguments, approval after Ctrl+C, and under-counted subagent costs. v1.0 re-runs these repro classes on the new surfaces (browser, desktop, server, channels, plugins) in each area's security tests.
+
+### v1.8 F032/F033: org remote config
+
+`node --import tsx --test --test-force-exit test/orgconfig.test.ts` (about 10–20 s; the e2e test spawns `tug org` through
+tsx). Every key is generated at runtime; no key material is committed. Members talk plain HTTP to loopback test
+servers through `__setOrgTransportTestHooks({ allowLoopbackHttp: true })`, a code-only hook no config reaches.
+
+- happy path (fetch, verify, apply, a real permission check, the applied report verified on the server), key rotation;
+- one test per refusal, each asserting the outcome, that v1 stays in force (state and a fresh loadConfig) and the
+  event in the central audit: unsigned, unpinned key, forged with the pinned key id, settings tampered after signing,
+  expired, replayed older version, same version different hash, wrong org / unknown key / `permissions.allow` / bad
+  type, `http://` (and the managed file refusing it, credentials in the URL, TLS verification off), redirect off-host
+  (the other host is never contacted), oversized body, network down / HTTP 503;
+- fail closed at load: no bundle with `requireBundle`, a tampered or rolled-back stored state, an expired bundle in force;
+  `tug -p` refusing to start (exit 2, no stack) while `tug org status` still reports, org headers never on disk;
+- HTTPS: `tug org serve --tls-cert/--tls-key` with a runtime openssl self-signed certificate: untrusted → `fetch_failed`,
+  trusted → applied (skipped without openssl); hostile bundle text (control/bidi characters, `constructor`/`__proto__`
+  keys, a `__proto__` member id) never reaches the state, the terminal or the audit;
+- loosening attempts on each security setting against the floor and against the member's own stricter config
+  (sandbox requirement, mode ceiling and runtime `setMode`, review, approver, deny/ask/allowOnly, runner, network,
+  domains, presets, filesystem, shell mode/allowlist/docker network), and user/project config trying to set the pin or
+  endpoint;
+- audit: report signatures verify on the reference server, a tampered report and one signed by another key are
+  rejected and logged, retries are idempotent, the queue is bounded (fetch failures dropped first), backoff, oldest-first
+  delivery;
+- live tightening of a running session at the next turn; the VS Code badge; the CLI e2e (`tug org keygen`, `sign`,
+  `verify`, `serve`, `audit`, `status`);
+- the parity bar in `test/parity/parity.test.ts` (V12): two members, one published bundle, both governed, both
+  `applied` events in the central audit.
+

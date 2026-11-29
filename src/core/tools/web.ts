@@ -176,8 +176,18 @@ export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promis
 
 const MAX_BODY = 5_000_000;
 
+/** A fetched response. `truncated`: the body went past the size cap and was cut there (F033: the org client refuses it). */
+export interface FetchedText {
+  status: number;
+  type: string;
+  text: string;
+  finalUrl: string;
+  location?: string;
+  truncated?: boolean;
+}
+
 /** One request to `url` that connects to `address` (already checked) while keeping the Host header and TLS name. */
-function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string, maxBytes = MAX_BODY): Promise<FetchedText> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === 'https:' ? https : http;
@@ -203,12 +213,12 @@ function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, addr
         let total = 0;
         const done = () => {
           const loc = res.headers.location;
-          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, ...(total > maxBytes ? { truncated: true } : {}) });
         };
         res.on('data', (c: Buffer) => {
           total += c.length;
           chunks.push(c);
-          if (total > MAX_BODY) {
+          if (total > maxBytes) {
             res.destroy();
             done();
           }
@@ -246,7 +256,7 @@ export function guardingProxyFor(u: URL, cfg: { web?: { proxyBlocksPrivate?: boo
 }
 
 /** One request to `url` explicitly through `proxy` (CONNECT for https, absolute-form for http); the proxy resolves the name. */
-function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, proxy: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, proxy: URL, maxBytes = MAX_BODY): Promise<FetchedText> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const headers: Record<string, string> = {};
@@ -260,12 +270,12 @@ function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, pro
       let total = 0;
       const done = () => {
         const loc = res.headers.location;
-        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, ...(total > maxBytes ? { truncated: true } : {}) });
       };
       res.on('data', (c: Buffer) => {
         total += c.length;
         chunks.push(c);
-        if (total > MAX_BODY) {
+        if (total > maxBytes) {
           res.destroy();
           done();
         }
@@ -313,29 +323,29 @@ function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, pro
  * Fetch a URL as text. `pin` (from assertPublicUrl) makes the connection go to that exact address, keeping the
  * Host header and TLS server name, so the name cannot resolve to something else between the check and the request.
  */
-export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string, viaProxy?: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string, viaProxy?: URL, maxBytes = MAX_BODY): Promise<FetchedText> {
   const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  if (viaProxy) return proxiedRequest(url, init, sig, viaProxy);
-  if (pin) return pinnedRequest(url, init, sig, pin);
+  if (viaProxy) return proxiedRequest(url, init, sig, viaProxy, maxBytes);
+  if (pin) return pinnedRequest(url, init, sig, pin, maxBytes);
   const res = await fetch(url, { redirect: 'follow', ...init, signal: sig });
   const type = res.headers.get('content-type') ?? '';
   const reader = res.body?.getReader();
   let text = '';
+  let total = 0;
   if (reader) {
     const dec = new TextDecoder();
-    let total = 0;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
       total += value.length;
       text += dec.decode(value, { stream: true });
-      if (total > MAX_BODY) {
+      if (total > maxBytes) {
         await reader.cancel();
         break;
       }
     }
   }
-  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined };
+  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined, ...(total > maxBytes ? { truncated: true } : {}) };
 }
 
 async function searchDuckDuckGo(q: string, n: number, signal: AbortSignal): Promise<SearchResult[]> {
