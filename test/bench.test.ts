@@ -12,7 +12,7 @@ import { fetchSweBench, loadSweBench, loadTerminalBench, runBench, sweTestComman
 import { getCliCommand } from '../src/core/commands.js';
 import { dockerAvailable, dockerExecWrap, resolveIsolation } from '../src/core/eval/isolation.js';
 import { commandWrapperFor } from '../src/core/tools/shell.js';
-import { closeSandboxProxies, writeConfinement } from '../src/core/sandbox/index.js';
+import { closeSandboxProxies } from '../src/core/sandbox/index.js';
 import '../src/core/eval/commands.js';
 
 const ROOT = process.cwd();
@@ -27,9 +27,11 @@ after(async () => {
 const SOLUTIONS: [RegExp, string][] = [
   [/hello\.txt/, "printf 'Hello, world!\\n' > hello.txt"],
   [/error_count\.txt/, "awk '$3 == \"ERROR\"' app.log | wc -l | tr -d ' ' > error_count.txt"],
-  [/divide\(\) silently returns 0/, "python3 - <<'EOF'\nimport re\np='calc/ops.py'\ns=open(p).read().replace('    if b == 0:\\n        return 0\\n','')\nopen(p,'w').write(s)\nEOF"],
+  // a here-document with LITERAL paths: the analysis knows the write target, so headless yolo allows it (a computed path,
+  // e.g. p='calc/ops.py'; open(p, 'w'), is an unknown target and asks: final review T348/T473)
+  [/divide\(\) silently returns 0/, "python3 - <<'EOF'\ns=open('calc/ops.py').read().replace('    if b == 0:\\n        return 0\\n','')\nopen('calc/ops.py','w').write(s)\nEOF"],
   // python, not GNU `sed -i` (BSD sed on macOS reads the script as a backup suffix, R7)
-  [/slugify leaves repeated dashes/, "python3 - <<'EOF'\np='slugkit/slug.py'\ns=open(p).read().replace('[^a-z0-9]\"', '[^a-z0-9]+\"')\nopen(p,'w').write(s)\nEOF"],
+  [/slugify leaves repeated dashes/, "python3 - <<'EOF'\ns=open('slugkit/slug.py').read().replace('[^a-z0-9]\"', '[^a-z0-9]+\"')\nopen('slugkit/slug.py','w').write(s)\nEOF"],
 ];
 
 /** A scripted "model": look around (ls -a), apply the known fix with bash, then report. */
@@ -71,14 +73,14 @@ test('I2 AC1: the 2 bundled swe-bench sample instances load (test_patch hidden, 
  * sandbox ("auto": bwrap on Linux, Seatbelt once verified on macOS). The SWE-bench solutions write a computed path from
  * python (`open(p,'w')`): an unknown write target, which yolo allows only because that sandbox confines it. Without one
  * a real run asks (and a headless one refuses), so there is nothing honest to test here: skipped with the reason.
+ * Final review (T473): the rule also needs every guarded pattern confined, and no runner confines a glob such as
+ * Tugline's own `**\/AGENTS.md` for files that do not exist yet: then a real run asks as well, and the test is skipped
+ * with that reason.
  */
 const BENCH_SANDBOX = { shell: { sandbox: 'auto', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' } };
-function needsSandbox(): string | false {
-  return writeConfinement(testConfig('http://127.0.0.1:9', BENCH_SANDBOX)) ? false : 'no OS sandbox that confines writes here (bwrap, or Seatbelt verified): a real bench run would ask for the computed-path writes too';
-}
 
 // The bundled formats score with pytest, as terminal-bench and SWE-bench do: skip with the reason when it is missing (R7).
-test('I2 AC1: tug bench runs both formats end to end through the eval harness (hidden tests score the work)', { skip: needsPytest() || needsSandbox() }, async () => {
+test('I2 AC1: tug bench runs both formats end to end through the eval harness (hidden tests score the work)', { skip: needsPytest() }, async () => {
   const mock = await startMockServer(solver());
   servers.push(mock);
   const config = testConfig(mock.url, BENCH_SANDBOX);

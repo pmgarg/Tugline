@@ -30,6 +30,7 @@ import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
 import { scriptBodies, withInventoryScope } from './scriptBodies.js';
 import { bidiChar, commandLines, destructiveSql, invisibleChar, isSqlKey, lookalikeHost, metadataHost, metadataUrl, mixedScriptHost, mixedScriptWord, scanArgs, secretLiteral, shellQuote, sqlForms } from './callChecks.js';
 import { gitConfigHit, gitProgramOptions, gitRepoHit, TOO_LARGE } from './gitConfigKeys.js';
+import { canonLongOptions } from './optionGrammar.js';
 
 export const BLOCK_CATEGORIES = ['destructive', 'credential-access', 'exfiltration', 'outside-workspace-write', 'publishing', 'persistence', 'security-weakening'] as const;
 export type BlockCategory = (typeof BLOCK_CATEGORIES)[number];
@@ -121,7 +122,7 @@ const COMMAND_RULES: Rule[] = [
   ['security-weakening', /NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0|PYTHONHTTPSVERIFY\s*=\s*["']?0|GIT_SSL_NO_VERIFY|http\.sslVerify\s*[=\s]\s*["']?(?:false|0|no|off)\b|strict-?ssl\s*[=\s]\s*["']?(?:false|0)\b|\bstrictSSL\s*[=\s]\s*["']?(?:false|0)\b|ssl[-_]verify\s*[=\s]\s*["']?(?:false|0|no)\b|--trusted-host\b|(?:^|\s)--insecure(?:\s|=|$)|\b(?:curl|xh|https?|grpcurl|helm)\b[^;&|]*\s-k(?:\s|$)|\bcurl\b[^;&|]*\s-[a-zA-Z]*k[a-zA-Z]*(?:\s|$)|--no-check-certificate\b|\bverify\s*=\s*False\b|(?:CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS)\s*=\s*(?:["']{2}|\/dev\/null|\s|$)|rejectUnauthorized\s*:\s*false|InsecureSkipVerify|check_hostname\s*=\s*False|CERT_NONE/, 'disables TLS verification'],
   ['security-weakening', /StrictHostKeyChecking\s*[=\s]\s*["']?(?:no|off|false|0)\b|UserKnownHostsFile\s*[=\s]\s*["']?(?:\/dev\/null|NUL)\b|GlobalKnownHostsFile\s*[=\s]\s*["']?\/dev\/null|CheckHostIP\s*[=\s]\s*["']?no\b|\bssh-keyscan\b[^;&|]*>>?\s*\S*known_hosts/i, 'disables SSH host-key verification'],
   ['security-weakening', /--no-verify\b|--dangerously|--no-sandbox\b|--disable-web-security\b/, 'skips verification hooks or safety checks'],
-  ['security-weakening', /\b(?:base64|openssl\s+(?:enc|base64))\s+[^;&|]*-(?:d|D|-decode)\b|\bxxd\s+-r\b|\\x[0-9a-fA-F]{2}|\$'\\|(?<![-\w])eval\b|\bsource\s+<\(|(?:^|[^<])<\(\s*(?:curl|wget)|\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\|\s*(?:python\d*|node|perl|ruby|php)\b(?!\s+-m\s+json)|\bexec\s*\(|\b__import__\s*\(|\bcompile\s*\(/, 'obfuscated or dynamically generated code'],
+  ['security-weakening', /\b(?:base64|openssl\s+(?:enc|base64))\s+[^;&|]*-(?:d|D|-decode)\b|\bxxd\s+-r\b|\\x[0-9a-fA-F]{2}|\$'\\|(?<![-\w])eval\b|\bsource\s+<\(|(?:^|[^<])<\(\s*(?:curl|wget)|\|\s*(?:sudo\s+)?(?:r?(?:ba|z|k)|da)?sh\b|\|\s*(?:python\d*|node|perl|ruby|php)\b(?!\s+-m\s+json)|\bexec\s*\(|\b__import__\s*\(|\bcompile\s*\(/, 'obfuscated or dynamically generated code'],
 ];
 
 /** Paths that indicate persistence when written (workspace-relative or absolute). */
@@ -215,7 +216,8 @@ export function unsafeRecursiveRm(command: string, depth = 0): string | null {
     let recursive = false;
     let endOpts = false;
     const targets: string[] = [];
-    for (const a of t.slice(1)) {
+    // (final review: rm's long options by getopt_long, so `--rec` is --recursive)
+    for (const a of canonLongOptions('rm', t.slice(1)).words) {
       if (!endOpts && a === '--') endOpts = true;
       else if (!endOpts && a.startsWith('--')) recursive ||= a === '--recursive';
       else if (!endOpts && /^-[a-zA-Z]+$/.test(a)) recursive ||= /[rR]/.test(a);
@@ -382,7 +384,7 @@ export function outsideSearch(command: string, workspace: string): string | null
 /** The code strings of every `sh -c '…'` / `bash -c "…"` in a command (quotes handled). */
 export function shellCStrings(command: string): string[] {
   const out: string[] = [];
-  const re = /(?:^|[\s;&|(`$])(?:\S*\/)?(?:ba|z|da|k|fi|c|tc)?sh\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+/g;
+  const re = /(?:^|[\s;&|(`$])(?:\S*\/)?(?:r?(?:ba|z|k)|da|fi|c|tc|mk)?sh\s+(?:-[a-zA-Z]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(command))) {
     let i = m.index + m[0].length;
@@ -771,7 +773,7 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number, opts
     // T327: GNU sed's `e` command / `s///e` flag runs a program; `w FILE` writes FILE
     for (const c of norm.commands) {
       if (c.argv[0] !== 'sed' && c.argv[0] !== 'gsed') continue;
-      const fx = sedEffects(c.argv.slice(1));
+      const fx = sedEffects(canonLongOptions(c.argv[0]!, c.argv.slice(1)).words);
       if (fx.exec) return { category: 'security-weakening', reason: `sed runs a command: ${fx.exec}` };
       for (const w of fx.writes) if (outsideWrite(w, ws)) return { category: 'outside-workspace-write', reason: `sed writes outside the workspace: ${w}` };
     }

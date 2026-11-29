@@ -14,6 +14,7 @@
  * Callers judge an ambiguous or unknown option as unknown (fail closed: a newer or older tool may read it as one of
  * the candidates), see `problems`.
  */
+import { TOOL_OPTION_SPECS } from './toolOptions.js';
 
 export type Arity = 'none' | 'required' | 'optional';
 
@@ -193,6 +194,103 @@ export function parseArgs(args: string[], t: OptionTable, label: string): Parsed
   }
   return out;
 }
+
+// ------------------------------------------------------------ getopt_long tools (final review)
+
+/** Spellings of the same tool (Homebrew's g-prefixed GNU tools, distro names). */
+const TOOL_ALIASES: Readonly<Record<string, string>> = { gsed: 'sed', gtar: 'tar', grm: 'rm', gcp: 'cp', gmv: 'mv', gln: 'ln', ginstall: 'install', gtouch: 'touch', gtruncate: 'truncate', gmkdir: 'mkdir', gchmod: 'chmod', gchown: 'chown', gchgrp: 'chgrp', gshred: 'shred', gtee: 'tee', gsort: 'sort', gsplit: 'split', gcsplit: 'csplit', guniq: 'uniq' };
+/** Tools whose long options also take `--no-NAME` for a flag NAME (wget adds it to every boolean, curl to its booleans). */
+const NEGATING = new Set(['curl', 'wget']);
+const TOOL_TABLES = new Map<string, OptionTable | null>();
+
+/** The full option table of a getopt_long tool (toolOptions.ts), or undefined for a tool without one. */
+export function toolOptionTable(tool: string): OptionTable | undefined {
+  const name = TOOL_ALIASES[tool] ?? tool;
+  let t = TOOL_TABLES.get(name);
+  if (t === undefined) {
+    const spec = TOOL_OPTION_SPECS[name];
+    TOOL_TABLES.set(name, (t = spec ? optionTable(spec) : null));
+  }
+  return t ?? undefined;
+}
+
+/**
+ * Final review (T352/T356/T501 class): a getopt_long tool's words with every long option in its full spelling (a
+ * unique prefix names the option: `curl --dump-h F` is `--dump-header F`, `wget --output-doc=F` is
+ * `--output-document=F`, `sed --in-pl` is `--in-place`, `rm --rec` is `--recursive`; `--no-NAME` of a flag for curl and
+ * wget), an attached `=value` kept attached. Values are skipped by the table's arity (a required long or short option
+ * takes the next word when none is attached), so a value that starts with `--` is not read as an option. An option
+ * the table does not know, or a prefix of several, is a `problem`: the caller judges it unknown (fail closed).
+ * Words after `--` are operands. Tools without a table are returned as they are.
+ */
+export function canonLongOptions(tool: string, words: readonly string[]): { words: string[]; problems: string[] } {
+  const t = toolOptionTable(tool);
+  if (!t) return { words: [...words], problems: [] };
+  const name = TOOL_ALIASES[tool] ?? tool;
+  const out: string[] = [];
+  const problems: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const a = words[i]!;
+    if (a === '--') {
+      out.push(...words.slice(i));
+      break;
+    }
+    if (a.startsWith('--') && a.length > 2) {
+      const eq = a.indexOf('=');
+      const given = a.slice(2, eq < 0 ? undefined : eq);
+      let m = matchLong(t, given, eq >= 0);
+      if ((!m || 'ambiguous' in m) && NEGATING.has(name) && given.startsWith('no-') && eq < 0) {
+        const pos = matchLong(t, given.slice(3));
+        if (pos && 'def' in pos && pos.def.arity === 'none') m = { def: pos.def, negated: true };
+      }
+      if (!m) {
+        problems.push(`${name} option --${given} is not one this check knows`);
+        out.push(a);
+        continue;
+      }
+      if ('ambiguous' in m) {
+        problems.push(`${name} option --${given} is ambiguous (${m.ambiguous.map((x) => `--${x}`).join(', ')})`);
+        out.push(a);
+        continue;
+      }
+      const full = m.negated ? `--no-${m.def.id}` : `--${m.def.id}`;
+      out.push(eq >= 0 ? `${full}${a.slice(eq)}` : full);
+      if (eq < 0 && !m.negated && m.def.arity === 'required' && i + 1 < words.length) out.push(words[++i]!);
+      continue;
+    }
+    out.push(a);
+    if (a.startsWith('-') && a.length > 1) {
+      // a short cluster: a value-taking letter takes the rest of the word, or the next word
+      for (let k = 1; k < a.length; k++) {
+        const def = t.short.get(a[k]!);
+        if (!def) break;
+        if (def.arity === 'none') continue;
+        if (def.arity === 'required' && k === a.length - 1 && i + 1 < words.length) out.push(words[++i]!);
+        break;
+      }
+    }
+  }
+  return { words: out, problems };
+}
+
+/**
+ * T351 final review: the command npm runs for the word `c` (npm 10.9 lib/utils/cmd-list.js deref): camelCase to
+ * kebab-case, an exact command, an alias, or a unique abbreviation (the `abbrev` package's rule over the commands and
+ * the alias names) and that alias's command. `npm pub` / `npm publ` are `npm publish`.
+ */
+export function npmCommand(c: string): string | undefined {
+  if (!c) return undefined;
+  if (/[A-Z]/.test(c)) c = c.replace(/([A-Z])/g, (m) => '-' + m.toLowerCase());
+  if (NPM_COMMANDS.includes(c)) return c;
+  if (NPM_ALIASES[c]) return NPM_ALIASES[c];
+  const words = [...NPM_COMMANDS, ...Object.keys(NPM_ALIASES)];
+  const hits = words.filter((w) => w.startsWith(c));
+  let a = words.includes(c) ? c : hits.length === 1 ? hits[0] : undefined;
+  for (let guard = 0; a !== undefined && NPM_ALIASES[a] && guard < 8; guard++) a = NPM_ALIASES[a];
+  return a;
+}
+const NPM_COMMANDS = ['access', 'adduser', 'audit', 'bugs', 'cache', 'ci', 'completion', 'config', 'dedupe', 'deprecate', 'diff', 'dist-tag', 'docs', 'doctor', 'edit', 'exec', 'explain', 'explore', 'find-dupes', 'fund', 'get', 'help', 'help-search', 'hook', 'init', 'install', 'install-ci-test', 'install-test', 'link', 'll', 'login', 'logout', 'ls', 'org', 'outdated', 'owner', 'pack', 'ping', 'pkg', 'prefix', 'profile', 'prune', 'publish', 'query', 'rebuild', 'repo', 'restart', 'root', 'run-script', 'sbom', 'search', 'set', 'shrinkwrap', 'star', 'stars', 'start', 'stop', 'team', 'test', 'token', 'uninstall', 'unpublish', 'unstar', 'update', 'version', 'view', 'whoami'];
+const NPM_ALIASES: Readonly<Record<string, string>> = { author: 'owner', home: 'docs', issues: 'bugs', info: 'view', show: 'view', find: 'search', add: 'install', unlink: 'uninstall', remove: 'uninstall', rm: 'uninstall', r: 'uninstall', un: 'uninstall', rb: 'rebuild', list: 'ls', ln: 'link', create: 'init', i: 'install', it: 'install-test', cit: 'install-ci-test', up: 'update', c: 'config', s: 'search', se: 'search', tst: 'test', t: 'test', ddp: 'dedupe', v: 'view', run: 'run-script', 'clean-install': 'ci', 'clean-install-test': 'install-ci-test', x: 'exec', why: 'explain', la: 'll', verison: 'version', ic: 'ci', innit: 'init', in: 'install', ins: 'install', inst: 'install', insta: 'install', instal: 'install', isnt: 'install', isnta: 'install', isntal: 'install', isntall: 'install', 'install-clean': 'ci', 'isntall-clean': 'ci', hlep: 'help', 'dist-tags': 'dist-tag', upgrade: 'update', udpate: 'update', rum: 'run-script', sit: 'install-ci-test', urn: 'run-script', ogr: 'org', 'add-user': 'adduser' };
 
 const GETOPT_TABLES = new Map<string, OptionTable>();
 

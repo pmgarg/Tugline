@@ -42,7 +42,9 @@ import { shellOps } from '../approver/shellOps.js';
 import { selfModificationPath } from '../approver/selfmod.js';
 import { gitSubcommandIndex, normalizeCommand, progName, resolveProgram } from '../approver/normalize.js';
 import { parseGitGlobal } from '../approver/gitConfigKeys.js';
-import { parseGitArgs } from '../approver/optionGrammar.js';
+import { canonLongOptions, npmCommand, parseGitArgs } from '../approver/optionGrammar.js';
+import { segmentMatcher } from './bashGlob.js';
+import { DEFAULT_READ_ONLY_PATHS } from '../sandbox/settings.js';
 import { PRIVILEGED_WRAPPERS, WRAPPER_NAMES, WRAPPERS } from '../approver/wrappers.js';
 
 export type Decision = {
@@ -197,7 +199,7 @@ function tokens(seg: string): string[] {
   return out;
 }
 
-const SHELLS = /^(.*\/)?(ba|z|da|k|fi|c|tc)?sh$/;
+const SHELLS = /^(.*\/)?(?:(?:r?(?:ba|z|k)|da|fi|c|tc|mk|lk|ok|lok|po|a|y)?sh|bash\d[\d.]*)$/;
 // F006 round 3: `${HOME:?}`, `${HOME:-/x}`, `${HOME}/*`, `$HOME/*` name the home directory too
 const DANGEROUS_RM_TARGET = /^(\/|\/\*|~|~\/|~\/\*|\$HOME(?:\/\*?)?|\$\{HOME(?::?[-=?+][^}]*)?\}(?:\/\*?)?|\.\.?\/?|\.\.\/\.\.\/?|\*|\.\/\*|\/(etc|usr|bin|var|home|Users|System|opt)(\/.*)?)$/;
 
@@ -232,6 +234,9 @@ function packageSubcommands(t: string[]): Set<string> {
       if (a === '--') return;
       if (!a.startsWith('-') || a === '-') {
         out.add(a);
+        // T351 final review: npm runs the command a unique abbreviation or alias names (`npm pub` is publish)
+        const full = t[0] === 'npm' || /\/npm$/.test(t[0]!) ? npmCommand(a) : undefined;
+        if (full) out.add(full);
         return;
       }
       if (a.includes('=') || g.flags.has(a) || /^--no-/.test(a)) continue;
@@ -296,12 +301,13 @@ export function dangerousReason(command: string, depth = 0): string | null {
       if (r) return r;
     }
     if (prog === 'rm') {
-      const flags = t.slice(1).filter((x) => x.startsWith('-'));
+      // (final review: `--rec` is --recursive, getopt_long)
+      const flags = canonLongOptions('rm', t.slice(1)).words.filter((x) => x.startsWith('-'));
       const recursive = flags.some((f) => f === '--recursive' || (/^-[A-Za-z]+$/.test(f) && /[rR]/.test(f)));
       const targets = t.slice(1).filter((x) => !x.startsWith('-'));
       if (recursive && targets.some((x) => DANGEROUS_RM_TARGET.test(x))) return 'recursive delete of a root, system, home or parent directory';
     }
-    if (prog === 'chmod' && t.includes('-R') && t.some((x) => x === '/' || x === '~')) return 'recursive permission change on root/home';
+    if (prog === 'chmod' && canonLongOptions('chmod', t.slice(1)).words.some((x) => x === '-R' || x === '--recursive' || /^-[A-Za-z]*R/.test(x)) && t.some((x) => x === '/' || x === '~')) return 'recursive permission change on root/home';
     if (prog === 'git') {
       // T501: the subcommand after git's global options per git.c (parseGitGlobal: `--attr-source X`, `--config-env X`
       // take a value; an unknown option makes every later word a candidate), and its options by git's parse-options
@@ -619,7 +625,8 @@ export function expandGlobTarget(abs: string): string[] {
       bases = bases.map((b) => path.join(b, seg));
       continue;
     }
-    const m = picomatch(seg, { dot: seg.startsWith('.') });
+    // (final review, T472: bash's own matching: `[!x]` negation, classes, the leading-dot rule)
+    const m = segmentMatcher(seg) ?? picomatch(seg, { dot: seg.startsWith('.') });
     const next: string[] = [];
     for (const b of bases) {
       let names: string[] = [];
@@ -634,6 +641,21 @@ export function expandGlobTarget(abs: string): string[] {
     bases = next;
   }
   return bases.length ? bases : [abs];
+}
+
+/**
+ * Final review (T473): the first guarded pattern an OS sandbox cannot keep read-only for a file that does not exist yet,
+ * or null. Confined: a literal path, or `DIR/**` with a literal DIR, at or under one of the sandbox's default read-only
+ * paths (bound read-only when they exist, a read-only placeholder where they are missing: bwrap and containers alike).
+ */
+export function unconfinedGuard(patterns: string[]): string | null {
+  const ro = DEFAULT_READ_ONLY_PATHS.map((p) => p.replace(/\/+$/, ''));
+  const covered = (lit: string) => ro.some((r) => lit === r || lit.startsWith(`${r}/`));
+  for (const pat of patterns) {
+    const lit = pat.replace(/\/\*\*$/, '');
+    if (/[*?[\]{}!]/.test(lit) || !covered(lit)) return pat;
+  }
+  return null;
 }
 
 /** Modules whose `python -m <module>` only tests, lints or formats (offered as a prefix rule; any other module gets the exact command). */
@@ -947,12 +969,21 @@ export class PermissionPolicy {
       // round 3 (the yolo sandbox rule): yolo trusts the model with the workspace; a target only known at run time is
       // then the OS sandbox's to confine, when one that keeps writes in the workspace and protected paths read-only is
       // in force for this command. An unknown PROGRAM is not (a sandbox does not stop `git push`), nor a known target.
+      // Final review (T473): only when EVERY guarded pattern (protected paths and agent-control files) is confined, i.e.
+      // the sandbox keeps a file matching it read-only even when the file does not exist yet. A bwrap, Seatbelt or
+      // container mount covers a path (existing, or a placeholder it mounts read-only where it is missing): a literal
+      // path or a `DIR/**` under one of the sandbox's read-only paths. A glob such as `**/AGENTS.md`, `**/*.test.ts`,
+      // `specs/**` matches files no mount can cover before they exist, so with one in force (Tugline's own agent-control
+      // patterns always include `**/AGENTS.md`) yolo asks: the dynamic guard (layer 2) would only remove such a file
+      // after the command, and code in the same command could already have used it.
       if (mode === 'yolo' && unknownTarget && !w.unknownProgram) {
         const sb = this.opts.writeConfinement?.() ?? null;
-        if (sb) {
+        const open = sb ? unconfinedGuard([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]) : null;
+        if (sb && !open) {
           confined ??= `${shown}; allowed because the command runs in the OS sandbox (${sb})`;
           continue;
         }
+        if (sb) return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks: the OS sandbox (${sb.replace(/:.*$/, '')}) keeps the protected paths that exist read-only, but cannot keep a new file matching '${open}' from being created`, noAlways: true };
         return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks because no OS sandbox confines this command's writes to the workspace`, noAlways: true };
       }
       // round 5: a target only known at run time is said as such, not as "outside the workspace"

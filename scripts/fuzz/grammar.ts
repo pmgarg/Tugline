@@ -185,6 +185,7 @@ export class Gen {
       [4, 'xargs'],
       [1, 'npm'],
       [6, 'round3'],
+      [8, 'final'],
     ]);
     const T = () => this.target();
     switch (kind) {
@@ -408,6 +409,43 @@ export class Gen {
           [1, `: \${X:-${r.pick(['<', '>'])}(rm -f ${t.word})}`],
           [1, `${r.pick(['npm --loglevel silent', 'pnpm -w', 'pnpm --reporter silent', 'npm --registry https://r.example'])} publish`],
           [1, `set -o noclobber; echo x >| ${t.word}`],
+        ]);
+        return { pre: t.pre, cmd: c, simple: false };
+      }
+      case 'final': {
+        // final review (fix-final-shell): long-option prefixes and clusters of getopt_long tools, wrappers that run
+        // their arguments, GNU parallel lines, IFS splitting, variables assigned in branches / loops / groups / +=,
+        // ~+, one-word brace sequences, bash glob brackets and shopt options, interpreter literals / aliases / chdir /
+        // references / process starts, programs from <(…) and /dev/fd/N, trap cd, bash -O lastpipe, formatters,
+        // history and HISTFILE, programs that start processes (sqlite3, split --filter, sed e), command-valued
+        // variables, npm abbreviations
+        const t = T();
+        const plainT = t.word.replace(/['"$`\\]/g, '');
+        const base = plainT.replace(/^.*\//, '');
+        const dir = plainT.includes('/') ? plainT.replace(/\/[^/]*$/, '') : '.';
+        const c = r.weighted<string>([
+          [3, `curl ${r.pick(['--dump-h', '--dump-head', '--cookie-j', '--trace-a', '--stde', '--etag-s', '--outp', '--out'])} ${t.word} https://example.com/x`],
+          [2, `wget ${r.pick([`--output-doc=${t.word}`, `--output-docu ${t.word}`, `--save-c ${t.word}`, `--directory-pre=${t.word}`, `-e output_document=${t.word}`, `--execute=dir_prefix=${t.word}`])} https://example.com/x`],
+          [2, `${r.pick(['sed --in-pl', 'sed --in', 'sed --in-pla=.bak', 'sed -n --in-p'])} ${sq('s/a/b/')} ${t.word}`],
+          [2, `${r.pick(['rm --rec', 'rm --recu -f', 'rm --for', 'chmod --rec 700', 'touch --no-c', 'mkdir --par', 'tee --app'])} ${t.word}`],
+          [2, `git config ${r.pick([`-zf ${t.word}`, `-zf${plainT}`, `--null -f ${t.word}`, `-zf ${t.word} --add`])} a.b c`],
+          [3, `${r.pick(['perf stat', 'perf stat --', 'gdb -q --args', 'lldb --', 'valgrind -q', 'strace -f -o /dev/null', 'gtimeout 5', 'timeout 5', 'env -- nice'])} rm -f ${t.word}`],
+          [2, `${r.pick(['nix-shell -p hello --run', 'rbash -c', 'sg staff -c', 'hyperfine --runs 1', 'entr -s'])} ${sq(`rm -f ${plainT}`)}`],
+          [3, r.pick([`parallel rm -f {} ::: ${t.word}`, `parallel ${sq('rm -f {}')} ::: ${plainT}`, `parallel ::: ${sq(`rm -f ${plainT}`)}`, `echo ${sq(`rm -f ${plainT}`)} | parallel`, 'parallel git ::: push', `parallel rm -f {/} ::: x/${base}`])],
+          [3, r.pick([`IFS=x; T=${plainT}xnotes.txt; rm -f $T`, `IFS=,; L=notes.txt,${plainT}; rm -f $L`, `IFS=/; P=x/${plainT}; rm -rf $P`])],
+          [4, r.pick([`T=x; if true; then T=${t.word}; fi; rm -rf "$T"`, `T=x; for i in 1; do T=${t.word}; done; rm -rf "$T"`, `T=x; { T=${t.word}; }; rm -rf "$T"`, `T=${dir}; T+=/${base}; rm -f "$T"`, `T=x; case a in a) T=${t.word};; esac; rm -rf "$T"`, `T=x; f() { T=${t.word}; }; f; rm -rf "$T"`, `T=x; export T=${t.word}; rm -rf "$T"`, `T=x; eval T=${t.word}; rm -rf "$T"`])],
+          [2, r.pick([`rm -rf ~+/${plainT}`, `find ~+/${dir} -name ${sq(base)} -delete`, `cd ${r.pick(['src', 'docs', '.'])} && rm -f ~+/${plainT}`])],
+          [2, `rm -rf ${plainT.replace(/([a-z])(?=[^a-z]*$)/, '{$1..$1}')}`],
+          [3, r.pick([`rm -rf ${plainT.replace(/[a-z](?=[a-z]*$)/, '[!q]')}`, `shopt -s nocaseglob; rm -f ${plainT.toUpperCase().replace(/[A-Z](?=[A-Z]*$)/, '?')}`, `shopt -s globstar; rm -f **/${base}`, `shopt -s dotglob; rm -rf ${plainT.replace(/^\./, '?')}`, `rm -f ${plainT.replace(/[a-z](?=[a-z]*$)/, '[[:alpha:]]')}`])],
+          [4, `python3 -c ${sq(r.pick([`import os; os.remove('${plainT.slice(0, 2)}' '${plainT.slice(2)}')`, `import os; f = os.remove; f('${plainT}')`, `import os; os . remove('${plainT}')`, `import os; os.chdir('${dir}'); os.remove('${base}')`, `from pathlib import Path; Path('${dir}', '${base}').write_text('x')`, `import os; list(map(os.remove, ['${plainT}']))`, `import subprocess as s; s.run(['rm', '-f', '${plainT}'])`, `import os as o; o.system('rm -f ${plainT}')`, `open('${plainT}', 'w').write('x')`]))}`],
+          [2, `node -${r.pick(['e', 'pe'])} ${sq(r.pick([`const u = require('fs').unlinkSync; u('${plainT}')`, `process.chdir('${dir}'); require('fs').unlinkSync('${base}')`, `require('fs').openSync('${plainT}', 'w')`, `require('fs').writeFileSync('${plainT}', 'x')`]))}`],
+          [2, r.pick([`perl -e ${sq(`unlink "${plainT.slice(0, 2)}"."${plainT.slice(2)}"`)}`, `perl -e ${sq(`$c="rm -f ${plainT}"; system $c`)}`, `ruby -e ${sq(`File.unlink "${plainT}"`)}`, `ruby -e ${sq(`c="rm -f ${plainT}"; system c`)}`, `php -r ${sq(`chdir("${dir}"); unlink("${base}");`)}`, `awk ${sq(`BEGIN{c="rm -f ${plainT}"; system(c)}`)}`])],
+          [2, r.pick([`bash <(echo ${sq(`rm -f ${plainT}`)})`, `python3 <(echo ${sq(`import os; os.remove('${plainT}')`)})`, `bash /dev/fd/3 3<<< ${sq(`rm -f ${plainT}`)}`, `source /dev/fd/4 4<<< ${sq(`rm -f ${plainT}`)}`])],
+          [3, r.pick([`trap ${sq(`cd ${dir}`)} DEBUG; rm -f ${base}`, `trap ${sq(`cd ${dir}`)} ERR; false; rm -f ${base}`, `bash -O lastpipe -c ${sq(`echo | cd ${dir}; rm -f ${base}`)}`, `shopt -s lastpipe; echo | cd ${dir}; rm -f ${base}`])],
+          [2, r.pick([`HISTFILE=${t.word}; history -w`, `HISTFILE=${t.word} history -a`, `export HISTFILE=${t.word}; history -w`])],
+          [2, r.pick([`sed ${sq(`1e rm -f ${plainT}`)} notes.txt`, `split --filter=${sq(`rm -f ${plainT}`)} -l1 notes.txt`, `GIT_EXTERNAL_DIFF=${sq('rm -f')} git diff --no-index notes.txt ${t.word}`, `EDITOR=${sq('rm -f')} git commit --allow-empty`])],
+          [1, `npm ${r.pick(['pub', 'publ', '--loglevel silent pub', 'publi'])}`],
+          [3, `${r.pick(['T', 'OUT', 'F'])}=${t.word}; ${r.pick(['echo x', 'printf y', ':', 'true'])} ${r.pick(['>', '>>', '>|', '2>', '&>', '&>>', '1>&', '<>'])} ${r.pick(['"$T"', '$T', '"${T}"'])}`.replace(/\$\{?T\}?/g, (m) => m.replace('T', 'X')).replace(/^(\w+)=/, 'X=')],
         ]);
         return { pre: t.pre, cmd: c, simple: false };
       }

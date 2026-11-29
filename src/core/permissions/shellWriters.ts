@@ -26,6 +26,8 @@ export interface WriterResult {
   writes: NamedWrite[];
   /** Why some targets are only known at run time. */
   unknown?: string;
+  /** Final review (T473): `unknown` is a program the tool starts (split --filter, pandoc --filter, sqlite3 .shell), not only a target. */
+  program?: true;
 }
 
 interface Parsed {
@@ -112,7 +114,8 @@ const PRETTIER_EXTS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'js
  * extensions, and never under these directory names (VCS stores always; node_modules, virtualenvs … where the tool
  * skips them by default), so `black .` in a git repository does not touch .git.
  */
-const IN_PLACE: Record<string, { when?: string[]; unless?: string[]; values?: string; longValues?: string[]; sub?: string[]; exts?: string[]; skip?: string[] }> = {
+const JS_EXTS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'];
+const IN_PLACE: Record<string, { when?: string[]; unless?: string[]; values?: string; longValues?: string[]; sub?: string[]; exts?: string[]; skip?: string[]; defaultDir?: boolean }> = {
   prettier: { when: ['--write', '-w'], longValues: ['--config', '--ignore-path', '--plugin', '--parser', '--log-level', '--cache-location', '--stdin-filepath'], exts: PRETTIER_EXTS, skip: ['node_modules'] },
   eslint: { when: ['--fix'], values: 'cf', longValues: ['--config', '--format', '--ext', '--rule', '--plugin', '--parser', '--resolve-plugins-relative-to', '--rulesdir', '--ignore-path', '--output-file', '--max-warnings', '--cache-location', '--env', '--global', '--parser-options'], exts: ['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts', 'vue'], skip: ['node_modules'] },
   black: { unless: ['--check', '--diff'], values: 'lSct', longValues: ['--line-length', '--target-version', '--config', '--include', '--exclude', '--extend-exclude', '--force-exclude', '--stdin-filename', '--workers', '--required-version', '--python-cell-magics'], exts: ['py', 'pyi', 'ipynb'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '_build', 'buck-out', 'build', 'dist'] },
@@ -125,6 +128,50 @@ const IN_PLACE: Record<string, { when?: string[]; unless?: string[]; values?: st
   isort: { unless: ['--check-only', '--check', '-c', '--diff', '--stdout'], longValues: ['--settings-path', '--profile', '--line-length', '--skip', '--src'], exts: ['py', 'pyi', 'pyx', 'pxd'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '_build', 'buck-out', 'build', 'dist'] },
   yapf: { when: ['-i', '--in-place'], longValues: ['--style', '--exclude', '--lines'], exts: ['py', 'pyi'] },
   shfmt: { when: ['-w', '--write'], values: 'ilf', longValues: ['--indent', '--language-dialect', '--filename'], exts: ['sh', 'bash', 'mksh', 'bats'] },
+  // final review (T441): the other formatters and fixers that rewrite files in place; a key with a space is a
+  // program and its subcommand (`deno fmt`); `defaultDir`: with no operand they rewrite the directory they run in
+  'deno fmt': { unless: ['--check'], longValues: ['--config', '--ext', '--ignore', '--indent-width', '--line-width', '--prose-wrap', '--log-level'], values: 'c', exts: [...PRETTIER_EXTS, 'ipynb', 'svelte', 'astro', 'sql'], skip: ['node_modules'], defaultDir: true },
+  'deno lint': { when: ['--fix'], longValues: ['--config', '--rules-tags', '--rules-include', '--rules-exclude', '--ignore', '--log-level'], values: 'c', exts: JS_EXTS, skip: ['node_modules'], defaultDir: true },
+  'biome format': { when: ['--write', '--apply', '--fix'], longValues: ['--config-path', '--indent-style', '--indent-width', '--line-width', '--vcs-root', '--stdin-file-path', '--log-level', '--max-diagnostics'], exts: [...JS_EXTS, 'json', 'jsonc', 'css', 'graphql', 'gql', 'html', 'vue', 'svelte', 'astro'], skip: ['node_modules'], defaultDir: true },
+  'biome check': { when: ['--write', '--apply', '--apply-unsafe', '--fix', '--unsafe'], longValues: ['--config-path', '--vcs-root', '--stdin-file-path', '--log-level', '--max-diagnostics', '--skip', '--only'], exts: [...JS_EXTS, 'json', 'jsonc', 'css', 'graphql', 'gql', 'html', 'vue', 'svelte', 'astro'], skip: ['node_modules'], defaultDir: true },
+  'biome lint': { when: ['--write', '--apply', '--apply-unsafe', '--fix', '--unsafe'], longValues: ['--config-path', '--vcs-root', '--stdin-file-path', '--log-level', '--max-diagnostics', '--skip', '--only'], exts: [...JS_EXTS, 'json', 'jsonc', 'css', 'graphql', 'gql', 'html', 'vue', 'svelte', 'astro'], skip: ['node_modules'], defaultDir: true },
+  'dprint fmt': { longValues: ['--config', '--excludes', '--includes', '--plugins', '--log-level'], values: 'c', skip: ['node_modules'], defaultDir: true },
+  'cargo fmt': { unless: ['--check'], longValues: ['--manifest-path', '--package', '--message-format'], values: 'p', exts: ['rs'], skip: ['target'], defaultDir: true },
+  'go fmt': { unless: ['-n'], exts: ['go'], skip: ['vendor'], defaultDir: true },
+  'terraform fmt': { unless: ['-check', '--check', '-write=false'], exts: ['tf', 'tfvars', 'hcl'], defaultDir: true },
+  'tofu fmt': { unless: ['-check', '--check', '-write=false'], exts: ['tf', 'tfvars', 'hcl'], defaultDir: true },
+  'mix format': { unless: ['--check-formatted', '--dry-run'], exts: ['ex', 'exs', 'heex', 'eex'], skip: ['deps', '_build'], defaultDir: true },
+  'zig fmt': { unless: ['--check', '--stdin'], exts: ['zig', 'zon'] },
+  'dart format': { unless: ['--output=none', '-onone', '--set-exit-if-changed'], exts: ['dart'] },
+  'ruff check': { when: ['--fix', '--unsafe-fixes'], longValues: ['--config', '--line-length', '--target-version', '--exclude', '--extend-exclude', '--stdin-filename', '--select', '--ignore', '--extend-select', '--output-format', '--output-file'], exts: ['py', 'pyi', 'ipynb'], skip: ['node_modules', '.venv', 'venv', '.tox', '.nox', '.mypy_cache', '.ruff_cache', '_build', 'buck-out', 'build', 'dist', 'site-packages'], defaultDir: true },
+  'buf format': { when: ['-w', '--write'], exts: ['proto'], defaultDir: true },
+  'taplo fmt': { unless: ['--check'], exts: ['toml'], defaultDir: true },
+  'taplo format': { unless: ['--check'], exts: ['toml'], defaultDir: true },
+  'php-cs-fixer fix': { unless: ['--dry-run'], exts: ['php'], skip: ['vendor'], defaultDir: true },
+  stylua: { unless: ['--check', '-c'], longValues: ['--config-path', '--search-parent-directories', '--glob', '--column-width', '--indent-type', '--indent-width', '--line-endings', '--quote-style', '--call-parentheses', '--collapse-simple-statement', '--sort-requires', '--num-threads', '--verify'], values: 'fg', exts: ['lua', 'luau'] },
+  rubocop: { when: ['-a', '-A', '--autocorrect', '--autocorrect-all', '--auto-correct', '--auto-correct-all', '-x', '--fix-layout'], values: 'cforsC', longValues: ['--config', '--format', '--out', '--only', '--except', '--require', '--cache-root'], exts: ['rb', 'rake', 'gemspec', 'ru'], skip: ['vendor', 'node_modules'], defaultDir: true },
+  ktlint: { when: ['-F', '--format'], exts: ['kt', 'kts'], defaultDir: true },
+  standard: { when: ['--fix'], exts: JS_EXTS, skip: ['node_modules'], defaultDir: true },
+  xo: { when: ['--fix'], exts: JS_EXTS, skip: ['node_modules'], defaultDir: true },
+  oxlint: { when: ['--fix', '--fix-suggestions', '--fix-dangerously'], exts: JS_EXTS, skip: ['node_modules'], defaultDir: true },
+  stylelint: { when: ['--fix'], values: 'cfo', longValues: ['--config', '--formatter', '--output-file', '--ignore-path', '--custom-syntax'], exts: ['css', 'scss', 'sass', 'less'] },
+  markdownlint: { when: ['--fix'], values: 'cpo', longValues: ['--config', '--ignore', '--ignore-path', '--output', '--rules'], exts: ['md', 'markdown'] },
+  'markdownlint-cli2': { when: ['--fix'], exts: ['md', 'markdown'] },
+  swiftformat: { unless: ['--lint', '--dryrun'], exts: ['swift'] },
+  'swift-format': { when: ['-i', '--in-place'], exts: ['swift'] },
+  yamlfmt: { unless: ['-lint', '-dry'], exts: ['yaml', 'yml'], defaultDir: true },
+  sqlfluff: { sub: ['fix', 'format'], exts: ['sql'] },
+  autoflake: { when: ['-i', '--in-place'], exts: ['py', 'pyi'] },
+  pyupgrade: { exts: ['py', 'pyi'] },
+  docformatter: { when: ['-i', '--in-place'], exts: ['py', 'pyi'] },
+  'cmake-format': { when: ['-i', '--in-place'] },
+  alejandra: { unless: ['--check', '-c'], exts: ['nix'], defaultDir: true },
+  nixfmt: { unless: ['--check', '-c'], exts: ['nix'] },
+  'elm-format': { unless: ['--validate', '--stdin'], exts: ['elm'] },
+  ormolu: { when: ['-i', '--mode=inplace'], exts: ['hs'] },
+  fourmolu: { when: ['-i', '--mode=inplace'], exts: ['hs'] },
+  csharpier: { unless: ['--check'], exts: ['cs'], defaultDir: true },
+  latexindent: { when: ['-w', '--overwrite', '-o', '--outputfile'], exts: ['tex'] },
   dos2unix: {},
   unix2dos: {},
   mogrify: {},
@@ -226,6 +273,7 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
     }
   };
   let unknown: string | undefined;
+  let program = false;
   switch (prog) {
     case 'sort': {
       const p = getopt(a, 'kotSTy', ['--key', '--output', '--field-separator', '--buffer-size', '--temporary-directory', '--parallel', '--batch-size', '--compress-program', '--files0-from', '--sort', '--random-source']);
@@ -241,6 +289,7 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
       const p = getopt(a, 'abClnt', ['--suffix-length', '--bytes', '--line-bytes', '--lines', '--number', '--additional-suffix', '--filter', '--separator']);
       if (has(p, '--filter')) {
         unknown = 'split --filter runs a command per chunk';
+        program = true;
         break;
       }
       const len = Math.min(Number(vals(p, '-a', '--suffix-length')[0] ?? 2) || 2, 8);
@@ -379,7 +428,10 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
     case 'pandoc': {
       const p = getopt(a, 'oftrwMVHBAcT', ['--output', '--from', '--to', '--read', '--write', '--metadata', '--variable', '--include-in-header', '--include-before-body', '--include-after-body', '--css', '--template', '--title-prefix', '--resource-path', '--data-dir', '--lua-filter', '--filter', '--extract-media', '--pdf-engine', '--defaults', '--bibliography', '--csl', '--reference-doc', '--log']);
       for (const v of vals(p, '-o', '--output', '--extract-media', '--log')) w(v, 'pandoc -o');
-      if (has(p, '--filter', '-F')) unknown = 'pandoc --filter runs a program';
+      if (has(p, '--filter', '-F', '--lua-filter')) {
+        unknown = 'pandoc --filter runs a program';
+        program = true;
+      }
       break;
     }
     case 'gcc':
@@ -516,13 +568,31 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
       const p = getopt(a, '', ['-cmd', '-separator', '-nullvalue', '-newline', '-init', '-mmap', '-vfs', '-pagecache', '-lookaside', '-heap', '-maxsize', '-escape', '-A'], true);
       const db = p.pos[0];
       if (db !== undefined && db !== ':memory:' && !has(p, '-readonly', '--readonly', '-safe', '--safe')) w(db, 'sqlite3');
-      for (const sql of [...p.pos.slice(1), ...vals(p, '-cmd')]) {
+      // final review (T473): SQL read from the input or an -init file may hold dot-commands that run programs; a
+      // redirected file is read here
+      const sqls = [...p.pos.slice(1), ...vals(p, '-cmd')];
+      if (has(p, '-init')) {
+        unknown = 'sqlite3 -init reads dot-commands (a shell included) from a file';
+        program = true;
+      }
+      if (!p.pos.slice(1).length) {
+        const text = stdinFile && stdinFile !== '-' ? readPatch(stdinFile, cwd) : null;
+        if (text !== null) sqls.push(text);
+        else if (!has(p, '-version', '--version', '-help', '--help')) {
+          unknown = 'sqlite3 reads SQL and dot-commands (a shell included) from its input';
+          program = true;
+        }
+      }
+      for (const sql of sqls) {
         for (const m of sql.matchAll(/(?:^|\n|;)\s*\.(?:output|once|save|backup(?:\s+\S+)?)\s+(?:'([^']*)'|"([^"]*)"|(\S+))/g)) {
           const f = m[1] ?? m[2] ?? m[3];
           if (f && !/^-[a-z]/.test(f)) w(f, 'sqlite3 dot-command');
         }
         for (const m of sql.matchAll(/\b(?:VACUUM\s+(?:\w+\s+)?INTO|ATTACH(?:\s+DATABASE)?)\s+'([^']*)'/gi)) w(m[1], 'sqlite3 SQL');
-        if (/(?:^|\n|;)\s*\.(?:shell|system)\b/.test(sql)) unknown = 'sqlite3 runs a shell command (.shell / .system)';
+        if (/(?:^|\n|;)\s*\.(?:shell|system|sh|read|import\s+['"]?\||excel|edit)\b|(?:^|\n|;)\s*\.(?:output|once)\s+(?:-[ex]\b|['"]?\|)|\bedit\s*\(/i.test(sql)) {
+          unknown = 'sqlite3 runs a shell command (.shell / .system)';
+          program = true;
+        }
       }
       break;
     }
@@ -645,12 +715,18 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
       }
     }
   }
-  const ip = IN_PLACE[prog];
+  // (final review: a program and its subcommand first, `deno fmt`, then the program)
+  const subKey = a.find((x) => !x.startsWith('-'));
+  const keyed = subKey !== undefined && IN_PLACE[`${prog} ${subKey}`] ? `${prog} ${subKey}` : undefined;
+  const ip = keyed ? IN_PLACE[keyed] : IN_PLACE[prog];
   if (ip) {
-    const words = ip.sub ? (ip.sub.includes(a[0] ?? '') ? a.slice(1) : null) : a;
+    const words = keyed ? a.filter((x, k) => k !== a.indexOf(subKey!)) : ip.sub ? (ip.sub.includes(a[0] ?? '') ? a.slice(1) : null) : a;
     if (words) {
       const p = getopt(words, ip.values ?? '', ip.longValues ?? []);
       const on = (ip.when ? has(p, ...ip.when) : true) && !(ip.unless && has(p, ...ip.unless));
+      // (with no operand some rewrite the directory they run in; go's `./...` patterns are directories)
+      if (on && ip.defaultDir && !p.pos.length) p.pos.push('.');
+      p.pos = p.pos.map((x) => (/(?:^|\/)\.\.\.$/.test(x) ? x.replace(/\/?\.\.\.$/, '') || '.' : x));
       if (on) {
         if (prog === 'dos2unix' || prog === 'unix2dos') {
           const nk = words.findIndex((x) => x === '-n' || x === '--newfile');
@@ -659,7 +735,7 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
         } else if (prog === 'sponge') w(p.pos[0], 'sponge');
         else
           for (const f of p.pos) {
-            w(f, `${prog} (in place)`, isDir(f) ? 'some' : 'write');
+            w(f, `${keyed ?? prog} (in place)`, isDir(f) ? 'some' : 'write');
             if (isDir(f) && out.length) out[out.length - 1]!.under = { ...(ip.exts ? { exts: ip.exts } : {}), skip: [...VCS_DIRS, ...(ip.skip ?? [])] };
           }
       }
@@ -667,11 +743,11 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
   }
   // eslint/ruff/… also write a report file
   if (prog === 'eslint') for (const v of getopt(a, 'cfo', ['--output-file']).opts.filter(([n]) => n === '-o' || n === '--output-file').map(([, v]) => v)) w(v, 'eslint -o');
-  return out.length || unknown ? { writes: out, ...(unknown ? { unknown } : {}) } : undefined;
+  return out.length || unknown ? { writes: out, ...(unknown ? { unknown } : {}), ...(program ? { program: true as const } : {}) } : undefined;
 }
 
 /** Programs whose named writes come from this table (shellWrites asks it for them). */
-export const NAMED_WRITERS: ReadonlySet<string> = new Set(['sort', 'uniq', 'split', 'csplit', 'awk', 'gawk', 'mawk', 'nawk', 'tar', 'gtar', 'bsdtar', 'zip', '7z', '7za', '7zr', 'unzip', 'cpio', 'patch', 'iconv', 'openssl', 'sdiff', 'pandoc', 'gcc', 'g++', 'cc', 'c++', 'clang', 'clang++', 'ld', 'as', 'nasm', 'rustc', 'javac', 'go', 'ffmpeg', 'convert', 'magick', 'git', 'scp', 'ssh-keygen', 'sqlite3', 'mktemp', 'mkfifo', 'mknod', 'link', 'rename', 'prename', 'perl-rename', 'chattr', 'setfacl', 'ed', 'red', 'ex', 'vim', 'vi', 'nvim', 'nano', 'python', 'python3', 'pypy3', 'curl', 'wget', 'aria2c', 'eslint', ...Object.keys(COMPRESSORS), ...Object.keys(IN_PLACE)]);
+export const NAMED_WRITERS: ReadonlySet<string> = new Set([...Object.keys(IN_PLACE).map((k) => k.split(' ')[0]!), 'sort', 'uniq', 'split', 'csplit', 'awk', 'gawk', 'mawk', 'nawk', 'tar', 'gtar', 'bsdtar', 'zip', '7z', '7za', '7zr', 'unzip', 'cpio', 'patch', 'iconv', 'openssl', 'sdiff', 'pandoc', 'gcc', 'g++', 'cc', 'c++', 'clang', 'clang++', 'ld', 'as', 'nasm', 'rustc', 'javac', 'go', 'ffmpeg', 'convert', 'magick', 'git', 'scp', 'ssh-keygen', 'sqlite3', 'mktemp', 'mkfifo', 'mknod', 'link', 'rename', 'prename', 'perl-rename', 'chattr', 'setfacl', 'ed', 'red', 'ex', 'vim', 'vi', 'nvim', 'nano', 'python', 'python3', 'pypy3', 'curl', 'wget', 'aria2c', 'eslint', ...Object.keys(COMPRESSORS), ...Object.keys(IN_PLACE)]);
 
 /** The top of the work tree `cwd` is in (git apply's paths are relative to it), else `cwd`. */
 function gitTop(cwd: string): string {

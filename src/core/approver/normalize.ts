@@ -17,6 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { skipWrapper, WRAPPERS, type WrapperEffects } from './wrappers.js';
 import { gitConfigWrites, parseGitGlobal } from './gitConfigKeys.js';
+import { sedEffects } from './sedScript.js';
+import { canonLongOptions } from './optionGrammar.js';
 
 /**
  * A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands.
@@ -82,10 +84,46 @@ export interface SimpleCommand {
   wrapperWrites?: { path: string; by: string }[];
   /** T340 round 3: directories a wrapper runs the program in (`env -C DIR`, `sudo -D DIR`), in order. */
   chdir?: string[];
+  /** T471 final review: for `history`, the file $HISTFILE names here (as the line sets it, or `$HISTFILE`). */
+  histfile?: string;
 }
 
 /** T344/T363 round 3: what a word xargs -I / parallel fills in from its input stands for (an expansion: run time). */
 export const INPUT_WORD = '${__xargs_input__}';
+/** T362 final review: put in front of an unquoted expansion whose splitting a line IFS changed (a word only known at run time). */
+export const IFS_SPLIT = '${__split_by_a_line_IFS__}';
+
+/**
+ * Final review (false prompts of T477's fail-closed reading): the value of `$(mktemp [options] [TEMPLATE])` (or
+ * backquotes) with literal words: a new file (or `-d` directory) in the temp directory (-p DIR / --tmpdir=DIR, or the
+ * TEMPLATE's own directory with neither -t nor -p), its X's replaced by letters and digits (never a `/`). Undefined for
+ * anything else, and when the line sets TMPDIR.
+ */
+export function mktempValue(value: string, line: string): string | undefined {
+  const m = /^(?:\$\(\s*mktemp((?:\s+[^\s$`;|&()<>'"\\]+)*)\s*\)|`\s*mktemp((?:\s+[^\s$`;|&()<>'"\\]+)*)\s*`)$/.exec(value);
+  if (!m || /\bTMPDIR\b/.test(line)) return undefined;
+  const words = (m[1] ?? m[2] ?? '').trim().split(/\s+/).filter(Boolean);
+  let dir: string | undefined;
+  let t = false;
+  let template: string | undefined;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]!;
+    if (w === '-p' || w === '--tmpdir') dir = words[++k];
+    else if (w.startsWith('--tmpdir=')) dir = w.slice(9);
+    else if (/^-p./.test(w)) dir = w.slice(2);
+    else if (w === '-t') t = true;
+    else if (/^-[dqu]+$|^--(?:directory|quiet|dry-run)$/.test(w)) continue;
+    else if (w.startsWith('--suffix=')) continue;
+    else if (w.startsWith('-')) return undefined;
+    else if (template === undefined) template = w;
+    else return undefined;
+  }
+  if (dir === undefined && template !== undefined && template.includes('/') && !t) return template;
+  if (template !== undefined && template.includes('/')) return undefined;
+  const base = dir ?? (os.tmpdir() || '/tmp');
+  if (/[$`~]/.test(base)) return undefined;
+  return path.join(base, template ?? 'tmp.XXXXXXXXXX');
+}
 
 export interface Normalized {
   /** The simple commands of the line in order (R1 uses them for write targets). */
@@ -530,7 +568,8 @@ export function expandFlags(prog: string, args: string[]): string[] {
 
 const SHELL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done']);
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
-const SHELLS = /^(?:ba|z|da|k|fi|c|tc|mk|a|y|)sh$/;
+/** Shell program names (final review, T340: rbash/rksh/rzsh are the restricted bash/ksh/zsh, and run `-c` the same). */
+export const SHELLS = /^(?:r?(?:ba|z|k)|da|fi|c|tc|mk|lk|ok|lok|po|a|y|)sh$|^bash\d[\d.]*$/;
 
 /**
  * Index of the real program in a simple command's words, following the wrappers of the one wrapper table
@@ -562,7 +601,7 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
       }
       if (t[j] === '--') j++;
       i = j;
-    } else if (p === 'env') {
+    } else if (p === 'env' || p === 'genv') {
       const before = fx.code.length;
       let j = skipWrapper(t, i, fx);
       // (env -S STRING: the string's words are the command and its first arguments)
@@ -573,14 +612,154 @@ export function resolveProgram(t: string[], nested: string[] = [], positions: nu
       if (j >= t.length) return i;
       i = j;
     } else if (p === 'parallel') {
-      // parallel [options] COMMAND ::: args; a one-word command with blanks is run by a shell
+      // T344 final review: GNU parallel joins its command words and runs the line through $SHELL, with each argument
+      // (shell-quoted) in place of {} (or appended); with no command the arguments, or its input lines, ARE the
+      // commands. With literal `:::` arguments every line it runs is built and analysed as code; arguments from its
+      // input (or `::::` files) keep the program and its words (xargs' analysis: the input words only known at run
+      // time); commands from its input, computed arguments or templates this check does not model are unknown.
+      const before = fx.replace?.length ?? 0;
       const j = skipWrapper(t, i, fx);
-      if (j < 0) return i;
-      if (/\s/.test(t[j]!) && (t[j + 1] === undefined || /^:::/.test(t[j + 1]!))) {
-        nested.push(t[j]!);
+      const opts = t.slice(i + 1, j < 0 ? t.length : j);
+      const reps = (fx.replace ?? []).slice(before);
+      const sep = j < 0 ? -1 : t.findIndex((x, k) => k >= j && /^(?::::?\+?|::::\+?)$/.test(x));
+      const cmd = j < 0 ? [] : t.slice(j, sep < 0 ? undefined : sep);
+      if (!cmd.length && sep < 0) {
+        fx.why ??= 'parallel runs the lines of its input as commands';
         return i;
       }
+      if (sep < 0) {
+        // arguments from the input: the program and its words, as xargs (a one-word command with blanks: its shell)
+        if (cmd.length === 1 && /\s/.test(cmd[0]!)) {
+          nested.push(cmd[0]!);
+          return i;
+        }
+        i = j;
+        continue;
+      }
+      const groups: { link: boolean; args: string[] }[] = [];
+      for (let k = sep; k < t.length; k++) {
+        const x = t[k]!;
+        if (/^:{3,4}\+?$/.test(x)) groups.push({ link: x.endsWith('+'), args: [] });
+        else groups.at(-1)!.args.push(x);
+        if (/^::::/.test(x)) fx.why ??= 'parallel reads its arguments from a file (::::)';
+      }
+      if (opts.some((o) => /^-(?:[mXqNnLCEe]|-(?:xargs|quote|colsep|max-args|max-replace-args|max-lines|eof|shellquote|pipe|pipepart|block|recstart|recend|regexp|trim|header|tagstring|plus|tmux)\b)/.test(o))) fx.why ??= 'parallel builds its command lines with options this check does not model';
+      if (groups.some((g) => g.args.some((a) => /[$`]/.test(a)))) fx.why ??= 'parallel arguments only known at run time';
+      // the argument combinations (a cartesian product; `:::+` links a group to the one before it)
+      let combos: string[][] = [[]];
+      for (const g of groups) {
+        if (g.link && combos.length > 1) combos = combos.map((c, k) => [...c, g.args[k] ?? '']);
+        else combos = combos.flatMap((c) => g.args.map((a) => [...c, a]));
+        if (combos.length > 64) break;
+      }
+      if (combos.length > 64) fx.why ??= 'parallel runs more command lines than this check follows';
+      const template = cmd.join(' ');
+      if (/\{=/.test(template)) fx.why ??= 'parallel {= perl expressions =} compute the command at run time';
+      const q = (a: string) => `'${a.replace(/'/g, `'\\''`)}'`;
+      const forms = (a: string): Record<string, string> => {
+        const base = a.replace(/^.*\//, '');
+        const noext = (x: string) => x.replace(/\.[^./]*$/, '');
+        return { '': a, '.': noext(a), '/': base, '//': a.includes('/') ? a.replace(/\/[^/]*$/, '') || '/' : '.', '/.': noext(base) };
+      };
+      if (!fx.why)
+        for (const [n, c] of combos.slice(0, 64).entries()) {
+          if (!cmd.length) {
+            nested.push(c.join(' '));
+            continue;
+          }
+          let line = template;
+          let used = false;
+          for (const r of reps) if (line.includes(r)) (line = line.split(r).join(q(c.join(' ')))), (used = true);
+          line = line.replace(/\{(\d*)(\.|\/|\/\/|\/\.)?\}|\{#\}|\{%\}/g, (m, d?: string, f?: string) => {
+            used = true;
+            if (m === '{#}') return String(n + 1);
+            if (m === '{%}') return '1';
+            const a = d ? c[Number(d) - 1] ?? '' : c.join(' ');
+            return q(forms(a)[f ?? '']!);
+          });
+          nested.push(used ? line : `${line} ${c.map(q).join(' ')}`);
+        }
+      return i;
+    } else if (p === 'gdb') {
+      // final review (T340): `gdb --args PROG ARGS` runs PROG ARGS; `gdb PROG …` may run its program operand (a `run`
+      // read from its input or a script): unknown
+      const a = t.indexOf('--args', i + 1);
+      if (a > i && a + 1 < t.length) {
+        i = a + 1;
+        continue;
+      }
+      if (t.slice(i + 1).some((x) => !x.startsWith('-'))) fx.why ??= 'gdb may run its program operand (debugger commands from its input or a script)';
+      return i;
+    } else if (p === 'lldb') {
+      // final review (T340): `lldb [options] [--] PROG ARGS` debugs PROG ARGS (and runs it on `run`): PROG is the
+      // program; debugger commands given on the line (-o/-O/-s/-S/-k/-K, --one-line …) may run a shell: unknown
+      let j = i + 1;
+      for (; j < t.length; j++) {
+        const x = t[j]!;
+        if (x === '--') {
+          j++;
+          break;
+        }
+        if (!x.startsWith('-')) break;
+        if (/^-[oOsSkKfacpnwLxXbQ]$|^--(?:one-line|source|one-line-before-file|source-before-file|one-line-on-crash|source-on-crash|file|arch|core|attach-pid|attach-name|script-language|python-path)$/.test(x)) {
+          if (/^-[oOsSkK]$|^--(?:one-line|source)/.test(x)) fx.why ??= `lldb ${x} runs debugger commands (a shell included)`;
+          if (/^-[oOsSkKfacpnwLx]$|^--(?:one-line|source|one-line-before-file|source-before-file|one-line-on-crash|source-on-crash|file|arch|core|attach-pid|attach-name|script-language)$/.test(x)) j++;
+          continue;
+        }
+        if (/^--?[\w-]+=/.test(x) || /^-[A-Za-z]$|^--[\w-]+$/.test(x)) {
+          if (/^--?(?:one-line|source|o|O|s|S|k|K)\b/.test(x)) fx.why ??= `lldb ${x} runs debugger commands (a shell included)`;
+          continue;
+        }
+      }
+      if (j >= t.length) return i;
       i = j;
+    } else if (p === 'nix-shell') {
+      // final review (T340): `nix-shell … --run CODE` / `--command CODE` runs CODE in a shell
+      for (let k = i + 1; k < t.length; k++) if ((t[k] === '--run' || t[k] === '--command') && t[k + 1] !== undefined) nested.push(t[k + 1]!);
+      return i;
+    } else if (p === 'sg') {
+      // final review (T340): `sg [-] GROUP [-c] COMMAND`: /bin/sh -c COMMAND as that group
+      let k = i + 1;
+      if (t[k] === '-') k++;
+      k++;
+      if (t[k] === '-c') k++;
+      if (t[k] !== undefined) nested.push(t.slice(k).join(' '));
+      return i;
+    } else if (p === 'hyperfine') {
+      // final review (T340): hyperfine runs every operand as a shell command (and --prepare/--setup/--cleanup/--conclude
+      // values); --export-*/--output FILE write; with parameters (-L/-P/-D) the commands are templates: unknown
+      for (let k = i + 1; k < t.length; k++) {
+        const x = t[k]!;
+        const eq = /^(--[\w-]+)=([\s\S]*)$/.exec(x);
+        const name = eq ? eq[1]! : x;
+        const val = eq ? eq[2] : t[k + 1];
+        if (/^(?:-p|--prepare|-s|--setup|-c|--cleanup|--conclude)$/.test(name)) {
+          if (val !== undefined) nested.push(val);
+          if (!eq) k++;
+        } else if (/^--export-(?:json|csv|markdown|asciidoc|orgmode)$/.test(name)) {
+          if (val !== undefined) fx.outputs.push({ path: val, by: `hyperfine ${name}` });
+          if (!eq) k++;
+        } else if (name === '--output') {
+          if (val !== undefined && !/^(?:null|pipe|inherit)$/.test(val)) fx.outputs.push({ path: val, by: 'hyperfine --output' });
+          if (!eq) k++;
+        } else if (/^(?:-L|--parameter-list|-P|--parameter-scan|-D|--parameter-step-size)$/.test(name)) {
+          fx.why ??= 'hyperfine runs command templates filled in at run time (parameters)';
+          if (!eq) k += name === '-D' || name === '--parameter-step-size' ? 1 : name === '-L' || name === '--parameter-list' ? 2 : 3;
+        } else if (/^(?:-n|--command-name|-w|--warmup|-r|--runs|-m|--min-runs|-M|--max-runs|-S|--shell|--style|--sort|-u|--time-unit|--input|--reference)$/.test(name)) {
+          if (name === '--reference' && val !== undefined) nested.push(val);
+          if (!eq) k++;
+        } else if (/^(?:-N|-i|--ignore-failure|--show-output|-h|--help|-V|--version)$/.test(name) || /^-[Ni]+$/.test(x)) continue;
+        else if (x.startsWith('-')) fx.why ??= `hyperfine option ${name} is not one this check knows`;
+        else nested.push(x);
+      }
+      return i;
+    } else if (p === 'bwrap' || p === 'tmux' || p === 'screen' || p === 'at' || p === 'batch') {
+      // final review (T340): programs that run a command in another mount namespace (bwrap) or later and elsewhere (a
+      // tmux/screen session, at/batch jobs): unknown when they are given one
+      const rest = t.slice(i + 1);
+      const runs = p === 'bwrap' ? rest.length > 0 : p === 'tmux' ? rest.some((x) => /^(?:new-session|new|new-window|neww|split-window|splitw|respawn-pane|respawnp|respawn-window|respawnw|run-shell|run|send-keys|send|if-shell|if|pipe-pane|pipep|display-popup|popup|source-file|source|command-prompt)$/.test(x)) : p === 'screen' ? rest.some((x) => !x.startsWith('-') || x === '-X') : !rest.some((x) => /^-[lrc]$|^-V$/.test(x));
+      if (runs) fx.why ??= `${p} runs a command ${p === 'bwrap' ? 'under its own mounts' : 'later, outside this command'}`;
+      return i;
     } else if (p === 'nix') {
       // `nix develop … -c CMD …` / `nix shell PKGS -c CMD`: the words after -c / --command
       const sub = t.findIndex((x, k) => k > i && !x.startsWith('-'));
@@ -708,6 +887,29 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
   return fed ? `${p} reads its program from its input` : undefined;
 }
 
+/**
+ * T349 final review: the script operand of a shell, an interpreter or `source` / `.` (the file it reads its program
+ * from), or undefined when it runs inline code (`-c`, `-e`, `-r`, python `-m`) or has none.
+ */
+function scriptOperand(argv: string[]): string | undefined {
+  const p = argv[0];
+  if (!p) return undefined;
+  if (p === 'source' || p === '.') return argv[1];
+  const shell = SHELLS.test(p);
+  if (!shell && !INTERPRETER.test(p)) return undefined;
+  if (shell && shellCode(argv) !== undefined) return undefined;
+  const values = shell ? /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/ : /^python|^pypy/i.test(p) ? /^(?:-[WX]|--check-hash-based-pycs)$/ : /^(?:node|nodejs|bun|deno|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--input-type|--env-file|--title)$/ : /^(?:-[IMmx]|-C)$/;
+  const inline = shell ? /^-[A-Za-z]*s$/ : /^python|^pypy/i.test(p) ? /^-[A-Za-z]*[cm]$/ : /^(?:node|nodejs|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-[pe]+|--eval|--print)$/ : /^(?:-[A-Za-z]*[eE]|-r)$/;
+  for (let k = 1; k < argv.length; k++) {
+    const a = argv[k]!;
+    if (a === '--' || a === '-') return argv[k + 1] ?? (a === '-' ? '-' : undefined);
+    if (!a.startsWith('-')) return a;
+    if (inline.test(a)) return undefined;
+    if (values.test(a)) k++;
+  }
+  return undefined;
+}
+
 /** A shell with no -c and no script operand, an interpreter given `-` or nothing, or `source /dev/stdin`: reads its program from stdin. */
 function readsProgramFromStdin(argv: string[]): boolean {
   const p = argv[0];
@@ -754,9 +956,12 @@ function gitSettingEffect(key: string, value: string, out: SettingEffect, how: s
     out.code.push(v.startsWith('!') ? v.slice(1) : `git ${v}`);
     (out.aliases ??= new Map()).set(key.slice(6).toLowerCase(), v);
   }
+  // final review: the program gets arguments only known at run time (diff.external the diffed paths, an editor the
+  // file, a credential helper its action, a filter's %f, a merge driver's %O %A %B …), except pagers (their input)
   else if (/^credential\./i.test(key)) {
-    if (v.startsWith('!')) out.code.push(v.slice(1));
-  } else out.code.push(v.replace(/^!/, ''));
+    if (v.startsWith('!')) out.code.push(`${v.slice(1)} ${INPUT_WORD}`);
+  } else if (/^(?:core\.pager|pager\.[^=]+|interactive\.difffilter|ssh\.variant)$/i.test(key)) out.code.push(v.replace(/^!/, ''));
+  else out.code.push(/%[a-zA-Z]/.test(v) ? v.replace(/^!/, '').replace(/%[a-zA-Z]/g, INPUT_WORD) : `${v.replace(/^!/, '')} ${INPUT_WORD}`);
 }
 
 /**
@@ -821,6 +1026,21 @@ function optionRunsCommand(argv: string[], raw: string[] = argv.slice(1)): Setti
     value(/^(?:--to-command|--use-compress-program|--info-script|--new-volume-script|--rsh-command|-I|-F)$/, 'option');
     value(/^--checkpoint-action$/, '--checkpoint-action', (v) => (/^(?:exec|sleep)=/.test(v) ? v.replace(/^\w+=/, '') : undefined));
   } else if (p === 'rsync') value(/^(?:-e|--rsh|--rsync-path)$/, '-e');
+  // final review (T473): split --filter=CMD runs CMD per chunk through the shell; sqlite3 `.shell CMD` / `.system CMD`
+  // run CMD: the literal command is checked as a command line (deny/ask rules, protected paths) besides being unknown
+  else if (p === 'split') {
+    const words = canonLongOptions('split', args).words;
+    for (let k = 0; k < words.length; k++) {
+      const m = /^--filter(?:=([\s\S]*))?$/.exec(words[k]!);
+      if (!m) continue;
+      const v = m[1] ?? words[k + 1];
+      if (v === undefined) continue;
+      if (!isStatic(v)) out.why ??= 'split --filter runs a command only known at run time';
+      else out.code.push(v);
+    }
+  } else if (p === 'sqlite3') {
+    for (const a of args) for (const m of a.matchAll(/(?:^|\n|;)\s*\.(?:shell|system)\s+([^\n;]*)/g)) if (m[1]!.trim()) out.code.push(m[1]!);
+  }
   else if (p === 'zip') value(/^(?:-TT|--unzip-command)$/, '-TT');
   else if (/^g?make$/.test(p)) {
     for (const a of args) {
@@ -851,9 +1071,77 @@ function optionRunsCommand(argv: string[], raw: string[] = argv.slice(1)): Setti
   return out.why || out.code.length ? out : undefined;
 }
 
-const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\s*\(|\bsubprocess\s*\.\s*\w+\s*\(|\bfrom\s+subprocess\s+import\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\s*\(|\bimportlib\s*\.\s*\w+\s*\(|\bprocess\.(?:binding|_linkedBinding|dlopen)\s*\(|(?<![\w.$])(?:system2|shell)\s*\(|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|\bcompile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
-/** awk also runs commands through `print | "cmd"`, `|&` and `"cmd" | getline`. */
-const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline/;
+const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\s*\(|\bsubprocess\s*\.\s*\w+\s*\(|\bfrom\s+subprocess\s+import\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\s*\(|\bimportlib\s*\.\s*\w+\s*\(|\bprocess\.(?:binding|_linkedBinding|dlopen)\s*\(|(?<![\w.$])(?:system2|shell)\s*\(|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|(?<![\w.])compile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
+/** awk also runs commands through `print | "cmd"`, `|&` and `"cmd" | getline` (final review: `c | getline`, `print | c`). */
+const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline|\|\s*getline\b|\bprint[f]?\b[^;{}\n]*\|/;
+
+/**
+ * T348 final review: process starts and calls by a computed name that SPAWN_API's names miss, matched on the code with
+ * its string literals blanked (so a word inside a string does not count): a module imported under another name
+ * (`import subprocess as s`, `from os import popen as p`), a spawn method on any receiver (`o.system(…)`), perl and
+ * ruby calls without parentheses (`system $c`, `system c`, `exec @a`), reaching functions by name (getattr, globals,
+ * `fs[name]`, a computed `require`, `send`, `&$f`, `call_user_func`, `_G[…]`), and evaluated code.
+ */
+const SPAWN_MASKED: Record<string, RegExp> = {
+  python: /\bfrom\s+(?:subprocess|pty|commands)\s+import\b|\bfrom\s+(?:os|posix|nt)\s+import\b[^;\n]*(?:\*|\b(?:system|popen|spawn\w*|exec\w*|fork\w*|posix_spawn\w*|startfile)\b)|\bimport\s+(?:posix|nt|ctypes|cffi|pty|commands)\b|(?<![\w.])(?:getattr|globals|locals|vars|methodcaller|attrgetter|eval|exec|compile|breakpoint)\s*\(|__dict__|__builtins__|\bimportlib\b|\b__import__\b|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b/,
+  node: /\bchild_process\b|\.\s*(?:spawn\w*|fork|execSync|execFile\w*)\s*\(|\brequire\s*\(\s*[^'"`\s)]|\bimport\s*\(|\bfs(?:\.promises)?\s*\[|\bReflect\s*\.|\bglobalThis\s*\[|\bprocess\s*\.\s*(?:mainModule|binding|_linkedBinding|dlopen)\b|\bmodule\s*\.\s*constructor\b|\bnew\s+Function\b|\bFunction\s*\(|(?<![\w.$])eval\s*\(|\bvm\b|\bworker_threads\b|\bDeno\s*\.\s*(?:run|Command)\b|\bBun\s*\.\s*(?:spawn\w*|\$)/,
+  perl: /(?<![\w$>:%@])(?:system|exec|qx|readpipe|fork)\b(?!\s*=>)|`|&\s*\{|&\s*\$|->\s*can\b|\*\s*\{|\bno\s+strict\b|\bdo\s+["'$]|\brequire\s+\$|(?<![\w$>:])eval\b/,
+  ruby: /(?<![\w$.:@])(?:system|exec|spawn|fork|syscall|eval|instance_eval|class_eval|module_eval|binding)\b|`|%x|\bIO\s*\.\s*popen\b|\bOpen3\b|\bPTY\b|\bProcess\s*\.\s*(?:spawn|exec)\b|\bKernel\b|\.\s*(?:send|public_send|__send__|method|instance_variable_get)\s*[(:]|\bconst_get\b|\bopen\s*\(?\s*["']\|/,
+  php: /\$\w+\s*\(|\bcall_user_func(?:_array)?\b|\$\{|(?<![\w$>])(?:eval|exec|system|passthru|shell_exec|proc_open|popen|pcntl_exec|assert|create_function)\s*\(|`/,
+  lua: /\b(?:_G|_ENV)\s*\[|\bload(?:string|file)?\s*\(|\bdofile\b|\brequire\b|\bos\s*\.\s*execute\b|\bio\s*\.\s*popen\b/,
+};
+
+/**
+ * T348 final review: python names bound to a module that starts processes (`import subprocess as s`, `import os as o`,
+ * `s = subprocess`), and whether the code calls a process start through one (`s.run(…)`, `o.system(…)`); a module bound
+ * to a name and passed on as a value (`f(subprocess)`, `x = o`) is unknown too.
+ */
+function pythonModuleAliasSpawns(masked: string): boolean {
+  const kind = new Map<string, 'os' | 'sub'>([['os', 'os'], ['posix', 'os'], ['nt', 'os'], ['subprocess', 'sub']]);
+  for (const m of masked.matchAll(/\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)/g)) {
+    for (const part of m[1]!.split(',')) {
+      const mm = /^\s*([\w.]+)\s+as\s+(\w+)\s*$/.exec(part);
+      if (mm && kind.has(mm[1]!)) kind.set(mm[2]!, kind.get(mm[1]!)!);
+    }
+  }
+  for (let guard = 0; guard < 4; guard++)
+    for (const m of masked.matchAll(/(?<![\w.])(\w+)\s*=\s*(\w+)\s*(?=$|[;\n)])/g)) if (kind.has(m[2]!) && !kind.has(m[1]!)) kind.set(m[1]!, kind.get(m[2]!)!);
+  for (const [name, k] of kind) {
+    const n = name.replace(/[.]/g, '\\.');
+    if (k === 'sub' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*\\w+\\s*\\(`).test(masked)) return true;
+    if (k === 'os' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*(?:system|popen|spawn\\w*|posix_spawn\\w*|fork\\w*|startfile|exec\\w*)\\s*\\(`).test(masked)) return true;
+    // the module itself handed on as a value (`run_with(subprocess)`, `[os]`)
+    if (name === 'subprocess' && new RegExp(`[(,\\[=]\\s*${n}\\s*[),\\]]`).test(masked)) return true;
+  }
+  return false;
+}
+
+/** The code with the contents of its string literals blanked (quotes kept; `'''`/`"""` too), for matching names in it. */
+export function maskStrings(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (c !== '"' && c !== "'") {
+      out += c;
+      continue;
+    }
+    const triple = code.startsWith(c.repeat(3), i);
+    const q = triple ? c.repeat(3) : c;
+    out += q;
+    i += q.length;
+    for (; i < code.length && !code.startsWith(q, i); i++) {
+      if (code[i] === '\\') {
+        out += '  ';
+        i++;
+        continue;
+      }
+      out += code[i] === '\n' ? '\n' : ' ';
+    }
+    if (i < code.length) out += q;
+    i += q.length - 1;
+  }
+  return out;
+}
 
 /**
  * Inline interpreter code (`python -c`, `node -e`, `perl -e`, an awk program …) that starts processes, evaluates
@@ -864,25 +1152,29 @@ const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline/;
 function spawnedStrings(argv: string[], stdinCode?: string): string[] | undefined {
   const p = argv[0];
   if (!p) return undefined;
-  let code: string | undefined = stdinCode;
+  const codes: string[] = stdinCode !== undefined ? [stdinCode] : [];
   if (/^(?:g|m|n)?awk$/.test(p)) {
     if (argv.includes('-f')) return undefined;
-    code = argv.slice(1).find((a, k, rest) => !a.startsWith('-') && !['-F', '-v'].includes(rest[k - 1] ?? ''));
-  } else if (INTERPRETER.test(p) && code === undefined) {
-    const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(a));
-    code = k > 0 ? argv[k + 1] : (p === 'deno' || p === 'bun') && argv[1] === 'eval' ? argv[2] : undefined;
+    const prog = argv.slice(1).find((a, k, rest) => !a.startsWith('-') && !['-F', '-v'].includes(rest[k - 1] ?? ''));
+    if (prog !== undefined) codes.push(prog);
+  } else if (INTERPRETER.test(p) && stdinCode === undefined) {
+    // final review (T348): every code option of the line (perl -e … -e …), node's -pe (split as `-p e CODE`)
+    for (let k = 1; k < argv.length; k++) {
+      if (argv[k] === '--') break;
+      if (!/^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(argv[k]!)) continue;
+      const v = /^(?:node|nodejs|bun|tsx|ts-node(?:-\w+)?)$/.test(p) && /^[pe]$/.test(argv[k + 1] ?? '') ? argv[k + 2] : argv[k + 1];
+      if (v !== undefined) codes.push(v);
+    }
+    if ((p === 'deno' || p === 'bun') && argv[1] === 'eval' && argv[2] !== undefined) codes.push(argv[2]);
     // T335 final review: the attached forms (`--eval=CODE`, `--print=CODE`, python `-cCODE`, perl/ruby `-eCODE`)
-    if (code === undefined) {
-      for (const a of argv.slice(1)) {
-        const m = a.match(/^--(?:eval|print)=([\s\S]+)$/) ?? (/^(?:python|pypy)/i.test(p) ? a.match(/^-[bBdEhiIOPqRsSuvVx]*c([\s\S]+)$/) : /^(?:perl|ruby)$/i.test(p) ? a.match(/^-[a-df-zA-DF-Z]*[eE]([\s\S]+)$/) : null);
-        if (m) {
-          code = m[1];
-          break;
-        }
-      }
+    for (const a of argv.slice(1)) {
+      const m = a.match(/^--(?:eval|print)=([\s\S]+)$/) ?? (/^(?:python|pypy)/i.test(p) ? a.match(/^-[bBdEhiIOPqRsSuvVx]*c([\s\S]+)$/) : /^(?:perl|ruby)$/i.test(p) ? a.match(/^-[a-df-zA-DF-Z]*[eE]([\s\S]+)$/) : null);
+      if (m) codes.push(m[1]!);
     }
   }
-  if (!code || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)))) return undefined;
+  const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/i.test(p) ? 'python' : /^(?:node|nodejs|deno|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? 'node' : /^(?:perl|ruby|php|lua)$/i.test(p) ? p.toLowerCase() : /^luajit$/i.test(p) ? 'lua' : undefined;
+  const code = codes.join('\n');
+  if (!codes.length || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)) || (lang && SPAWN_MASKED[lang]!.test(maskStrings(code))) || (lang === 'python' && pythonModuleAliasSpawns(maskStrings(code))))) return undefined;
   const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\bq[qxw]?\(([^)]*)\)/g)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
   // list-form arguments (`['rm','-rf','x']`): the joined words are a command line too
   for (const list of code.matchAll(/\[\s*((?:["'][^"']*["']\s*,\s*)+["'][^"']*["'])\s*\]/g)) strings.push([...list[1]!.matchAll(/["']([^"']*)["']/g)].map((m) => m[1]).join(' '));
@@ -1021,9 +1313,13 @@ export function normalizeCommand(command: string): Normalized {
   const nested: string[] = [];
   const subst: string[] = [];
   const toks = lex(command, subst);
+  // T472 final review: with extglob on (`shopt -s extglob`, `bash -O extglob`) `@(a|b)`, `!(x)`, `*(…)`, `+(…)`, `?(…)`
+  // are patterns, and bash reads the line differently from this lexer (it splits them at `(` and `|`): unknown
+  const extglob = /\bextglob\b/.test(command) && /(?<![$<>\w\\])[?*+@!]\((?!\()/.test(command);
   const kept: string[] = [];
   const resolved: string[] = [];
   const dynamic: string[] = [];
+  if (extglob) dynamic.push('an extglob pattern, which bash reads differently once extglob is on');
   const execs: string[] = [];
   const commands: SimpleCommand[] = [];
   // Variables assigned earlier on the same line (`R=rm; $R -rf x`), and IFS used as a blank.
@@ -1035,6 +1331,59 @@ export function normalizeCommand(command: string): Normalized {
   /** T479: the line's variables before each open `(`. */
   const varStack: Map<string, string>[] = [];
   const expand = (w: string) => w.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a?: string, b?: string) => vars.get((a ?? b)!) ?? m);
+  /** T362 final review: IFS was assigned on the line: how bash splits an unquoted expansion is unknown from then on. */
+  let ifsChanged = false;
+  /**
+   * T477 final review: one assignment word `NAME=V` / `NAME+=V` / `NAME[i]=V` of this shell. A quoted `$` in the value
+   * (T443), an array element, `+=` to a variable without a known value, or an assignment that may not run (or may run
+   * more than once) leaves NAME unknown; `$(mktemp …)` with literal options is a file in the temp directory.
+   */
+  const assignVar = (w: string, quotedDollar: boolean, mayNotRun: boolean) => {
+    const m = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=([\s\S]*)$/.exec(w);
+    if (!m) return;
+    const [, name, index, plus, value] = m as unknown as [string, string, string | undefined, string, string];
+    if (name === 'IFS') ifsChanged = true;
+    if (index !== undefined || mayNotRun || (quotedDollar && /[$`]/.test(value))) return void vars.delete(name);
+    const temp = mktempValue(value, command);
+    const v = temp ?? value;
+    if (plus) {
+      const old = vars.get(name);
+      if (old === undefined || name === 'IFS') vars.delete(name);
+      else vars.set(name, old + v);
+    } else vars.set(name, v);
+  };
+  /**
+   * T477 final review: what a command does to the line's variables: declare/typeset/local/export/readonly assign
+   * (options other than -x/-r/-g make the value something else: unknown; a nameref `-n` makes every later assignment
+   * unknown), unset/read/mapfile/readarray/printf -v/getopts/for/select/let set names to values only known at run time,
+   * and code run in this shell (eval, source, a called function, a trap) may set any variable.
+   */
+  let namerefs = false;
+  const forgetVars = (prog: string, real: string[], mayNotRun: boolean, runsHere: boolean) => {
+    const args = real.slice(1);
+    if (runsHere) {
+      vars.clear();
+      if (args.some((a) => /(?<![\w${])IFS\b/.test(a))) ifsChanged = true;
+      return;
+    }
+    if (/^(?:declare|typeset|local|export|readonly)$/.test(prog)) {
+      const opts = args.filter((a) => /^[-+][A-Za-z]+$/.test(a)).join('');
+      if (/n/.test(opts)) namerefs = true;
+      const plain = !/[^-+xrg]/.test(opts.replace(/^[-+]/, '').replace(/[-+]/g, ''));
+      for (const a of args) if (ASSIGN.test(a)) assignVar(a, false, mayNotRun || !plain || prog === 'local');
+      if (prog === 'local' || !plain) for (const a of args) if (/^[A-Za-z_]\w*$/.test(a)) vars.delete(a);
+    } else if (/^(?:unset|read|mapfile|readarray|getopts|for|select|let)$/.test(prog) || (prog === 'printf' && args.includes('-v'))) {
+      for (const a of args) {
+        for (const m of a.matchAll(/(?<![\w$])([A-Za-z_]\w*)/g)) {
+          vars.delete(m[1]!);
+          if (m[1] === 'IFS') ifsChanged = true;
+        }
+      }
+      if (prog === 'read') vars.delete('REPLY');
+      if (prog === 'mapfile' || prog === 'readarray') vars.delete('MAPFILE');
+    }
+    if (namerefs) vars.clear();
+  };
   let cmd: Tok[] = [];
   let prevSep: string | undefined;
   const gitAliases = new Map<string, string>();
@@ -1064,9 +1413,21 @@ export function normalizeCommand(command: string): Normalized {
     const redirs: string[] = [];
     const rawRedirs: { op: string; target: string }[] = [];
     const heredocs: string[] = [];
+    /** T349 final review: what each input descriptor of this command reads: code (a here-string or here-document) or a file. */
+    const fdIn = new Map<string, { code?: string; file?: string }>();
     const literalDollar = new Set<number>();
     const literalWords: string[] = [];
     const quotedGlobs: string[] = [];
+    // T477 final review: expansions that assign (`${X:=v}`, `${X=v}`, `$((X=1))`, `$((X++))`) leave X unknown after
+    // this command; T362: a word naming IFS (`IFS=x cmd`, `export IFS=…`) changes how later expansions split
+    const assignedByWords: string[] = [];
+    let ifsWord = false;
+    for (const tk of cmd) {
+      if (tk.k !== 'word') continue;
+      for (const m of tk.v.matchAll(/\$\{([A-Za-z_]\w*):?=/g)) assignedByWords.push(m[1]!);
+      for (const m of tk.v.matchAll(/\$\(\(([^]*?)\)\)/g)) for (const n of m[1]!.matchAll(/([A-Za-z_]\w*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|([A-Za-z_]\w*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)/g)) assignedByWords.push((n[1] ?? n[2] ?? n[3])!);
+      if (/(?<![\w${])IFS\b/.test(tk.v) && !/^\$/.test(tk.v)) ifsWord = true;
+    }
     for (let k = 0; k < cmd.length; k++) {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
@@ -1075,13 +1436,17 @@ export function normalizeCommand(command: string): Normalized {
         // are analysed as commands too, so they can only add hits
         if (tk.unterminated && tk.body) nested.push(tk.body);
         const next = cmd[k + 1];
-        const tgt = next && next.k === 'word' ? next.v : '';
+        // (final review: a known line variable in the target is substituted, as bash does; a target that would split is an
+        // "ambiguous redirect" and writes nothing, so the joined value is enough)
+        const tgt = next && next.k === 'word' ? (next.lit || (ifsChanged && !next.dq && /\$/.test(next.v)) ? next.v : expand(next.v)) : '';
         if (next && next.k === 'word' && next.qd && /[$`]/.test(next.v)) literalWords.push(next.v);
         if (next && next.k === 'word') {
           k++;
           if (next.subs) wordSubs.push(...next.subs);
         }
         rawRedirs.push({ op: tk.v, target: tgt });
+        const fdm = /^(\d*)(<<<|<<-?|<)$/.exec(tk.v);
+        if (fdm) fdIn.set(fdm[1] || '0', fdm[2] === '<<<' ? { code: tgt } : fdm[2] !== '<' ? { code: tk.body ?? '' } : { file: tgt });
         redirs.push(/&$/.test(tk.v) && /^(?:\d+|-)$/.test(tgt) ? tk.v + tgt : `${tk.v} ${quoteWord(tgt)}`);
       } else if (tk.k === 'word') {
         if (tk.subs) wordSubs.push(...tk.subs);
@@ -1090,22 +1455,28 @@ export function normalizeCommand(command: string): Normalized {
         if (tk.qd) literalDollar.add(words.length);
         if (tk.qd && /[$`]/.test(tk.v)) literalWords.push(tk.v);
         if (tk.qg) quotedGlobs.push(tk.v);
+        // T362 final review: after an IFS assignment an unquoted expansion splits at characters this check does not
+        // follow (`IFS=x; rm -rf $T` with T=testsxsrc removes tests and src): the word is only known at run time
+        // (with the line's IFS known and every variable of the word known, the words of that split are targets too,
+        // so a protected one is still refused: `rm -rf tests src`)
+        if (ifsChanged && !tk.lit && !tk.dq && /\$/.test(tk.v)) {
+          const ifs = vars.get('IFS');
+          if (ifs !== undefined && ifs !== '' && !/[$`]/.test(e)) words.push(...e.split(new RegExp(`[${ifs.replace(/[\\\]^-]/g, '\\$&')}]+`)).filter(Boolean));
+          words.push(`${IFS_SPLIT}${tk.v}`);
+          continue;
+        }
         // T362 round 3: not a variable used in double quotes (`sh -c "$C"`): its value is one word
         words.push(...(e !== tk.v && /\s/.test(e) && !tk.dq ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
-    if (words.length && words.every((w) => ASSIGN.test(w))) {
-      for (const [k, w] of words.entries()) {
-        const m = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w);
-        // T443 (fuzz): a value with a literal (quoted) `$` or backquote (`T='${HOME}/x'`) is not expanded again where
-        // the variable is used: substituting its text would turn it into `$HOME/x`; the variable stays computed
-        if (m && literalDollar.has(k) && /[$`]/.test(m[2]!)) vars.delete(m[1]!);
-        // T477 (round 3 campaign): an assignment that may not run (after && or ||, inside if/case/loop bodies or a
-        // function body) leaves the variable either way (`true || T=x; mktemp "$T".XXXXXX` uses an empty T): computed
-        // T479: in a pipeline element or a background list the assignment happens in a subshell: not here
-        else if (m && (prevSep === '&&' || prevSep === '||' || condDepth > 0 || fnOpen || prevSep === '|' || prevSep === '|&' || sep === '|' || sep === '|&' || sep === '&')) vars.delete(m[1]!);
-        else if (m) vars.set(m[1]!, m[2]!);
-      }
+    // T477 final review: the assignments of this command, also after a compound keyword (`then T=x`, `do T=x`,
+    // `{ T=x; }`), with `+=`; one that may not run, or may run more than once (after && or ||, inside if/case/loop
+    // bodies, a function body, a pipeline element or a background list) leaves the variable unknown
+    const mayNotRun = () => prevSep === '&&' || prevSep === '||' || condDepth > 0 || !!fnOpen || !!fnHeader || prevSep === '|' || prevSep === '|&' || sep === '|' || sep === '|&' || sep === '&';
+    let lead = 0;
+    while (lead < words.length && /^(?:then|do|else|elif|if|while|until|!|\{|time)$/.test(words[lead]!)) lead++;
+    if (words.length > lead && words.slice(lead).every((w) => ASSIGN.test(w))) {
+      for (let k = lead; k < words.length; k++) assignVar(words[k]!, literalDollar.has(k), mayNotRun());
     }
     if (words.length || redirs.length) {
       // every command-position word (wrappers and the real program) gets the canonical program name
@@ -1145,9 +1516,14 @@ export function normalizeCommand(command: string): Normalized {
         if (!isStatic(value) || /^(?:GIT_CONFIG_|BASH_ENV$|ENV$)/.test(name!)) {
           if (value) nested.push(value);
           dynamic.push(`${name} names a program to run`);
-        } else if (name === 'BROWSER') nested.push(...value.split(':').filter(Boolean));
-        else if (/^LESS(?:OPEN|CLOSE)$/.test(name!)) nested.push(value.replace(/^\|+-?/, '').replace(/%s/g, 'x'));
-        else if (value.trim()) nested.push(value);
+        }
+        // final review: the program a command-valued variable names gets arguments only known at run time appended
+        // (GIT_EXTERNAL_DIFF gets the diffed paths, an EDITOR the file, GIT_SSH_COMMAND the host and command, LESSOPEN
+        // the file for %s): its value is analysed with such a word, so `GIT_EXTERNAL_DIFF='rm -f' git diff tests/x`
+        // is an rm of targets only known at run time, not an rm of nothing
+        else if (name === 'BROWSER') nested.push(...value.split(':').filter(Boolean).map((v) => `${v} ${INPUT_WORD}`));
+        else if (/^LESS(?:OPEN|CLOSE)$/.test(name!)) nested.push(value.replace(/^\|+-?/, '').replace(/%s/g, INPUT_WORD));
+        else if (value.trim()) nested.push(/^(?:GIT_PAGER|PAGER|MANPAGER|SYSTEMD_PAGER|PROMPT_COMMAND)$/.test(name!) ? value : `${value} ${INPUT_WORD}`);
       }
       const head = words.slice(0, at).map((w, k) => (progAt.has(k) ? progName(w) : w));
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
@@ -1157,6 +1533,20 @@ export function normalizeCommand(command: string): Normalized {
       const here: string[] = [];
       let callBody: string | undefined;
       if (code !== undefined && prog === 'eval') here.push(code);
+      // T349 final review: a script read from a process substitution (`bash <(…)`, `python3 <(…)`) runs whatever that
+      // command prints: unknown; one read from another descriptor (`bash /dev/fd/3 3<<< CODE`, `source /dev/fd/3
+      // 3<<EOF`) runs the code that descriptor is given: analysed, or unknown when it is not on the line
+      const script = scriptOperand(real);
+      const fdCode: string[] = [];
+      if (script !== undefined) {
+        const fdm = /^\/(?:dev|proc\/self)\/fd\/(\d+)$/.exec(script);
+        if (/^[<>]\(/.test(script) && prog !== 'source' && prog !== '.') dynamic.push(`${prog} runs the output of a command as its program`);
+        else if (fdm && fdm[1] !== '0') {
+          const src = fdIn.get(fdm[1]!);
+          if (src?.code !== undefined) fdCode.push(src.code);
+          else dynamic.push(`${prog} reads its program from descriptor ${fdm[1]}${src?.file ? ` (the file ${src.file})` : ''}`);
+        }
+      }
       const why = dynamicInput(real, rawRedirs, prevSep, code);
       if (why) dynamic.push(why);
       // round 5: a here-string fed to a shell (or to `source /dev/stdin`) is its code: analysed
@@ -1173,6 +1563,13 @@ export function normalizeCommand(command: string): Normalized {
         }
       }
       if (interp && code === undefined && stdinCode === undefined && heredocs.length && readsProgramFromStdin(real)) stdinCode = heredocs[heredocs.length - 1];
+      for (const fc of fdCode) {
+        if (interp) stdinCode = stdinCode === undefined ? fc : `${stdinCode}\n${fc}`;
+        else {
+          nested.push(fc);
+          if (prog === 'source' || prog === '.') here.push(fc);
+        }
+      }
       // inline interpreter code that starts processes: unknown (round 5: full stop), its string literals analysed too
       const spawned = spawnedStrings(real, stdinCode);
       if (spawned) {
@@ -1225,6 +1622,8 @@ export function normalizeCommand(command: string): Normalized {
       const execdir = FIND_PROGRAMS.has(prog) ? execArgvs(real, 'dir').map((run) => run.map(quoteWord).join(' ')) : [];
       const watched = watchCode(real);
       if (watched !== undefined) nested.push(watched);
+      // final review (T348): GNU sed's `e COMMAND` runs COMMAND: checked as a command line (rules, protected paths)
+      if (prog === 'sed' || prog === 'gsed') nested.push(...(sedEffects(canonLongOptions('sed', real.slice(1)).words).commands ?? []));
       // a here-document is data for the command, not a list of commands, with two exceptions: a shell that reads its
       // script from it (`bash <<EOF`, no -c) runs it, and `$(…)` / backticks in an unquoted body run whatever it is
       for (const body of heredocs) {
@@ -1294,8 +1693,12 @@ export function normalizeCommand(command: string): Normalized {
         if (m) envHere.set(m[1]!, m[2]!);
       }
       if (envHere.size) self.env = Object.fromEntries(envHere);
+      // T471 final review: `history -w` / `-a` without a file write $HISTFILE (the line's value, else only known at run time)
+      if (prog === 'history') self.histfile = envHere.get('HISTFILE') ?? expand('$HISTFILE');
       pendingOps = [];
       commands.push(self);
+      // T477 final review: commands that set (or may set) variables of this shell
+      forgetVars(prog, real, mayNotRun(), !!(here.length || callBody !== undefined || prog === 'source' || prog === '.' || prog === 'trap' || prog === 'eval'));
       trackFunction(words, at, sep);
       // T477: compound commands open and close around later commands (their bodies may not run)
       for (const k of [...positions, at]) {
@@ -1318,6 +1721,11 @@ export function normalizeCommand(command: string): Normalized {
       kept.push(sep);
       resolved.push(sep);
     }
+    for (const n of assignedByWords) {
+      vars.delete(n);
+      if (n === 'IFS') ifsChanged = true;
+    }
+    if (ifsWord) ifsChanged = true;
     prevSep = sep;
     cmd = [];
   };
@@ -1423,9 +1831,10 @@ export function normalizeCommand(command: string): Normalized {
  * A `cd` in a group `{ … }`, `if`, `while`, `for`, `case` (in the foreground) moves everything after it.
  */
 export type ScopeKind = 'restore' | 'merge' | 'fork' | 'loop';
-export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, command = ''): { kind: ScopeKind; to: number }[][] {
+export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, command = '', lastpipeOn = false): { kind: ScopeKind; to: number }[][] {
   const cs = n.commands;
-  const lastpipe = /\blastpipe\b/.test(command);
+  // (final review, T440: also when the line that runs this code enables it, `bash -O lastpipe -c CODE`)
+  const lastpipe = lastpipeOn || /\blastpipe\b/.test(command);
   // T347 round 3: `cond` frames (if/elif/else, while/until/for/select bodies, case arms) may or may not run their body
   type Frame = { kind: 'top' | 'paren' | 'group' | 'case'; entry: number; listStart: number; elemStart: number; pipe: boolean; async: boolean; lastOp?: string; cond?: 'if' | 'loop' };
   const frames: Frame[] = [{ kind: 'top', entry: 0, listStart: 0, elemStart: 0, pipe: false, async: false }];

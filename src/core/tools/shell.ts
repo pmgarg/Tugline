@@ -288,6 +288,8 @@ export interface ContainerSandbox {
   engine?: 'docker' | 'podman';
   /** N36: absolute paths under mountRoot mounted read-only over the writable workspace (protected and agent-control paths) */
   readOnly?: string[];
+  /** Final review (T473): read-only paths missing in the workspace, mounted as read-only placeholders (as bwrap does). */
+  placeholders?: { path: string; kind: 'file' | 'dir' }[];
   /** N36: the whole workspace read-only (sandbox.filesystem) */
   readOnlyWorkspace?: boolean;
   /** v1.8 T432: with a read-only workspace, paths under mountRoot mounted writable again (an agent's write scope) */
@@ -308,7 +310,7 @@ export function expectedRunnerFor(cfg: HarnessConfig): { runner: string; refusin
 }
 
 /** N36: the sandbox module supplies the read-only paths for container runs (a seam: shell.ts must not import it). */
-let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean; writable?: string[] }) | undefined;
+let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean; writable?: string[]; placeholders?: { path: string; kind: 'file' | 'dir' }[] }) | undefined;
 export function setContainerReadOnlyHook(f: typeof containerReadOnly): void {
   containerReadOnly = f;
 }
@@ -318,7 +320,7 @@ export function containerSandboxFor(cfg: HarnessConfig, workspace: string): Cont
   const runner = requestedRunner(cfg);
   if (runner !== 'docker' && runner !== 'podman') return null;
   const ro = containerReadOnly?.(cfg, workspace) ?? { readOnly: [], readOnlyWorkspace: false };
-  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace, ...(ro.writable ? { writable: ro.writable } : {}) };
+  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace, ...(ro.writable ? { writable: ro.writable } : {}), ...(ro.placeholders?.length ? { placeholders: ro.placeholders } : {}) };
 }
 
 /**
@@ -402,10 +404,20 @@ export function containerRunArgs(sb: ContainerSandbox, cwd: string, inner: strin
     const rr = inRoot(w);
     if (rr && !(sb.readOnly ?? []).includes(w)) args.push('-v', `${w}:/workspace/${rr}`);
   }
+  const ph = new Set((sb.placeholders ?? []).map((p) => p.path));
   for (const r of sb.readOnly ?? []) {
     const rr = path.relative(root, r).split(path.sep).join('/');
-    if (!rr || rr.startsWith('..') || path.isAbsolute(rr)) continue;
+    if (!rr || rr.startsWith('..') || path.isAbsolute(rr) || ph.has(r)) continue;
     args.push('-v', `${r}:/workspace/${rr}:ro`);
+  }
+  // final review (T473): a read-only path that does not exist yet is covered by a read-only placeholder (an empty file
+  // from /dev/null, an empty read-only tmpfs), so the command cannot create it (a bind of a missing source would make
+  // the engine create a directory there instead)
+  for (const p of sb.placeholders ?? []) {
+    const rr = inRoot(p.path);
+    if (!rr) continue;
+    if (p.kind === 'file') args.push('-v', `/dev/null:/workspace/${rr}:ro`);
+    else args.push('--tmpfs', `/workspace/${rr}:ro`);
   }
   args.push('-w', workdir, sb.image, ...inner);
   return { file: engine, args };
