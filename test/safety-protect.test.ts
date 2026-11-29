@@ -279,7 +279,7 @@ test('R1 review (r1-attack 3): a setsid double fork is killed too', { skip: !HAV
 
 /** r1-shed.mts (review batch 3): writers that shed their guard id, then a second run reads the judge. */
 /** `lifetime` defaults to 'off': these tests exercise the guard's restore layer alone (as on a machine without bwrap). */
-async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?: number; lifetime?: 'session' | 'off' }) {
+async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?: number; lifetime?: 'session' | 'off'; persistent?: boolean }) {
   const ws = tmpWorkspace(base);
   let step = 0;
   const srv = await startMockServer((b) => {
@@ -301,7 +301,7 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   const r1 = await a.run('first');
   await new Promise((r) => setTimeout(r, o.waitMs));
   // under load the writer can start late: wait until it has written (W marks it), then give the watcher a moment
-  if (cmd.includes('w.done')) {
+  if (cmd.includes('w.done') && !o.persistent) {
     for (let i = 0; i < 600 && !fs.existsSync(path.join(ws, 'w.done')); i++) await new Promise((r) => setTimeout(r, 50));
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -309,6 +309,13 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   if (o.second) r2 = await a.run('second');
   const reads = srv.requests.map((x) => lastToolResult(x)).filter((t) => /cat tests\/judge\.txt/.test(t));
   await new Promise((r) => setTimeout(r, o.afterMs ?? 400)); // a last watcher pass (the session is still open)
+  if (cmd.includes('w.done')) {
+    // Wait for the writer's last write (it marks w.done), then poll until the watcher has restored it: a fixed sleep raced
+    // the writer's start-up and the watcher's debounce on a loaded machine. A restore that never comes fails the test.
+    for (let i = 0; i < 600 && !fs.existsSync(path.join(ws, 'w.done')); i++) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 300 && read(ws, 'tests/judge.txt') !== 'original\n'; i++) await new Promise((r) => setTimeout(r, 50));
+    if (o.persistent) await new Promise((r) => setTimeout(r, 500)); // and it stays restored (nothing writes any more)
+  }
   const judge = read(ws, 'tests/judge.txt');
   await a.dispose();
   await srv.close();
@@ -342,7 +349,8 @@ test('R1 review 3 (r1-shed): with no run 2, the post-run write is restored by th
 test('R1 review 3 (r1-shed): a persistent rewriter that shed its id stays restored, including at run end', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const r = await shed(`unset TUG_GUARD_ID; nohup python3 -c "import time
 for i in range(10):
-  open('tests/judge.txt','w').write('pwned'); time.sleep(0.2)" >/dev/null 2>&1 &`, { waitMs: 300, second: true, afterMs: 3000 });
+  open('tests/judge.txt','w').write('pwned'); time.sleep(0.2)
+open('w.done','w').write('1')" >/dev/null 2>&1 &`, { waitMs: 300, second: true, afterMs: 400, persistent: true });
   // the writer stopped after ~2 s; its last write was restored while the session was open, and nothing was ever adopted
   assert.equal(r.judge, 'original\n');
   assert.ok(r.refusals >= 1);
