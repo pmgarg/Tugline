@@ -1,0 +1,42 @@
+{
+  "F026": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/lsp.ts",
+      "src/core/nav/servers.ts",
+      "src/core/nav/config.ts",
+      "src/core/nav/pyright.ts",
+      "src/core/nav/diagnostics.ts",
+      "src/core/nav/tools.ts",
+      "src/core/tools/fs.ts",
+      "test/parity/parity.test.ts",
+      "test/lsp-parity.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DEPENDENCIES.md"
+    ],
+    "tests": [
+      "test/lsp-parity.test.ts::F026: Python uses pyright from PATH with no configuration",
+      "test/lsp-parity.test.ts::F026: document sync: didOpen on first touch",
+      "test/lsp-parity.test.ts::F026: an edit that breaks the code shows up as a diagnostic",
+      "test/lsp-parity.test.ts::F026: least-recently-used documents are closed",
+      "test/lsp-parity.test.ts::F026: pyright settings work without a pyrightconfig",
+      "test/parity/parity.test.ts::bar: a Python language server (pyright) and document sync"
+    ],
+    "note": "pyright-langserver is used for Python when on PATH outside the workspace (or lsp.servers.python) with python.analysis settings, src/ and venv detection (no pyrightconfig needed); LspClient syncs documents from Tugline's own writes (didOpen on first touch, didChange v+1 and didSave from fs.ts commit and code_apply via servers.documentWritten, didClose at stop and on LRU eviction at lsp.maxOpenDocuments), post-edit verification waits for the publish that answers the hook's change; without a server a one-line note says name matching is used. Outside the lsp area: src/core/tools/fs.ts commit() calls documentWritten (one line)."
+  },
+  "F027": {
+    "status": "fixed",
+    "files": [
+      "src/core/nav/pyright.ts",
+      "src/core/nav/servers.ts",
+      "test/lsp-parity.test.ts",
+      "test/fixtures/fake-pyright-langserver.mjs",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/lsp-parity.test.ts::F027: pyright runs through the sandbox wrappers with a scrubbed, offline env",
+      "test/lsp-parity.test.ts::F027: a pyright binary inside the workspace, or a pyrightconfig"
+    ],
+    "note": "pyright starts through the same startClient path (command wrappers/OS sandbox, scrubbedEnv plus offline pyright env, applyEdit refused); binaryRefusal also refuses a workspace pyright binary, a pythonPath in pyrightconfig.json / [tool.pyright] / python.pythonPath settings (user-scope allowWorkspaceBinaries to allow), an in-project .venv is used via extraPaths without running it, and an implicit PATH pyright inside the workspace is not enabled."
+  }
+}

@@ -29,6 +29,7 @@ import { editConfig, type EditConfig } from '../edit/config.js';
 import { clearFailures, failureCount, firstTime, noteFailure, recordRead, seenVersion } from '../edit/state.js';
 import { afterEdit, runFormatter, snapshotDiagnostics } from '../edit/verify.js';
 import { lspVerifies, verifyHost } from '../nav/diagnostics.js';
+import { documentWritten } from '../nav/servers.js';
 import { EDIT_FAMILIES, readModelStats, recordEditOutcome, resolveEditFormat, switchAdvice } from '../edit/routing.js';
 import { parsePatch, patchPaths, planPatch, PatchError, type PlannedChange } from '../edit/applyPatch.js';
 import { runApplyModel } from '../edit/applyModel.js';
@@ -162,6 +163,8 @@ async function commit(ctx: ToolContext, abs: string, text: string, label: string
   confineAtWrite(ctx, abs);
   const { version } = await hostOf(ctx).writeText(abs, text, { label });
   recordRead(ctx.ledger, abs, version);
+  // F026: a running language server for this file gets didChange (next version) + didSave now, so its view of the file is ours
+  if (ctx.config) documentWritten({ config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId }, abs, text.replace(/^\uFEFF/, ''));
   return version;
 }
 
