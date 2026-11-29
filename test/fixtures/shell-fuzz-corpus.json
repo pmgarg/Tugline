@@ -1049,7 +1049,7 @@
     "note": "T446 (round 2, CI campaign seed 1808): sh does not expand ~ after ="
   },
   {
-    "seed": 0,
+    "seed": 3425086122,
     "cmd": "shopt -s nullglob Y=2; \"sort\" -uo .git/hooks/pr?-commit notes.txt",
     "kind": "write-miss",
     "expected": {
