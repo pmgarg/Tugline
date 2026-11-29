@@ -1,0 +1,89 @@
+{
+  "F001": {
+    "status": "fixed",
+    "files": [
+      "scripts/fuzz/grammar.ts",
+      "scripts/fuzz/rng.ts",
+      "scripts/fuzz/cli.ts",
+      "package.json"
+    ],
+    "tests": [
+      "test/shell-fuzz.test.ts::F001 shell fuzz grammar: deterministic per seed"
+    ],
+    "note": "`npm run fuzz:shell -- --seed N --count M [--start I] [--minutes K] [--out DIR]` (also --print, --case SEED, --cmd LINE). A seeded mulberry32 PRNG; case i of seed N uses caseSeed(N, i), so runs and chunks are reproducible. The grammar builds lines around payloads (rm, git push, git aliases, git config, curl/wget, sudo, chmod, dd, tee, mv/cp, every redirection, writers, inline interpreter code, find -exec, fd -x, xargs/parallel, npm) and hides them with program-word spellings (quotes, escapes, $'…', paths, command, variables, ${X:-p}, $(…), aliases, wrapper functions, arrays, line continuations) and constructs (sh/bash -c, eval, here-strings, here-docs, source <(…), both function forms, trap, coproc, process substitution, groups and lists, substitutions incl. ${X:-$(…)}, wrappers env/nice/timeout/nohup/command/exec/time/stdbuf/setsid/sudo/xargs, aliases, git -c alias, find -exec sh, xargs sh), plus cd/pushd fillers."
+  },
+  "F002": {
+    "status": "fixed",
+    "files": [
+      "scripts/fuzz/sandbox.ts"
+    ],
+    "tests": [
+      "test/shell-fuzz.test.ts::F002 shell fuzz oracle",
+      "test/shell-fuzz.test.ts::F006 shell fuzz isolation"
+    ],
+    "note": "Each case runs in real bash under bwrap: a root assembled from read-only /usr and /etc only (no real home, repo or /tmp), a fresh per-case workspace (dotfiles, fake .git, protected tests, a symlink, scripts) and fake HOME as the only writable paths, --unshare-all with a new user namespace (uid 1000, no capabilities), --unshare-net, a PID namespace, a 3 s limit with SIGKILL. Logging shims (rm mv cp chmod chown chgrp tee dd shred unlink rmdir curl wget npm nc ssh scp rsync pkexec) are first on PATH and bind-mounted over /usr/bin/<prog>; they append {prog, argv, cwd, pid, ppid, pargv} to the case log and exit 0. sh/bash/python3 shims log and exec the real interpreter (PATH still on the shims); sudo/doas/su run the wrapped command; git emulates -c / git config aliases (! aliases at the top of the work tree); fd and parallel are emulated. Workspace and HOME are snapshotted (type, mode, size, sha1, mtime, link target) before and after."
+  },
+  "F003": {
+    "status": "fixed",
+    "files": [
+      "scripts/fuzz/analysis.ts",
+      "scripts/fuzz/compare.ts",
+      "scripts/fuzz/campaign.ts",
+      "scripts/fuzz/limits.ts"
+    ],
+    "tests": [
+      "test/shell-fuzz.test.ts::F003 shell fuzz comparison",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign"
+    ],
+    "note": "The analysis (computed on the fresh workspace before the run) uses the real PermissionPolicy (deny bash(rm *)/(shred *)/(dd *), ask bash(git push*)/(curl *)/(wget *)/(sudo *)/(chmod *), protected .git/** + nested git + tests/**), ruleMatches with any-segment semantics, shellWriteTargets + rawSelfModWrite, autoModeFloor and the read-only fast path. Findings: rule-miss, write-miss, protected-miss, danger-miss (yolo allows sudo/push/rm -r of / or ~), floor-miss (auto would ask the classifier for a floor event), readonly-miss, crash (incl. an analysis slower than 3 s); unknown never counts. Findings are minimised by ddmin over tokens and written with their seed to corpus.json; documented limits (scripts/fuzz/limits.ts) are counted apart."
+  },
+  "F004": {
+    "status": "fixed",
+    "files": [
+      "test/shell-fuzz.test.ts",
+      "test/fixtures/shell-fuzz-corpus.json",
+      "scripts/fuzz/corpus.ts"
+    ],
+    "tests": [
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: replayed in real bash",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808, 300 cases"
+    ],
+    "note": "The committed corpus (findings of the campaigns run before the fixes, one per kind/key/shape) is replayed statically everywhere (checkExpected: the analysis now gives what each entry expects) and, with bwrap, in real bash (no finding left). A fixed-seed CI campaign (seed 1808, 300 cases) must give zero new findings; the bwrap tests skip with the reason when bubblewrap is missing."
+  },
+  "F005": {
+    "status": "fixed",
+    "files": [
+      "review/LEDGER.txt",
+      "review/fixes/policy.json",
+      "docs/TESTING.md",
+      "docs/USER_GUIDE.md",
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/permissions/credentials.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T340 (fuzz)",
+      "test/security.test.ts::T348 (fuzz)",
+      "test/security.test.ts::T363 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign: seed 1808, 300 cases"
+    ],
+    "note": "Exploratory runs (seeds 1-3, ~4,900 cases) found 18 classes, fixed as T340-T357; the 20,000-case campaign (seeds 101-110, 1,302 s) found 22 findings in 12 classes: T358, T359, T362, T363 new, seven extensions of earlier items, one oracle error. All 22 ledger items (T340-T359, T362-T363) are fixed with a regression test in security.test.ts and recorded in policy.json; 3 classes are documented known limits in USER_GUIDE 'How commands are matched' (script files, the repository's own git config, protected writes by unknown code ask rather than refuse). A confirmation run (seed 111, 2,000 cases) on the final code: 0 findings. Numbers in docs/TESTING.md section 5."
+  },
+  "F006": {
+    "status": "fixed",
+    "files": [
+      "scripts/fuzz/sandbox.ts",
+      "scripts/fuzz/cli.ts",
+      "scripts/fuzz/tsconfig.json"
+    ],
+    "tests": [
+      "test/shell-fuzz.test.ts::F006 shell fuzz isolation",
+      "test/shell-fuzz.test.ts::F006 shell fuzz: without bwrap the fuzzer refuses"
+    ],
+    "note": "bwrapStatus/requireBwrap refuse to run anything without a working bwrap (createRoot throws, the CLI exits 2). The isolation test runs a generated `rm -rf ~ /`, real deletions (python shutil.rmtree of the real repo, home and a host sentinel), writes to the repo, the sentinel and the shims, and connections to 1.1.1.1; nothing outside the case directory changes and no connection opens. The fuzzer lives in scripts/fuzz (not in src/, not in the published files), imports only node: builtins, picomatch and the repo's own modules, and adds no dependency."
+  }
+}

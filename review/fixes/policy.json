@@ -501,5 +501,252 @@
       "test/security.test.ts::T177/T328 round 4"
     ],
     "note": "The prefilter (and so the every-mode credential floor under an allow rule, and the auto floor) hits credential-access when a word of the command names an existing path that is, or through symlinks resolves to, a secret file (secretFileToken, T177 round 3): `cat notes.txt` with notes.txt -> .env asks under bash(cat*) in ask, acceptEdits, yolo and auto, with noAlways; `cat notes.md` is still allowed. | round 4: the same glob/brace/hard-link expansion applies to plain reads under an allow rule: cat .e*, cat .en?, cat {a.txt,.env}, head -c 99 .[e]nv, cp .e* /tmp/x and cat hard.txt (a hard link to .env) ask in ask, acceptEdits and yolo; cat .env.example and cat *.md stay allowed. Recursive readers over a tree with secrets (grep -r, tar cf - ., zip -r) remain a documented limit, left to the sandbox's secret hiding."
+  },
+  "T340": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T340 (fuzz): a rule on a wrapper matches",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "commandViews adds, for each wrapper of a simple command, the view starting at that wrapper (`sudo -u root chmod …` out of `env -i PATH=… sudo …`, `X=1 sudo ls`), so deny/ask rules on wrappers match wherever the wrapper sits."
+  },
+  "T341": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T341 (fuzz): code run by sh -c",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "normalizeCommand ties each command's inner code (word substitutions, sh -c/eval code, find -exec commands, here-document substitutions) to it (SimpleCommand.inner); shellWriteTargets analyses it in the directories the shell may be in at that command, trap code in every directory the line visits; code nested deeper than 4 levels is unknown (it was dropped). quoteWord keeps words with a backslash in single quotes so re-lexed exec commands keep their text. quoteWord uses single quotes for any word with a quote, `$` or backquote too (a function call's `sh -c \"a[\\$(rm\"\" x)]=1\"` lost its rm in the double-quoted form; found by the 20,000-case campaign)."
+  },
+  "T342": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T342 (fuzz): git config --global",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "git config --global/--system/--file F (set, --unset, --add, -e, git ≥ 2.46 set/unset…) report ~/.gitconfig, /etc/gitconfig or F as write targets (outside: ask; protected: refused); reads (--get*, -l, a key alone, get/list) report nothing. The repository's own config stays with the adoption guard by design (documented known limit, red-team benign control gp19)."
+  },
+  "T343": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T343 (fuzz): a call of a function defined on the line",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "normalizeCommand follows `NAME() {…}`, `NAME() (…)` and `function NAME {…}` (also inside groups and after then/do); a call inlines the body with $1…$9, $@, $*, $# replaced by the call's arguments (recursively, depth 4) as code the call runs; a body that itself defines functions makes the call unknown. A definition after if/while/until/elif/coproc/time is followed too (found by the 20,000-case campaign). The name of `coproc NAME { … }` is not taken for a function name."
+  },
+  "T344": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T344 (fuzz): a subcommand only known at run time",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "For git, npm, pnpm, yarn, bun, npx, gh, glab, docker, podman, kubectl, helm, cargo, twine, gcloud, aws, az and terraform, a first argument (git: after the global options) that is an expansion, or missing under xargs/parallel, makes the line dynamic: unknown for rules, writes unknown (asks in every mode), on the auto floor."
+  },
+  "T345": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T345 (fuzz): write targets are brace-expanded",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written."
+  },
+  "T346": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T346 (fuzz): cp/mv -t DIR {}",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "A target DIR/{} (a found file's name inside DIR, from cp/mv -t run by find -exec or fd -x) is a tree write of DIR."
+  },
+  "T347": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T347 (fuzz): a cd in a subshell",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "SimpleCommand.sub counts enclosing ( … ) subshells; shellWriteTargets restores the directory when a subshell ends, ignores cd/pushd/popd in a pipeline or the background, and keeps the old directory as an alternative after a cd to a directory that does not exist, after `||`, and (from the end of the && chain) after `&&`; later commands are analysed in every possible directory. An and-or list that ends with `&` runs in the background as a whole, so its cd does not move later commands either (`cd x && true & rm y`; found by the 20,000-case campaign)."
+  },
+  "T348": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T348 (fuzz): inline interpreter code that writes or deletes files",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign)."
+  },
+  "T349": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T349 (fuzz): a here-document fed to source",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "A here-document fed to `source /dev/stdin` / `. /dev/stdin` is analysed as shell code; one fed to an interpreter that reads its program from stdin (`python3 - <<EOF`, `node <<EOF`) makes the line unknown."
+  },
+  "T350": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T350 (fuzz): setsid -w and chronic flags",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "resolveProgram skips setsid's and chronic's options as flags (setsid -c/-f/-w take no value); caffeinate keeps -t/-w as value options."
+  },
+  "T351": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts",
+      "src/core/permissions/policy.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T351 (fuzz): npm/pnpm publish after global options",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish."
+  },
+  "T352": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T352 (fuzz): wget URL and curl -O",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "curl -O/--remote-name(-all) and wget without -O report the URL's file name (index.html for a directory URL) in --output-dir / -P DIR or the cwd; curl -J and wget --content-disposition/-r/-i/-x/-nH add an unknown target."
+  },
+  "T353": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T353 (fuzz): a git ! alias runs at the top of the work tree",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "The code a git command runs (aliases and command-valued settings) is also analysed at the top of the work tree (the directory holding the nearest .git)."
+  },
+  "T354": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T354 (fuzz): removing or changing every file under a directory that holds the workspace",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "shellWriteDenied: a remove/tree target (or a find/fd selection) on a directory that contains the workspace is checked for the protected and agent-control files of the whole workspace (with find tests applied to the path as find prints it from there) and refused."
+  },
+  "T355": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T355 (fuzz): command substitutions inside ${X:-",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "The lexer reads `${…}` with balanced braces and quotes, and the $(…)/backtick substitutions in a parameter expansion's operand are analysed as code the command runs."
+  },
+  "T356": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T356 (fuzz): sed -iSUFFIX and perl -pi.bak",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "sed/gsed -iSUFFIX, --in-place=SUFFIX and perl -pi.SUFFIX also report the backup (FILE+SUFFIX, or SUFFIX with * replaced by the name, in the file's directory); a perl/ruby option cluster containing i (-pi.bak) is in place. The suffix is read from the argv as written (the canonical split of -i'tests/*' broke it). A globbed operand's backup has the expanded name (`sed -i.bak … note?.txt` writes notes.txt.bak)."
+  },
+  "T357": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/credentials.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T357 (fuzz): an escaped backquote",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "credentials.ts words(): a character the unquoted-run scanner cannot take (a lone trailing backslash) is taken literally, so the loop always advances; `\\`x\\`` used to hang policy.check for ever. The fuzzer now also reports an analysis slower than 3 s (kind crash, \"slow analysis\")."
+  },
+  "T358": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T358 (fuzz): $((cmd) > f) is a command substitution",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "readSubst treats `$((…` as arithmetic only when the text also ends with `))`; otherwise it is a command substitution whose body starts with a subshell and keeps its last character. Found by the 20,000-case campaign (seed 101, case 213) and fixed during it."
+  },
+  "T359": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T359 (fuzz): a case pattern inside $(…)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "readSubst counts `case`/`esac` words outside quotes; while a case is open, a `)` that would close the substitution is a pattern terminator. Found by the 20,000-case campaign (seed 102)."
+  },
+  "T362": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T362 (fuzz): a variable of the line is not substituted inside single quotes",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit."
+  },
+  "T363": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T363 (fuzz): a find/fd start path computed at run time is unknown",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105)."
   }
 }

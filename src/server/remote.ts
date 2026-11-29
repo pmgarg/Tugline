@@ -26,6 +26,7 @@ import { ERR, RpcError } from './rpc.js';
 import type { ClientConn, SessionHost } from './sessions.js';
 import type { RemoteResult, RemoteRunParams } from './protocol.js';
 import { OhClient, type ClientHandlers } from './client.js';
+import { livePlaceholders } from '../core/permissions/protect.js';
 
 const execFileP = promisify(execFile);
 /** Server-side clones and the client's apply both ignore global/system git config (see hardenedGitEnv). */
@@ -83,7 +84,7 @@ export async function remoteRun(host: SessionHost, conn: ClientConn, p: Partial<
     const s = await host.create(conn, { workspace: ws, mode: p.mode ?? rs.mode ?? 'acceptEdits', profile: p.profile, internalWorkspace: true });
     sessionId = s.id;
     const summary = await host.prompt(s, p.prompt);
-    await git(ws, ['add', '-A', '--', '.', ...EXCLUDE]);
+    await git(ws, ['add', '-A', '--', '.', ...EXCLUDE, ...livePlaceholders(ws).map((rel) => `:(exclude,literal)${rel}`)]); // T382
     const patch = await git(ws, ['diff', '--cached', '--binary', base, '--', '.', ...EXCLUDE]);
     const stat = await git(ws, ['diff', '--cached', '--stat', base, '--', '.', ...EXCLUDE]);
     const files = (await git(ws, ['diff', '--cached', '--name-only', base, '--', '.', ...EXCLUDE])).split('\n').filter(Boolean);

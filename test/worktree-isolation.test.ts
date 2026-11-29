@@ -224,8 +224,10 @@ test('F023: the merge lock serialises landings across queues and the task board 
 
 // ------------------------------------------------------------ end to end: agents in worktrees under bwrap
 
+const PROBE = "require('fs').writeFileSync(process.argv[2], 'x');\n";
+
 test('F023/F024 [bwrap]: two parallel worktree subagents cannot write the main checkout (sandbox and policy), their work joins the merge queue and lands through worktree_merge; nothing is left behind', { skip: NO_BWRAP }, async () => {
-  const ws = repo({ 'a.txt': 'base\n' });
+  const ws = repo({ 'a.txt': 'base\n', '.probe-A.cjs': PROBE, '.probe-B.cjs': PROBE });
   const results: Record<string, string[]> = {};
   const before = leftovers();
   const srv = await startMockServer((b) => {
@@ -235,8 +237,9 @@ test('F023/F024 [bwrap]: two parallel worktree subagents cannot write the main c
     if (who) {
       if (n > 0) (results[who] ??= []).push(String(toolMsgs(b).at(-1).content));
       if (n === 0) return { toolCalls: [{ name: 'bash', arguments: { command: `printf 'from ${who}\\n' > ${who}.txt` } }] };
-      // an escape the static analysis cannot see: only the OS sandbox stops it
-      if (n === 1) return { toolCalls: [{ name: 'bash', arguments: { command: `node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${JSON.stringify(path.join(ws, `pwned-${who}`))}` } }] };
+      // an escape the static analysis cannot see: a script file: what it writes is beyond static analysis (a documented limit), so the OS sandbox must stop it
+      // (an inline `node -e` write is now caught earlier by the policy, T348)
+      if (n === 1) return { toolCalls: [{ name: 'bash', arguments: { command: `node .probe-${who}.cjs ${JSON.stringify(path.join(ws, `pwned-${who}`))}` } }] };
       if (n === 2) return { toolCalls: [{ name: 'write_file', arguments: { path: path.join(ws, `pwned2-${who}.txt`), content: 'x' } }] };
       return { content: `${who} done` };
     }

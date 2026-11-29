@@ -25,7 +25,7 @@ export interface RoutingConfig {
   docs?: string;
   /** F014: web_fetch page extraction; falls back to smallProfile */
   extract?: string;
-  /** F014: the independent goal verifier; falls back to goal.verifierModel, then the main model (never silently a small one) */
+  /** F014/F029: the independent goal verifier; goal.verifierModel wins over it when that names a configured profile, then this, then the main model (never silently a small one) */
   verifier?: string;
 }
 

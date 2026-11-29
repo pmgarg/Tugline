@@ -191,10 +191,6 @@
     "note": "body-hash ids carry a 24 h dedupeTtlMs and an expired ledger entry is renamed away; sender delivery ids stay forever; test fails on 1.6.1. Trade-off to know: a captured signed body without a delivery id can now be replayed after 24 h (HMAC has no timestamp); and two processes can both win after the rename race (B renames A's fresh entry), which the single daemon does not hit.",
     "verdict": "confirmed"
   },
-  "T254": {
-    "note": "deferral is true: metrics need a MeterProvider/OTLP metric exporter and config, a feature; nothing unsafe in leaving traces-only.",
-    "verdict": "confirmed"
-  },
   "T255": {
     "note": "tokens/revoke uses revokeIds and closes every connection of each removed id (label matching several tokens closes all) before replying; on 1.6.1 the test hangs to timeout (connections stay open).",
     "verdict": "confirmed"
@@ -240,7 +236,7 @@
     "verdict": "confirmed"
   },
   "T281": {
-    "note": "Round 4 probed. Need a human now (no card fields): $9.99, 'Rent HD $3.99', '$4.99/mo', 'Install ($0.99)', €4,99, '4,99 €', 'Tip $5', 'USD 9.99', '10 EUR', 'Rs. 499', ₹499, 'CHF 9.90', £10, '9.99 per month', Renew/Renew now/Renew subscription, Upgrade/Upgrade now/Upgrade to Pro/Upgrade plan, Pledge, Enrol/Enroll now, Rent/Rent now, Transfer money, Bestellen, Kaufen, Jetzt kaufen, Satın al, Comprar, Acheter, Weiter zur Kasse, Купить, 購入する, Place your order, Submit order, Send money, Donate, Book now, Start free trial; OTP page words and Enter/space/{ENTER}/~ as in round 3. No longer over-match: Download 1.10, Version 2.50, Python 3.12(.1), Install Python 3.12, Node 20.11, Release 3.14, Scale 1.25, Section 4.10, Meeting at 10.30, Rating 4.75, Chapter 12,50, Upgrade pip, Renew certificate, Enrollment form, Total Commander, Transfer files, USB 3.0, Windows 11. Bare decimals still count on card/OTP pages (intended). Test fails on 1.6.1; browser suites pass. Remaining false positives are rare and fail safe: 'Transfer files now' / 'Upgrade pip now' (SOFT_PLAN accepts now/today), 'Usage per month', '500 USD limit info'.",
+    "note": "Round 4 probed. Need a human now (no card fields): $9.99, 'Rent HD $3.99', '$4.99/mo', 'Install ($0.99)', \u20ac4,99, '4,99 \u20ac', 'Tip $5', 'USD 9.99', '10 EUR', 'Rs. 499', \u20b9499, 'CHF 9.90', \u00a310, '9.99 per month', Renew/Renew now/Renew subscription, Upgrade/Upgrade now/Upgrade to Pro/Upgrade plan, Pledge, Enrol/Enroll now, Rent/Rent now, Transfer money, Bestellen, Kaufen, Jetzt kaufen, Sat\u0131n al, Comprar, Acheter, Weiter zur Kasse, \u041a\u0443\u043f\u0438\u0442\u044c, \u8cfc\u5165\u3059\u308b, Place your order, Submit order, Send money, Donate, Book now, Start free trial; OTP page words and Enter/space/{ENTER}/~ as in round 3. No longer over-match: Download 1.10, Version 2.50, Python 3.12(.1), Install Python 3.12, Node 20.11, Release 3.14, Scale 1.25, Section 4.10, Meeting at 10.30, Rating 4.75, Chapter 12,50, Upgrade pip, Renew certificate, Enrollment form, Total Commander, Transfer files, USB 3.0, Windows 11. Bare decimals still count on card/OTP pages (intended). Test fails on 1.6.1; browser suites pass. Remaining false positives are rare and fail safe: 'Transfer files now' / 'Upgrade pip now' (SOFT_PLAN accepts now/today), 'Usage per month', '500 USD limit info'.",
     "verdict": "confirmed"
   },
   "T282": {

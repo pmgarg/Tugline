@@ -110,6 +110,9 @@ function words(seg: string, vars: Map<string, string>, home: string): Word[] {
     let j = i;
     let s = '';
     while (j < seg.length && !/[\s'"\\<>]/.test(seg[j]!) && !(seg[j] === '$' && seg[j + 1] === "'")) s += seg[j++];
+    // T357 (fuzz): a lone character the run cannot take (a trailing `\`, `$` before a final `'`) is literal; without
+    // this the loop never advanced and `\`x\`` hung the permission check (and so the agent) for ever
+    if (j === i) s = seg[j++]!;
     if (atWordStart && (s === '~' || s.startsWith('~/'))) s = home + s.slice(1);
     else if (atWordStart && /^~[A-Za-z_][A-Za-z0-9_.-]*(\/|$)/.test(s)) {
       // ~user: this user's home when it is the same name, else the sibling directory

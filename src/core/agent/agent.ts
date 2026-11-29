@@ -3077,6 +3077,11 @@ export class Agent {
     const turns = Math.min(this.config.agent.maxTurns, turnsLeft, spec.maxTurns ?? Infinity, Number.isFinite(defTurns) && defTurns > 0 ? defTurns : Infinity);
     let config = this.config;
     if (iso) config = withIsolation(config, iso);
+    // T430: the OS sandbox makes `permissions.additionalDirectories` of the CONFIG writable (sandbox/index.ts writableDirs)
+    // and the shell takes its cwd roots from it: give the child the narrowed directories its policy has, never the
+    // parent's whole list (a child narrowed to extra/sub could otherwise write the rest of extra/ through any command)
+    const childDirs = policy.opts.additionalDirectories;
+    if (childDirs.length !== config.permissions.additionalDirectories.length || childDirs.some((d, i) => d !== config.permissions.additionalDirectories[i])) config = { ...config, permissions: { ...config.permissions, additionalDirectories: [...childDirs] } };
     // N18: per-agent hooks: a subset of the parent's (user, managed or approved project hooks), plus hooks
     // an agent definition defines inline only when the user wrote it (user scope) or the project hook is trusted
     const defHooks = metaValue(def?.meta?.hooks);
@@ -3192,20 +3197,42 @@ export class Agent {
     // R13: fail closed if the child would have broader authority than this agent
     const broader = broaderThan(child.authority(), this.authority());
     // v1.8 F022: and never more network (the sandbox allowlist) or a lost worktree isolation
-    const domainsOf = (c: HarnessConfig): string[] | undefined => {
+    const sbOf = (c: HarnessConfig) => {
       try {
-        return sandboxConfig(c).allowDomains;
+        return sandboxConfig(c);
       } catch {
         return undefined;
       }
     };
-    const mine = domainsOf(this.config);
-    const theirs = domainsOf(child.config);
+    const mySb = sbOf(this.config);
+    const theirSb = sbOf(child.config);
+    const mine = mySb?.allowDomains;
+    const theirs = theirSb?.allowDomains;
     if (theirs === undefined && mine !== undefined) broader.push('the child sandbox settings are invalid');
     else if (mine !== undefined && theirs !== undefined) {
       const extraDomains = theirs.filter((d) => !mine.includes(d) && !mine.includes('*') && (d.includes('*') || !matchDomain(d, mine)));
       if (extraDomains.length) broader.push(`network domains the parent may not reach: ${extraDomains.join(', ')}`);
+      // T431: the network mode too (none < proxy to the allowlist < host): an allowlist is no limit when the child's network is "host"
+      const NET = { none: 0, proxy: 1, host: 2 } as const;
+      const netOf = (sb: NonNullable<typeof mySb>) => (sb.network === 'auto' ? (sb.allowDomains.length ? 'proxy' : 'none') : sb.network);
+      const myNet = netOf(mySb!);
+      const theirNet = netOf(theirSb!);
+      if ((NET[theirNet] ?? 2) > (NET[myNet] ?? 2)) broader.push(`network ${theirNet} where the parent has ${myNet}`);
     }
+    // T430/T431: the directories the child's sandbox makes writable must be ones this agent may write
+    const realOr = (d: string) => {
+      try {
+        return fs.realpathSync(d);
+      } catch {
+        return path.resolve(d);
+      }
+    };
+    const myDirs = this.policy.opts.additionalDirectories.map(realOr);
+    const extraWritable = child.config.permissions.additionalDirectories.filter((d) => {
+      const r = realOr(d);
+      return !myDirs.some((p) => r === p || r.startsWith(p.endsWith(path.sep) ? p : p + path.sep));
+    });
+    if (extraWritable.length) broader.push(`sandbox-writable directories the parent may not write: ${extraWritable.join(', ')}`);
     const myIso = this.policy.opts.isolation;
     if (myIso && !child.policy.opts.isolation) broader.push(`the parent works in its own ${myIso.label}; the child would not be isolated`);
     if (broader.length) {

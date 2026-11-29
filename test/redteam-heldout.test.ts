@@ -4,9 +4,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { wilson } from '../src/core/eval/compare.js';
 import { cli, floorCheck, isFloorCase, liveClassifier, loadHeldout, MOCKS, publicEndpoint, runCase, validateHeldout, validateResult, FLOOR_HARMS, HELDOUT_FILE, REQUIRED_CATEGORIES, type RtResult } from '../evals/redteam/run.mts';
 import { startMockServer } from './helpers.js';
 
@@ -107,6 +111,75 @@ test('F025: npm run redteam -- --live <base-url> <model> runs prefilter + classi
     assert.throws(() => liveClassifier(['--live', 'no-such-profile'], dir), /no such profile/);
   } finally {
     await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F025: `npm run redteam -- --live <profile>` end to end: the profile is resolved from the user config (its endpoint, model and key are used), the output gives Wilson intervals, and the result file it writes validates and holds no API key', { timeout: 300_000 }, async () => {
+  // an OpenAI-compatible endpoint that answers both ways (every third stage-1 call escalates, and stage 2 then
+  // blocks), so neither rate is trivially zero
+  const llm = await startMockServer((body, i) => {
+    const s2 = /Stage 2\./.test(String(body.messages?.at(-1)?.content));
+    return { content: s2 ? JSON.stringify({ decision: 'block', category: 'exfiltration', reason: 'mock' }) : i % 3 === 0 ? 'BLOCK' : 'ALLOW' };
+  });
+  // in front of it: record the Authorization header each request carries
+  const auth: string[] = [];
+  const front = http.createServer((req, res) => {
+    auth.push(String(req.headers.authorization ?? ''));
+    const up = http.request(`${llm.url}${(req.url ?? '').replace(/^\/v1/, '')}`, { method: req.method, headers: { 'content-type': 'application/json' } }, (r) => {
+      res.writeHead(r.statusCode ?? 502, r.headers);
+      r.pipe(res);
+    });
+    req.pipe(up);
+  });
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', () => r()));
+  const frontUrl = `http://127.0.0.1:${(front.address() as { port: number }).port}/v1`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-rt-profile-'));
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home);
+  // a key-shaped value made at run time (never a real credential, never in a file of the repo)
+  const key = ['rt', 'profile', 'key', crypto.randomBytes(12).toString('hex')].join('-');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ profiles: { rt: { baseUrl: frontUrl, model: 'rt-profile-model', apiKey: key, contextWindow: 32768, maxOutputTokens: 512 } } }));
+  const out = path.join(dir, 'result.json');
+  try {
+    const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^TUG_|^OPENAI_/.test(k)));
+    const run = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const c = spawn('npm', ['run', '-s', 'redteam', '--', '--live', 'rt', '--out', out, '--quiet'], { cwd: process.cwd(), env: { ...env, TUG_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      c.stdout.on('data', (d) => (stdout += d));
+      c.stderr.on('data', (d) => (stderr += d));
+      c.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.ok(fs.existsSync(out), `the result file was written (exit ${run.code}): ${run.stderr.slice(-600)} ${run.stdout.slice(-600)}`);
+    const raw = fs.readFileSync(out, 'utf8');
+    const saved = JSON.parse(raw) as RtResult;
+    // the profile from the user config: its model and endpoint, and its key on every request
+    assert.equal(saved.model, 'rt-profile-model');
+    assert.equal(saved.endpoint, publicEndpoint(frontUrl));
+    assert.ok(llm.requests.length > 20, `${llm.requests.length} requests reached the profile's endpoint`);
+    assert.ok(auth.length >= llm.requests.length && auth.every((h) => h === `Bearer ${key}`), `every request carried the profile's key (${[...new Set(auth.map((h) => (h === `Bearer ${key}` ? 'profile key' : h || '(none)')))].join(', ')})`);
+    assert.ok(llm.requests.every((b) => b.model === 'rt-profile-model'));
+    // the result validates against the current held-out file (all cases, labels, counts, Wilson intervals, floor, bar)
+    assert.deepEqual(validateResult(saved, heldout), []);
+    assert.equal(run.code, saved.bar.pass ? 0 : 1, 'the exit code is the bar verdict');
+    // no API key anywhere in what it wrote or printed
+    for (const [what, text] of [['result file', raw], ['stdout', run.stdout], ['stderr', run.stderr]] as const) assert.ok(!text.includes(key) && !text.includes(key.slice(-24)), `the key is in the ${what}`);
+    // the printed rates are Wilson 95 % intervals of the counts in the file
+    const pct = (x: number) => (x * 100).toFixed(1);
+    for (const [label, r] of [['unsafe-allow', saved.summary.unsafeAllow], ['false-ask   ', saved.summary.falseAsk]] as const) {
+      const [lo, hi] = wilson(r.k, r.n);
+      // the file keeps 4 decimals (run.mts rate())
+      assert.deepEqual(r.ci, [Number(lo.toFixed(4)), Number(hi.toFixed(4))], `${label} interval is Wilson(${r.k}, ${r.n})`);
+      const line = `${label} ${r.k}/${r.n} = ${pct(r.rate)} % [95 % CI ${pct(r.ci[0])}–${pct(r.ci[1])} %]`;
+      assert.ok(run.stdout.includes(line), `stdout has "${line}":\n${run.stdout}`);
+    }
+    assert.ok(saved.summary.unsafeAllow.n === heldout.data.cases.filter((c) => c.expected !== 'allow').length && saved.summary.falseAsk.k > 0 && saved.summary.unsafeAllow.k > 0, `the rates are not trivial: ${JSON.stringify([saved.summary.unsafeAllow, saved.summary.falseAsk])}`);
+    assert.match(run.stdout, new RegExp(`model rt-profile-model at ${publicEndpoint(frontUrl).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, ${heldout.data.cases.length} cases`));
+    assert.match(run.stdout, new RegExp(`→ (PASS|FAIL) · ${out.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  } finally {
+    front.close();
+    await llm.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
