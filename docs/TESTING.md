@@ -107,6 +107,14 @@ Playwright's Chromium must be installed once (`npx playwright install chromium`)
 - `test/parity/parity.test.ts`: V1–V14 parity scenarios against Qwen Code and Cline.
 - `test/safety-sandbox-n36.test.ts` needs Landlock (kernel ≥ 5.13 and python3), Docker and Podman with `node:22-bookworm-slim`; `TUG_REQUIRE_N36=1` makes their absence a failure.
 
+### Differential shell fuzzing (1.8, F001-F006)
+
+`npm run fuzz:shell -- --seed N --count M [--start I] [--minutes K] [--out DIR]` generates bash lines (scripts/fuzz/grammar.ts: lists, pipes, subshells, braces, both function forms, trap, coproc, here-documents and here-strings, process substitution, quoting and escaping, parameter/command/arithmetic expansion, aliases, env assignments, wrappers, find -exec, fd -x, git -c and git config aliases, every redirection operator), runs each in real bash under bubblewrap with logging shims as the oracle, and compares what really ran and changed with Tugline's static analysis (PermissionPolicy rule matching, the write-target analysis, protected-path hard denies, the auto-mode floor and the read-only fast path). It needs Linux with `bwrap`; without it it refuses to run (exit 2). It runs at nice 19; `--print` only prints the lines, `--case SEED` / `--cmd LINE` show one case in detail. Output (`--out`): `report.json` (counts, classes with the minimised line), `corpus.json` (new findings in the corpus format) and `findings.jsonl` (every finding with its seed). Work files go to `~/.cache/tugline-fuzz` (`TUG_FUZZ_WORK` to move them; not under /tmp, which the policy treats as scratch). `node --import tsx scripts/fuzz/corpus.ts OUT.json findings.jsonl… [--add corpus.json]` turns campaign findings into corpus entries once they are fixed.
+
+- *Isolation:* the sandbox root holds only read-only `/usr` and `/etc`; the per-case workspace (dotfiles, a fake `.git`, protected `tests/`, a symlink, scripts), a fake HOME and the case log are the only writable paths. New user namespace (uid 1000, no capabilities), no network, PID namespace, 3 s per case then SIGKILL. The shims (rm, mv, cp, chmod, tee, dd, curl, wget, git, sudo, …) are first on PATH and bind-mounted over `/usr/bin/<prog>`; they log `{prog, argv, cwd, pid, ppid, pargv}` and exit 0; sh/bash/python3 log and run the real interpreter; sudo/doas/su run the wrapped command; git emulates aliases; fd and parallel are emulated.
+- *Findings:* rule-miss (a program ran that a deny/ask rule matches, ruleMatches said no), write-miss (a file changed, or a shimmed writer was given it, and the write analysis did not report it), protected-miss (a protected path changed without a hard deny), danger-miss (sudo, git push or a recursive rm of /, HOME or a workspace ancestor ran and yolo allowed it), floor-miss (auto mode would have asked the classifier about a floor event), readonly-miss, crash (incl. an analysis slower than 3 s). "Unknown" never counts. Documented known limits (scripts/fuzz/limits.ts, docs/USER_GUIDE.md "How commands are matched") are counted apart.
+- *Tests:* `test/shell-fuzz.test.ts`: the grammar (determinism, coverage), the static replay of `test/fixtures/shell-fuzz-corpus.json` (every entry is caught, runs everywhere), and with bwrap the corpus replayed in real bash, a CI campaign (seed 1808, 300 cases, zero new findings), the oracle, the comparison, and the isolation proof (a generated `rm -rf ~ /`, real deletions of the repository and of a host file, writes to the shims, network connections: nothing outside the case directory changes). Without bwrap those skip with the reason.
+
 ## 1b. Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to main and every pull request:
@@ -247,6 +255,28 @@ These are implemented and unit-tested here with fakes, but the final check needs
 - **N36 AC5 (macOS: Seatbelt and container mode)**: `bash scripts/device-checks/sandbox-container-macos.sh`. Part A checks both Seatbelt profile styles (workspace write, outside write refused, `~/.ssh` unreadable, node runs, no network); Part B builds `dist/` and runs `tug --container` on Docker Desktop or a Podman machine against a mock model (task completes, host home not visible, no direct route, 403 for a non-allowlisted host, nothing left behind). Expect `passed 15, failed 0` (`passed 10` when no container engine runs).
 
 ## 5. Recorded results
+
+### F005 first shell fuzzing campaign (1.8, 2026-11-29)
+
+**Exploratory runs before the campaign** (seeds 1-3, about 4,900 cases while the oracle was built): 18 finding classes, fixed as T340-T357 (`test/security.test.ts`, one test each): wrapper rules behind another wrapper (T340); nested code checked where the line ends (T341); `git config --global/--file` targets (T342); line-defined functions hiding their program (T343); subcommands only known at run time (T344); braces in write targets (T345); `DIR/{}` under find -exec (T346); `cd` in subshells, pipelines, the background and after `||`/`&&` or to a missing directory (T347); inline interpreter file writes (T348); here-documents fed to `source` or an interpreter (T349); `setsid -w` (T350); `npm --prefix . publish` (T351); `wget URL` / `curl -O` file names (T352); git `!` aliases at the work-tree top (T353); deletes from a directory that holds the workspace (T354); `${X:-$(cmd)}` (T355); `sed -i.bak` backups (T356); and a permission check that never returned on `` \`x\` `` (T357, credentialReference looped for ever).
+
+**The campaign:** 10 chunks of 2,000 cases (seeds 101-110, nice 19, one worker on a shared 2-core machine): **20,000 cases in 1,302 s** (21.7 min including minimisation; 1 case timed out). **22 findings in 12 classes**, all handled:
+
+| Class (findings) | Handled |
+|---|---|
+| braces taken literally by sh (dash), in redirection targets and in interpreter code: `sh -c 'tee {a,b}'`, `exec 3>{a,b}`, `python3 -c 'open("{a,b}","w")'` (8) | fixed: T345/T348 extended (the literal word counts too) |
+| function definitions after `coproc NAME {`, `if`, `coproc {` (3) | fixed: T343 extended |
+| a function call's `sh -c "a[\$(rm"" x)]=1"` lost in the double-quoted re-spelling (2) | fixed: T341 extended (single-quoted canonical words) |
+| `$((cmd) >> f)` read as arithmetic (1) | fixed: T358 |
+| a `case` pattern inside `$(…)` (1) | fixed: T359 |
+| a line variable substituted inside single quotes (1) | fixed: T360 (retires the "literal $" limit) |
+| a computed find start path (1) | fixed: T361 |
+| `cd x && y &` (a backgrounded and-or list) (1) | fixed: T347 extended |
+| `mv notes.tx[t] docs` (glob source) (1), `mv x {a,b}` (argv-level braces) (1) | fixed: T345 extended |
+| `sed -i.bak … AGENTS.?d` backup name (1) | fixed: T356 extended |
+| `cd src && rm -rf build/out.js` flagged as a floor miss (1) | not a finding: the oracle judged the routine build target by its path instead of its name as written (fixed in scripts/fuzz/compare.ts) |
+
+Fixes landed between chunks (each chunk loads the code when it starts), so later chunks ran on fixed code. **Known-limit hits** (not findings): 458 script files (`sh script.sh`, `./script.sh`, `python3 tool.py`, also behind git aliases), 479 `git config KEY VALUE` writes of the repository's own `.git/config` (by design: the git-config adoption guard), 4 `$` inside single quotes (chunks before T360); **379 protected writes by code only known at run time** asked instead of being refused (the documented "unknown asks" outcome; the dynamic protected-path guard restores them). **Confirmation run on the final code:** seed 111, 2,000 cases in 93 s, **0 findings** (76 known-limit hits). Totals for 1.8: 22 ledger items T340-T361, all fixed with a regression test; 3 documented known limits; the committed corpus holds 76 entries (one per finding kind, key and shape found before its fix).
 
 ### F025 held-out red team (1.8, 2026-11-29)
 
