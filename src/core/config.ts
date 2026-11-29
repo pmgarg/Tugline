@@ -25,6 +25,7 @@ import { modeWithin } from './permissions/authority.js';
 import { applyPlugins } from './plugins/index.js';
 import { requestedRunner, type RunnerName } from './sandbox/settings.js';
 import { parseJsonc } from './util/jsonc.js';
+import { maxSubagentDepth } from './agent/nesting.js';
 
 export interface McpServerConfig {
   /** stdio */
@@ -363,6 +364,30 @@ function clampReviewLayer(out: any, base: HarnessConfig | undefined, source: str
 }
 
 /**
+ * v1.8 F021: nesting depth and the run-wide limits a subtree of agents shares (agent.maxSubagentDepth, the legacy
+ * agent.maxDepth, agent.maxToolCalls, agent.maxWallTimeMs) are user or managed scope to raise. A project layer may only
+ * lower them: a positive whole number (ms for the wall time) no higher than the value in effect. Applied to every
+ * trusted project layer, including one the user lets loosen the sandbox.
+ */
+function clampAgentLimitsLayer(out: any, base: HarnessConfig | undefined, source: string, note: (msg: string) => void): void {
+  if (!isObj(out.agent)) return;
+  const ag: any = { ...out.agent };
+  const cur: any = base?.agent ?? {};
+  const depthNow = maxSubagentDepth(cur);
+  for (const k of ['maxSubagentDepth', 'maxDepth', 'maxToolCalls', 'maxWallTimeMs']) {
+    if (ag[k] === undefined) continue;
+    const v = ag[k];
+    const valid = typeof v === 'number' && Number.isInteger(v) && v >= 1;
+    const limit = k === 'maxSubagentDepth' || k === 'maxDepth' ? depthNow : typeof cur[k] === 'number' ? cur[k] : undefined;
+    if (!valid || (limit !== undefined && v > limit)) {
+      note(`${source}: agent.${k} ${JSON.stringify(v)} ignored: a project may only lower this limit (a whole number of at least 1, no higher than ${limit ?? 'the value in effect'}); user or managed scope raises it`);
+      delete ag[k];
+    }
+  }
+  out.agent = ag;
+}
+
+/**
  * N43 / S7: whatever the trust, a project layer can never loosen the approval mode. It may ask for a STRICTER
  * mode (ask, plan); `acceptEdits`, `auto` and `yolo`, and the auto-mode and classifier-approver settings, are
  * user or managed scope only.
@@ -393,6 +418,7 @@ function noProjectLoosening(layer: any, source: string, ignored: string[], proje
   clampDesktopLayer(out, source, (m) => ignored.push(m));
   clampExperimentalLayer(out, source, (m) => ignored.push(m));
   clampReviewLayer(out, base, source, (m) => ignored.push(m));
+  clampAgentLimitsLayer(out, base, source, (m) => ignored.push(m));
   return out;
 }
 
@@ -556,6 +582,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
   clampDesktopLayer(out, source, (m) => clamped.push(m));
   clampExperimentalLayer(out, source, (m) => clamped.push(m));
   clampReviewLayer(out, base, source, (m) => clamped.push(m));
+  clampAgentLimitsLayer(out, base, source, (m) => clamped.push(m));
   if (isObj(out.approver)) {
     const ap: any = { ...out.approver };
     if (ap.enabled !== undefined && ap.enabled !== false && (base as any).approver?.enabled !== true) drop(ap, 'enabled', 'approver.enabled', 'a project cannot turn on auto-approval');

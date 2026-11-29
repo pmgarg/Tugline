@@ -21,6 +21,7 @@ import { modeWithin } from '../../permissions/authority.js';
 import { matchDomain } from '../../sandbox/proxy.js';
 import { limitState } from '../../llm/admission.js';
 import { ToolError } from '../../tools/types.js';
+import { maxSubagentDepth } from '../nesting.js';
 
 /** What a child asks for. Every field is optional: absent = inherit the parent's. */
 export interface ChildRequest {
@@ -149,8 +150,7 @@ export class ChildRefusal extends ToolError {
   }
 }
 
-/** v1.2 N18: agent.maxDepth, default 2, clamped to 1..4. */
+/** v1.2 N18 / v1.8 F021: a nesting limit value (agent.maxSubagentDepth, legacy agent.maxDepth): default 3, clamped to 1..5. */
 export function maxDepthOf(v: unknown): number {
-  const n = typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 2;
-  return Math.min(4, Math.max(1, n));
+  return maxSubagentDepth({ maxSubagentDepth: v });
 }

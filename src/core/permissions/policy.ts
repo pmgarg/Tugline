@@ -25,6 +25,7 @@
  * The real boundaries are: ask mode for commands, the allowlist runner, and the
  * Docker sandbox (shell.sandbox = "docker").
  */
+import { foreignWrite, type WorktreeIsolation } from '../sandbox/isolation.js';
 import { readOnlyCommand } from '../approver/readonly.js';
 import { credentialExfilHit, prefilter } from '../approver/prefilter.js';
 import fs from 'node:fs';
@@ -111,6 +112,11 @@ export interface PolicyOptions {
   credentialPaths?: string[];
   /** N36 review finding 1: default stores the user lets commands read (sandbox.allowRead, user scope). */
   credentialAllowRead?: string[];
+  /**
+   * v1.8 F024: the agent works in its own git worktree: a write into the main checkout or another agent's worktree
+   * (file tool or a shell command's detected target) is a hard deny, whatever the mode, rules or extra directories.
+   */
+  isolation?: WorktreeIsolation;
 }
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
@@ -752,6 +758,13 @@ export class PermissionPolicy {
   check(input: CheckInput): Decision {
     const mode = this.opts.mode;
     // ---- hard denies: no rule or mode can lift these ----
+    // v1.8 F024: an isolated agent never writes the main checkout or another agent's worktree
+    if (this.opts.isolation) {
+      for (const p of input.paths ?? []) {
+        const why = p.write ? foreignWrite(this.opts.isolation, p.path) : undefined;
+        if (why) return { decision: 'deny', hard: true, reason: why };
+      }
+    }
     for (const p of input.paths ?? []) {
       if (p.write) {
         const pat = this.protectedPattern(p.path);
@@ -766,6 +779,8 @@ export class PermissionPolicy {
     // R1: a shell command's own write targets get the same hard denies as file-tool writes.
     const shellWrites = input.kind === 'execute' && typeof input.command === 'string' ? this.shellWrites(input) : [];
     for (const w of shellWrites) {
+      const foreign = this.opts.isolation && !w.path.startsWith(UNKNOWN_CWD) ? expandGlobTarget(w.path).map((t) => foreignWrite(this.opts.isolation!, t)).find(Boolean) : undefined;
+      if (foreign) return { decision: 'deny', hard: true, reason: foreign.replace(/^refusing to write/, 'refusing to run: the command writes') };
       const denied = this.shellWriteDenied(w);
       if (denied) return { decision: 'deny', hard: true, reason: denied };
     }

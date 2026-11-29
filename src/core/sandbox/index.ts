@@ -47,6 +47,7 @@ import { protectedSet, readOnlyRoots } from '../permissions/protectFs.js';
 import { guardedGlobs, noteSandboxPlaceholder, reapSandboxPlaceholders, sandboxPlaceholderPaths, setGitConfigSandboxedHook, setPlaceholderBusyHook } from '../permissions/protect.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { DEFAULT_DENY_READ, RUNNERS, denyReadPaths, requestedRunner, runtimeSocketDirs, sandboxRequired, splitAround, within, type RunnerName, type UnixSocketPolicy } from './settings.js';
+import { isolationOf, type WorktreeIsolation } from './isolation.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
 export { DEFAULT_DENY_READ, requestedRunner, runtimeSocketDirs, sandboxRequired } from './settings.js';
 
@@ -369,6 +370,12 @@ export interface HardenedBaseOptions {
   keepResolver?: boolean;
   /** tests only: the resolver files to keep (default: /etc/resolv.conf's target when it is inside a hidden dir) */
   resolverFiles?: string[];
+  /**
+   * v1.8 F024: an agent in its own worktree: these are bound read-only over every writable bind (the main checkout,
+   * the board's worktree directory), then `rebind` (its own worktree and temp) writable again where they are inside one.
+   */
+  readOnlyOver?: string[];
+  rebind?: string[];
 }
 
 /** Files under /run that must stay readable when /run is hidden (the resolver configuration /etc/resolv.conf points at). */
@@ -423,6 +430,11 @@ export function hardenedBwrapBase(o: HardenedBaseOptions): string[] {
   }
   for (const d of o.writable ?? []) a.push('--bind-try', d, d);
   a.push(o.filesystem === 'read-only' ? '--ro-bind' : '--bind', o.workspace, o.workspace);
+  // v1.8 F024: the main checkout (and other members' worktree directory) stays read-only, whatever was bound writable
+  // above (an extra directory or cache that contains it); the member's own worktree and temp stay writable
+  const over = (o.readOnlyOver ?? []).filter((d) => fs.existsSync(d) && d !== o.workspace);
+  for (const d of over) a.push('--ro-bind', d, d);
+  for (const d of o.rebind ?? []) if (fs.existsSync(d) && over.some((r) => within(d, r))) a.push(o.filesystem === 'read-only' && d === o.workspace ? '--ro-bind' : '--bind', d, d);
   // N36: credential stores are hidden after the workspace and writable binds, so a workspace that contains one (the
   // home directory as workspace) cannot re-expose it; maskedPaths already split any store that contains the workspace.
   for (const d of o.denyRead ?? []) {
@@ -588,8 +600,9 @@ function holdPlaceholders(ws: string, held: string[]): () => void {
 
 const GIT_INIT_HINT = /\.git\b[^\n]*(Read-only file system|Permission denied)|cannot mkdir[^\n]*\.git/;
 
-export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy }): string[] {
-  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host' });
+export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation }): string[] {
+  const iso = opts.isolation;
+  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host', ...(iso ? { readOnlyOver: iso.readOnly, rebind: [iso.root, iso.tmp] } : {}) });
   // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
   // .envrc, .vscode/, .git/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null for a
   // file, an empty read-only tmpfs for a directory (and a missing .git, see placeholderTargets). bwrap leaves the
@@ -661,7 +674,7 @@ const RESTRICTIVE_BASE = [
  * dirs (persistence paths re-denied), network only to the proxy port (or none).
  * In SBPL the last matching rule wins, so the denies after the allows take effect.
  */
-export function seatbeltProfile(opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxyPort?: number; tmpDirs?: string[]; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; style?: 'permissive' | 'restrictive'; unixSockets?: UnixSocketPolicy }): string {
+export function seatbeltProfile(opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxyPort?: number; tmpDirs?: string[]; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; style?: 'permissive' | 'restrictive'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation }): string {
   const ws = realOr(opts.workspace);
   const tmp = [...new Set(['/private/tmp', '/private/var/folders', ...(opts.tmpDirs ?? []).map(realOr)])];
   const restrictive = opts.style === 'restrictive';
@@ -677,6 +690,14 @@ export function seatbeltProfile(opts: { workspace: string; writable: string[]; r
     '  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")',
     '  (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/"))',
   ];
+  // v1.8 F024: an agent in its own worktree: the main checkout and every other worktree (temp dir oh-wt-*, the board's
+  // directory) are not writable, even though the temp directories are; its own worktree and temp are (last rule wins)
+  const iso = opts.isolation;
+  if (iso) {
+    const esc = (x: string) => x.replace(/[\\^$.|?*+()[\]{}"]/g, (c) => `\\${c}`);
+    lines.push(`(deny file-write*\n${[...iso.readOnly.map((d) => `  (subpath ${sbplString(realOr(d))})`), ...iso.foreignPrefixes.map((p) => `  (regex #"^${esc(p)}")`)].join('\n')})`);
+    lines.push(`(allow file-write*\n${[...(opts.filesystem === 'read-only' ? [] : [iso.root]), iso.tmp].map((d) => `  (subpath ${sbplString(realOr(d))})`).join('\n')})`);
+  }
   if (opts.readOnly.length) lines.push(`(deny file-write*\n${opts.readOnly.map((r) => `  (subpath ${sbplString(path.resolve(ws, r))})`).join('\n')})`);
   // N36: credential stores are unreadable (and unwritable), not just read-only
   if (opts.denyRead?.length) lines.push(`(deny file-read* file-write*\n${opts.denyRead.map((d) => `  (subpath ${sbplString(realOr(d))})`).join('\n')})`);
@@ -815,9 +836,21 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     return undefined;
   }
   const net = networkMode(sb);
-  const writable = writableDirs(cfg, sb);
-  return (spec) => {
-    const ws = realOr(workspace ?? workspaceOf.get(cfg) ?? spec.cwd);
+  // v1.8 F024: an agent in its own worktree: its worktree is the workspace (never what another agent sharing this
+  // config last set), its own temp directory is writable and is TMPDIR
+  const iso = isolationOf(cfg);
+  // an extra writable directory that holds the main checkout, the temp directory (where the other worktrees live) or
+  // the board's worktrees is not bound writable for an isolated member: narrower, never a way into a sibling
+  const tmpReal = realOr(os.tmpdir());
+  const keepWritable = (w: string): boolean => {
+    if (!iso) return true;
+    const r = realOr(w);
+    return !within(tmpReal, r) && !iso.readOnly.some((ro) => within(ro, r) || within(r, ro));
+  };
+  const writable = [...writableDirs(cfg, sb).filter(keepWritable), ...(iso ? [iso.tmp] : [])];
+  return (spec0) => {
+    const spec = iso ? { ...spec0, env: { ...spec0.env, TMPDIR: iso.tmp, TMP: iso.tmp, TEMP: iso.tmp } } : spec0;
+    const ws = iso ? realOr(iso.root) : realOr(workspace ?? workspaceOf.get(cfg) ?? spec.cwd);
     // R1 layer 3: protected paths and agent-control files, expanded now (globs match what exists at spawn time).
     const readOnly = [...new Set([...sb.readOnlyPaths, ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))])];
     const denyRead = maskedPaths(cfg, sb, [ws, spec.cwd, ...writable.filter((w) => fs.existsSync(w))]);
@@ -826,7 +859,7 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
       // T171 (round 2): the placeholders bwrap creates for missing read-only paths are removed when the command ends
       const targets = placeholderTargets(ws, readOnly);
-      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets });
+      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets, isolation: iso });
       // the placeholders this spawn creates, and those an earlier one left that it now binds as existing paths
       const held = [...new Set([...targets.keys(), ...sandboxPlaceholderPaths().filter((p) => within(p, ws))])];
       const release = holdPlaceholders(ws, held);
@@ -853,7 +886,7 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     }
     const port = net === 'proxy' ? proxyFor(cfg).proxy.listenTcpSync() : undefined;
     const env = port ? proxyEnv(spec.env, `http://127.0.0.1:${port}`) : spec.env;
-    const profile = seatbeltProfile({ workspace: ws, writable, readOnly, network: net, proxyPort: port, tmpDirs: [os.tmpdir()], denyRead, filesystem: sb.filesystem, style: sb.seatbelt, unixSockets: sb.unixSockets });
+    const profile = seatbeltProfile({ workspace: ws, writable, readOnly, network: net, proxyPort: port, tmpDirs: [os.tmpdir()], denyRead, filesystem: sb.filesystem, style: sb.seatbelt, unixSockets: sb.unixSockets, isolation: iso });
     return { ...spec, file: '/usr/bin/sandbox-exec', args: ['-p', profile, spec.file, ...spec.args], env, runner: 'seatbelt' };
   };
 }

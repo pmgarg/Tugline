@@ -165,7 +165,7 @@ test('D1 AC3+AC4: background subagent returns a handle; task_result collects it;
     }
     return { content: 'got it' };
   });
-  // v1.2 N18: nesting is configurable (agent.maxDepth, default 2); this test keeps the depth-1 configuration
+  // v1.2 N18 / v1.8 F021: nesting is configurable (agent.maxSubagentDepth, default 3; the legacy agent.maxDepth still counts); this test keeps the depth-1 configuration
   const cfg1 = testConfig(srv.url, { permissionMode: 'yolo', ...NO_MAP });
   cfg1.agent.maxDepth = 1;
   const agent = await Agent.create({ workspace: ws, config: cfg1, mcp: false });
