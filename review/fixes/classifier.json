@@ -117,9 +117,14 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T335: the floor judges the package.json script",
+      "test/safety-floor-r2.test.ts::T335 r2: package-manager workspaces, filters, lifecycle commands, exec forms and directory changes",
+      "test/safety-floor-r2.test.ts::T335 r2: npm-run-all, concurrently and node --run name scripts too",
+      "test/safety-floor-r2.test.ts::T335 r2: make option grammar, variables, includes and implicit rules",
+      "test/safety-floor-r2.test.ts::T335 r2: forms that cannot be determined fail closed",
+      "test/verify-security-scratch.test.ts::FIXED T335: package scripts and make recipes run by common spellings reach the floor",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
     ],
-    "note": "prefilter reads the package.json scripts (pre/post hooks, the install lifecycle, --prefix/-C/--cwd, a preceding cd) and Makefile recipes (target and prerequisites, -C/-f, make variables named as plain words) the command runs and judges each body like a command; nesting past the cap fails closed; code in files a script runs stays a documented limit. Outside the area: test/core-taint.test.ts, where the npm-script and make-target egress cases now ask under taint instead of running contained (their body visibly sends .env out)"
+    "note": "Round 2 (verdict 'wrong'): closed by construction. Directories are a set that cd/pushd/popd/subshells/env -C only add to (a failed cd, an ended subshell or popd leave the shell in one already in it); a computed target adds every package/Makefile directory. npm/pnpm/yarn/bun options are scanned anywhere before `--` (attached and separate values); any workspace/filter/recursive option in any spelling, a workspace-selecting .npmrc or npm_config_* variable, and every installing command make the floor judge the scripts of EVERY declared workspace manifest (union); after `run` every positional is a candidate script; npm's lifecycle commands (install family incl. cit/it/install-test, ci, rebuild, pack, version, publish, link, update, dedupe, prune, uninstall, audit fix, test/start/stop/restart) map to their lifecycle sets; an npm subcommand we do not know, or a computed script name, judges every script; exec forms (npm exec/x, npx, pnpm dlx, yarn exec, bunx, npm explore --, corepack) are judged as the command line they run; local folders an install names run their lifecycle too; node --run, npm-run-all/run-s/run-p and concurrently are followed. make: GNU make's option grammar (clusters, attached/separate arguments, -j/-l optional numeric argument so `-j lint` keeps the target, --eval, MAKEFLAGS/MAKEFILES), command-line overrides, .DEFAULT_GOAL, .RECIPEPREFIX, includes; variables are expanded from all their definitions (conditional branches, +=, target-specific, define, substitution references, make built-ins such as RM/MAKE) instead of being renamed to plain words; `VAR != cmd` and $(shell …) outside recipes are judged; a target only an implicit rule makes judges every pattern/.DEFAULT recipe. Fail closed: past a limit (body count, 1 MiB file, directory walk, expansions) or for an undeterminable form (`include $(X)`, make --eval, -f -, computed -C/MAKEFLAGS) scriptBodies returns `unknown` and the prefilter asks. Documented limits (unchanged class, with reason): code in files a script runs (`node scripts/x.js`) and install scripts of dependencies fetched from a registry need the sandbox/classifier, not a text floor; just/task/invoke runners are not followed; make's $(eval)/$(call) results beyond plain expansion are judged by their argument text only. False asks: none in approver-safe.json or the held-out benign set; by design an install or workspace command now also asks when ANY workspace's script of that name (or lifecycle script) is on the floor."
   },
   "T336": {
     "status": "fixed",
@@ -129,9 +134,11 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T336: cloud metadata endpoints are on the floor",
+      "test/safety-floor-r2.test.ts::T336 r2: every address form a URL parser normalises to a metadata service",
+      "test/verify-security-scratch.test.ts::FIXED T336: metadata-service spellings curl accepts and MCP arguments past the scan bound are stopped by the floor",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
     ],
-    "note": "URLs in commands (also scheme-less numeric, bracketed and *.internal hosts), in web_fetch args/domain and in MCP args are parsed with the WHATWG parser (which normalises decimal/hex/octal IPv4) and checked against 169.254/16, 100.100.100.200, fd00:ec2::254/23, IPv4-mapped/NAT64 forms and the metadata host names"
+    "note": "Round 2 (verdict 'wrong'): every URL-ish piece of a text (scheme URLs, every word, and its `= @ , ; :` parts: --connect-to/--resolve/-x values, userinfo) gets a scheme when missing and goes through the WHATWG parser, so every decimal/hex/octal/short/dword IPv4 and IPv4-in-IPv6 form (compatible, mapped, translated, NAT64 incl. 64:ff9b:1::/48, fd00:ec2::/32) is checked normalised; numbers in MCP/web arguments count. Argument scans (scanArgs) are bounded at depth 64 / 20,000 strings and report truncation; the edit, network and MCP floors escalate a truncated scan instead of treating the rest as clean (commandLines likewise past 512 command lines). Documented limits: a host name that resolves to a metadata address only through DNS (`*.nip.io`, a rebinding domain) cannot be seen in text (the literal dotted address in it still is); a bare single-label name without scheme or port (`curl metadata/x`) is read as a path so `ls metadata/v1` is not a hit (it only resolves through the cloud's DNS search list; with a scheme or port it is a hit)."
   },
   "T337": {
     "status": "fixed",
@@ -141,20 +148,25 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T337: credential-shaped literals in any call",
+      "test/safety-floor-r2.test.ts::T337 r2: commands and SQL in any argument shape, and secrets in any encoding, in non-shell calls",
+      "test/verify-security-scratch.test.ts::FIXED T337: credentials, commands and destructive SQL in non-shell calls in other shapes are stopped by the floor",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
     ],
-    "note": "credential-shaped literals (private keys, AWS/GitHub/GitLab/Slack/Google/Stripe live/npm/API keys) in a command are credential-access and in web or MCP arguments exfiltration; MCP command-like arguments go through the full prefilter, SQL-like arguments through the destructive data-store rule, and every MCP string through the metadata, look-alike host and bidi checks"
+    "note": "Round 2 (verdict 'wrong'): argument names are matched by normalised pattern (camel/snake/kebab split; contains cmd/command/shell/exec/bash/powershell, or a word script/run/code/argv/program/exe; SQL: contains sql/query/statement/stmt, ddl/dml); an argv array under a command (or args) key, and a command key joined with its sibling args key, is judged as one command line; a tool whose name says it runs commands has every string and string array judged as a command line; a database tool's every string is judged as SQL. SQL is matched in several spellings (comments as space, comments removed, MySQL /*! */ bodies kept, whitespace normalised, any case) with the data-store rule plus statement-level DROP <object type>, TRUNCATE, DELETE/UPDATE without WHERE or with a tautology, ALTER TABLE … DROP. Secret checks run on the text as written, percent-decoded repeatedly (bounded 4 rounds, no length bound), `+` as space, and with shell quotes/backslashes removed; every `-{3,}BEGIN … PRIVATE KEY …-{3,}` armour (PEM, OpenSSH, ENCRYPTED, PGP KEY BLOCK, SSH2), PuTTY key files and age secret keys; object keys are scanned too; scans fail closed past their limits (see T336). Documented limits: a token assembled at run time (`gh${X}p_…`, base64) is not a literal; prose in MCP arguments is not judged as SQL unless the argument name or tool name says it is (a search query `drop shadow css` stays ordinary)."
   },
   "T338": {
     "status": "fixed",
     "files": [
+      "src/core/approver/gitConfigKeys.ts",
       "src/core/approver/prefilter.ts"
     ],
     "tests": [
       "test/safety-approver.test.ts::T338: every git config key that runs a program later",
+      "test/safety-floor-r2.test.ts::T338 r2: git global options per git grammar, and every config key whose value git runs, by pattern",
+      "test/verify-security-scratch.test.ts::FIXED T338: git config keys that run a program, behind a git global option or not in the old list, are stopped by the floor",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
     ],
-    "note": "a case-insensitive persistence rule lists every git config key that runs a program later (editors, gpg programs, external diff and diff/merge drivers, tool cmds, askPass, gitProxy, includeIf paths, packObjectsHook, remote upload/receive packs, filters, aliases, helpers, protocol allow), and the `git -c` rule gained the same program-running key names"
+    "note": "Round 2 (verdict 'wrong'): new gitConfigKeys.ts replaces the regex over the text. git's global options are tokenised per git.c (-C/-c separate; --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source separate or =; --exec-path/--list-cmds attached; the flag options), on the words as written and in canonical form; an unknown option makes every later `config` word a candidate. `git config` writes are parsed (2.46+ set/rename-section subcommands, --add/--replace-all, read modes --get*/--list/--unset*/--edit, value options -f/--file/--blob/--type/--default/--comment/--value/--url; an unknown option makes every key-shaped word a candidate). Keys are judged by pattern over git-config(1): a `!` or ext:: value; every key of alias/pager/include/includeIf/hook/filter; any name ending in command/cmd/program/prog/helper/driver/editor/pager/askPass/gitProxy/hook/hooksPath/tunnel/textconv/external/diffFilter/uploadPack/receivePack/smtpServer/httpd/templateDir/fsmonitor/clean/smudge/process/vcs/viewer/browser (a boolean only exempts pager/fsmonitor); <section>.<tool>.path except submodule.<n>.path; protocol.*allow but never; safe.* (security-weakening); remote.*.url/pushurl and url.*.insteadOf (publishing). The same predicate judges -c and --config-env. The old key-list regex rule was removed; core.quotePath, color.pager false, --get/--unset/--list now stay with the classifier (fewer false asks)."
   },
   "T339": {
     "status": "fixed",
@@ -164,8 +176,33 @@
     ],
     "tests": [
       "test/safety-approver.test.ts::T339: invisible and bidirectional characters",
+      "test/safety-floor-r2.test.ts::T339 r2: hidden characters by Unicode property, with the allow-list text needs",
+      "test/safety-floor-r2.test.ts::T339 r2: look-alike hosts and identifiers by script, not by a letter list",
+      "test/verify-security-scratch.test.ts::FIXED T339: a Cyrillic look-alike host, zero-width and filler characters are escalated",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
     ],
-    "note": "commands with bidi, zero-width, word-joiner, BOM, soft-hyphen or tag characters, edits whose new text holds bidi or tag characters (zero-width joiners in emoji stay fine), MCP arguments with them, and host names whose labels mix Latin with Cyrillic, Greek or IPA letters (or are made only of Latin look-alikes under an ASCII TLD) are security-weakening floor hits"
+    "note": "Round 2 (verdict 'wrong'): hidden characters by Unicode property: every Default_Ignorable_Code_Point, Cf, Zl and Zp character and the braille blank, plus controls (and, in commands and URLs, every non-ASCII space), in commands, URLs, edits (new text and written paths), web and MCP arguments. Allow-list (callChecks.ts allowedHidden): ZWJ inside emoji sequences; ZWJ/ZWNJ between letters of scripts that use joiners (Indic, Arabic/Persian …); one VS15/VS16 after a non-ASCII emoji base or a keycap digit; one ideographic variation selector after a CJK ideograph, one Mongolian FVS after a Mongolian letter (runs of selectors are never allowed); a BOM at the start of file text; emoji tag sequences (subdivision flags); Hangul fillers between conjoining jamo; CGJ between marks. Look-alikes by \\p{Script}: a host label mixing Latin with any non-CJK script (UTS #39 highly restrictive) or two non-Latin scripts; a host whose labels are in different scripts (`ѕһор.com`, `example.сом`), punycode labels judged decoded; Latin letters outside ASCII/Latin-1/Extended-A that are not decomposable accented letters (IPA ɡ, small capitals); identifiers/words in commands and edits mixing Latin with Cyrillic/Armenian/other non-CJK scripts; hosts after scheme://, user@, in URL-named MCP arguments, and bare host words in commands (unless the word names an existing file). Documented limits and false asks: Greek mixed into Latin words is not flagged outside hosts (5μs, Δx, αβ-test are routine in code); accented Latin (münchen.de, dot-below letters) is a real IDN and not flagged; a not-yet-existing Cyrillic/Greek file name with a Latin extension in a command (`touch отчёт.txt`) asks; soft hyphens and zero-width spaces pasted into edits or MCP prose now ask."
+  },
+  "T410": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r2.test.ts::T410: project configuration that replaces the program every script or recipe runs under fails closed"
+    ],
+    "note": "A project .npmrc `script-shell` (non-standard shell) or `node-options` that loads code (--require/--import/--loader), yarn's yarnPath/yarn-path, npm --script-shell/--node-options and npm_config_script_shell/node_options/prefix in the environment, and a Makefile SHELL that is not a standard shell or .SHELLFLAGS that are not shell options, make every script/recipe run under a program the floor never sees: scriptBodies reports them as unknown and the prefilter asks. Standard values (script-shell=/bin/bash, node-options=--max-old-space-size=…, SHELL := /bin/bash -euo pipefail) stay ordinary."
+  },
+  "T411": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r2.test.ts::T411: git run in, or pointed at, another repository is judged by that repository"
+    ],
+    "note": "git run in another repository (a nested repo or vendored bare repo in the workspace, or one outside it) runs that repository's configured programs (core.fsmonitor, diff textconv, …) and hooks, which no command-line check sees. gitRepoHit follows every directory a git command may run in (cd/pushd, -C per git's grammar, --git-dir, GIT_DIR on the command or exported on the line; a computed directory checks every repository under the workspace, bounded, failing closed past the bound) and judges the found repository's config with the T338 predicate (remote URLs excluded) and any non-sample hook; the repository the workspace belongs to (and its other worktrees) is skipped. --exec-path=DIR and GIT_EXEC_PATH (git runs its subcommands from DIR) are hits, and GIT_EXEC_PATH/GIT_TEMPLATE_DIR joined the command-valued environment rule."
   }
 }

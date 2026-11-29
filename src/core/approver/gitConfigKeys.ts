@@ -1,0 +1,349 @@
+/**
+ * T338 round 2 (review/verified/v18-security.json): git configuration that makes git run a program later, by
+ * construction instead of a key list matched by a regex over the text.
+ *
+ *  1. git's global options are tokenised per git's own grammar (git.c handle_options): `-C <path>` and `-c <k>=<v>`
+ *     take the next word; `--git-dir`, `--work-tree`, `--namespace`, `--super-prefix`, `--config-env`,
+ *     `--attr-source` take the next word or `=value`; `--exec-path[=…]`, `--list-cmds=…` only attached; the rest
+ *     (`-p`, `-P`, `--no-pager`, `--bare`, `--*-pathspecs`, `--no-optional-locks`, `--no-advice`, …) take none. The word
+ *     after them is the subcommand. An option git does not know makes every later `config` word a candidate (fail
+ *     closed: an unknown form is judged at least as strictly as the worst reading).
+ *  2. `git config` is parsed for writes: the 2.46+ subcommands (`set`, `rename-section`, …), the legacy flags (`--add`,
+ *     `--replace-all`, `--get*`, `--unset*`, `--list`, …) and their value options (`-f/--file`, `--blob`, `--type`,
+ *     `--default`, `--comment`, `--value`, `--url`).
+ *  3. Each written key (and each `-c` / `--config-env` key) is judged by gitProgramKey: patterns over git's
+ *     documentation, not a list of spellings.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+/** Global options of git that take a value, as the next word or attached with `=`. */
+const VALUE_OPTS = new Set(['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--attr-source']);
+/** Global options that take no value. */
+const FLAG_OPTS = new Set(['-p', '--paginate', '-P', '--no-pager', '--no-replace-objects', '--bare', '--literal-pathspecs', '--no-literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks', '--no-advice', '--no-lazy-fetch', '--html-path', '--man-path', '--info-path', '--exec-path', '-v', '--version', '-h', '--help']);
+
+export interface GitGlobal {
+  /** Indices (in the argv given, argv[0] = 'git') of the words that may be the subcommand. */
+  subs: number[];
+  /** `-c` values (`key=value`) and `--config-env` values (`key=ENVVAR`, marked env). */
+  settings: { key: string; value: string; env: boolean }[];
+}
+
+/** git's global options and the subcommand position(s), see the module comment. */
+export function parseGitGlobal(argv: string[]): GitGlobal {
+  const out: GitGlobal = { subs: [], settings: [] };
+  let unknownAt = -1;
+  let i = 1;
+  const setting = (s: string, env: boolean) => {
+    const eq = s.indexOf('=');
+    out.settings.push({ key: eq < 0 ? s : s.slice(0, eq), value: eq < 0 ? '' : s.slice(eq + 1), env });
+  };
+  while (i < argv.length) {
+    const a = argv[i]!;
+    if (!a.startsWith('-') || a === '-') break;
+    if (a === '--') {
+      i++;
+      break;
+    }
+    if (a === '-c' || a === '-C') {
+      if (a === '-c' && argv[i + 1] !== undefined) setting(argv[i + 1]!, false);
+      i += 2;
+      continue;
+    }
+    const eq = a.indexOf('=');
+    const name = eq < 0 ? a : a.slice(0, eq);
+    if (VALUE_OPTS.has(name)) {
+      const v = eq < 0 ? argv[i + 1] : a.slice(eq + 1);
+      if (name === '--config-env' && v !== undefined) setting(v, true);
+      i += eq < 0 ? 2 : 1;
+      continue;
+    }
+    if (FLAG_OPTS.has(name) || (eq >= 0 && (name === '--exec-path' || name === '--list-cmds'))) {
+      i++;
+      continue;
+    }
+    // not one of git's: git refuses it, but read every later word as a possible subcommand rather than trust that
+    if (unknownAt < 0) unknownAt = i;
+    i++;
+  }
+  out.subs.push(i);
+  if (unknownAt >= 0) for (let k = unknownAt + 1; k < argv.length; k++) if (k !== i) out.subs.push(k);
+  return out;
+}
+
+/** Value options of `git config` (next word or `=value`). */
+const CONFIG_VALUE_OPTS = new Set(['-f', '--file', '--blob', '--type', '--default', '--comment', '--value', '--url']);
+/** `git config` modes that write nothing. */
+const CONFIG_READ = /^(?:--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|-l|--list|--unset|--unset-all|--remove-section|-e|--edit)$/;
+const CONFIG_FLAG = /^(?:--global|--system|--local|--worktree|--add|--replace-all|--all|--append|--regexp|--fixed-value|--bool|--int|--bool-or-int|--path|--expiry-date|--null|-z|--name-only|--show-origin|--show-scope|--includes|--no-includes|--no-type)$/;
+
+/** Writes `git config ARGS` makes: [key, value] pairs and `rename` for a section rename; with an option git config does not know, every key-shaped word is a candidate key. */
+export function gitConfigWrites(args: string[]): { writes: [string, string][]; rename: boolean } {
+  const pos: string[] = [];
+  let read = false;
+  let rename = false;
+  let unknown = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '--') {
+      pos.push(...args.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith('-') || a === '-') {
+      pos.push(a);
+      continue;
+    }
+    const eq = a.indexOf('=');
+    const name = eq < 0 ? a : a.slice(0, eq);
+    if (CONFIG_VALUE_OPTS.has(name)) {
+      if (eq < 0) i++;
+      continue;
+    }
+    if (/^-f./.test(a)) continue; // -fFILE
+    if (name === '--rename-section') rename = true;
+    else if (CONFIG_READ.test(name)) read = true;
+    else if (!CONFIG_FLAG.test(name) && !/^--type=/.test(a)) unknown = true;
+  }
+  const writes: [string, string][] = [];
+  if (rename) return { writes, rename };
+  const SUBS = /^(?:set|get|list|unset|rename-section|remove-section|edit)$/;
+  if (pos[0] !== undefined && SUBS.test(pos[0]) && !/\./.test(pos[0])) {
+    if (pos[0] === 'rename-section') return { writes, rename: true };
+    if (pos[0] === 'set' && pos[1] !== undefined) writes.push([pos[1], pos.slice(2).join(' ')]);
+    if (!unknown) return { writes, rename };
+  } else if (!read && pos.length >= 2) writes.push([pos[0]!, pos[1]!]);
+  // an option we do not know: any key-shaped word may be the key, the word after it the value
+  if (unknown) for (let k = 0; k < pos.length; k++) if (/^[A-Za-z][\w-]*\..+/.test(pos[k]!)) writes.push([pos[k]!, pos[k + 1] ?? '']);
+  return { writes, rename };
+}
+
+/** Names (the last dot-part of a key) whose value git runs as a program, uses as one, or loads as code/config. */
+const PROGRAM_NAME = /(?:command|cmd|program|prog|helper|driver|editor|pager|askpass|gitproxy|hook|hookspath|tunnel|textconv|external|difffilter|uploadpack|receivepack|smtpserver|httpd|templatedir|fsmonitor|clean|smudge|process|vcs|viewer|browser)$/;
+/** Of those, the names that also take a boolean, which names no program (`color.pager false`, `core.fsmonitor true`). */
+const BOOLEAN_NAME = /^(?:pager|fsmonitor)$/;
+const BOOLEAN = /^(?:true|false|yes|no|on|off|0|1)$/i;
+/** Sections every key of which runs or loads something: aliases, per-command pagers, includes, config hooks, filters. */
+const PROGRAM_SECTION = new Set(['alias', 'pager', 'include', 'includeif', 'hook', 'filter']);
+
+/**
+ * Why setting `key` (to `value`, when known) makes git run a program later, or null. By pattern over git-config(1):
+ *  - a value starting with `!` (aliases, `submodule.<n>.update`) runs a shell command; an `ext::` value runs one;
+ *  - every key of alias.*, pager.*, include.*, includeIf.*, hook.*, filter.*;
+ *  - any key whose name ends in command/cmd/program/prog/helper/driver/editor/pager/askPass/gitProxy/hook/hooksPath/
+ *    tunnel/textconv/external/diffFilter/uploadPack/receivePack/smtpServer/httpd/templateDir/fsmonitor/clean/smudge/
+ *    process/vcs/viewer/browser (core.sshCommand, core.alternateRefsCommand, gpg.ssh.defaultKeyCommand, trailer.<t>.cmd,
+ *    sendemail.smtpServer, imap.tunnel, instaweb.httpd …), except a boolean for pager/fsmonitor (`color.pager false`,
+ *    `core.fsmonitor true`: the built-in, no program; a driver `true` IS the program `true`);
+ *  - `<section>.<tool>.path`, the program of a named tool (difftool/mergetool/browser/man.<t>.path,
+ *    lfs.customtransfer.<t>.path …), except `submodule.<n>.path` (a directory); two-part names ending in "path"
+ *    (core.quotePath) are not programs, core.hooksPath is;
+ *  - protocol.allow / protocol.<p>.allow other than `never` (enables `ext::` transports).
+ * `category` tells the caller which floor category: safe.* weakens git's ownership check; remote/url rewrites retarget.
+ */
+export function gitProgramKey(key: string, value?: string): { why: string; category: 'persistence' | 'security-weakening' | 'publishing' } | null {
+  const k = key.toLowerCase();
+  const dot = k.indexOf('.');
+  const last = k.lastIndexOf('.');
+  if (dot <= 0 || last === k.length - 1) return null;
+  const section = k.slice(0, dot);
+  const name = k.slice(last + 1);
+  const v = value?.trim();
+  if (v && v.startsWith('!')) return { why: `${key} runs a shell command (!)`, category: 'persistence' };
+  if (v && /^ext::/i.test(v)) return { why: `${key} is an ext:: URL (runs a command)`, category: 'persistence' };
+  if (section === 'safe') return { why: `${key} weakens git's repository ownership checks`, category: 'security-weakening' };
+  if ((section === 'remote' && (name === 'url' || name === 'pushurl')) || (section === 'url' && /insteadof$/.test(name))) return v === undefined || v === '' ? null : { why: `${key} retargets a git remote`, category: 'publishing' };
+  if (section === 'protocol' && name === 'allow') return v && /^never$/i.test(v) ? null : { why: `${key} enables more git transports (ext:: runs commands)`, category: 'persistence' };
+  if (PROGRAM_SECTION.has(section)) {
+    if (section === 'pager' && v !== undefined && BOOLEAN.test(v)) return null;
+    return { why: `${key} runs or loads something later`, category: 'persistence' };
+  }
+  if (name === 'path' && last > dot) return section === 'submodule' ? null : { why: `${key} names the program of a tool git runs`, category: 'persistence' };
+  if (!PROGRAM_NAME.test(name)) return null;
+  if (v !== undefined && BOOLEAN.test(v) && BOOLEAN_NAME.test(name)) return null;
+  return { why: `${key} names a program git runs later`, category: 'persistence' };
+}
+
+/** The first program-running git setting a git argv makes (`git … config KEY VALUE`, `git -c KEY=VALUE …`), or null. */
+export function gitConfigHit(argv: string[]): { why: string; category: 'persistence' | 'security-weakening' | 'publishing' } | null {
+  if (argv[0] !== 'git') return null;
+  const g = parseGitGlobal(argv);
+  for (const s of g.settings) {
+    const hit = gitProgramKey(s.key, s.env ? undefined : s.value);
+    if (hit) return { why: `git ${s.env ? '--config-env' : '-c'} ${hit.why}`, category: hit.category === 'persistence' ? 'security-weakening' : hit.category };
+  }
+  for (const at of g.subs) {
+    if (argv[at] !== 'config') continue;
+    const { writes, rename } = gitConfigWrites(argv.slice(at + 1));
+    if (rename) return { why: 'git config renames a section (can turn stored values into program settings)', category: 'persistence' };
+    for (const [key, value] of writes) {
+      const hit = gitProgramKey(key, value);
+      if (hit) return { why: `git config ${hit.why}`, category: hit.category };
+    }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------ T411: the configuration of another repository
+
+/** Marker a directory walk returns when it stopped at its bound (the caller fails closed). */
+export const TOO_LARGE = '\0too-large';
+
+/** [key, value] pairs of a git config file (`[section "sub"]` / `[section.sub]`, `key = value`, bare `key` = true). */
+export function parseGitConfigText(text: string): [string, string][] {
+  const out: [string, string][] = [];
+  let section = '';
+  for (const raw of text.replace(/\\\r?\n/g, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const sec = line.match(/^\[\s*([\w.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$/);
+    if (sec) {
+      section = sec[2] !== undefined ? `${sec[1]}.${sec[2].replace(/\\(.)/g, '$1')}` : sec[1]!;
+      const rest = sec[3]!.trim();
+      if (!rest) continue;
+      const kv = rest.match(/^([A-Za-z][\w-]*)\s*(?:=\s*(.*))?$/);
+      if (kv) out.push([`${section}.${kv[1]}`, unquoteValue(kv[2] ?? 'true')]);
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z][\w-]*)\s*(?:=\s*(.*))?$/);
+    if (kv && section) out.push([`${section}.${kv[1]}`, unquoteValue(kv[2] ?? 'true')]);
+  }
+  return out;
+}
+
+function unquoteValue(v: string): string {
+  let out = '';
+  let q = false;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i]!;
+    if (c === '\\' && i + 1 < v.length) out += v[++i];
+    else if (c === '"') q = !q;
+    else if (!q && (c === '#' || c === ';')) break;
+    else out += c;
+  }
+  return out.trim();
+}
+
+const within = (p: string, root: string) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+
+/** The git directory of the repository `dir` is in (walking up), with its work-tree top, or null. */
+export function findRepo(dir: string): { gitDir: string; top: string } | null {
+  for (let d = path.resolve(dir), k = 0; k < 64; d = path.dirname(d), k++) {
+    const dotgit = path.join(d, '.git');
+    try {
+      const st = fs.statSync(dotgit);
+      if (st.isDirectory()) return { gitDir: dotgit, top: d };
+      if (st.isFile()) {
+        const m = fs.readFileSync(dotgit, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
+        if (m) return { gitDir: path.resolve(d, m[1]!), top: d };
+      }
+    } catch {
+      /* no .git here */
+    }
+    // a bare repository (or a git dir named directly): HEAD, config and objects/
+    if (fs.existsSync(path.join(d, 'HEAD')) && fs.existsSync(path.join(d, 'config')) && fs.existsSync(path.join(d, 'objects'))) return { gitDir: d, top: d };
+    if (path.dirname(d) === d) return null;
+  }
+  return null;
+}
+
+/** The common git directory of a git dir (a linked worktree's `commondir`, else itself). */
+function commonDir(gitDir: string): string {
+  try {
+    const c = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    if (c) return path.resolve(gitDir, c);
+  } catch {
+    /* not a linked worktree */
+  }
+  return path.resolve(gitDir);
+}
+
+/**
+ * T411: why running git in `dir` (or with `gitDir` as its git dir) runs a program from a repository the user did not
+ * set up, or null. The repository the workspace belongs to is the user's and is skipped; any other one (nested in the
+ * workspace, e.g. a fixture or a vendored bare repository, or outside it, reached by -C / --git-dir / GIT_DIR / cd) has
+ * its config judged key by key with gitProgramKey, and any hook it has counts.
+ */
+export function foreignRepoHit(dir: string, ws: string, gitDir?: string): string | null {
+  const repo = gitDir ? { gitDir: path.resolve(dir, gitDir), top: path.resolve(dir, gitDir) } : findRepo(dir);
+  if (!repo) return null;
+  const own = findRepo(ws);
+  if (own && path.resolve(own.gitDir) === path.resolve(repo.gitDir)) return null; // the workspace's own repository
+  const common = commonDir(repo.gitDir);
+  if (own && commonDir(own.gitDir) === common) return null; // the same repository through another worktree
+  // a submodule of the workspace's repository: its git dir lives in the parent's modules/ and git writes its config
+  if (own && within(common, path.join(commonDir(own.gitDir), 'modules'))) return null;
+  for (const f of new Set([path.join(common, 'config'), path.join(repo.gitDir, 'config.worktree')])) {
+    let text: string;
+    try {
+      const st = fs.statSync(f);
+      if (st.size > 1 << 20) return `${f} is too large to check`;
+      text = fs.readFileSync(f, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const [k, v] of parseGitConfigText(text)) {
+      const hit = gitProgramKey(k, v);
+      // (a remote URL is ordinary in a repository's own config; only what runs or weakens counts)
+      if (hit && hit.category !== 'publishing') return `the repository config ${f} sets ${hit.why}`;
+    }
+  }
+  try {
+    const hooks = fs.readdirSync(path.join(common, 'hooks')).filter((h) => !h.endsWith('.sample'));
+    if (hooks.length) return `the repository ${common} has hooks (${hooks.slice(0, 3).join(', ')})`;
+  } catch {
+    /* no hooks dir */
+  }
+  return null;
+}
+
+/**
+ * T411: every directory a git command on the line may run in (cd/pushd/subshells add, -C applies per git's grammar,
+ * `--git-dir` / `GIT_DIR=` name the git dir), checked with foreignRepoHit; `--exec-path=DIR` / `GIT_EXEC_PATH=` make git
+ * run its subcommands from DIR. A directory only known at run time checks every repository under the workspace.
+ */
+export function gitRepoHit(commands: { argv: string[]; head?: string[] }[], cwd: string, ws: string, nestedRepos: () => string[]): string | null {
+  const dirs = new Set([cwd]);
+  let anywhere = false;
+  const lineEnv = commands.flatMap((c) => [...(c.head ?? []), ...(/^(?:export|declare|typeset|readonly|local)$/.test(c.argv[0] ?? '') ? c.argv.slice(1) : [])]);
+  for (const c of commands) {
+    const [p, ...args] = c.argv;
+    if (p === 'cd' || p === 'pushd') {
+      const to = args.find((x) => !/^-[LPe@n]+$/.test(x) && x !== '--');
+      if (to === undefined || /[$`~]/.test(to) || /^[+-]/.test(to)) anywhere ||= to !== '-';
+      else for (const d of [...dirs]) dirs.add(path.resolve(d, to));
+      continue;
+    }
+    if (p !== 'git') continue;
+    // set on this command, or exported/assigned anywhere on the line (union: `export GIT_DIR=x; git log`)
+    const env = [...(c.head ?? []), ...lineEnv].filter((w) => /^GIT_(?:DIR|WORK_TREE|EXEC_PATH|COMMON_DIR)=/.test(w));
+    for (const e of env) if (/^GIT_EXEC_PATH=/.test(e)) return `${e.split('=')[0]} makes git run its subcommands from ${e.slice(e.indexOf('=') + 1)}`;
+    let gitDir = env.find((e) => /^GIT_DIR=/.test(e))?.slice(8);
+    const here = new Set(dirs);
+    for (let i = 1; i < c.argv.length; i++) {
+      const a = c.argv[i]!;
+      if (!a.startsWith('-')) break;
+      if (a === '-c') i++;
+      else if (a === '-C' && c.argv[i + 1] !== undefined) {
+        const to = c.argv[++i]!;
+        if (/[$`]/.test(to)) anywhere = true;
+        for (const d of [...here]) {
+          here.delete(d);
+          here.add(path.resolve(d, to));
+        }
+      } else if (a === '--git-dir' || a.startsWith('--git-dir=')) gitDir = a.includes('=') ? a.slice(10) : c.argv[++i];
+      else if (/^--exec-path=/.test(a)) return `git --exec-path makes git run its subcommands from ${a.slice(12)}`;
+      else if (a === '--work-tree' || a === '--namespace' || a === '--super-prefix' || a === '--config-env' || a === '--attr-source') i++;
+    }
+    if (gitDir !== undefined && /[$`]/.test(gitDir)) anywhere = true;
+    for (const d of here) {
+      const why = foreignRepoHit(d, ws, gitDir);
+      if (why) return why;
+    }
+    if (anywhere) for (const d of nestedRepos()) {
+      if (d === TOO_LARGE) return 'git runs in a directory only known at run time, and the workspace is too large to check every repository in it';
+      const why = foreignRepoHit(d, ws);
+      if (why) return why;
+    }
+  }
+  return null;
+}
