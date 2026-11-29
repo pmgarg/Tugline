@@ -12,7 +12,11 @@
       "test/parity/parity.test.ts",
       "test/lsp-parity.test.ts",
       "docs/USER_GUIDE.md",
-      "docs/DEPENDENCIES.md"
+      "docs/DEPENDENCIES.md",
+      "src/core/tools/notebook.ts",
+      "src/core/agent/agent.ts",
+      "src/core/checkpoint/index.ts",
+      "src/core/docs/register.ts"
     ],
     "tests": [
       "test/lsp-parity.test.ts::F026: Python uses pyright from PATH with no configuration",
@@ -20,9 +24,12 @@
       "test/lsp-parity.test.ts::F026: an edit that breaks the code shows up as a diagnostic",
       "test/lsp-parity.test.ts::F026: least-recently-used documents are closed",
       "test/lsp-parity.test.ts::F026: pyright settings work without a pyrightconfig",
-      "test/parity/parity.test.ts::bar: a Python language server (pyright) and document sync"
+      "test/parity/parity.test.ts::bar: a Python language server (pyright) and document sync",
+      "test/lsp-parity.test.ts::F026: an apply_patch edit is synced to pyright (didChange v2 + didSave; a deleted file didClose)",
+      "test/lsp-parity.test.ts::F026: an apply_patch that fails while writing is rolled back in the language server too",
+      "test/lsp-parity.test.ts::N46 AC2: a rename is applied across files"
     ],
-    "note": "pyright-langserver is used for Python when on PATH outside the workspace (or lsp.servers.python) with python.analysis settings, src/ and venv detection (no pyrightconfig needed); LspClient syncs documents from Tugline's own writes (didOpen on first touch, didChange v+1 and didSave from fs.ts commit and code_apply via servers.documentWritten, didClose at stop and on LRU eviction at lsp.maxOpenDocuments), post-edit verification waits for the publish that answers the hook's change; without a server a one-line note says name matching is used. Outside the lsp area: src/core/tools/fs.ts commit() calls documentWritten (one line)."
+    "note": "pyright-langserver is used for Python when on PATH outside the workspace (or lsp.servers.python) with python.analysis settings, src/ and venv detection (no pyrightconfig needed); LspClient syncs documents from Tugline's own writes (didOpen on first touch, didChange v+1 and didSave from fs.ts commit and code_apply via servers.documentWritten, didClose at stop and on LRU eviction at lsp.maxOpenDocuments), post-edit verification waits for the publish that answers the hook's change; without a server a one-line note says name matching is used. Outside the lsp area: src/core/tools/fs.ts commit() calls documentWritten (one line). v18-function fix: apply_patch's writeAllOrNone (disk host: staged files renamed into place) and its rollback (host.writeText / host.delete) never told the server, so with lsp.diagnostics false the open document kept the old text. Now every write path goes through one sync point, servers.fileChanged (text = didChange+didSave for an open document, null = didClose plus a watched-file deletion via the new LspClient.documentDeleted): fs.ts lspFileChanged from commit, apply_patch's rename, deletes and rollback; notebook_edit; code_apply (documentWritten); /undo (Agent.undo); checkpoint restores with an agent (/rewind, tug serve); /doc. Tests with pyright (skip only without it): an apply_patch update + delete is seen by the server (didChange v2, didSave, didClose old.py; references include the patched use) with and without lsp.diagnostics; a write failure mid-patch puts the open document back (v3 = original text); restore and undo sync the TS server. All four new/extended tests fail on the old code."
   },
   "F027": {
     "status": "fixed",

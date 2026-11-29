@@ -67,6 +67,11 @@ export interface ToolDefinition<A = Record<string, unknown>> {
   title?: (args: A) => string;
   /** Safe to run in parallel with other read-only calls. */
   readOnly?: boolean;
+  /**
+   * Let tool search (agent.toolSearch) defer this tool behind `tool_search` when the tool set is large. Default false:
+   * the application's own tools are always sent to the model, whatever the number of harness tools.
+   */
+  defer?: boolean;
   run: (args: A, ctx: ToolContext) => Promise<ToolOutput | string> | ToolOutput | string;
 }
 
@@ -80,6 +85,7 @@ export function defineTool<A = Record<string, unknown>>(d: ToolDefinition<A>): T
     parameters: d.parameters,
     kind: d.kind,
     readOnly: d.readOnly,
+    core: !d.defer,
     permissionInput: d.permission,
     title: d.title ?? ((a) => `${d.name}(${JSON.stringify(a ?? {}).slice(0, 120)})`),
     run: async (a, ctx) => {
@@ -87,6 +93,15 @@ export function defineTool<A = Record<string, unknown>>(d: ToolDefinition<A>): T
       return typeof r === 'string' ? { output: r } : r;
     },
   };
+}
+
+/**
+ * The application's tools stay loaded when tool search defers harness tools (T420): an app passes a tool because its
+ * task needs it, and a model that never calls `tool_search` would otherwise not see it. `core: false` (or
+ * `defineTool({defer: true})`) opts out.
+ */
+function appTool(t: ToolDef<any>): ToolDef<any> {
+  return t.core === undefined ? { ...t, core: true } : t;
 }
 
 // ------------------------------------------------------------ skills
@@ -192,7 +207,7 @@ export async function createAgent(o: CreateAgentOptions = {}): Promise<Agent> {
   };
   let agent: Agent;
   try {
-    agent = await Agent.create({ surface: 'application (Tugline SDK)', ...o.agentOptions, workspace, config, ui, mcp: o.mcp, extraTools: [...(o.agentOptions?.extraTools ?? []), ...(o.tools ?? [])] });
+    agent = await Agent.create({ surface: 'application (Tugline SDK)', ...o.agentOptions, workspace, config, ui, mcp: o.mcp, extraTools: [...(o.agentOptions?.extraTools ?? []), ...(o.tools ?? []).map(appTool)] });
   } catch (e) {
     rmSkills();
     throw e;

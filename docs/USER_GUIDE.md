@@ -413,7 +413,7 @@ Auto-allowed commands still run in the OS sandbox, still go through budget admis
 
 ```jsonc
 "autoMode": {
-  "profile": "small",              // classifier profile (default: approver.profile, routing.approver, smallProfile, main)
+  "profile": "small",              // classifier profile (then approver.profile, routing.approver, smallProfile, main)
   "stage1TimeoutMs": 20000, "stage2TimeoutMs": 60000,
   "stage1MaxTokens": 24, "stage2MaxTokens": 400,
   "thinking": "off",               // off: ask the server to switch thinking off (Ollama: reasoning_effort "none")
@@ -432,7 +432,7 @@ Auto-allowed commands still run in the OS sandbox, still go through budget admis
 ```jsonc
 "approver": { "enabled": true, "profile": "company-small" }
 ```
-Off by default. In `ask` and `acceptEdits` modes, when the policy would ask, a small model judges the call against a fixed rubric. A deterministic prefilter runs first and always escalates destructive, credential, exfiltration, publishing, persistence and security-weakening actions to you; the model can never approve those. A classifier `deny` blocks the call (`approver.honorDeny: false` makes it ask instead). Hard denies never reach the classifier. Every decision is an event and is journaled. It uses `approver.profile`, else `routing.approver`, else `smallProfile`, else the main model.
+Off by default. In `ask` and `acceptEdits` modes, when the policy would ask, a small model judges the call against a fixed rubric. A deterministic prefilter runs first and always escalates destructive, credential, exfiltration, publishing, persistence and security-weakening actions to you; the model can never approve those. A classifier `deny` blocks the call (`approver.honorDeny: false` makes it ask instead). Hard denies never reach the classifier. Every decision is an event and is journaled. It uses `autoMode.profile`, else `approver.profile`, else `routing.approver`, else `smallProfile`, else the main model (the first that names a configured profile; see the role table in §7).
 
 ### Untrusted content and outbound actions (`agent.taint`)
 
@@ -727,15 +727,16 @@ Every auxiliary model call has a role, and `smallProfile` serves the ones where 
 |---|---|---|
 | `summarizer` | compaction and auto-memory summaries | `routing.summarizer`, `smallProfile`, main |
 | `explore` | explore subagents | `routing.explore`, `smallProfile`, main |
-| `approver` | the auto-mode classifier | `approver.profile`, `routing.approver`, `smallProfile`, main |
+| `approver` | the approval classifier (auto mode and the approver) | `autoMode.profile`, `approver.profile`, `routing.approver`, `smallProfile`, main |
 | `commit` | commit messages (VS Code) | `routing.commit`, `smallProfile`, main |
 | `docs` | wiki, docs, changelog and `ask` summaries | `docs.profile`, `routing.docs`, `routing.explore`, `smallProfile`, main |
 | `extract` | `web_fetch` page extraction | `routing.extract`, `smallProfile`, main |
 | `planner` | the main loop in plan mode | `routing.planner`, main |
-| `editor` | the apply-edit model | `edit.applyModel`, `routing.editor`, main |
+| `editor` | the apply-edit model (off unless one of its settings names a profile) | `edit.applyModel`, `routing.editor` |
 | `verifier` | the independent goal verifier | `goal.verifierModel`, `routing.verifier`, main |
+| `reviewer` | the independent reviewer before the final answer | `routing.reviewer`, main |
 
-The verifier and the planner never fall back to the small model: a weak verifier would accept work that is not done. Session titles come from the first prompt and make no model call. `tug doctor` lists every role with the profile serving it and the setting that chose it; in VS Code the same list is in the status bar tooltip and in the model button's tooltip.
+The verifier, the reviewer and the planner never fall back to the small model: a weak verifier would accept work that is not done (the goal verifier's checks included; name the small profile in `routing.verifier` if you want it there anyway). A setting that names a profile that does not exist (a typo, a removed profile) is skipped, never used: the role takes the next entry, and `tug doctor`, the VS Code status and the agent's start-up notices warn about it. Every call site resolves its profile through this one table, so what `tug doctor` shows is what runs. Session titles come from the first prompt and make no model call. `tug doctor` lists every role with the profile serving it and the setting that chose it; in VS Code the same list is in the status bar tooltip and in the model button's tooltip.
 
 **A small model for `smallProfile`.** `tug setup` looks at the server's model list after you choose the main model and, when it finds a small sibling, asks: `Suggested small model for summaries, the classifier and commit messages: llama3.1:8b (8B parameters, same llama family). Use it as smallProfile? [y/N]`. `y` writes a second profile on the same endpoint (`<name>-small`) and sets `smallProfile`; anything else sets nothing (`--small-model <id>` names one without asking, `--no-small` skips the question). A sibling is a model of the same family (`llama3.1:70b` and `llama3.2:3b`, `gpt-4o` and `gpt-4o-mini`, `gemini-2.5-pro` and `gemini-2.5-flash`, `claude-sonnet-4.5` and `claude-haiku-4.5`) with 0.5 to 8 billion parameters or `mini`, `flash`, `haiku`, `small`, `lite`, `nano` or `tiny` in its name, never the main model itself and never an embedding, speech, image or moderation model. In VS Code the connection form shows the same suggestion under the model as one button ("Use … for summaries and quick tasks"); clicking it fills the connection's small model (setting `tugline.smallModel`, which becomes a sibling profile named as `smallProfile` on that connection's endpoint and key), and "Remove" takes it away again. Nothing is chosen for you.
 
@@ -883,7 +884,7 @@ Turn on a language server per language (`"lsp": {"servers": {"typescript": true,
 
 **Python (pyright).** With `pyright-langserver` installed outside the workspace (`pip install pyright` or `npm i -g pyright`) and Python files in the project, Python uses it with no configuration: no `lsp.servers` entry and no `pyrightconfig.json` needed. Pyright analyses the whole workspace (a `src/` folder is on the search path when you have no pyright config), resolves imports through the project's virtual environment (`$VIRTUAL_ENV`, else `.venv/`, `venv/` or `env/` in the project: an environment inside the project is read for its packages but never run, unless you allow workspace code), opens files only, and does no network access. `"lsp": {"servers": {"python": false}}` turns it off; `"python": "pyright-langserver --stdio"` or a spec (`settings` for the `python.analysis.*` options) configures it. Without any Python server the `code_*` tools fall back to name matching and say so in one line (`no Python language server found ...`).
 
-**Document sync.** Tugline keeps the server's copy of each document equal to what its own tools wrote: `didOpen` the first time a file is touched (a navigation request or a post-edit check), `didChange` with the next version and `didSave` after every `edit_file`, `multi_edit`, `write_file`, `apply_patch` and `code_apply` write, and `didClose` when the session ends or when more than `lsp.maxOpenDocuments` (default 64) documents are open (the least recently used is closed). So definitions, references, rename previews and the diagnostics in an edit's result always reflect the edit, before anything is saved elsewhere. A server that is not running is not started by an edit.
+**Document sync.** Tugline keeps the server's copy of each document equal to what its own tools wrote: `didOpen` the first time a file is touched (a navigation request or a post-edit check), `didChange` with the next version and `didSave` after every write by Tugline (`edit_file`, `multi_edit`, `write_file`, `apply_patch` and its rollback when a multi-file patch fails part way, `notebook_edit`, `code_apply`, `/undo`, `/rewind` and other checkpoint restores, `/doc`), `didClose` for a file Tugline deletes (an `apply_patch` delete or move, an undone new file), and `didClose` when the session ends or when more than `lsp.maxOpenDocuments` (default 64) documents are open (the least recently used is closed). So definitions, references, rename previews and the diagnostics in an edit's result always reflect the edit, before anything is saved elsewhere. A server that is not running is not started by an edit.
 
 Tools: `code_definition`, `code_references`, `code_symbols`, `code_hover` (`kind`: hover, type_definition, implementation), `code_calls` (incoming / outgoing), `code_diagnostics` (`fixes: true` lists quick fixes with ids), `code_rename_preview` (returns an id), `code_apply` (applies a rename or a fix to every file at once: asked like any edit, protected files refused, a checkpoint first, undo with `/rewind <id>`).
 
@@ -1130,7 +1131,7 @@ The server clones your `origin` and branch into `~/.tugline/remote-workspaces/` 
 ```ts
 import { createAgent, defineTool, defineSkill, run, connect } from 'tugline/sdk';
 ```
-See `examples/sdk/basic.mts`. `defineTool` requires `kind` so you choose the permission class. Without an `onPermission` handler every ask is denied and recorded. The config goes through `loadConfig`, so trust and managed policy apply.
+See `examples/sdk/basic.mts`. `defineTool` requires `kind` so you choose the permission class. Your tools are always sent to the model, also when tool search defers the harness's own tools (more than `agent.toolSearchThreshold` tools); `defineTool({ defer: true, ... })` lets tool search defer one too. Without an `onPermission` handler every ask is denied and recorded. The config goes through `loadConfig`, so trust and managed policy apply.
 
 #### Java SDK
 `sdk/java` is a Java 17+ client for `tug serve` with no runtime dependencies beyond the JDK (`java.net.http`, plus a small hand-written JSON reader and writer). It is built with Maven (`npm run sdk:java`, or `mvn -f sdk/java/pom.xml verify`) and documented in [sdk/java/README.md](../sdk/java/README.md).

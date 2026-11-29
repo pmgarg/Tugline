@@ -19,6 +19,8 @@ import '../src/core/tools/providers.js';
 import { registerCommandWrapper, unregisterCommandWrapper } from '../src/core/tools/shell.js';
 import { PermissionPolicy } from '../src/core/permissions/policy.js';
 import { diskHost } from '../src/core/host/workspace.js';
+import { applyPatchTool, readFileTool } from '../src/core/tools/fs.js';
+import { ReadLedger } from '../src/core/tools/types.js';
 import { Agent } from '../src/core/agent/agent.js';
 import { loadConfig } from '../src/core/config.js';
 import { checkpointsFor } from '../src/core/checkpoint/index.js';
@@ -201,10 +203,19 @@ test('N46 AC2: a rename is applied across files through the permission engine wi
     const cp = /Checkpoint (\S+) was taken first: undo with \/rewind \1/.exec(applied)?.[1];
     assert.ok(cp, applied);
     // undo through the checkpoint: both files back
-    const r = await checkpointsFor(agent.config, ws).restore(cp!, { conversation: false } as any);
+    const [ts] = sessionClients(agent.sessionId);
+    assert.match(ts!.openText(path.join(ws, 'src/main.ts'))?.text ?? '', /sumAreas/, 'code_apply synced the server');
+    const r = await checkpointsFor(agent.config, ws).restore(cp!, { conversation: false, agent } as any);
     assert.ok(r.restored.length >= 2, JSON.stringify(r));
     assert.equal(fs.readFileSync(path.join(ws, 'src/shape.ts'), 'utf8'), before.shape);
     assert.equal(fs.readFileSync(path.join(ws, 'src/main.ts'), 'utf8'), before.main);
+    // F026: the restore reaches the language server too (the open document is the restored text, saved)
+    assert.equal(ts!.openText(path.join(ws, 'src/main.ts'))?.text, before.main, `restore synced the server: ${ts!.syncLog.join(' | ')}`);
+    // and so does /undo of an agent edit (agent.undo writes the file back itself)
+    const mainAbs = path.join(ws, 'src/main.ts');
+    (agent as any).editHistory.push({ path: mainAbs, before: before.main.replace('Circle(2)', 'Circle(3)'), after: before.main });
+    assert.deepEqual(agent.undo().restored, ['src/main.ts']);
+    assert.match(ts!.openText(mainAbs)?.text ?? '', /Circle\(3\)/, `undo synced the server: ${ts!.syncLog.join(' | ')}`);
     // an id is single-use and stale content is refused
     assert.equal(applyNavEdits('ab\ncd\n', [{ path: 'x', line: 2, col: 1, endLine: 2, endCol: 2, newText: 'X' }]), 'ab\nXd\n');
   } finally {
@@ -570,6 +581,86 @@ test('F026: document sync: didOpen on first touch, didChange with the next versi
   }
   assert.ok(log.includes('didClose app.py'), `didClose at session end: ${log.join(' | ')}`);
   assert.equal(sessionClients(sid).length, 0, 'the server stopped with the session');
+});
+
+// apply_patch (the default edit family of gpt-oss/codex/gpt-N models) writes through writeAllOrNone: staged files renamed
+// into place on disk, deletes, and the rollback. Each of those must reach the server like an edit_file write, also
+// when no post-edit verification (lsp.diagnostics false) happens to read the file again.
+for (const diagnostics of [true, false])
+  test(`F026: an apply_patch edit is synced to pyright (didChange v2 + didSave; a deleted file didClose) and the server sees it (lsp.diagnostics ${diagnostics})`, { timeout: 240_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+    const ws = tmpWorkspace({ ...PY_NOCFG, 'old.py': 'def gone() -> int:\n    return 0\n' });
+    let sid = '';
+    let atEdit: { log: string[]; text?: string; version?: number; oldOpen?: boolean } | undefined;
+    const patch = '*** Begin Patch\n*** Update File: app.py\n@@\n def run() -> int:\n-    return helper(1)\n+    return helper(1) + extra_value()\n+\n+\n+def extra_value() -> int:\n+    return 41\n*** Delete File: old.py\n*** End Patch';
+    const srv = await startMockServer((_b, i) => {
+      if (i === 0) return { toolCalls: [{ name: 'code_definition', arguments: { path: 'app.py', line: 5, symbol: 'helper' } }] };
+      if (i === 1) return { toolCalls: [{ name: 'code_symbols', arguments: { path: 'old.py' } }] };
+      if (i === 2) return { toolCalls: [{ name: 'read_file', arguments: { path: 'app.py' } }] };
+      if (i === 3) return { toolCalls: [{ name: 'read_file', arguments: { path: 'old.py' } }] };
+      if (i === 4) return { toolCalls: [{ name: 'apply_patch', arguments: { patch, input: patch } }] };
+      if (i === 5) {
+        // the patch has returned and nothing asked the server anything since: it must already hold the patched text
+        const [c] = sessionClients(sid);
+        atEdit = { log: [...c!.syncLog], ...c!.openText(path.join(ws, 'app.py')), oldOpen: c!.isOpen(path.join(ws, 'old.py')) };
+        return { toolCalls: [{ name: 'code_references', arguments: { path: 'app.py', line: 8, symbol: 'extra_value' } }] };
+      }
+      return { content: 'done' };
+    });
+    const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'auto', edit: { editFormat: 'apply_patch' }, agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { diagnostics, servers: { python: { command: [PYRIGHT!, '--stdio'] } } } }), mcp: false });
+    sid = agent.sessionId;
+    try {
+      await agent.run('add extra_value, drop old.py');
+      assert.match(fs.readFileSync(path.join(ws, 'app.py'), 'utf8'), /def extra_value/, `the patch applied: ${lastToolResult(srv.requests[5])}`);
+      assert.equal(fs.existsSync(path.join(ws, 'old.py')), false);
+      assert.ok(atEdit, 'reached the turn after the patch');
+      const app = atEdit!.log.filter((l) => /app\.py/.test(l));
+      assert.deepEqual(app.slice(0, 3), ['didOpen app.py v1', 'didChange app.py v2', 'didSave app.py'], `apply_patch synced app.py: ${atEdit!.log.join(' | ')}`);
+      assert.match(atEdit!.text ?? '', /def extra_value/);
+      assert.equal(atEdit!.version, 2);
+      assert.ok(atEdit!.log.includes('didOpen old.py v1') && atEdit!.log.includes('didClose old.py'), `the deleted file was closed: ${atEdit!.log.join(' | ')}`);
+      assert.equal(atEdit!.oldOpen, false);
+      // the server answers from the patched text: the new function and its new use
+      const refs = lastToolResult(srv.requests[6]);
+      assert.match(refs, /via lsp: python/, refs);
+      assert.match(refs, /app\.py:8/, refs);
+      assert.match(refs, /app\.py:5/, `references include the new use: ${refs}`);
+    } finally {
+      await agent.dispose();
+      await srv.close();
+    }
+  });
+
+test('F026: an apply_patch that fails while writing is rolled back in the language server too (the open document is the original text again)', { timeout: 180_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+  const A = 'def a() -> int:\n    return 1\n';
+  const ws = tmpWorkspace({ 'a.py': A, 'b.py': 'def b() -> int:\n    return 2\n' });
+  // an editor-like host (not the disk fast path) whose second write fails: a.py is written, b.py fails, a.py is put back
+  let writes = 0;
+  const host = {
+    kind: 'test-editor',
+    readText: (p: string) => diskHost.readText(p),
+    exists: (p: string) => diskHost.exists(p),
+    delete: (p: string) => diskHost.delete(p),
+    writeText: async (p: string, t: string, o?: { label?: string }) => {
+      if (++writes === 2) throw new Error('the editor refused the write');
+      return diskHost.writeText(p, t, o);
+    },
+  };
+  const ctx = { ...ctxFor(ws, { servers: { python: { command: [PYRIGHT!, '--stdio'] } } }), host, ledger: new ReadLedger() };
+  try {
+    for (const f of ['a.py', 'b.py']) {
+      await codeSymbolsTool.run({ path: f }, ctx);
+      await readFileTool.run({ path: f }, ctx);
+    }
+    const patch = '*** Begin Patch\n*** Update File: a.py\n@@\n-    return 1\n+    return 10\n*** Update File: b.py\n@@\n-    return 2\n+    return 20\n*** End Patch';
+    await assert.rejects(applyPatchTool.run({ patch, input: patch } as any, ctx), /every file already written was put back/);
+    assert.equal(fs.readFileSync(path.join(ws, 'a.py'), 'utf8'), A);
+    const [c] = sessionClients(ctx.sessionId);
+    const a = c!.syncLog.filter((l) => /a\.py/.test(l));
+    assert.deepEqual(a, ['didOpen a.py v1', 'didChange a.py v2', 'didSave a.py', 'didChange a.py v3', 'didSave a.py'], a.join(' | '));
+    assert.equal(c!.openText(path.join(ws, 'a.py'))?.text, A, 'the server holds the rolled-back text');
+  } finally {
+    await stopAllServers();
+  }
 });
 
 test('F026: an edit that breaks the code shows up as a diagnostic in the edit result (pyright, sync-driven, no pyrightconfig)', { timeout: 240_000, skip: need(PYRIGHT, 'pyright') }, async () => {

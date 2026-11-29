@@ -49,7 +49,7 @@ export const ROLE_TABLE: RoleSpec[] = [
   { role: 'editor', what: 'apply-edit model', chain: ['edit.applyModel', 'routing.editor', 'profile'], small: false },
   { role: 'summarizer', what: 'compaction and auto-memory summaries', chain: ['routing.summarizer', 'smallProfile', 'profile'], small: true },
   { role: 'explore', what: 'explore subagents', chain: ['routing.explore', 'smallProfile', 'profile'], small: true },
-  { role: 'approver', what: 'auto-mode classifier', chain: ['approver.profile', 'routing.approver', 'smallProfile', 'profile'], small: true },
+  { role: 'approver', what: 'approval classifier (auto mode and approver)', chain: ['autoMode.profile', 'approver.profile', 'routing.approver', 'smallProfile', 'profile'], small: true },
   { role: 'commit', what: 'commit messages (VS Code)', chain: ['routing.commit', 'smallProfile', 'profile'], small: true },
   { role: 'docs', what: 'wiki, docs, changelog and ask summaries', chain: ['docs.profile', 'routing.docs', 'routing.explore', 'smallProfile', 'profile'], small: true },
   { role: 'extract', what: 'web_fetch page extraction', chain: ['routing.extract', 'smallProfile', 'profile'], small: true },
@@ -61,14 +61,36 @@ export const SMALL_ROLES: ReadonlySet<string> = new Set(ROLE_TABLE.filter((r) =>
 
 const lookup = (cfg: unknown, dotted: string): unknown => dotted.split('.').reduce<any>((o, k) => (o && typeof o === 'object' ? o[k] : undefined), cfg);
 
-/** F014: the profile that serves a role, and the setting that chose it. */
-export function roleProfile(cfg: HarnessConfig, role: string): { role: string; profile: string; source: string } {
+/**
+ * F014: the profile that serves a role, and the setting that chose it. This is the ONLY resolver: the agent's `llmFor`,
+ * both approval classifiers (auto mode and the C3 approver), the goal verifier, docs, commit messages, `tug doctor` and
+ * the VS Code status all call it, so what is reported is what runs. A chain entry that names no configured profile is
+ * skipped (and listed in `ignored`; `roleWarnings` reports it), never used as a name.
+ */
+export function roleProfile(cfg: HarnessConfig, role: string): { role: string; profile: string; source: string; ignored: string[] } {
   const spec = ROLE_TABLE.find((r) => r.role === role);
+  const ignored: string[] = [];
+  let hit: { profile: string; source: string } | undefined;
   for (const src of spec?.chain ?? ['profile']) {
     const v = lookup(cfg, src);
-    if (typeof v === 'string' && v && cfg.profiles?.[v]) return { role, profile: v, source: src === 'profile' ? 'main profile' : src };
+    if (typeof v !== 'string' || !v) continue;
+    if (!cfg.profiles?.[v]) {
+      if (src !== 'profile') ignored.push(`${src} "${v}"`);
+      continue;
+    }
+    hit ??= { profile: v, source: src === 'profile' ? 'main profile' : src };
   }
-  return { role, profile: cfg.profile, source: 'main profile' };
+  return { role, ...(hit ?? { profile: cfg.profile, source: 'main profile' }), ignored };
+}
+/**
+ * F014: which client serves a role, from roleProfile: the shared small client (the role resolved to smallProfile),
+ * the caller's main client (no setting routed it), or a client of its own for the profile a setting named.
+ */
+export function roleClientKind(cfg: HarnessConfig, role: string): { profile: string; source: string; kind: 'small' | 'main' | 'own' } {
+  const { profile, source } = roleProfile(cfg, role);
+  const small = cfg.smallProfile && cfg.profiles?.[cfg.smallProfile] ? cfg.smallProfile : undefined;
+  // "main": nothing routed the role, so it runs on the caller's own model (a subagent's profile, for a subagent)
+  return { profile, source, kind: small && profile === small ? 'small' : source === 'main profile' ? 'main' : 'own' };
 }
 /** F014: every role with its profile (doctor, VS Code status). */
 export function roleReport(cfg: HarnessConfig): { role: string; what: string; profile: string; model: string; source: string }[] {
@@ -76,6 +98,18 @@ export function roleReport(cfg: HarnessConfig): { role: string; what: string; pr
     const p = roleProfile(cfg, r.role);
     return { role: r.role, what: r.what, profile: p.profile, model: cfg.profiles?.[p.profile]?.model ?? '', source: p.source };
   });
+}
+/**
+ * F014: one warning per role setting that names a profile that does not exist (a typo, a removed profile), saying what
+ * serves the roles that read it instead. Printed by `tug doctor`, the VS Code status and logged when an agent starts.
+ */
+export function roleWarnings(cfg: HarnessConfig): string[] {
+  const bySetting = new Map<string, string[]>();
+  for (const r of ROLE_TABLE) {
+    const p = roleProfile(cfg, r.role);
+    for (const s of p.ignored) bySetting.set(s, [...(bySetting.get(s) ?? []), `${r.role}: ${p.profile} via ${p.source}`]);
+  }
+  return [...bySetting].map(([s, uses]) => `${s} names no configured profile and is ignored (${uses.join('; ')})`);
 }
 
 declare module '../config.js' {

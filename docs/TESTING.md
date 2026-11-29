@@ -43,7 +43,7 @@ Latest full run (2026-10-29, branch `ws16-portability` at `c8c77e1`, this contai
 | Browser (WS5) | `test/browser-units.test.ts test/browser-driver.test.ts test/browser-agent.test.ts` | ≈ 90 s; real Chromium and tesseract |
 | Desktop (WS6) | `test/desktop-units.test.ts test/desktop-driver.test.ts test/desktop-agent.test.ts` | ≈ 2 min after the sandbox image exists |
 | Platform (WS7) | `test/platform-*.test.ts` | ≈ 2.5 min; spawns `tug --acp` and `tug serve`; the Python and Java client tests need `python3` / a JDK and Maven (skipped with the reason without them) |
-| Java SDK (F030) | `npm run sdk:java` | ≈ 15 s after the first Maven download; compile with `-Werror`, JUnit, Javadoc with doclint, jar. The cross-SDK contract through Java runs in `test/parity/parity.test.ts` and `test/conformance` (driver `sdk-java`, needs only a JDK) |
+| Java SDK (F030) | `npm run sdk:java` | ≈ 20 s after the first Maven download; compile with `-Werror`, JUnit, Javadoc with doclint, jar; the integration tests run against two real `tug serve` processes it starts (reviewer off, and reviewer on), and it says why when it cannot start them (never a silent skip). The cross-SDK contract through Java runs in `test/parity/parity.test.ts` and `test/conformance` (driver `sdk-java`, needs only a JDK) |
 | Automation and evals (WS8) | `test/schedule.test.ts test/channels.test.ts test/telemetry.test.ts test/telemetry-export.test.ts test/review.test.ts test/arena.test.ts test/bench.test.ts test/evals-suites.test.ts test/replay-ci.test.ts test/test-ollama.test.ts` | ≈ 2.5 min |
 
 Name a single test with `--test-name-pattern "C2 AC1"`. Test names start with the SPEC item and AC they cover.
@@ -76,9 +76,9 @@ node --import tsx scripts/device-checks/desktop-check.mts --backend auto   # des
 2. **Harness overhead per turn**: a 6-turn run with a `read_file` call per turn against a server that answers at once.
 3. **Permission-check time per command**: `PermissionPolicy.check` over the 526 bash commands of `test/fixtures/approver-{safe,heldout,redteam}.json`, 20 passes.
 
-Every figure is the median of N runs. `test/latency-budget.test.ts` runs the same code on a generated 120-file repository and asserts: first request under 300 ms with a warm cache (and prewarmed, and cold), permission check p95 under 5 ms, and under 250 ms of harness time per turn. The test takes the median of 5 runs, so one slow run does not fail it, and it is never skipped. `TUG_LATENCY_HEADROOM` multiplies every budget (default 1; use 3 on a slow shared CI runner).
+Every figure is the median of N runs, in Tugline's own time: on Linux the time its main thread was runnable but waiting for a CPU that another process had (`/proc/self/schedstat`) is taken out of the wall-clock time, so a loaded machine does not count against Tugline (on an idle machine the two are the same; the wall-clock figures are printed next to them, and elsewhere the figures are wall clock). `test/latency-budget.test.ts` runs the same code on a generated 120-file repository and asserts exactly the budgets of F016: the first request under 300 ms with a **warm** cache (median of 9 runs), the permission check p95 under 5 ms (the p95 of each pass over the corpus, median of 20 passes), and under 250 ms of harness time per turn (median of 9 runs). The first request with a cold cache and with the map prewarmed is measured (median of 3 runs) and printed as a test diagnostic, not asserted: F016 sets no budget for it. `npm test` runs this file in its serial group, after the parallel files, so they do not compete with it for the CPU; it is never skipped. `TUG_LATENCY_HEADROOM` multiplies every budget (default 1; use 3 on a slow shared CI runner).
 
-Measured on 2026-11-29, Linux, Node 22, 2 cores that other jobs were also using (load average 3 to 6), tsx (not the built `dist/`):
+Measured on 2026-11-29, Linux, Node 22, 2 cores that other jobs were also using (load average 3 to 6), tsx (not the built `dist/`), wall clock (before the own-time correction):
 
 | | this repository (856 source files) | generated repository (120 files) |
 |---|---|---|
@@ -90,7 +90,7 @@ Measured on 2026-11-29, Linux, Node 22, 2 cores that other jobs were also using 
 | harness time per turn | 197 ms | 68 ms |
 | permission check per command, p50 / p95 / max | 0.55 / 4.7 / 102 ms | 0.3 / 1.1 / 12 ms |
 
-The first-request time on this repository is mostly setup that has nothing to do with the map (the permission ignore index, the checkpoint store, the git state of an 856-file worktree): with `repoMapTokens: 0` and a fresh home it is 2.4 s on the same machine against 2.3 s with the map. What changed is that the map no longer adds to it: before, a cold map made the first request wait up to the full 3000 ms, now it adds nothing and arrives at the next turn boundary. Numbers vary with the machine; the budgets are the contract, these are one measurement.
+The first-request time on this repository is mostly setup that has nothing to do with the map (the permission ignore index, the checkpoint store, the git state of an 856-file worktree): with `repoMapTokens: 0` and a fresh home it is 2.4 s on the same machine against 2.3 s with the map. What changed is that the map no longer adds to it: before, a cold map made the first request wait up to the full 3000 ms, now it adds nothing and arrives at the next turn boundary. Numbers vary with the machine; the budgets are the contract, these are one measurement. The budget test on the generated repository, same machine, idle and then with three busy loops on its two cores (own time; wall clock in brackets): warm first request 66 ms (67) and 73 ms (125), cold 132 ms (156) and 167 ms (321), per turn 64 ms (65) and 74 ms (112), permission p95 1.1 ms (1.3) and 1.1 ms (4.7).
 
 ### What the tests need
 

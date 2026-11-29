@@ -343,6 +343,18 @@ export class LspClient {
     return this.open.get(toUri(abs));
   }
 
+  /**
+   * F026: Tugline deleted `abs` itself (apply_patch, an undo or a rollback of a created file): didClose when the
+   * server had it open, and a watched-file deletion so it drops the file from its project (like a deletion found by
+   * `sync`).
+   */
+  documentDeleted(abs: string): void {
+    if (!this.alive) return;
+    const uri = toUri(abs);
+    this.closeDocument(abs);
+    this.notify('workspace/didChangeWatchedFiles', { changes: [{ uri, type: 3 }] });
+  }
+
   /** didClose one document. */
   closeDocument(abs: string): void {
     const uri = toUri(abs);

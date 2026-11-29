@@ -1,9 +1,7 @@
 /**
  * Independent reviewer probes for Tugline 1.8 (verify-function). Probes that pass document behaviour the builder's tests
- * did not cover; any probe marked FAILING-PROBE reproduces a weak/wrong finding in review/verified/v18-function.json.
- * FAILING-PROBEs carry `todo` so they report "not ok # TODO" without failing `npm test`; a fix makes them pass (then drop
- * the todo). The Java probes run Maven against `tug serve` and need TUG_VERIFY_JAVA=1:
- *   TUG_VERIFY_JAVA=1 node --import tsx --test --test-force-exit test/verify-function-scratch.test.ts
+ * did not cover. The FAILING-PROBEs that reproduced the weak findings (F014, F026, F030) were fixed and moved into the
+ * real test files (see the notes where they were); every probe left here passes.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -60,107 +58,16 @@ test('probe F013: a deleted file leaves the map; a same-size edit with a new mti
 // ------------------------------------------------------------ F021: probe 'agent.maxCostUsd at the root bounds the spend …' was promoted to
 // test/nesting.test.ts ("F021: agent.maxCostUsd is carved down to depth 3 …", "F021: … parallel siblings …").
 
-// ------------------------------------------------------------ F030: FAILING-PROBE. The Java SDK's integration test (test/platform-sdk.test.ts F030)
-// fails on feat/1.8 because `tug serve` now runs the independent reviewer by default ("auto"); the same run with
-// agent.review "off" in the user config passes. Reproduces: expected <[bash]> but was <[bash, bash]>.
-import os from 'node:os';
-import { spawn, spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-const TSX = pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href;
-const CLI = path.resolve('src/cli/main.ts');
-const hasMvn = spawnSync('mvn', ['-v']).status === 0 && spawnSync('javac', ['-version']).status === 0;
-async function javaServeRun(review: 'off' | undefined): Promise<{ status: number | null; out: string }> {
-  const ws = tmpWorkspace({});
-  const llm = await startMockServer((body) => {
-    const last = body.messages.at(-1);
-    if (last.role === 'user' && !String(last.content).startsWith('Before finishing')) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo java > java-made.txt' } }] };
-    return { content: 'JAVA-OK' };
-  });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sdk-home-'));
-  if (review) {
-    fs.mkdirSync(path.join(home, '.tugline'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify({ agent: { review } }));
-  }
-  const token = 'java-test-token-' + Math.random().toString(36).slice(2);
-  const env = { ...process.env, HOME: home, TUG_HOME: path.join(home, '.tugline'), TUG_BASE_URL: llm.url, TUG_MODEL: 'mock-model', TUG_API_KEY: 'mock-api-key', TUG_CONTEXT_WINDOW: '32768', TUG_MAX_OUTPUT_TOKENS: '1024', TUG_SERVER_TOKEN: token };
-  const serve = spawn(process.execPath, ['--import', TSX, CLI, 'serve', '--port', '0'], { env, cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
-  let err = '';
-  try {
-    const url = await new Promise<string>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`tug serve did not start: ${err}`)), 30_000);
-      serve.stderr.on('data', (d) => {
-        err += d;
-        const m = err.match(/listening on (ws:\/\/127\.0\.0\.1:\d+)/);
-        if (m && /token: /.test(err)) (clearTimeout(t), resolve(m[1]!));
-      });
-    });
-    return await new Promise((resolve) => {
-      const c = spawn('mvn', ['-B', '-ntp', '-o', '-f', path.resolve('sdk/java/pom.xml'), 'test', '-Dtest=ServeIntegrationTest'], { env: { ...process.env, TUG_SERVER_URL: url, TUG_SERVER_TOKEN: token, TUG_TEST_WORKSPACE: ws }, stdio: ['ignore', 'pipe', 'pipe'] });
-      let out = '';
-      c.stdout.on('data', (d) => (out += d));
-      c.on('close', (status) => resolve({ status, out }));
-    });
-  } finally {
-    serve.kill('SIGTERM');
-    await new Promise((r) => serve.once('close', r));
-    await llm.close();
-  }
-}
-test('probe F030: the Java integration test passes with agent.review "off" (control)', { skip: !hasMvn || !process.env.TUG_VERIFY_JAVA ? 'set TUG_VERIFY_JAVA=1 (runs Maven against tug serve)' : false, timeout: 300_000 }, async () => {
-  const r = await javaServeRun('off');
-  assert.equal(r.status, 0, r.out.split('\n').filter((l) => /ERROR|Tests run/.test(l)).join('\n'));
-});
-test('FAILING-PROBE F030: the Java integration test with the default config (reviewer "auto") — as test/platform-sdk.test.ts runs it', { todo: 'FAILING-PROBE (weak F030)', skip: !hasMvn || !process.env.TUG_VERIFY_JAVA ? 'set TUG_VERIFY_JAVA=1 (runs Maven against tug serve)' : false, timeout: 300_000 }, async () => {
-  const r = await javaServeRun(undefined);
-  assert.equal(r.status, 0, r.out.split('\n').filter((l) => /ERROR|Tests run/.test(l)).join('\n'));
-});
+// F030 (the Java integration test failed with the reviewer on by default): fixed; the servers are in
+// scripts/sdk-java-serve.mjs (agent.review "off" for ServeIntegrationTest, the default for ServeReviewIntegrationTest),
+// run by test/platform-sdk.test.ts "F030: the Java SDK passes its integration tests" and `npm run sdk:java`.
+import { spawnSync } from 'node:child_process';
 
 // ------------------------------------------------------------ F025: probe '--live <profile>' was promoted to test/redteam-heldout.test.ts
 // ("F025: `npm run redteam -- --live <profile>` end to end …").
 
-// ------------------------------------------------------------ F026: FAILING-PROBE. apply_patch writes (disk host) never reach the language server.
-// src/core/tools/fs.ts writeAllOrNone: on a disk host the staged files are renamed into place (fs.renameSync) and
-// commit() (the only caller of documentWritten) is never called, so the edit sends no didChange/didSave. With
-// lsp.diagnostics on, the post-edit verification happens to send didChange from disk (still no didSave); with
-// lsp.diagnostics false the open document stays at v1 with the old text, so references/diagnostics on other files miss
-// the agent's own edit. The rollback path (host.writeText) has the same gap. gpt-oss/codex/gpt-N models get apply_patch
-// by default (edit/routing.ts autoEditFormat).
-import { sessionClients, whichBin } from '../src/core/nav/servers.js';
-const PYRIGHT = whichBin('pyright-langserver') ?? (fs.existsSync(path.join(os.homedir(), '.local/bin/pyright-langserver')) ? path.join(os.homedir(), '.local/bin/pyright-langserver') : null);
-for (const diagnostics of [true, false])
-test(`FAILING-PROBE F026: an apply_patch edit is synced to pyright (didChange v2 + didSave) like an edit_file edit (lsp.diagnostics ${diagnostics})`, { todo: 'FAILING-PROBE (weak F026)', timeout: 240_000, skip: PYRIGHT ? false : 'no pyright' }, async () => {
-  const ws = tmpWorkspace({
-    'util.py': 'def helper(x: int) -> int:\n    return x + 1\n',
-    'app.py': 'from util import helper\n\n\ndef run() -> int:\n    return helper(1)\n',
-  });
-  let sid = '';
-  let atEdit: { log: string[]; text?: string; version?: number } | undefined;
-  let patchResult = '';
-  const patch = '*** Begin Patch\n*** Update File: app.py\n@@\n def run() -> int:\n-    return helper(1)\n+    return helper(1) + extra_value()\n+\n+\n+def extra_value() -> int:\n+    return 41\n*** End Patch';
-  const srv = await startMockServer((b, i) => {
-    if (i === 0) return { toolCalls: [{ name: 'code_definition', arguments: { path: 'app.py', line: 5, symbol: 'helper' } }] };
-    if (i === 1) return { toolCalls: [{ name: 'read_file', arguments: { path: 'app.py' } }] };
-    if (i === 2) return { toolCalls: [{ name: 'apply_patch', arguments: { patch, input: patch } }] };
-    if (i === 3) {
-      patchResult = String(b.messages.filter((m: any) => m.role === 'tool').at(-1)?.content ?? '');
-      const [c] = sessionClients(sid);
-      atEdit = { log: [...c!.syncLog], ...c!.openText(path.join(ws, 'app.py')) };
-    }
-    return { content: 'done' };
-  });
-  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'auto', edit: { editFormat: 'apply_patch' }, agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { diagnostics, servers: { python: { command: [PYRIGHT!, '--stdio'] } } } }), mcp: false });
-  sid = agent.sessionId;
-  try {
-    await agent.run('add extra_value');
-    assert.match(fs.readFileSync(path.join(ws, 'app.py'), 'utf8'), /def extra_value/, `the patch applied: ${patchResult}`);
-    assert.ok(atEdit, 'reached the turn after the patch');
-    assert.ok(atEdit!.log.includes('didChange app.py v2') && atEdit!.log.includes('didSave app.py'), `apply_patch was not synced: ${atEdit!.log.join(' | ')}`);
-    assert.match(atEdit!.text ?? '', /def extra_value/);
-  } finally {
-    await agent.dispose();
-    await srv.close();
-  }
-});
+// F026 (apply_patch writes never reached the language server): fixed; moved to test/lsp-parity.test.ts "F026: an
+// apply_patch edit is synced to pyright" (both lsp.diagnostics values) and the rollback test next to it.
 
 // ------------------------------------------------------------ T361: the cancelled sandboxed command does not survive the cancel (no orphan)
 const bwrapOk = process.platform === 'linux' && spawnSync('bwrap', ['--ro-bind', '/', '/', '--unshare-all', '--die-with-parent', 'true'], { stdio: 'ignore' }).status === 0;
@@ -236,25 +143,5 @@ test('probe F023: the merge queue never loses an untracked file, a staged edit o
   assert.doesNotMatch(res.U!, /^merged/, res.U);
 });
 
-// ------------------------------------------------------------ F014: FAILING-PROBE. `tug doctor` / VS Code report a classifier profile the classifier does not use.
-// roleProfile (settings.ts ROLE_TABLE, what doctor and the VS Code status print) skips a chain entry that names no
-// configured profile; the auto-mode classifier (approver/automode.ts:115 autoModeConfig, then stageFnFor:699) takes
-// approver.profile ?? routing.approver ?? smallProfile literally and, when that name is not a profile, falls back to
-// smallLlm. With approver.profile = a typo and routing.approver = "big", doctor says "approver: big via
-// routing.approver" while the classifier runs on the small model (the T360 bug pattern, in the approver role).
-// approver/index.ts:60 (approverConfig) has the same `??` chain.
-import { autoModeConfig } from '../src/core/approver/automode.js';
-import { roleProfile } from '../src/core/context/settings.js';
-import { defaultConfig } from '../src/core/config.js';
-test('FAILING-PROBE F014: the profile doctor reports for the classifier is the one the classifier uses', { todo: 'FAILING-PROBE (weak F014)' }, () => {
-  const c: any = defaultConfig();
-  c.profiles = { default: { model: 'main-model' }, small: { model: 'small-model' }, big: { model: 'big-model' } };
-  c.smallProfile = 'small';
-  c.approver = { profile: 'typo-profile' };
-  c.routing = { approver: 'big' };
-  const reported = roleProfile(c, 'approver').profile; // what tug doctor / VS Code show
-  const conf = autoModeConfig(c);
-  // stageFnFor (automode.ts:699): a conf.profile that names no profile runs on smallLlm (here: "small")
-  const used = conf.profile && c.profiles[conf.profile] ? conf.profile : c.smallProfile;
-  assert.equal(used, reported, `doctor reports approver: ${reported}, the classifier runs on ${used}`);
-});
+// F014 (doctor and the classifier disagreed on a typo profile): fixed; moved to test/speed.test.ts "F014: for every
+// role the profile the code calls equals what roleProfile reports".

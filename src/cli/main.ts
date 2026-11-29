@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url';
 import { stdin, stdout } from 'node:process';
 import { Agent, bundledDirs, type AgentUI } from '../core/agent/agent.js';
 import { defaultConfig, loadConfig, readUserConfigFile, resolveProfile, trustWorkspace, writeStarterConfig, type HarnessConfig, type HookConfig } from '../core/config.js';
-import { roleReport } from '../core/context/settings.js';
+import { roleReport, roleWarnings } from '../core/context/settings.js';
 import { suggestSmallModel } from '../core/llm/sibling.js';
 import { addPendingProjectHooks, hookHash, isHookApproved, type ProjectHook } from '../core/agent/hooks.js';
 import { Journal } from '../core/agent/journal.js';
@@ -629,6 +629,7 @@ async function cmdDoctor(cfg: HarnessConfig, workspace: string): Promise<void> {
   // F014: which profile serves each model role, and the setting that chose it
   stdout.write(`${c.bold('model roles')}\n`);
   for (const r of roleReport(cfg)) stdout.write(`  ${r.role.padEnd(11)} ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''}  ${c.dim(`via ${r.source}; ${r.what}`)}\n`);
+  for (const w of roleWarnings(cfg)) stdout.write(`  ${c.yellow(`warning: ${w}`)}\n`);
   if (!cfg.smallProfile) stdout.write(`  ${c.dim('no smallProfile set: summaries, classifier, commit messages, docs and web extraction use the main model (tug setup suggests a small one)')}\n`);
   // RC7: the OS certificate store (review F13)
   if (caStatus) stdout.write(`${c.bold('certificates')} ${caStatus.applied ? c.green(describeSystemCa(caStatus)) : c.yellow(describeSystemCa(caStatus))}\n`);

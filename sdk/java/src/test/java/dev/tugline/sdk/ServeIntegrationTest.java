@@ -14,14 +14,16 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 
 /**
- * The client against a real {@code tug serve}. Run by test/platform-sdk.test.ts, which starts the server with a
- * mock LLM and sets TUG_SERVER_URL, TUG_SERVER_TOKEN and TUG_TEST_WORKSPACE. The mock LLM makes one bash call
- * ({@code echo java > java-made.txt}) and then answers "JAVA-OK". Without those variables the tests are skipped.
+ * The client against a real {@code tug serve}. Started by scripts/sdk-java-serve.mjs (through {@code npm run sdk:java}
+ * or test/platform-sdk.test.ts), which runs the server with a mock LLM and {@code agent.review: "off"} (these tests
+ * test the SDK's protocol; a reviewed run is ServeReviewIntegrationTest) and sets TUG_SERVER_URL, TUG_SERVER_TOKEN and
+ * TUG_TEST_WORKSPACE. The mock LLM makes one bash call ({@code echo java > java-made.txt}) and then answers "JAVA-OK".
+ * Without those variables the tests are skipped.
  */
 class ServeIntegrationTest {
   private static String env(String k) {
     String v = System.getenv(k);
-    assumeTrue(v != null && !v.isEmpty(), k + " is not set: run through test/platform-sdk.test.ts");
+    assumeTrue(v != null && !v.isEmpty(), k + " is not set: run through npm run sdk:java or test/platform-sdk.test.ts");
     return v;
   }
 

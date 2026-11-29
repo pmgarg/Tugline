@@ -12,6 +12,7 @@ import { chromium, type Browser, type Page } from 'playwright';
 import { resolveExecutable } from '../src/core/automation/browser/launch.js';
 import { PROVIDERS } from '../vscode/src/connections.js';
 import { goalLine, reviewLine } from '../vscode/src/coreBridge.js';
+import { suggestSmallModel } from '../src/core/llm/sibling.js';
 
 const MEDIA = path.resolve('vscode/media');
 const CODICONS = [path.resolve('vscode/node_modules/@vscode/codicons/dist/codicon.css'), path.join(MEDIA, 'codicons/codicon.css')].find((f) => fs.existsSync(f));
@@ -228,6 +229,71 @@ test('webview: connections are added, tested and switched in the panel (no comma
     assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `no page scroll at ${w}px`);
     assert.ok(await p.$eval('#estop', (e) => e.getBoundingClientRect().right <= window.innerWidth + 1), `the header fits at ${w}px`);
   }
+  await p.close();
+});
+
+test('webview: F015 the form suggests a small sibling model as one button; one click accepts it, Remove takes it away, nothing is chosen by itself', async () => {
+  const p = await open();
+  await p.click('nav.views [data-view="settings"]');
+  await post(p, { type: 'connections', list: [CONNS[0], { ...CONNS[1], smallModel: 'qwen3:1.7b' }], providers: PROVIDERS, locked: {} });
+  await p.click('[data-c="add"]');
+  await post(p, { type: 'connLocal', servers: [] });
+  await p.click('.tile[data-p="custom"]');
+  await p.fill('#cfUrl', 'https://gw.example.com/v1');
+  await p.waitForTimeout(800);
+  const req = (await posted(p, 'conn')).filter((m: any) => m.action === 'models').at(-1) as any;
+  const models = ['llama-3.3-70b', 'llama-3.2-3b', 'qwen3-coder-480b', 'bge-m3'];
+  await post(p, { type: 'connModels', reqId: req.reqId, models: models.map((id) => ({ id, tools: id !== 'bge-m3' })) });
+  await p.click('#cfModel');
+  await p.click('#cfList .mo[data-model="llama-3.3-70b"]');
+  // the panel asks the host for a suggestion for the chosen model, with the server's list
+  const ask = (await posted(p, 'conn')).filter((m: any) => m.action === 'suggestSmall').at(-1) as any;
+  assert.equal(ask.model, 'llama-3.3-70b');
+  assert.deepEqual(ask.models, models);
+  assert.equal(await p.textContent('#cfSmall'), '', 'no suggestion before the host answers, and nothing chosen');
+  // the host's answer (the same heuristic connectionsHost runs); a stale answer for an older request is ignored
+  const suggestion = suggestSmallModel(ask.models, ask.model)!;
+  assert.equal(suggestion.id, 'llama-3.2-3b');
+  await post(p, { type: 'connSmall', reqId: ask.reqId - 1, model: ask.model, suggestion: { id: 'stale-model', reason: 'old' } });
+  await post(p, { type: 'connSmall', reqId: ask.reqId, model: 'qwen3-coder-480b', suggestion: { id: 'other-model', reason: 'other' } });
+  assert.equal(await p.textContent('#cfSmall'), '');
+  await post(p, { type: 'connSmall', reqId: ask.reqId, model: ask.model, suggestion });
+  assert.equal(await p.locator('#cfSmall [data-c="usesmall"]').count(), 1, 'one button');
+  assert.match(await p.textContent('#cfSmall [data-c="usesmall"]'), /Use llama-3\.2-3b \(.*same llama family.*\) for summaries and quick tasks/);
+  await shot(p, 'form-small-suggested-dark');
+  // one click: the connection's small model, shown with a Remove link
+  await p.click('#cfSmall [data-c="usesmall"]');
+  assert.equal(await p.textContent('#cfSmall .badge'), 'llama-3.2-3b');
+  assert.match(await p.textContent('#cfSmall'), /Small model[\s\S]*Remove[\s\S]*the chat keeps llama-3\.3-70b/);
+  // Remove: back to the suggestion, nothing chosen
+  await p.click('#cfSmall [data-c="nosmall"]');
+  assert.equal(await p.locator('#cfSmall .badge').count(), 0);
+  assert.equal(await p.locator('#cfSmall [data-c="usesmall"]').count(), 1);
+  await p.click('#cfSmall [data-c="usesmall"]');
+  await p.click('[data-c="saveuse"]');
+  const save = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(save.draft.smallModel, 'llama-3.2-3b', 'the accepted suggestion is saved');
+  await post(p, { type: 'connSaved', ok: true, id: 'c3', used: true });
+  // a draft where none was accepted saves no smallModel at all (not an empty one)
+  await p.click('.crow[data-id="a1"] [data-c="edit"]');
+  await p.click('[data-c="save"]');
+  const plain = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(plain.draft.id, 'a1');
+  assert.ok(!('smallModel' in plain.draft), `no smallModel key: ${JSON.stringify(plain.draft)}`);
+  await post(p, { type: 'connSaved', ok: true, id: 'a1' });
+  // a saved small model shows as chosen; Remove then save clears it (null), keeping it saves it unchanged
+  await p.click('.crow[data-id="b2"] [data-c="edit"]');
+  assert.equal(await p.textContent('#cfSmall .badge'), 'qwen3:1.7b');
+  await p.click('[data-c="save"]');
+  const kept = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(kept.draft.smallModel, 'qwen3:1.7b');
+  await post(p, { type: 'connSaved', ok: true, id: 'b2' });
+  await p.click('.crow[data-id="b2"] [data-c="edit"]');
+  await p.click('#cfSmall [data-c="nosmall"]');
+  await p.click('[data-c="save"]');
+  const cleared = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(cleared.draft.id, 'b2');
+  assert.equal(cleared.draft.smallModel, null, 'Remove on a saved small model clears it');
   await p.close();
 });
 

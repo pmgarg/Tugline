@@ -300,6 +300,34 @@ export function documentWritten(t: LspTarget, abs: string, text: string): void {
   }
 }
 
+/**
+ * F026: Tugline just deleted `abs`: every RUNNING server of the session that handles it closes the document (didClose,
+ * when open) and drops the file (a watched-file deletion). Never throws.
+ */
+export function documentDeleted(t: LspTarget, abs: string): void {
+  try {
+    const m = sessions.get(`${rootSession(t.sessionId)}\u0000${path.resolve(t.workspace)}`);
+    if (!m) return;
+    const ext = path.extname(abs).toLowerCase();
+    for (const s of resolvedServers(t.config, t.workspace)) {
+      const c = m.get(s.name)?.client;
+      if (c?.alive && s.extensions.includes(ext)) c.documentDeleted(abs);
+    }
+  } catch {
+    /* the next request re-syncs from disk */
+  }
+}
+
+/**
+ * F026: the one entry point for Tugline's own file writes: `text` is the file's new content, or null when the file was
+ * deleted. Every tool or command that writes workspace files calls this after the write (edit tools, apply_patch and
+ * its rollback, notebook_edit, code_apply, /undo, checkpoint restores, /doc).
+ */
+export function fileChanged(t: LspTarget, abs: string, text: string | null): void {
+  if (text === null) documentDeleted(t, abs);
+  else documentWritten(t, abs, text.replace(/^﻿/, ''));
+}
+
 /** The client for the server handling `file`, or undefined when none is configured. */
 export async function clientForFile(t: LspTarget, file: string): Promise<{ client: LspClient; server: ResolvedServer } | undefined> {
   const s = serverFor(t.config, file, t.workspace);

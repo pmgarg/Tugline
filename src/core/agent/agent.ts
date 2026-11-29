@@ -44,7 +44,7 @@ import { parseJsonLenient } from '../util/json.js';
 import { bashBackgroundTool, bashTool, checkAllowlisted, commandWrapperFor, containerSandboxFor, execCommand, registerSecretValues, resetSessionCwd, scrubbedEnv } from '../tools/shell.js';
 import { CORE_TOOL_NAMES, makeToolSearchTool } from '../tools/search.js';
 import { makeTaskResultTool, type BackgroundTask } from '../tools/meta.js';
-import { coreSettings, SMALL_ROLES, type RoutingRole } from '../context/settings.js';
+import { coreSettings, roleClientKind, roleProfile, roleWarnings, type RoutingRole } from '../context/settings.js';
 import { applyOverlayDefaults, profileWithCapabilities, selectOverlay } from '../llm/overlays.js';
 import { killJob, killSessionJobs, listJobs } from '../jobs/manager.js';
 import { createWorktree, finishWorktree, removeWorktree, type Worktree } from '../context/worktree.js';
@@ -72,6 +72,7 @@ import { askSafely } from './approval.js';
 import { promptCacheSettings } from '../cache/settings.js'; // WS10 N10
 import { REVIEWER_POLICY, REVIEWER_ROLE, REVIEWER_TOOLS, editsDiff, filterPatch, parseReview, reviewFeedback, reviewSettings, reviewSummary, reviewerPrompt, withoutReviewRelay, wrapReviewRead, type ReviewCommand, type ReviewDiff, type ReviewSettings, type ReviewVerdict } from './review.js'; // v1.8 F007-F011
 import { verifyCommandTool } from '../context/goalVerifier.js';
+import { fileChanged } from '../nav/servers.js';
 import { chargeToolCall, deadlinePassed, depthRefusalText, newWorkPool, workRemaining, type WorkPool } from './nesting.js'; // v1.8 F021/F022
 import { isolationOf, makeIsolation, withIsolation, type WorktreeIsolation } from '../sandbox/isolation.js'; // v1.8 F023/F024
 import { mergeQueueFor } from '../context/mergeQueue.js'; // v1.8 F023
@@ -516,6 +517,7 @@ export class Agent {
         await mcp.connectAll();
       }
       const smallLlm = cfg.smallProfile && cfg.profiles[cfg.smallProfile] ? new LLMClient(this.tuneProfile(cfg.smallProfile), this.log) : this.llm;
+      for (const w of roleWarnings(cfg)) this.log('warn', `model roles: ${w}`); // F014
       const provided = await providerTools(cfg, { workspace: this.workspace, homeDir: cfg.homeDir, depth: 0, hostNavigates: !!this.host.navigate }, (id, e) => this.log('warn', `tool provider ${id} failed: ${e.message}`));
       // First definition of a name wins (builtin > provider > MCP > embedding app); duplicates are reported.
       const allTools: ToolDef[] = [];
@@ -1110,16 +1112,19 @@ export class Agent {
 
   // ------------------------------------------------------------ routing (D10)
 
-  /** The client for a routing role: `routing.<role>` profile if set, else small model (summarizer/explore/approver) or main. */
+  /**
+   * The client for a routing role, as ROLE_TABLE's roleProfile resolves it (F014: the same function `tug doctor` and the
+   * VS Code status print, so the report is what runs): the shared small client, this agent's main client, or a client
+   * of the role's own profile.
+   */
   llmFor(role: RoutingRole): LLMClient {
     if (role === 'main') return this.llm;
-    const name = this.config.routing?.[role];
-    if (name && this.config.profiles[name]) {
-      let c = this.roleClients.get(name);
-      if (!c) this.roleClients.set(name, (c = new LLMClient(this.tuneProfile(name), this.log)));
-      return c;
-    }
-    return SMALL_ROLES.has(role) ? this.shared.smallLlm : this.llm; // F014: ROLE_TABLE says which roles take the small model
+    const { profile, kind } = roleClientKind(this.config, role);
+    if (kind === 'small') return this.shared.smallLlm;
+    if (kind === 'main') return this.llm;
+    let c = this.roleClients.get(profile);
+    if (!c) this.roleClients.set(profile, (c = new LLMClient(this.tuneProfile(profile), this.log)));
+    return c;
   }
 
   /** Meter a call made outside the main loop (usage event tagged with its role, counted in stats and totals). */
@@ -2626,8 +2631,10 @@ export class Agent {
     if (this.budgetExhausted()) return { skipped: "the run's budget is used up" };
     const have = this.availableTools();
     const tools = [...have.filter((t) => REVIEWER_TOOLS.includes(t.name)).map(wrapReviewRead), ...(have.some((t) => t.name === 'bash') ? [verifyCommandTool(this.workspace, this.config.shell.scrubEnv)] : [])];
-    const routed = this.config.routing?.reviewer;
-    const useRouted = !!routed && !!this.config.profiles[routed];
+    // F014: the "reviewer" role as ROLE_TABLE resolves it (routing.reviewer, else the main profile), as doctor shows it
+    const rp = roleProfile(this.config, 'reviewer');
+    const useRouted = rp.source !== 'main profile';
+    const routed = rp.profile;
     let reviewerTaint: string | undefined;
     let child: Agent;
     try {
@@ -3356,6 +3363,7 @@ export class Agent {
       if (e.before === null) fs.rmSync(e.path, { force: true });
       else fs.writeFileSync(e.path, e.before, 'utf8');
       this.ledger.forget(e.path);
+      fileChanged({ config: this.config, workspace: this.workspace, sessionId: this.sessionId }, e.path, e.before); // F026
       restored.push(path.relative(this.workspace, e.path));
     }
     this.editHistory.push(...kept);

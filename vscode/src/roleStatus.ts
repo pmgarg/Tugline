@@ -4,7 +4,7 @@
  * table itself is `ROLE_TABLE` in src/core/context/settings.ts, the same one `tug doctor` prints.
  */
 import type { HarnessConfig } from '../../src/core/config.js';
-import { roleReport } from '../../src/core/context/settings.js';
+import { roleReport, roleWarnings } from '../../src/core/context/settings.js';
 
 export interface RoleLine {
   role: string;
@@ -19,9 +19,10 @@ export function roleLines(cfg: HarnessConfig): RoleLine[] {
   return roleReport(cfg).filter((r) => r.role !== 'main');
 }
 
-/** One line per role: `summarizer: small (llama3.2:3b) via smallProfile`. */
+/** One line per role: `summarizer: small (llama3.2:3b) via smallProfile`; then a warning per setting that names no profile. */
 export function roleSummary(cfg: HarnessConfig): string {
-  return roleLines(cfg)
-    .map((r) => `${r.role}: ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''} via ${r.source}`)
-    .join('\n');
+  return [
+    ...roleLines(cfg).map((r) => `${r.role}: ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''} via ${r.source}`),
+    ...roleWarnings(cfg).map((w) => `warning: ${w}`),
+  ].join('\n');
 }
