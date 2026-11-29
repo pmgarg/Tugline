@@ -182,6 +182,16 @@ function tokens(seg: string): string[] {
 const SHELLS = /^(.*\/)?(ba|z|da|k|fi|c|tc)?sh$/;
 const DANGEROUS_RM_TARGET = /^(\/|\/\*|~|~\/|~\/\*|\$HOME\/?|\$\{HOME\}\/?|\.\.?\/?|\.\.\/\.\.\/?|\*|\.\/\*|\/(etc|usr|bin|var|home|Users|System|opt)(\/.*)?)$/;
 
+/** T351: a package manager's subcommand, after its global options (and their values). */
+function packageSubcommand(t: string[]): string | undefined {
+  for (let k = 1; k < t.length; k++) {
+    const a = t[k]!;
+    if (!a.startsWith('-')) return a;
+    if (/^(?:--prefix|-C|--dir|--cwd|--workspace|-w|--filter|-F|--userconfig|--cache|--registry)$/.test(a)) k++;
+  }
+  return undefined;
+}
+
 /** Why this command needs a human even in auto mode, or null. Tokenized, not a single regex. */
 export function dangerousReason(command: string, depth = 0): string | null {
   const c = command.trim();
@@ -250,7 +260,8 @@ export function dangerousReason(command: string, depth = 0): string | null {
       if ((sub === 'checkout' || sub === 'restore') && rest.some((x) => x === '.' || x === '--' && rest[rest.indexOf('--') + 1] === '.')) return 'discards uncommitted work';
       if (sub === 'branch' && rest.some((x) => x === '-D')) return 'force-deletes a branch';
     }
-    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn') && t[1] === 'publish') return 'publishes a package';
+    // T351 (fuzz): after the package manager's global options (`npm --prefix . publish`, `pnpm -C pkg publish`)
+    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommand(t) === 'publish') return 'publishes a package';
     if ((prog === 'twine' && t[1] === 'upload') || (prog === 'cargo' && t[1] === 'publish') || (prog === 'docker' && t[1] === 'push') || (prog === 'gh' && ['release', 'pr', 'repo'].includes(t[1]) && ['create', 'merge', 'delete'].includes(t[2]))) return 'publishes or changes a remote';
   }
   return null;
@@ -391,6 +402,15 @@ function commandViews(cmd: string, depth = 0): { views: Set<string>; opaque: boo
     views.add(c.argv.join(' '));
     // round 4: and as written (`-rf` not split), for rules spelled that way
     if (c.rawArgv?.length) views.add(c.rawArgv.join(' '));
+    // T340 (fuzz): each wrapper with what follows it, so a rule on a wrapper (`bash(sudo *)`, `bash(timeout *)`) also
+    // matches when the wrapper is not the first word: `env -i sudo rm x`, `X=1 sudo rm x`, `nice sudo rm x`
+    const head = c.head ?? [];
+    for (let k = 0; k < head.length; k++) {
+      const w = progName(head[k]!);
+      if (!c.wrappers?.includes(w)) continue;
+      views.add([w, ...head.slice(k + 1), ...(c.rawArgv ?? c.argv)].join(' '));
+      views.add([w, ...head.slice(k + 1), ...c.argv].join(' '));
+    }
     // T134: `git -C . commit`, `git -c user.name=x commit` are `git commit` to a rule
     if (c.argv[0] === 'git') {
       const k = gitSubcommandIndex(c.argv.slice(1));
@@ -665,7 +685,16 @@ export class PermissionPolicy {
     const targets = expandGlobTarget(w.path);
     for (const t of targets) {
       const rel = this.rel(t);
-      if (rel === null) continue;
+      if (rel === null) {
+        // T354 (fuzz): removing, or changing every file under, a directory that holds the workspace (`cd .. && find .
+        // -name "*.ts" -exec shred -u {} +`, `rm -rf ..`) reaches the protected files inside it too
+        const real = realResolve(t);
+        if (!isInside(this.wsReal, real) || !(w.op === 'remove' || w.op === 'tree' || (w.select && w.op === 'write'))) continue;
+        const inWs = path.relative(real, this.wsReal).split(path.sep).join('/');
+        const hit = w.select && w.op === 'write' ? this.protectedMatching(this.wsReal, w.select, `${w.select.start.replace(/\/+$/, '')}/${inWs}`) : firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), '');
+        if (hit) return `refusing to run: the command ${w.op === 'remove' ? 'removes' : 'changes files under'} ${t} (${w.by}), which holds the workspace and its protected or agent-control path ${hit === TOO_MANY ? '(a tree too large to check)' : hit}. Protected files are the judge — change the code, not the judge.`;
+        continue;
+      }
       const shown = rel || '.';
       const pat = this.protectedPattern(t);
       if (pat) return `refusing to run: the command writes ${shown} (${w.by}), which matches protected pattern '${pat}'. Protected files are the judge (tests, CI, config) — change the code, not the judge.`;
@@ -691,7 +720,7 @@ export class PermissionPolicy {
    * (find -name/-iname on the basename, -path/-wholename/-regex on the path as find prints it from `start`, fd's
    * regex/glob on the basename, fd -e on the extension), or null. Too many protected entries to list: fail closed.
    */
-  private protectedMatching(dir: string, sel: NonNullable<ShellWrite['select']>): string | null {
+  private protectedMatching(dir: string, sel: NonNullable<ShellWrite['select']>, startShown = sel.start.replace(/\/+$/, '')): string | null {
     const { fp, truncated } = fingerprintProtected(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), undefined, false);
     if (truncated) return 'a protected file (too many to check)';
     const relDir = this.rel(dir);
@@ -703,7 +732,7 @@ export class PermissionPolicy {
       const inside = relDir === '' ? rel : rel.startsWith(relDir + '/') ? rel.slice(relDir.length + 1) : null;
       if (inside === null) continue;
       const name = path.posix.basename(rel);
-      const shown = `${sel.start.replace(/\/+$/, '')}/${inside}`;
+      const shown = `${startShown}/${inside}`;
       const ok = sel.tests.every((x) => findTestMatches(x, name, shown));
       if (ok) return rel;
     }

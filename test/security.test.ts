@@ -1270,9 +1270,13 @@ test('T345 (fuzz): write targets are brace-expanded as bash does', () => {
   for (const c of ['rm -f {tests/a.test.ts,zz}', 'echo tests/{a.test.ts,b} | xargs rm', 'mv {tests/a.test.ts,zz} src', 'find {src,tests} -delete']) hardDeny(p, c);
 });
 
-test('T346 (fuzz): cp/mv -t DIR {} under find -exec / fd -x writes files into DIR', () => {
+test('T346 (fuzz): cp/mv -t DIR {} under find -exec / fd -x writes files into DIR', async () => {
   const ws = fuzzWs();
   const p = pol(ws, 'yolo');
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const w = shellWriteTargets('find src -type f -exec cp -t build {} +', ws).map((x) => `${x.op} ${path.relative(ws, x.path)}`);
+  assert.ok(w.includes('tree build'), w.join(', '));
+  assert.ok(!w.some((x) => x.includes('{}')), w.join(', '));
   hardDeny(p, 'find src -type f -exec cp -t tests {} +');
   hardDeny(p, 'fd . src -x mv -t tests');
   assert.equal(p.check(bash('find src -type f -exec cp -t build {} +')).decision, 'allow');
