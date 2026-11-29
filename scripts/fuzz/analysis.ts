@@ -67,7 +67,8 @@ export function analyse(cmd: string, ws: string, home: string): Analysis {
         return dflt;
       }
     };
-    out.writes = guard('shellWriteTargets', () => shellWriteTargets(cmd, ws), []);
+    // (a "maybe" — a path given to a program the check does not know — is not a reported write)
+    out.writes = guard('shellWriteTargets', () => shellWriteTargets(cmd, ws), []).filter((w) => w.op !== 'maybe');
     out.unknownWrites = out.writes.some((w) => w.path.startsWith(UNKNOWN_CWD));
     const paths = new Set<string>();
     for (const w of out.writes) {

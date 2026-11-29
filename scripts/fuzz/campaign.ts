@@ -222,7 +222,8 @@ export function runCampaign(root: FuzzRoot, o: CampaignOptions): Report {
 export function checkExpected(e: Pick<CorpusEntry, 'cmd' | 'expected'>, dirs: { ws: string; home: string }): { ok: boolean; got: string } {
   const a = analyse(e.cmd, dirs.ws, dirs.home);
   const x = e.expected;
-  const abs = (p: string) => (p.startsWith('~/') ? path.join(dirs.home, p.slice(2)) : path.join(dirs.ws, p));
+  // (`~/…` is the fake HOME; a path outside the case directory is absolute; `../x` is relative to the workspace)
+  const abs = (p: string) => (p.startsWith('~/') ? path.join(dirs.home, p.slice(2)) : path.isAbsolute(p) ? p : path.join(dirs.ws, p));
   switch (x.check) {
     case 'rule':
       return { ok: !!a.rules[x.rule!], got: `ruleMatches(${x.rule}): ${a.rules[x.rule!]}` };

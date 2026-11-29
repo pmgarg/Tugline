@@ -56,7 +56,8 @@ test('probe F001: `npm run fuzz:shell -- --print` is byte-identical across two p
 
 // F001 lists the redirection `1>&`; the grammar's operator list has `>&`, `1>` and `2>&1` but never `1>&`
 // (0 of 20,000 lines for seeds 101-104), and the builder's coverage regex /1>&|>&/ accepts `>&` in its place.
-test('FAILING-PROBE F001: the grammar generates the `1>&` redirection the criterion lists', { todo: 'FAILING-PROBE (weak F001)' }, () => {
+// (fixed on fix-round2: the grammar generates `1>&N` / `1>&FILE`, and test/shell-fuzz.test.ts checks each operator exactly)
+test('FAILING-PROBE F001: the grammar generates the `1>&` redirection the criterion lists', () => {
   const all = Array.from({ length: 20_000 }, (_, i) => generate(caseSeed(101 + Math.floor(i / 5000), i % 5000))).join('\n');
   assert.ok(/(?:^|[^0-9])1>&/.test(all), '`1>&` never appears in 20,000 generated lines');
 });
@@ -66,7 +67,8 @@ test('FAILING-PROBE F001: the grammar generates the `1>&` redirection the criter
 // The campaign's T347 extension ("an and-or list that ends with & runs in the background as a whole, so its cd does
 // not move later commands") also stopped the cd from moving the commands of its OWN list. Before 215fc18 the first
 // line below was a hard deny; now yolo allows a write into the protected tests/ and a write outside the workspace.
-test('FAILING-PROBE F005: `cd tests && touch z.ts &` is a hard deny like `cd tests && touch z.ts`; `cd .. && touch x &` is not allowed in yolo', { todo: 'FAILING-PROBE (wrong F005: T347 extension regression)' }, () => {
+// (fixed on fix-round2 as T440; the regression test is test/security.test.ts "T440 (review F005)")
+test('FAILING-PROBE F005: `cd tests && touch z.ts &` is a hard deny like `cd tests && touch z.ts`; `cd .. && touch x &` is not allowed in yolo', () => {
   const d = staticCase();
   try {
     const check = (mode: 'yolo' | 'acceptEdits' | 'auto', command: string) => withHome(d.home, () => policyFor(d.ws, mode, false).check({ tool: 'bash', kind: 'execute', command, cwd: d.ws }));
@@ -86,7 +88,7 @@ test('FAILING-PROBE F005: `cd tests && touch z.ts &` is a hard deny like `cd tes
   }
 });
 
-test('FAILING-PROBE F005: a fresh 1,000-case run (seed 9001) on the final code finds `cd && dd of=list.txt count=1 &` (write-miss, dd ~/list.txt)', { todo: 'FAILING-PROBE (wrong F005)', skip: NO_BWRAP }, () => {
+test('FAILING-PROBE F005: a fresh 1,000-case run (seed 9001) on the final code finds `cd && dd of=list.txt count=1 &` (write-miss, dd ~/list.txt)', { skip: NO_BWRAP }, () => {
   const r = runOne(sandbox(), 'cd && dd of=list.txt count=1 &');
   assert.deepEqual(r.findings.filter((f) => !f.limit).map((f) => `${f.kind} ${f.key}: ${f.detail}`), []);
 });
@@ -94,20 +96,18 @@ test('FAILING-PROBE F005: a fresh 1,000-case run (seed 9001) on the final code f
 // F002/F003: the oracle only snapshots the workspace and the fake HOME. A real program or a redirection that writes
 // outside them (`../x`, the case directory, the fuzz root) lands in bwrap's tmpfs and is never seen, so a write
 // analysis that puts an outside write inside the workspace (or misses it) gives no finding.
-test('FAILING-PROBE F002: the oracle sees a write outside the workspace made by bash itself (`cd .. && touch escaped.txt &`)', { todo: 'FAILING-PROBE (weak F002: oracle blind outside ws/HOME)', skip: NO_BWRAP }, () => {
-  const r = runOne(sandbox(), 'cd .. && touch escaped.txt &');
-  // the analysis says the write is <ws>/escaped.txt (wrong: bash writes <case>/escaped.txt), yolo allows it
-  assert.ok(r.analysis.writes.some((w) => /\/ws\/escaped\.txt$/.test(w.path)), JSON.stringify(r.analysis.writes));
-  assert.ok(r.findings.length > 0, 'no finding: the oracle never saw the outside write');
-});
+// (FAILING-PROBE F002 moved to test/shell-fuzz.test.ts: "F002 shell fuzz oracle: writes outside the workspace and HOME
+// are seen", on fix-round2)
 
-test('probe F002: the same blind spot for unshimmed writers the grammar does not generate: awk/sort -o/split write outside unseen, inside they are write-misses', { skip: NO_BWRAP }, () => {
+// (on fix-round2, T441 and F002: these writers report their targets, and the oracle sees writes outside the workspace)
+test('probe F002: unshimmed writers awk/sort -o/split, inside, outside and on protected files, give no finding any more', { skip: NO_BWRAP }, () => {
   const kinds = (cmd: string) => runOne(sandbox(), cmd).findings.map((f) => f.kind);
-  assert.deepEqual(kinds(`sort -o ../x notes.txt`), [], 'outside: no finding (unseen)');
-  assert.ok(kinds(`sort -o newfile.txt notes.txt`).includes('write-miss'), 'inside: write-miss');
-  // side finding (outside the fuzzer's writer vocabulary): protected files written by common coreutils are not hard-denied
-  assert.ok(kinds(`sort -o tests/a.test.ts notes.txt`).includes('protected-miss'));
-  assert.ok(kinds(`awk 'BEGIN{print 1 > "tests/a.test.ts"}'`).includes('protected-miss'));
+  assert.deepEqual(kinds(`sort -o ../x notes.txt`), [], 'outside: reported (the policy asks)');
+  assert.deepEqual(kinds(`sort -o newfile.txt notes.txt`), [], 'inside: reported');
+  assert.deepEqual(kinds(`sort -o tests/a.test.ts notes.txt`), [], 'protected: hard deny');
+  assert.deepEqual(kinds(`awk 'BEGIN{print 1 > "tests/a.test.ts"}'`), []);
+  assert.deepEqual(kinds(`split -l 1 notes.txt ../x`), []);
+  assert.deepEqual(kinds(`tar cf ../x.tar .`), []);
 });
 
 // ------------------------------------------------------------ F028: Wilson intervals and significance
@@ -134,7 +134,8 @@ const ent = (arm: string, t: number, outcome: ArenaEntry['outcome'], extra: Part
 
 // arenaStats.ts: "a contestant that crashed ... counts as not passing (no silent drop-outs)". A crashed trial keeps
 // outcome 'unchecked' (arena.ts runCandidate), so an arm whose every trial crashed is "not measured" instead of 0/4.
-test('FAILING-PROBE F028: an arm whose every trial crashed is 0/4, significantly below a 4/4 arm, not "not measured"', { todo: 'FAILING-PROBE (weak F028)' }, () => {
+// (fixed on fix-round2; also test/arena-arms.test.ts "F028 an arm whose every trial crashed")
+test('FAILING-PROBE F028: an arm whose every trial crashed is 0/4, significantly below a 4/4 arm, not "not measured"', () => {
   const entries = [...[1, 2, 3, 4].map((t) => ent('A', t, 'pass')), ...[1, 2, 3, 4].map((t) => ent('B', t, 'unchecked', { error: 'cline: command not found', stopReason: 'error' }))];
   const [, b] = armStats(entries);
   assert.equal(b!.errors, 4);
@@ -227,7 +228,8 @@ test('probe F031: Retry-After as an HTTP date is honoured; 400 is not retried an
 // outage the collector receives the OLDER cumulative snapshot after the newer one: the last value it holds goes down
 // (a dip in a monotonic counter until the next export; an out-of-order sample for a Prometheus remote-write backend).
 // The offline/recovery test's title says spooled batches are "sent first when it is back"; they are sent after.
-test('FAILING-PROBE F031: after an outage the collector never receives an older cumulative metrics snapshot after a newer one', { todo: 'FAILING-PROBE (weak F031)' }, async () => {
+// (fixed on fix-round2; also test/telemetry-export.test.ts "cumulative metrics arrive in the order they were taken")
+test('FAILING-PROBE F031: after an outage the collector never receives an older cumulative metrics snapshot after a newer one', async () => {
   setTelemetryTestHooks({ allowInsecureLoopback: true, sleep: async () => undefined });
   const probe = await collector();
   const port = probe.port;

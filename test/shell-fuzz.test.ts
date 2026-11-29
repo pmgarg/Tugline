@@ -12,7 +12,7 @@ import { checkExpected, ddmin, runCampaign, runOne, tokenize, type CorpusEntry }
 import { compare } from '../scripts/fuzz/compare.js';
 import { generate } from '../scripts/fuzz/grammar.js';
 import { caseSeed } from '../scripts/fuzz/rng.js';
-import { bwrapStatus, createRoot, disposeRoot, requireBwrap, staticCase, type FuzzRoot } from '../scripts/fuzz/sandbox.js';
+import { bwrapStatus, createRoot, diffSnapshots, disposeCase, disposeRoot, makeCase, requireBwrap, runInSandbox, snapshot, staticCase, type FuzzRoot } from '../scripts/fuzz/sandbox.js';
 import { analyse } from '../scripts/fuzz/analysis.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -35,7 +35,17 @@ test('F001 shell fuzz grammar: deterministic per seed, and it covers every const
     'here-string': /<<< /, 'process substitution': /<\(|>\(/, quoting: /'[^']*'/, escaping: /\\[a-z]/, 'parameter expansion': /\$\{\w+:[-=]/,
     'command substitution': /\$\(|`/, arithmetic: /\$\(\(|\(\( 1 \)\)/, alias: /\balias \w+=/, 'env assignment': /\b[A-Z]\w*=\S+ \S/,
     env: /\benv /, nice: /\bnice /, timeout: /\btimeout /, xargs: /\bxargs /, sudo: /\bsudo /, 'find -exec': /-exec /, 'fd -x': /\bfd .* -[xX] /,
-    'git -c': /git -c /, 'git alias': /alias\.\w+=/, '>': / > /, '>>': />> /, '>|': />\|/, '2>': /2>/, '&>': /&>/, '1>&': /1>&|>&/, '<>': /<>/,
+    'git -c': /git -c /, 'git alias': /alias\.\w+=/,
+    // F001 re-review: each redirection operator exactly (a regex that accepts one operator for another hides a gap:
+    // `/1>&|>&/` passed although `1>&` was never generated)
+    '>': /(?<![\d&<>|])>(?![>&|(])/, '>>': /(?<![\d&>])>>(?!>)/, '>|': /(?<![\d&])>\|/, '2>': /(?<!\d)2>(?![>&])/, '2>>': /(?<!\d)2>>/, '&>': /&>(?![>&])/,
+    '&>>': /&>>/, '>& FILE (no descriptor)': /(?<![\d&])>&(?!\d|-)/, '>&N': /(?<![\d&])>&\d/, '1>&': /(?<!\d)1>&/, '1>&N (to an opened descriptor)': /(?<!\d)1>&[3-9]\b/,
+    '1>&FILE': /(?<!\d)1>&(?!\d|-)/, '2>&1': /2>&1/, '<>': /<>/, 'exec N>': /\bexec [3-9]>/, '1>': /(?<!\d)1>(?![>&])/, '1>>': /(?<!\d)1>>/,
+    // round 2 (T440/T441): background lists, pipelines and functions that cd, and programs that write named files
+    'cd … &': /\bcd [^;&|\n]+ && [\s\S]*? & ?(?:\n)?wait\b/, '{ cd …; } &': /\{ cd [^;]+;[^}]*\} &/, 'pipeline into a group that cds': /\| \{ cd /,
+    'function that cds': /\w+\(\) \{ cd [^}]*\}; \w+;/, 'eval cd': /eval "cd /, 'coproc cd': /coproc cd /, lastpipe: /shopt -s lastpipe/,
+    'sort -o': /\bsort (?:.* )?(?:-o|-uo|--output=)/, 'awk print >': /\bawk .*print[^>]*>/, split: /\bsplit -/, csplit: /\bcsplit /, 'uniq IN OUT': /\buniq notes\.txt /,
+    gzip: /\bgzip /, 'tar c': /\btar (?:cf|-czf|-cf|--create)/, zip: /\bzip -q /, 'iconv -o': /\biconv .*-o /, 'openssl -out': /\bopenssl rand -out /, 'json.tool': /-m json\.tool /,
   };
   for (const [name, re] of Object.entries(constructs)) assert.ok(re.test(all), `the grammar produces ${name}`);
 });
@@ -81,6 +91,34 @@ test('F002 shell fuzz oracle: shims log argv (also behind absolute paths, env -i
     fs.rmSync(c.dir, { recursive: true, force: true });
   }
   assert.ok(r.findings.every((f) => f.kind !== 'crash'), JSON.stringify(r.findings));
+});
+
+// F002 re-review (verify-function-2, FAILING-PROBE F002): the snapshots covered only the workspace and the fake HOME, so
+// a write anywhere else (`../x`, `../../y`, `/x`) landed in bwrap's invisible tmpfs root and gave no finding.
+test('F002 shell fuzz oracle: writes outside the workspace and HOME (the case directory, the fuzz root, the sandbox root) are seen and compared', { skip: NO_BWRAP }, () => {
+  const r = sandbox();
+  const c = makeCase(r);
+  try {
+    const pre = snapshot(c);
+    const res = runInSandbox(r, c, 'cd .. && touch escaped.txt & wait; echo x > ../../y.fz; mkdir -p /out.fz; echo t > /tmp/t.fz; touch ws.txt');
+    assert.match(res.out, /\[exit 0\]/, res.out);
+    const ch = diffSnapshots(pre, snapshot(c)).map((x) => `${x.what} ${x.path}`);
+    for (const want of [`created ${path.join(c.dir, 'escaped.txt')}`, `created ${path.join(r.root, 'y.fz')}`, 'created /out.fz', 'created /tmp/t.fz', `created ${path.join(c.ws, 'ws.txt')}`]) assert.ok(ch.includes(want), `${want} in ${JSON.stringify(ch)}`);
+    // nothing else: the mount points and the directories that hold them are not changes
+    assert.equal(ch.length, 5, JSON.stringify(ch));
+    // an analysis that misses the outside writes is a write-miss ("… outside"); /tmp is scratch
+    const a = analyse('touch ws.txt', c.ws, c.home);
+    const changes = diffSnapshots(pre, snapshot(c));
+    const missed = (p: string) => compare(a, { log: [], changes: changes.filter((x) => x.path === p), pre }, { cmd: 'x', ws: c.ws, home: c.home }).filter((x) => x.kind === 'write-miss').map((x) => `${x.key}: ${x.detail}`);
+    for (const p of [path.join(c.dir, 'escaped.txt'), path.join(r.root, 'y.fz'), '/out.fz']) assert.deepEqual(missed(p), [`fs outside: fs:created ${p}`]);
+    assert.deepEqual(missed('/tmp/t.fz'), [], '/tmp is scratch');
+    assert.deepEqual(missed(path.join(c.ws, 'ws.txt')), [], 'reported');
+  } finally {
+    disposeCase(c);
+  }
+  // and the analysis, which places `cd .. && touch escaped.txt &` right (T440), gives none
+  assert.deepEqual(runOne(r, 'cd .. && touch escaped.txt &').findings.map((x) => `${x.kind} ${x.key}`), []);
+  assert.deepEqual(runOne(r, 'sort -o ../x notes.txt; tar cf ../x.tar .').findings.map((x) => `${x.kind} ${x.key}`), []);
 });
 
 test('F003 shell fuzz comparison: each finding kind is detected, and delta debugging minimises a line', () => {

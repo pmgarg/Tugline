@@ -688,6 +688,8 @@ export class PermissionPolicy {
 
   /** Why a shell write target is a hard deny (protected path or agent-control file), or null. */
   private shellWriteDenied(w: ShellWrite): string | null {
+    // T441: a path given to a program the analysis does not know is not known to be written: it asks (below)
+    if (w.op === 'maybe') return null;
     const targets = expandGlobTarget(w.path);
     for (const t of targets) {
       const rel = this.rel(t);
@@ -851,6 +853,13 @@ export class PermissionPolicy {
     const danger = input.command ? dangerousReason(input.command) : null;
     if (danger) return { decision: 'ask', reason: `potentially dangerous: ${danger}`, noAlways: true };
     for (const w of shellWrites) {
+      // T441: an unknown program given a protected path may write it: a human decides (it is not refused, since it may
+      // only read it); any other path it is given changes nothing here
+      if (w.op === 'maybe') {
+        const pat = expandGlobTarget(w.path).map((t) => this.protectedPattern(t)).find(Boolean);
+        if (pat) return { decision: 'ask', reason: `the command gives ${this.rel(w.path) ?? w.path}, which matches protected pattern '${pat}', to ${w.by}: it may change it`, noAlways: true };
+        continue;
+      }
       // round 6: files chosen by content (`grep -rl x . | xargs sed -i`) under a directory that holds protected files
       if (w.op === 'some' && this.rel(w.path) !== null && isDir(w.path)) {
         const rel = this.rel(w.path)!;

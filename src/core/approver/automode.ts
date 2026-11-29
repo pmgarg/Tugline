@@ -379,7 +379,7 @@ export function bulkWriteTargets(command: string, cwd: string): { paths: { path:
 export function selfModShellWrite(command: string, cwd: string, workspace: string): { target: string; by: string } | null {
   let targets: { path: string; by: string }[] = [];
   try {
-    targets = shellWriteTargets(command, cwd).map((w) => ({ path: w.path, by: w.by }));
+    targets = shellWriteTargets(command, cwd).filter((w) => w.op !== 'maybe').map((w) => ({ path: w.path, by: w.by }));
   } catch {
     /* best effort; the raw detector still runs */
   }

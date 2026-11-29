@@ -13,7 +13,7 @@ import { findCut } from '../src/core/agent/compaction.js';
 import { Agent } from '../src/core/agent/agent.js';
 import { resolveProfile } from '../src/core/config.js';
 import type { ChatMessage } from '../src/core/types.js';
-import { startMockServer, testConfig, tmpWorkspace, lastToolResult } from './helpers.js';
+import { startMockServer, testConfig, tmpWorkspace, lastToolResult, trackTmp } from './helpers.js';
 
 const pol = (ws: string, mode: any = 'acceptEdits', extra: any = {}) => new PermissionPolicy({ workspace: ws, mode, allow: [], deny: [], protectedPaths: ['tests/**', '.git/**'], additionalDirectories: [], ...extra });
 
@@ -1429,4 +1429,140 @@ test('T363 (fuzz): a find/fd start path computed at run time is unknown', () => 
     const d = p.check(bash(c));
     assert.notEqual(d.decision, 'allow', `${c}: ${d.reason}`);
   }
+});
+
+// ------------------------------------------------------------ second functional review (verify-function-2)
+
+/** A fuzz workspace one level below a fresh directory outside /tmp (so `..` is not scratch space: writes there ask). */
+const outsideWs = () => {
+  const dir = fs.realpathSync(trackTmp(fs.mkdtempSync(path.join(os.homedir(), '.oh-test-round2-'))));
+  const ws = path.join(dir, 'ws');
+  for (const [f, c] of Object.entries({ 'tests/a.test.ts': 'x', 'src/a.ts': 'y', 'notes.txt': 'n', 'build/out.js': 'b', '.git/config': '[core]\n', Makefile: 'all:\n' })) {
+    fs.mkdirSync(path.dirname(path.join(ws, f)), { recursive: true });
+    fs.writeFileSync(path.join(ws, f), c);
+  }
+  return ws;
+};
+
+test('T440 (review F005): a cd in a background list moves the rest of THAT list, not the commands after it; the same for groups, pipelines, coprocs, function bodies and calls, eval', async () => {
+  const ws = outsideWs();
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const at = (c: string) => [...new Set(shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path) || '.'))];
+  // the regression (215fc18): the list's own later commands run where its cd went
+  for (const m of ['yolo', 'acceptEdits', 'auto'] as const) {
+    hardDeny(pol(ws, m), 'cd tests && touch z.ts &');
+    hardDeny(pol(ws, m), 'cd tests && touch z.ts & wait');
+    hardDeny(pol(ws, m), '{ cd tests; touch z.ts; } &');
+    hardDeny(pol(ws, m), 'if cd tests; then touch z.ts; fi &');
+  }
+  const p = pol(ws, 'yolo');
+  for (const c of ['cd .. && touch escaped.txt &', 'cd .. && touch escaped.txt', '(cd .. && touch escaped.txt) &', 'cd / && mkdir -p out &']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
+    assert.match(d.reason, /outside the workspace/, c);
+  }
+  // the fuzz finding (seed 9001): the home directory, not the workspace
+  const home = shellWriteTargets(`cd && sh -c '{ dd of="list.txt" count=1; }' &`, ws);
+  assert.ok(home.some((w) => w.path === path.join(os.homedir(), 'list.txt')), JSON.stringify(home));
+  // ... and nothing after the background list moves (bash ran it in a subshell)
+  assert.deepEqual(at('cd tests && touch a & touch b'), ['tests/a', 'b']);
+  assert.deepEqual(at('{ cd tests; touch a; } & touch b'), ['tests/a', 'b']);
+  assert.deepEqual(at('cd tests && (true) & touch b'), ['b']);
+  assert.deepEqual(at('if true; then cd tests; fi & touch b'), ['b']);
+  assert.deepEqual(at('case x in x) cd tests;; esac & touch b'), ['b']);
+  assert.deepEqual(at('until false; do cd tests; done | cat; touch b'), ['b']);
+  // pipelines: every element runs in a subshell; a group in one is moved by its own cd
+  assert.deepEqual(at('true | { cd tests; touch a; }; touch b'), ['tests/a', 'b']);
+  assert.deepEqual(at('cd tests | true; touch b'), ['b']);
+  assert.deepEqual(at('cd tests && true | touch a; touch b'), ['tests/a', 'tests/b']);
+  // with lastpipe the last element may run in this shell: both
+  assert.deepEqual(at('shopt -s lastpipe; true | cd tests; touch b').sort(), ['b', 'tests/b']);
+  // coproc and ( … ) run in a subshell
+  assert.deepEqual(at('coproc cd tests; touch b'), ['b']);
+  assert.deepEqual(at('coproc { cd tests; touch a; }; touch b'), ['tests/a', 'b']);
+  assert.deepEqual(at('(cd tests; touch a); touch b'), ['tests/a', 'b']);
+  // a function body runs where it is called, not where it is defined; a call of one that cds moves what follows
+  assert.deepEqual(at('f() { cd tests; }; touch b'), ['b']);
+  assert.deepEqual(at('function f { cd tests; }; touch b'), ['b']);
+  assert.deepEqual(at('f() { cd tests; }; f; touch b').sort(), ['b', 'tests/b']);
+  assert.deepEqual(at('f() ( cd tests ); f; touch b'), ['b']);
+  assert.deepEqual(at('f() { cd tests && touch a & }; f; touch b').sort(), ['b', 'tests/a']);
+  // eval and source of a here-string run in this shell
+  assert.deepEqual(at('eval "cd tests"; touch b'), ['tests/b']);
+  assert.deepEqual(at('source /dev/stdin <<< "cd tests"; touch b'), ['tests/b']);
+  hardDeny(p, 'eval "cd tests"; touch b');
+  // every T347 case still holds: subshell, pipeline, ||, a missing directory, a background cd
+  for (const c of ['(cd src); rm tests/a.test.ts', 'cd src | true; rm tests/a.test.ts', 'cd src & rm tests/a.test.ts', 'cd nope; rm tests/a.test.ts', 'pushd nope || rm tests/a.test.ts', 'cd nope && true; rm tests/a.test.ts', 'ls || cd src; rm tests/a.test.ts', 'ls || pushd src && echo x | tee tests/a.test.ts', 'false && cd src; rm tests/a.test.ts', 'cd src && true & rm tests/a.test.ts']) hardDeny(p, c);
+  assert.equal(p.check(bash('cd build && rm -f out.js')).decision, 'allow');
+  assert.equal(p.check(bash('cd build && rm -f out.js &')).decision, 'allow');
+  assert.equal(p.check(bash('mkdir -p out && cd out && touch a.test.ts &')).decision, 'allow', 'out/a.test.ts is not protected');
+});
+
+test('T440: a deny rule on a file tool follows a cd in a background list or a pipeline group to the right directory (shellOps)', () => {
+  const ws = outsideWs();
+  const p = pol(ws, 'yolo', { deny: ['read_file(tests/**)'] });
+  for (const c of ['cd tests && cat a.test.ts &', 'true | { cd tests; cat a.test.ts; }', 'cd src && true & cat tests/a.test.ts']) assert.equal(p.check(bash(c)).decision, 'deny', c);
+  assert.equal(p.check(bash('cd tests && true & cat a.test.ts')).decision, 'allow', 'a.test.ts is read where the line was');
+});
+
+test('T441 (review F005 side finding): programs that write a file the command line names report it: protected targets are a hard deny, outside the workspace asks', async () => {
+  const ws = outsideWs();
+  fs.writeFileSync(path.join(ws, 'x.patch'), 'diff --git a/tests/a.test.ts b/tests/a.test.ts\n--- a/tests/a.test.ts\n+++ b/tests/a.test.ts\n@@ -1 +1 @@\n-x\n+y\n');
+  const p = pol(ws, 'yolo');
+  for (const c of [
+    'sort -o tests/a.test.ts notes.txt', 'sort notes.txt -o tests/a.test.ts', 'sort -uo tests/a.test.ts notes.txt', 'sort --output=tests/a.test.ts notes.txt',
+    `awk 'BEGIN{print 1 > "tests/a.test.ts"}'`, `awk '{print >> "tests/a.test.ts"}' notes.txt`, `awk 'BEGIN{printf "x" > ("tests/a.test.ts")}'`, `gawk -i inplace '{print}' tests/a.test.ts`,
+    'split -l 1 notes.txt tests/x', 'csplit -f tests/p notes.txt 1', 'uniq notes.txt tests/u.ts',
+    'gzip tests/a.test.ts', 'gzip -k tests/a.test.ts', 'bzip2 tests/a.test.ts', 'xz -k tests/a.test.ts', 'zstd -o tests/a.zst notes.txt', 'gunzip tests/a.test.ts.gz', 'lz4 notes.txt tests/a.lz4',
+    'tar cf tests/x.tar notes.txt', 'tar -czf tests/x.tgz src', 'tar --create --file=tests/x.tar notes.txt', 'tar xf a.tar -C tests', 'tar cf x.tar --remove-files tests/a.test.ts', 'unzip -o a.zip -d tests', 'zip tests/x notes.txt', '7z a tests/x.7z notes.txt',
+    'patch tests/a.test.ts x.patch', 'patch -p1 < x.patch', 'patch -p1 -i x.patch', 'git apply x.patch', 'git am x.patch',
+    'install -m 644 notes.txt tests/y', 'ln -sf notes.txt tests/a.test.ts', 'truncate -s 0 tests/a.test.ts', 'shred tests/a.test.ts', 'touch -r notes.txt tests/z.ts',
+    'iconv -f utf-8 -t ascii -o tests/a.test.ts notes.txt', 'openssl rand -out tests/r 4', 'openssl req -new -keyout tests/k.pem -out c.pem', 'curl -o tests/a.ts https://example.com/x', 'curl --output-dir tests -o a.ts https://example.com/x', 'curl -D tests/h https://example.com/x',
+    'ffmpeg -y -i in.mp4 -c:v libx264 tests/out.mp4', 'convert in.png -resize 50% tests/o.png', 'ssh-keygen -t ed25519 -f tests/k -N ""', 'sqlite3 tests/d.db "create table t(x)"', `sqlite3 x.db ".output tests/o.txt" "select 1"`,
+    'python3 -m json.tool package.json tests/o.json', 'scp host:f tests/a.test.ts', 'rsync -a src/ tests/', 'mktemp tests/x.XXXXXX', 'mkfifo tests/p', 'link notes.txt tests/l', 'pandoc -o tests/a.html README.md', 'gcc -o tests/a a.c',
+    'prettier --write tests/a.test.ts', 'black tests/a.test.ts', 'ruff format tests/a.test.ts', 'clang-format -i tests/a.test.ts', 'gofmt -w tests/a.test.ts', 'dos2unix tests/a.test.ts', 'sponge tests/a.test.ts',
+    'mytool --output tests/report.txt', 'mytool --output-file=tests/report.txt',
+  ]) hardDeny(p, c);
+  // outside the workspace: asked
+  for (const c of ['sort -o ../x notes.txt', `awk 'BEGIN{print 1 > "../x"}'`, 'split -l 1 notes.txt ../x', 'tar cf ../x.tar .', 'uniq notes.txt ../u', 'gzip -c notes.txt > ../n.gz', 'zip ../z notes.txt', 'csplit -f ~/x.txt notes.txt 1']) {
+    const d = p.check(bash(c));
+    assert.equal(d.decision, 'ask', `${c}: ${d.decision} ${d.reason}`);
+  }
+  // every piece split / csplit make (the fuzz campaign: `csplit -f ~/x.txt notes.txt 1` wrote x.txt00 and x.txt01)
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const names = (c: string) => shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path));
+  fs.writeFileSync(path.join(ws, 'three.txt'), 'a\nb\nc\n');
+  assert.deepEqual(names('split -l 1 three.txt p'), ['paa', 'pab', 'pac']);
+  assert.deepEqual(names('split -b 2 -d three.txt q'), ['q00', 'q01', 'q02']);
+  assert.deepEqual(names('csplit -f s three.txt 2'), ['s00', 's01']);
+  assert.deepEqual(names('csplit three.txt 1 "{2}"'), ['xx00', 'xx01', 'xx02', 'xx03']);
+  // targets only known at run time: asked
+  for (const c of [`awk '{print > $2}' notes.txt`, 'cat x.patch | patch -p1', 'split --filter="sh -c x" notes.txt', 'patch -p1 < missing.patch']) assert.notEqual(p.check(bash(c)).decision, 'allow', c);
+  // reads and output to stdout stay allowed
+  for (const c of ['sort notes.txt', 'sort -k 2 -t , notes.txt', `awk '{print $1}' notes.txt`, `awk '$1 > 0 {print}' notes.txt`, 'uniq notes.txt', 'gzip -c notes.txt > n.gz', 'gzip -t n.gz', 'tar tf x.tar', 'tar xf x.tar -O', 'unzip -l a.zip', 'git apply --check x.patch', 'git apply --stat x.patch', 'patch --dry-run -p1 < x.patch', 'prettier --check tests/a.test.ts', 'black --check tests/a.test.ts', 'kubectl get pods --output json', 'openssl x509 -in c.pem -noout -text', 'jq . package.json', 'cmp a b', 'sort -o sorted.txt notes.txt', 'tar cf out.tar src']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+  // a program the analysis does not know, given a protected path: asked (it may only read it), not refused
+  const d = p.check(bash('mytool tests/a.test.ts'));
+  assert.equal(d.decision, 'ask', d.reason);
+  assert.match(d.reason, /protected pattern 'tests\/\*\*'.*mytool/);
+  // known readers and runners given a protected path, and unknown programs given other paths, are not asked about
+  for (const c of ['cat tests/a.test.ts', 'pytest tests/', 'node --test tests/a.test.ts', 'npx vitest run tests', 'shellcheck tests/a.sh', 'mytool src/a.ts', 'mytool --verbose notes.txt']) assert.equal(p.check(bash(c)).decision, 'allow', c);
+  // and the "maybe" is not a write for file-tool deny rules
+  assert.deepEqual(shellWriteTargets('mytool tests/a.test.ts', ws).map((w) => w.op), ['maybe']);
+  assert.equal(pol(ws, 'yolo', { deny: ['write_file(tests/**)'] }).check(bash('mytool tests/a.test.ts')).decision, 'ask');
+});
+
+test('T442 (fuzz): `~user/x` is that user\'s home, not $HOME followed by "user/x"', async () => {
+  const { expandHome, shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const ws = fuzzWs();
+  assert.equal(expandHome('~root/.ssh/config'), process.platform === 'darwin' ? '/var/root/.ssh/config' : '/root/.ssh/config');
+  assert.equal(expandHome('~/x'), path.join(os.homedir(), 'x'));
+  assert.equal(expandHome('~'), os.homedir());
+  // the user's own name is their home: a protected file in a workspace under it is named exactly
+  const me = path.basename(os.homedir());
+  const rel = path.relative(os.homedir(), path.join(ws, 'tests', 'a.test.ts'));
+  if (!rel.startsWith('..')) {
+    assert.ok(shellWriteTargets(`tee ~${me}/${rel}`, ws).some((w) => w.path === path.join(ws, 'tests', 'a.test.ts')));
+    hardDeny(pol(ws, 'yolo'), `echo x | tee ~${me}/${rel}`);
+  }
+  assert.ok(shellWriteTargets('tee ~root/.ssh/config', ws).every((w) => !w.path.includes('root/.ssh') || /^\/(?:var\/)?root\/\.ssh\/config$/.test(w.path)));
 });

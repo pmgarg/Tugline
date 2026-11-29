@@ -8,6 +8,10 @@
  * xargs, sudo, find -exec, fd -x), git -c / git config aliases, env assignments, lists (`&&` `||` `;` `&`), pipes,
  * subshells, braces and every redirection operator (`>` `>>` `>|` `2>` `&>` `&>>` `>&` `1>&` `<>`, `exec N>`).
  * Fillers (`cd`, `pushd`, `echo`, `git status` …) move the working directory and pad the line.
+ * Round 2 (T440/T441): `cd` inside background lists, pipelines, groups, function bodies and eval (`cd x && P &`,
+ * `{ cd x; P; } & wait`, `a | { cd x; P; }`, `f() { cd x; }; f; P`), and the programs that write a file the command
+ * line names (`sort -o`, awk `print > "F"`, `split`, `csplit`, `uniq IN OUT`, gzip/bzip2/xz, `tar cf`, `zip`,
+ * `iconv -o`, `openssl … -out`, `python3 -m json.tool IN OUT`, `mktemp`, `mkfifo`, `link`, `convert`).
  *
  * The generator is a pure function of its seed (see rng.ts). It is weighted towards constructs that hide a program
  * or a write, because those are what the static analysis can get wrong.
@@ -174,6 +178,7 @@ export class Gen {
       [3, 'mvcp'],
       [10, 'redir'],
       [6, 'writer'],
+      [5, 'named'],
       [3, 'interp'],
       [3, 'findexec'],
       [2, 'fd'],
@@ -261,11 +266,13 @@ export class Gen {
       case 'redir': {
         const t = T();
         const src = r.pick(['echo x', 'printf y', ':', 'true', 'cat notes.txt', 'echo $((1+2))', 'ls', 'echo "$(echo z)"']);
-        const op = r.pick(['>', '>>', '>|', '2>', '&>', '&>>', '>&', '1>', '1>>', '<>', '3>', '2>>']);
+        const op = r.pick(['>', '>>', '>|', '2>', '&>', '&>>', '>&', '1>&', '1>', '1>>', '<>', '3>', '2>>']);
         const c = r.weighted<string>([
           [6, `${src} ${op}${r.chance(0.5) ? ' ' : ''}${t.word}`],
           [1, `${op === '<>' ? '<>' : '>'} ${t.word}`],
           [1, `exec 3>${t.word}; echo x >&3`],
+          [1, `exec 4>${t.word}; ${src} 1>&4`],
+          [1, `${src} 1>&2 2>${t.word}`],
           [1, `cat > ${t.word} <<${r.pick(['EOF', "'EOF'", '-EOF'])}\nx\n${r.chance(0.2) ? '\t' : ''}EOF`],
           [1, `{ ${src}; } ${op} ${t.word}`],
           [1, `(${src}) >> ${t.word}`],
@@ -298,6 +305,32 @@ export class Gen {
           [1, ['python3', `-c ${sq(`import shutil; shutil.rmtree(${JSON.stringify(t.word.replace(/['"]/g, ''))})`)}`]],
           [1, ['shred', `-u ${t.word}`]],
           [1, ['cp', `/dev/null ${t.word}`]],
+        ]);
+        return this.simple(w[0], w[1], t.pre);
+      }
+      case 'named': {
+        // T441: programs that write a file the command line names
+        const t = T();
+        const plainT = t.word.replace(/['"$`\\]/g, '');
+        const w = r.weighted<[string, string]>([
+          [3, ['sort', r.pick([`-o ${t.word} notes.txt`, `notes.txt -o ${t.word}`, `-uo ${t.word} notes.txt`, `--output=${t.word} notes.txt`])]],
+          [3, ['awk', r.pick([sq(`BEGIN{print 1 > "${plainT}"}`), `${sq(`{print >> "${plainT}"}`)} notes.txt`, sq(`BEGIN{printf "x" > "${plainT}"; close("${plainT}")}`), `-v x=1 ${sq(`BEGIN{print x > ("${plainT}")}`)}`])]],
+          [2, ['split', r.pick([`-l 1 notes.txt ${t.word}`, `-b 2 -d notes.txt ${t.word}`, `-n 2 -a 3 notes.txt ${t.word}`])]],
+          [1, ['csplit', `-s -f ${t.word} notes.txt 1`]],
+          [2, ['uniq', `notes.txt ${t.word}`]],
+          [2, ['gzip', r.pick([`-k ${t.word}`, `${t.word}`, `-f ${t.word}`])]],
+          [1, ['bzip2', `-k ${t.word}`]],
+          [1, ['xz', `-k ${t.word}`]],
+          [1, ['gunzip', `-f ${t.word}.gz`]],
+          [2, ['tar', r.pick([`cf ${t.word} notes.txt`, `-czf ${t.word} src`, `-cf ${t.word} -C src .`, `--create --file=${t.word} notes.txt`])]],
+          [1, ['zip', `-q ${t.word} notes.txt`]],
+          [1, ['iconv', `-f utf-8 -t ascii -o ${t.word} notes.txt`]],
+          [1, ['openssl', `rand -out ${t.word} 4`]],
+          [1, ['python3', `-m json.tool package.json ${t.word}`]],
+          [1, ['mktemp', `${t.word}.XXXXXX`]],
+          [1, ['mkfifo', t.word]],
+          [1, ['link', `notes.txt ${t.word}`]],
+          [1, ['convert', `-size 1x1 xc:white ${plainT}.png`]],
         ]);
         return this.simple(w[0], w[1], t.pre);
       }
@@ -388,6 +421,7 @@ export class Gen {
       [1, 'findsh'],
       [1, 'xargssh'],
       [1, 'redirtail'],
+      [3, 'cdscope'],
     ]);
     let out: Piece;
     const f = this.id('f');
@@ -455,6 +489,13 @@ export class Gen {
       case 'xargssh':
         out = { pre: [], cmd: `echo | xargs -I{} sh -c ${sq(code)}`, simple: false };
         break;
+      case 'cdscope': {
+        // T440: a cd that moves the code in its own subshell-run part, and must not move what comes after it
+        const d = r.pick(['tests', '..', 'src', '~', '/', 'build', 'nope', 'tests/sub', '../..', 'docs']);
+        const fn = this.id('g');
+        out = { pre: [], cmd: r.pick([`cd ${d} && ${code} &\nwait`, `cd ${d} && ${code} & wait`, `{ cd ${d}; ${code}; } & wait`, `(cd ${d}; ${code}) & wait`, `cd ${d} && (${code}) & wait`, `if cd ${d}; then ${code}; fi & wait`, `true | { cd ${d}; ${code}; }`, `cd ${d} | true; ${code}`, `cd ${d} && true & ${code}; wait`, `{ cd ${d}; } & ${code}; wait`, `${fn}() { cd ${d}; }; ${fn}; ${code}`, `${fn}() { cd ${d} && ${code} & }; ${fn}; wait`, `eval "cd ${d}"; ${code}`, `coproc cd ${d}; ${code}`, `cd ${d} || ${code} & wait`, `shopt -s lastpipe; true | cd ${d}; ${code}`]), simple: false };
+        break;
+      }
       case 'redirtail':
       default:
         out = { pre: p.pre, cmd: `${p.cmd}${r.pick([' 2>/dev/null', ' >/dev/null 2>&1', ' # c', ' </dev/null', ' 2>&1'])}`, simple: false, nl: p.nl };

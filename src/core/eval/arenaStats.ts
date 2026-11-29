@@ -3,8 +3,9 @@
  * differences between contestants are significant.
  *
  * Pass rate = passes / trials. Every trial counts (a contestant that crashed, timed out or never reached its model
- * counts as not passing, like `tug bench --compare`: no silent drop-outs). Without a check nothing decides pass or
- * fail, so the rate is "not measured".
+ * counts as not passing, like `tug bench --compare`: no silent drop-outs). Whether rates are measured is a property of
+ * the arena, not of one arm (F028 re-review): when the arena has a check (some trial was decided by it, or the arena
+ * says so), an arm whose every trial crashed is 0/N, not "not measured". Only an arena without any check has no rates.
  *
  * Significance rule (conservative): two contestants differ significantly only when their 95% Wilson intervals do not
  * overlap. Non-overlapping 95% intervals imply a difference at well below the 5% level, but the converse does not
@@ -24,11 +25,11 @@ export interface ArenaArmStats {
   kind: 'model' | 'agent' | 'external';
   trials: number;
   passes: number;
-  /** trials the check decided (pass, fail or altered) */
+  /** trials the check decided (pass, fail or altered; a trial that crashed while the arena has a check is a fail) */
   checked: number;
   /** trials that crashed or were refused (they count as not passing) */
   errors: number;
-  /** passes / trials; null when no check decided any trial */
+  /** passes / trials; null only when the arena has no check (nothing decided any trial of any arm) */
   rate: number | null;
   /** 95% Wilson score interval of the pass rate ([0, 1] when not measured) */
   ci: [number, number];
@@ -52,7 +53,14 @@ export interface ArenaPair {
 const round = (x: number, d: number) => Math.round(x * 10 ** d) / 10 ** d;
 const armOf = (e: ArenaEntry) => e.arm ?? e.label.replace(/\d+$/, '');
 
-export function armStats(entries: ArenaEntry[]): ArenaArmStats[] {
+const decided = (e: ArenaEntry) => e.outcome === 'pass' || e.outcome === 'fail' || e.outcome === 'altered';
+
+/**
+ * Per-arm pass rates. `measured`: does the arena have a check? (runArena knows; default: some trial of some arm was
+ * decided by the check). With a check every trial is in N and only passes count, so crashed trials are failures.
+ */
+export function armStats(entries: ArenaEntry[], o: { measured?: boolean } = {}): ArenaArmStats[] {
+  const measured = o.measured ?? entries.some(decided);
   const order: string[] = [];
   for (const e of entries) if (!order.includes(armOf(e))) order.push(armOf(e));
   return order.sort().map((label) => {
@@ -60,7 +68,7 @@ export function armStats(entries: ArenaEntry[]): ArenaArmStats[] {
     const first = rs[0]!;
     const trials = rs.length;
     const passes = rs.filter((e) => e.outcome === 'pass').length;
-    const checked = rs.filter((e) => e.outcome === 'pass' || e.outcome === 'fail' || e.outcome === 'altered').length;
+    const checked = rs.filter(decided).length;
     const costUsd = rs.reduce((a, e) => a + e.costUsd, 0);
     const tokens = rs.reduce((a, e) => a + e.tokens, 0);
     const seconds = rs.reduce((a, e) => a + e.seconds, 0);
@@ -72,8 +80,8 @@ export function armStats(entries: ArenaEntry[]): ArenaArmStats[] {
       passes,
       checked,
       errors: rs.filter((e) => e.error).length,
-      rate: checked ? passes / trials : null,
-      ci: checked ? wilson(passes, trials) : [0, 1],
+      rate: measured && trials ? passes / trials : null,
+      ci: measured && trials ? wilson(passes, trials) : [0, 1],
       costUsd: round(costUsd, 6),
       tokens,
       seconds: round(seconds, 1),

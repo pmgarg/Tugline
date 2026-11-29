@@ -48,6 +48,20 @@ export interface SimpleCommand {
   inner?: string[];
   /** T347 (fuzz): how many `(` subshells this command is inside (a `cd` in one does not outlive it). */
   sub?: number;
+  /**
+   * T440: the operators between the previous command's `sep` and this command (`(` `)` and the separator after a
+   * `)`, which end no simple command of their own: `cd x && (y) & z` gives z the pre [')', '&']).
+   */
+  pre?: string[];
+  /** T440: this command is part of the body of a function defined on the line (it does not run where it is written). */
+  fn?: string;
+  /**
+   * T440: code this command runs in the CURRENT shell (`eval CODE`, `source /dev/stdin <<< CODE`): a `cd` in it moves
+   * the commands after this one.
+   */
+  here?: string[];
+  /** T440: the body of the line-defined function this command calls (it runs in the current shell too). */
+  call?: string;
 }
 
 export interface Normalized {
@@ -67,6 +81,8 @@ export interface Normalized {
    * bfs), `fd … -x/--exec/-X/--exec-batch CMD`. `watch CMD` runs its words through `sh -c`, so it is in `shell`.
    */
   execs: string[];
+  /** T440: operators after the last simple command (`(cd x; y) &` ends with `&`). */
+  trailing?: string[];
 }
 
 const CONTROL = ['&&', '||', '|&', ';;', '|', ';', '&', '(', ')', '\n'];
@@ -885,28 +901,45 @@ function watchCode(argv: string[]): string | undefined {
 /** T344: programs whose first argument is a subcommand that decides what they do. */
 const SUBCOMMAND_PROGRAMS = new Set(['git', 'npm', 'pnpm', 'yarn', 'bun', 'npx', 'gh', 'glab', 'docker', 'podman', 'kubectl', 'helm', 'cargo', 'twine', 'gcloud', 'aws', 'az', 'terraform']);
 
-/** T343: the text of a call of a line-defined function: its body with $1… / $@ / $* replaced by the call's arguments. */
-function inlineCall(fns: Map<string, SimpleCommand[]>, name: string, args: string[], depth: number): string {
+/**
+ * T343: the text of a call of a line-defined function: its body with $1… / $@ / $* replaced by the call's arguments.
+ * T440: with the body's own operators (`&&`, `|`, `&`, `( … )`) and compound keywords (`then … fi`, inner `{ … }`), so
+ * a `cd` in a backgrounded or piped part stays there; a `NAME ( ) ( … )` body keeps its subshell.
+ */
+function inlineCall(fns: Map<string, SimpleCommand[]>, name: string, args: string[], depth: number, parenFns: ReadonlySet<string> = new Set()): string {
   const sub = (w: string): string[] => {
     if (w === '$@' || w === '$*' || w === '${@}' || w === '${*}') return args;
     return [w.replace(/\$\{?([1-9])\}?/g, (_m, d: string) => args[Number(d) - 1] ?? '').replace(/\$\{?[@*]\}?/g, args.join(' ')).replace(/\$\{?#\}?/g, String(args.length))];
   };
-  const lines: string[] = [];
-  for (const c of fns.get(name) ?? []) {
-    if (!c.rawArgv?.length) continue;
-    const head = c.head ?? [];
-    // the definition's own words (`function NAME {`) are not part of the body
-    const words = [...head.slice(head.lastIndexOf('{') + 1).filter((w) => !/^[{}]$/.test(w)), ...c.rawArgv].flatMap(sub);
-    const callee = c.rawArgv[0]!;
-    if (callee === name) continue; // the definition's own header
-    if (fns.has(callee) && depth < 4) {
-      lines.push(inlineCall(fns, callee, words.slice(words.indexOf(callee) + 1), depth + 1));
-      continue;
+  const body = fns.get(name) ?? [];
+  const paren = parenFns.has(name);
+  const parts: string[] = [];
+  const op = (o: string) => (o === '\n' ? '\n' : o);
+  for (const [k, c] of body.entries()) {
+    const first = k === 0;
+    const last = k === body.length - 1;
+    let head = c.head ?? [];
+    // the definition's own words (`function NAME {`, `{`) and its closing `}` are not part of the body
+    if (first && !paren) head = head.slice(head.indexOf('{') + 1);
+    if (last && !paren && head[0] === '}' && !c.rawArgv?.length) head = head.slice(1);
+    // (the first command's operators are the definition's own `( )`)
+    if (!first) parts.push(...(c.pre ?? []).map(op));
+    const callee = c.rawArgv?.[0];
+    if (callee !== undefined && callee === name && !head.length) continue; // the definition's own header
+    let text: string;
+    if (callee !== undefined && fns.has(callee) && callee !== name && depth < 4) {
+      const words = [...head, ...c.rawArgv!].flatMap(sub);
+      text = [...head.map(quoteWord), `{ ${inlineCall(fns, callee, words.slice(words.indexOf(callee) + 1), depth + 1, parenFns)}\n}`].join(' ');
+    } else {
+      const words = [...head, ...(c.rawArgv ?? [])].flatMap(sub);
+      const redirs = c.redirs.filter((r) => !/<</.test(r.op) || r.op === '<<<').map((r) => `${r.op}${/&$/.test(r.op) && /^(?:\d+|-)$/.test(r.target) ? '' : ' '}${quoteWord(sub(r.target).join(' '))}`);
+      text = [...words.map((w) => (/^(?:[{}!]|then|do|done|fi|else|elif|esac|in|time|coproc)$/.test(w) ? w : quoteWord(w))), ...redirs].join(' ');
     }
-    const redirs = c.redirs.filter((r) => !/<</.test(r.op) || r.op === '<<<').map((r) => `${r.op}${/&$/.test(r.op) && /^(?:\d+|-)$/.test(r.target) ? '' : ' '}${quoteWord(sub(r.target).join(' '))}`);
-    lines.push([...words.map(quoteWord), ...redirs].join(' '));
+    if (text) parts.push(text);
+    if (c.sep && !(last && (paren || !head.length))) parts.push(op(c.sep));
   }
-  return lines.join('\n');
+  const code = parts.join(' ').replace(/ \n /g, '\n').trim();
+  return paren ? `( ${code} )` : code;
 }
 
 /** Global options of git that take a value (in the canonical spelling, where `--opt=value` is two words). */
@@ -951,11 +984,19 @@ export function normalizeCommand(command: string): Normalized {
   // T347: subshell depth; T343: functions defined on the line (name → the simple commands of the body)
   let paren = 0;
   const fns = new Map<string, SimpleCommand[]>();
+  /** T440: functions defined as `NAME ( ) ( … )`: their body runs in a subshell. */
+  const parenFns = new Set<string>();
   /** Functions whose body defines functions: their calls are not inlined (unknown). */
   const complexFns = new Set<string>();
   let fnName: string | null = null;
   let fnHeader: string | null = null;
   let fnOpen: { name: string; start: number; depth: number; paren?: number; complex?: boolean } | null = null;
+  let pendingOps: string[] = [];
+  /** T440: the commands of a function body are marked (they run where the function is called, not here). */
+  const defineFn = (name: string, body: SimpleCommand[]) => {
+    fns.set(name, body);
+    for (const x of body) x.fn = name;
+  };
   const flush = (sep?: string) => {
     const s0 = nested.length;
     const x0 = execs.length;
@@ -1023,11 +1064,18 @@ export function normalizeCommand(command: string): Normalized {
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
+      // T440: eval runs its code in this shell
+      const here: string[] = [];
+      let callBody: string | undefined;
+      if (code !== undefined && prog === 'eval') here.push(code);
       const why = dynamicInput(real, rawRedirs, prevSep, code);
       if (why) dynamic.push(why);
       // round 5: a here-string fed to a shell (or to `source /dev/stdin`) is its code: analysed
       const hereString = rawRedirs.find((r) => r.op === '<<<');
-      if (hereString && code === undefined && readsProgramFromStdin(real)) nested.push(hereString.target);
+      if (hereString && code === undefined && readsProgramFromStdin(real)) {
+        nested.push(hereString.target);
+        if (prog === 'source' || prog === '.') here.push(hereString.target);
+      }
       // inline interpreter code that starts processes: unknown (round 5: full stop), its string literals analysed too
       const spawned = spawnedStrings(real);
       if (spawned) {
@@ -1085,7 +1133,10 @@ export function normalizeCommand(command: string): Normalized {
         // T349 (fuzz): `source /dev/stdin <<EOF` runs the body as shell code; an interpreter reading its program from
         // a here-document (`python3 - <<EOF`) runs code the static check does not read: unknown
         else if (code === undefined && readsProgramFromStdin(real)) {
-          if (prog === 'source' || prog === '.') nested.push(body);
+          if (prog === 'source' || prog === '.') {
+            nested.push(body);
+            here.push(body);
+          }
           else dynamic.push(`${prog} reads its program from a here-document`);
         }
         for (let j = 0; j < body.length; j++) {
@@ -1113,17 +1164,29 @@ export function normalizeCommand(command: string): Normalized {
       // $1… / "$@": the body, so substituted, is code this command runs (`f() { git "$@"; }; f push` is `git push`)
       if (fns.has(prog) && fnOpen?.name !== prog) {
         if (complexFns.has(prog)) dynamic.push(`${prog} is a function whose body defines functions`);
-        else nested.push(inlineCall(fns, prog, words.slice(at + 1), 0));
+        else {
+          const body = inlineCall(fns, prog, words.slice(at + 1), 0, parenFns);
+          nested.push(body);
+          callBody = body;
+        }
       }
       const self: SimpleCommand = { argv: real, redirs: rawRedirs, wrappers, head: words.slice(0, at), rawArgv: words[at] !== undefined ? [prog, ...words.slice(at + 1)] : [], ...(sep ? { sep } : {}), ...(runtimeArgs ? { runtimeArgs } : {}), ...(paren ? { sub: paren } : {}) };
       const inner = [...wordSubs, ...subst.slice(u0), ...nested.slice(s0), ...execs.slice(x0)].filter((x) => x.trim());
       if (inner.length) self.inner = inner;
+      if (here.some((x) => x.trim())) self.here = here.filter((x) => x.trim());
+      if (callBody?.trim()) self.call = callBody;
+      if (pendingOps.length) self.pre = pendingOps;
+      pendingOps = [];
       commands.push(self);
       trackFunction(words, at, sep);
       kept.push([...head, ...real].map(quoteWord).concat(redirs).join(' '));
       resolved.push(real.map(quoteWord).concat(redirs).join(' '));
     }
-    else trackFunction(words, 0, sep);
+    else {
+      trackFunction(words, 0, sep);
+      // T440: an operator with no simple command before it (`) &`, `; (`): kept for the next command
+      if (sep) pendingOps.push(sep);
+    }
     if (sep) {
       kept.push(sep);
       resolved.push(sep);
@@ -1142,7 +1205,8 @@ export function normalizeCommand(command: string): Normalized {
       if ((sep === '(' && /^[A-Za-z_][\w.:-]*$/.test(words[words.length - 1] ?? '')) || words.includes('function')) fnOpen.complex = true;
       if (fnOpen.paren !== undefined) {
         if (sep === ')' && paren - 1 === fnOpen.paren) {
-          fns.set(fnOpen.name, commands.slice(fnOpen.start));
+          defineFn(fnOpen.name, commands.slice(fnOpen.start));
+          parenFns.add(fnOpen.name);
           if (fnOpen.complex) complexFns.add(fnOpen.name);
           fnOpen = null;
         }
@@ -1153,7 +1217,7 @@ export function normalizeCommand(command: string): Normalized {
         else if (w === '}') fnOpen.depth--;
       }
       if (fnOpen.depth <= 0) {
-        fns.set(fnOpen.name, commands.slice(fnOpen.start, index + 1));
+        defineFn(fnOpen.name, commands.slice(fnOpen.start, index + 1));
         if (fnOpen.complex) complexFns.add(fnOpen.name);
         fnOpen = null;
       }
@@ -1206,7 +1270,103 @@ export function normalizeCommand(command: string): Normalized {
   }
   flush();
   const join = (parts: string[]) => parts.join(' ').replace(/\s+/g, ' ').trim();
-  return { commands, kept: join(kept), resolved: join(resolved), shell: nested.filter((n) => n.trim()), subst: subst.filter((n) => n.trim()), dynamic, execs: execs.filter((n) => n.trim()) };
+  return { commands, kept: join(kept), resolved: join(resolved), shell: nested.filter((n) => n.trim()), subst: subst.filter((n) => n.trim()), dynamic, execs: execs.filter((n) => n.trim()), ...(pendingOps.length ? { trailing: pendingOps } : {}) };
+}
+
+/**
+ * T440: what bash's subshells do to the state a `cd` changes. Before command `i` (and, at index `commands.length`, after
+ * the last one) the state is `restore`d to what it was before command `to`, or (`merge`) may also be that.
+ *
+ * Bash runs these in a subshell, so a `cd` in them moves the rest of THAT part and nothing after it:
+ *  - an asynchronous list: the whole and-or list before a `&` (`cd x && make &`, `{ cd x; y; } &`, `if …; fi &`);
+ *  - every element of a pipeline (`cd x | y`, `a | { cd x; y; }`); the last one only without `shopt -s lastpipe`
+ *    (with it, the shell may stay there: merge);
+ *  - `( … )`, and a `coproc` command;
+ * and a function's body does not run where it is defined at all (its call runs it: see SimpleCommand.call).
+ * A `cd` in a group `{ … }`, `if`, `while`, `for`, `case` (in the foreground) moves everything after it.
+ */
+export function scopeActions(n: Pick<Normalized, 'commands' | 'trailing'>, command = ''): { kind: 'restore' | 'merge'; to: number }[][] {
+  const cs = n.commands;
+  const lastpipe = /\blastpipe\b/.test(command);
+  type Frame = { kind: 'top' | 'paren' | 'group' | 'case'; entry: number; listStart: number; elemStart: number; pipe: boolean; async: boolean; lastOp?: string };
+  const frames: Frame[] = [{ kind: 'top', entry: 0, listStart: 0, elemStart: 0, pipe: false, async: false }];
+  const out: { kind: 'restore' | 'merge'; to: number }[][] = Array.from({ length: cs.length + 1 }, () => []);
+  const top = () => frames[frames.length - 1]!;
+  const startElement = (F: Frame, i: number) => {
+    if (F.lastOp === '&&' || F.lastOp === '||') F.elemStart = i;
+    else if (F.lastOp === '|' || F.lastOp === '|&') F.elemStart = i;
+    else F.listStart = F.elemStart = i;
+    F.pipe = F.lastOp === '|' || F.lastOp === '|&';
+    F.async = false;
+    F.lastOp = undefined;
+  };
+  const doOp = (o: string, i: number) => {
+    const acts = out[i]!;
+    const F = top();
+    if (o === '(') {
+      startElement(F, i);
+      frames.push({ kind: 'paren', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
+      return;
+    }
+    if (o === ')') {
+      if (F.kind === 'case') {
+        F.lastOp = undefined; // a case pattern's `)`: a new list starts
+        return;
+      }
+      if (F.kind !== 'paren') return; // (unbalanced: nothing to close)
+      endElement(F, acts, ';');
+      frames.pop();
+      acts.push({ kind: 'restore', to: F.entry });
+      return;
+    }
+    endElement(F, acts, o);
+  };
+  const endElement = (F: Frame, acts: { kind: 'restore' | 'merge'; to: number }[], o: string) => {
+    const piped = o === '|' || o === '|&';
+    if (F.pipe) acts.push({ kind: lastpipe && !piped ? 'merge' : 'restore', to: F.elemStart });
+    else if (F.async || piped) acts.push({ kind: 'restore', to: F.elemStart });
+    if (o === '&') acts.push({ kind: 'restore', to: F.listStart });
+    F.pipe = false;
+    F.async = false;
+    F.lastOp = o;
+  };
+  let fnStart = -1;
+  for (const [i, c] of cs.entries()) {
+    const prev = cs[i - 1];
+    // a function body ends: back to the state before it (defining a function runs nothing)
+    if (prev?.fn !== undefined && prev.fn !== c.fn && fnStart >= 0) {
+      out[i]!.push({ kind: 'restore', to: fnStart });
+      fnStart = -1;
+    }
+    if (c.fn !== undefined && prev?.fn !== c.fn) fnStart = i;
+    for (const o of [...(prev?.sep !== undefined ? [prev.sep] : []), ...(c.pre ?? [])]) doOp(o, i);
+    const head = c.head ?? [];
+    const closerOnly = (!c.argv.length || (c.argv.length === 1 && c.argv[0] === 'esac')) && [...head, ...c.argv].length > 0 && [...head, ...c.argv].every((w) => /^(?:\}|fi|done|esac)$/.test(w));
+    if (closerOnly) {
+      for (const _w of [...head, ...c.argv]) if (top().kind === 'group' || top().kind === 'case') frames.pop();
+      continue;
+    }
+    startElement(top(), i);
+    for (const [k, w] of head.entries()) {
+      if (w === 'coproc') top().async = true;
+      else if (w === '{' || w === 'if' || w === 'while' || w === 'until') {
+        frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
+      } else if (/^(?:then|do|else|elif)$/.test(w)) top().lastOp = undefined;
+      else if (/^(?:\}|fi|done|esac)$/.test(w) && (top().kind === 'group' || top().kind === 'case')) frames.pop();
+      void k;
+    }
+    if (c.argv[0] === 'for' || c.argv[0] === 'select') frames.push({ kind: 'group', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
+    else if (c.argv[0] === 'case') frames.push({ kind: 'case', entry: i, listStart: i, elemStart: i, pipe: false, async: false });
+  }
+  // after the last command: its separator and the operators after it
+  const end = cs.length;
+  if (fnStart >= 0) out[end]!.push({ kind: 'restore', to: fnStart });
+  for (const o of [...(cs.at(-1)?.sep !== undefined ? [cs.at(-1)!.sep!] : []), ...(n.trailing ?? [])]) doOp(o, end);
+  const last = out[end]!;
+  // (at the very end the last element of a pipeline or a coproc still ends)
+  const F = top();
+  if (F.pipe || F.async) last.push({ kind: F.pipe && lastpipe ? 'merge' : 'restore', to: F.elemStart });
+  return out.map((acts, i) => acts.filter((a) => a.to < i || i === end));
 }
 
 /** Bash brace expansion of one word (`{a,b}`, nested, `x{,.bak}`), capped at 64 results; `{a..b}` ranges are left as is. */
