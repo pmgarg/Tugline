@@ -136,3 +136,74 @@ test('G6 AC2: the Python client passes its tests against `tug serve` (WebSocket 
     await llm.close();
   }
 });
+
+// F030: the Java client (sdk/java) against a real `tug serve`. The cross-SDK contract scenarios are in
+// test/parity/parity.test.ts and test/conformance (driver sdk-java); this is the SDK's own integration test.
+const mavenBin = ((): string | undefined => {
+  for (const c of [process.env.MAVEN_HOME ? path.join(process.env.MAVEN_HOME, 'bin', 'mvn') : '', 'mvn', '/opt/maven/bin/mvn'].filter(Boolean)) {
+    if (spawnSync(c, ['-v'], { encoding: 'utf8' }).status === 0) return c;
+  }
+  return undefined;
+})();
+const hasJdk = spawnSync('javac', ['-version']).status === 0;
+
+test('F030: the Java SDK passes its integration tests against `tug serve` (WebSocket)', { skip: !hasJdk ? 'no JDK (javac) is available' : !mavenBin ? 'Maven (mvn) is not available' : false }, async () => {
+  const ws = tmpWorkspace({});
+  const llm = await startMockServer((body) => {
+    const last = body.messages.at(-1);
+    if (last.role === 'user' && !String(last.content).startsWith('Before finishing')) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo java > java-made.txt' } }] };
+    return { content: 'JAVA-OK' };
+  });
+  const token = 'java-test-token-' + Math.random().toString(36).slice(2);
+  const env = isolatedEnv(llm.url, { TUG_SERVER_TOKEN: token });
+  const serve = spawn(process.execPath, ['--import', TSX, CLI, 'serve', '--port', '0'], { env, cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`tug serve did not start: ${err}`)), 30_000);
+      serve.stderr.on('data', (d) => {
+        err += d;
+        const m = err.match(/listening on (ws:\/\/127\.0\.0\.1:\d+)/);
+        if (m && /token: /.test(err)) {
+          clearTimeout(t);
+          resolve(m[1]);
+        }
+      });
+    });
+    const mvn = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+      // HOME stays the real one so Maven finds its local repository; the Java tests only need the three TUG_* variables
+      const c = spawn(mavenBin!, ['-B', '-ntp', '-f', path.resolve('sdk/java/pom.xml'), 'test', '-Dtest=ServeIntegrationTest'], {
+        env: { ...process.env, TUG_SERVER_URL: url, TUG_SERVER_TOKEN: token, TUG_TEST_WORKSPACE: ws },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const t = setTimeout(() => c.kill('SIGKILL'), 280_000);
+      c.stdout.on('data', (d) => (stdout += d));
+      c.stderr.on('data', (d) => (stderr += d));
+      c.on('close', (status) => (clearTimeout(t), resolve({ status, stdout, stderr })));
+    });
+    assert.equal(mvn.status, 0, `${mvn.stdout}\n${mvn.stderr}`);
+    assert.match(mvn.stdout, /Tests run: 5, Failures: 0, Errors: 0, Skipped: 0/);
+  } finally {
+    serve.kill('SIGTERM');
+    await new Promise((r) => serve.once('close', r));
+    await llm.close();
+  }
+});
+
+test('F030: the Java SDK has no runtime dependencies (the JDK only; JUnit in test scope)', () => {
+  const pom = fs.readFileSync(path.resolve('sdk/java/pom.xml'), 'utf8');
+  const deps = [...pom.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)].map((m) => m[1]!);
+  assert.ok(deps.length > 0);
+  for (const d of deps) assert.match(d, /<scope>test<\/scope>/, `non-test dependency in the pom: ${d.trim().slice(0, 80)}`);
+  assert.match(pom, /<maven\.compiler\.release>17</);
+  const dir = path.resolve('sdk/java/src/main/java/dev/tugline/sdk');
+  const sources = fs.readdirSync(dir).filter((f) => f.endsWith('.java'));
+  assert.ok(sources.includes('TuglineClient.java') && sources.includes('Json.java'));
+  for (const f of sources) {
+    for (const m of fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/^import (?:static )?([\w.]+)/gm)) {
+      assert.match(m[1]!, /^(?:java|javax)\./, `${f} imports ${m[1]}: the SDK may use only the JDK`);
+    }
+  }
+});
