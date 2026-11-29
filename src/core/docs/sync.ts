@@ -8,7 +8,9 @@
  *    touched) gets the candidates and the diff (wrapped as untrusted) and edits
  *    the docs. Its policy has `writeOnly` = docs.sync.writeOnly: a write to any
  *    other path is a hard deny in the permission engine; it has no shell and no
- *    network tools. Any non-doc change found afterwards aborts the sync.
+ *    network tools, and any command run under its config (harness checks,
+ *    language servers) gets the same scope from the OS sandbox (T432). Any
+ *    non-doc change found afterwards aborts the sync.
  * 3. Output: a patch file, or a branch + pull request through a forge adapter
  *    (`gh`/`glab` when installed; tests inject a fake).
  */
@@ -28,6 +30,7 @@ import { langOf } from './inventory.js';
 import { docsProfileName } from './llm.js';
 import { hardenedGitSync, hardenedPushArgs, PUSH_FLAGS } from '../context/worktreeGit.js';
 import { livePlaceholders, placeholderPathspec } from '../permissions/protect.js';
+import { withWriteScope } from '../sandbox/writeScope.js';
 
 export interface SyncCandidate extends DocFinding {
   /** what in the code changed */
@@ -175,6 +178,11 @@ export interface DocsSyncResult {
   refusals: string[];
 }
 
+/** The doc-sync agent's config: no web search, no MCP, edits accepted, and its write scope carried for the OS sandbox (T432). */
+export function docsSyncAgentConfig(config: HarnessConfig, writeOnly: string[], worktree: string): HarnessConfig {
+  return withWriteScope({ ...config, permissionMode: 'acceptEdits', profile: docsProfileName(config), web: { ...config.web, searchProvider: 'none' }, mcpServers: {}, hooks: { ...config.hooks } }, writeOnly, worktree);
+}
+
 export async function docsSync(o: DocsSyncOptions): Promise<DocsSyncResult> {
   const ws = path.resolve(o.workspace);
   const log = o.log ?? (() => {});
@@ -195,7 +203,9 @@ export async function docsSync(o: DocsSyncOptions): Promise<DocsSyncResult> {
   let summary = '';
   let keepBranch = false;
   try {
-    const cfg: HarnessConfig = { ...o.config, permissionMode: 'acceptEdits', profile: docsProfileName(o.config), web: { ...o.config.web, searchProvider: 'none' }, mcpServers: {}, hooks: { ...o.config.hooks } };
+    // T432: every command run under this agent's config (harness checks, language servers) gets the same scope from
+    // the OS sandbox: the worktree is read-only except the documentation paths
+    const cfg: HarnessConfig = docsSyncAgentConfig(o.config, writeOnly, wt.path);
     // lazy: agent.ts → tools/providers.ts → docs/register.ts → here
     const { Agent } = await import('../agent/agent.js');
     const agent = await Agent.create({

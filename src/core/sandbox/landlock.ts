@@ -5,8 +5,9 @@
  * What a command gets (the same policy as bwrap, within what Landlock can express):
  *  - read + execute: the whole filesystem EXCEPT the credential stores (sandbox.denyRead, ~/.ssh …) and the
  *    harness home. Landlock only allows, so "/ minus X" is granted as the siblings of X, recursively.
- *  - write: the workspace (unless sandbox.filesystem is read-only), the writable cache dirs, a private scratch
- *    dir (TMPDIR points there) and /dev/null-like devices. Nothing else, so a write outside fails with EACCES.
+ *  - write: the workspace (unless sandbox.filesystem is read-only; with a write scope, T432, only the scope's
+ *    directories and files inside it), the writable cache dirs, a private scratch dir (TMPDIR points there) and
+ *    /dev/null-like devices. Nothing else, so a write outside fails with EACCES.
  *  - network: with a proxy, TCP connect only to the proxy's port (ABI >= 4) and no UDP/raw sockets (seccomp);
  *    with network "none", no IP sockets at all (seccomp, any ABI). Below ABI 4 a proxied run is reported as
  *    "network not restricted by Landlock" and refused under sandbox.require.
@@ -90,6 +91,11 @@ export interface LandlockPolicy {
   unixSockets?: 'deny' | 'allow';
   /** N36 (Qwen parity, sandboxed PTY execution): run the command on a pseudo-terminal the helper allocates before it confines */
   pty?: boolean;
+  /**
+   * v1.8 T432: an agent with a write scope (permissions.writeOnly): the workspace is not granted, only these
+   * directories and files inside it (real paths; see writeScope.ts). Ignored with filesystem "read-only".
+   */
+  writeScope?: { dirs: string[]; files: string[] };
 }
 
 /**
@@ -148,9 +154,18 @@ export function landlockSpec(spec: SpawnSpec, pol: LandlockPolicy, probe: Landlo
   // review finding 5: Landlock only adds rights, so a writable root that CONTAINS a credential store (the home
   // directory as workspace, ~/.config in allowWrite) is split around it exactly like the read grants: its other
   // children are granted, the store gets nothing
-  const rw = [...(pol.filesystem === 'read-only' ? [] : [pol.workspace]), ...pol.writable, pol.scratch, ...DEV_RW]
-    .filter((p) => fs.existsSync(p) && !pol.denyRead.some((d) => within(p, d)))
-    .flatMap((p) => readGrants(pol.denyRead, p));
+  // v1.8 T432 (T435 for filesystem "read-only"): a read-only workspace, or one narrowed to a write scope, is never
+  // granted through a writable directory that contains it (split around it like a credential store) or lies inside it
+  const scope = pol.filesystem === 'read-only' ? undefined : pol.writeScope;
+  const wsRo = pol.filesystem === 'read-only' || !!scope;
+  const around = wsRo ? [...pol.denyRead, pol.workspace] : pol.denyRead;
+  const rw = [...(wsRo ? [] : [pol.workspace]), ...pol.writable, pol.scratch, ...DEV_RW]
+    .filter((p) => fs.existsSync(p) && !around.some((d) => within(p, d)))
+    .flatMap((p) => readGrants(around, p));
+  for (const p of [...(scope?.dirs ?? []), ...(scope?.files ?? [])]) {
+    if (!fs.existsSync(p) || !within(p, pol.workspace) || pol.denyRead.some((d) => within(p, d))) continue;
+    rw.push(...readGrants(pol.denyRead, p));
+  }
   const ro = readGrants(pol.denyRead);
   const helperSpec = {
     ro,

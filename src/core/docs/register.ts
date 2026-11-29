@@ -8,6 +8,7 @@ import path from 'node:path';
 import { registerCliCommand } from '../commands.js';
 import { registerAgentExtension } from '../agent/extensions.js';
 import type { PermissionPolicy } from '../permissions/policy.js';
+import { globWithin } from '../permissions/authority.js';
 import { parseFlags } from '../schedule/cli.js';
 import { buildWiki, wikiCitations, wikiDir } from './wiki.js';
 import { serveWiki } from './render.js';
@@ -95,13 +96,20 @@ registerCliCommand({
   },
 });
 
-/** `permissions.writeOnly` in config → the policy (agent.ts builds the policy from the v0.1 keys only). */
+/**
+ * `permissions.writeOnly` in config → the policy (agent.ts builds the policy from the v0.1 keys only).
+ * T434: only ever NARROWS: a child whose policy was narrowed by spawnChild (roots → `<root>/**`, a definition, the
+ * reviewer's []) keeps its narrower scope (this used to replace it with the config's list, at every depth), and an
+ * empty list means "no path", not "unset". The OS sandbox reads the same config key (sandbox/writeScope.ts).
+ */
 registerAgentExtension({
   id: 'ws12-write-only',
   onRunStart(a) {
     const w = (a.config.permissions as { writeOnly?: unknown }).writeOnly;
     const pol = (a.agent as { policy?: PermissionPolicy }).policy;
-    if (pol && Array.isArray(w) && w.length && w.every((x) => typeof x === 'string')) pol.opts.writeOnly = w as string[];
+    if (!pol || !Array.isArray(w) || !w.every((x) => typeof x === 'string')) return;
+    const have = pol.opts.writeOnly;
+    pol.opts.writeOnly = have ? have.filter((g) => globWithin(g, w as string[])) : [...(w as string[])];
   },
 });
 

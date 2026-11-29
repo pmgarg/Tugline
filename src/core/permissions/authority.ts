@@ -101,11 +101,31 @@ export function broaderThan(child: Authority, parent: Authority): string[] {
   if (parent.writeOnly) {
     if (!child.writeOnly) out.push(`the parent may only write ${parent.writeOnly.join(', ')}; the child is unrestricted`);
     else {
-      const extra = child.writeOnly.filter((g) => !parent.writeOnly!.includes(g));
+      const extra = child.writeOnly.filter((g) => !globWithin(g, parent.writeOnly!));
       if (extra.length) out.push(`write globs the parent does not have: ${extra.join(', ')}`);
     }
   }
   return out;
+}
+
+/**
+ * T436: does every path the write glob `g` can match also match one of `parents`? The same glob, or a parent
+ * `<literal dir>/**` (or `**`) whose directory `g` literally starts in (`sub/deep/**` is within `sub/**`). Anything
+ * else counts as not within (conservative): a child narrowed to a subdirectory of its parent's scope keeps it, where
+ * the string comparison made its scope empty (it could write nothing).
+ */
+export function globWithin(g: string, parents: readonly string[]): boolean {
+  if (parents.includes(g)) return true;
+  const norm = (x: string) => (x.startsWith('./') ? x.slice(2) : x);
+  const c = norm(g);
+  if (c.startsWith('!')) return false;
+  return parents.some((p0) => {
+    const p = norm(p0);
+    if (p === '**') return true;
+    if (!p.endsWith('/**')) return false;
+    const dir = p.slice(0, -3);
+    return !!dir && !/[*?[\]{}()!+@|\\]/.test(dir) && c.startsWith(`${dir}/`) && c.length > dir.length + 1;
+  });
 }
 
 /** The tools a child may be given: what it asks for, cut down to what the parent has. */
