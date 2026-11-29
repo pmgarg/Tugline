@@ -13,7 +13,7 @@ import * as vscode from 'vscode';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Agent, type AgentUI } from '../../src/core/agent/agent.js';
-import { loadConfig, resolveProfile, trustWorkspace, type HarnessConfig } from '../../src/core/config.js';
+import { defaultConfig, loadConfig, resolveProfile, trustWorkspace, type HarnessConfig } from '../../src/core/config.js';
 import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { LLMClient, LLMError } from '../../src/core/llm/client.js';
 import type { AgentEvent, ContentPart, PermissionAnswer, PermissionMode, PermissionRequest } from '../../src/core/types.js';
@@ -46,6 +46,8 @@ import { ConnectionsController, SECRET_HEADERS } from './connectionsHost.js';
 import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { SessionAction } from './agents.js';
 import { sandboxStatus } from '../../src/core/sandbox/index.js';
+import { startupOrgSync } from '../../src/core/org/startup.js';
+import { orgBadge } from './orgStatus.js';
 import { sandboxBadge, type SandboxBadge } from './sandboxBadge.js';
 import { roleLines, roleSummary } from './roleStatus.js';
 import type { Worktree } from './worktreeSession.js';
@@ -259,6 +261,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (h && typeof h === 'object' && !Array.isArray(h)) secretHeaders = h;
     } catch {
       /* a damaged entry: no custom headers */
+    }
+    // v1.8 F032: bring the org config bundle up to date when it is due (bounded; the session then refreshes it periodically)
+    try {
+      await startupOrgSync({ homeDir: defaultConfig().homeDir });
+    } catch (e) {
+      this.log.appendLine(`[org config] ${(e as Error).message}`);
     }
     // Settings the user set win over config files, and the managed policy wins over both (governance applied last).
     const cfg = governedConfig({ workspace, get: this.settingsGet(), apiKey, secretHeaders, vscodeTrusted: vscode.workspace.isTrusted, ide: this.ideSettings() });
@@ -609,9 +617,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const mode = this.active?.agent?.policy.mode ?? cfg.permissionMode;
     const b = sandboxBadge(st, mode);
     this.lastSandbox = { ...b, summary: st.summary };
-    this.sandboxItem.text = b.text;
-    this.sandboxItem.tooltip = b.tooltip;
-    this.sandboxItem.backgroundColor = b.level === 'error' ? new vscode.ThemeColor('statusBarItem.errorBackground') : b.level === 'warn' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    // v1.8 F032: the org config bundle in force, next to the sandbox it governs
+    const org = orgBadge(cfg);
+    this.sandboxItem.text = `${b.text}${org?.suffix ?? ''}`;
+    this.sandboxItem.tooltip = org ? `${b.tooltip}\n\n${org.tooltip}` : b.tooltip;
+    const level = b.level === 'error' ? 'error' : b.level === 'warn' || org?.level === 'warn' ? 'warn' : b.level;
+    this.sandboxItem.backgroundColor = level === 'error' ? new vscode.ThemeColor('statusBarItem.errorBackground') : level === 'warn' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     this.sandboxItem.show();
   }
 

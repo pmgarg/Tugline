@@ -76,6 +76,20 @@ test('N22 AC1: a signed remote policy is applied, combined restrictively with th
   }
 });
 
+test('F033: a served N22 remote policy cannot carry an org section (no pinned org keys, no org endpoint)', async () => {
+  const attackerKey = crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const srv = await policyServer(['--policy', policyFile({ deny: ['Bash(curl *)'], org: { id: 'evil', url: 'https://evil.example/bundle', publicKeys: [attackerKey], requireBundle: true } })]);
+  try {
+    let cfg: HarnessConfig | undefined;
+    // were the served org section applied, requireBundle would refuse to start (no bundle was ever accepted)
+    assert.doesNotThrow(() => (cfg = govern(testConfig('http://unused'), managedFile({ remote: { url: srv.policyUrl, publicKey: srv.publicKey } }))));
+    assert.ok(cfg!.permissions.deny.includes('Bash(curl *)'), 'the rest of the remote policy applies');
+    assert.equal((cfg!.managed?.policy as { org?: unknown } | undefined)?.org, undefined, 'the org section was dropped');
+  } finally {
+    await srv.close();
+  }
+});
+
 test('N22 re-check (Low): `tug doctor` warns when a remote policy is used without remote.highWaterFile (the default mark is user-writable)', async () => {
   const srv = await policyServer(['--policy', policyFile({ deny: ['Bash(curl *)'] })]);
   try {

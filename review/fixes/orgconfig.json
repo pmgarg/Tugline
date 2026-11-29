@@ -1,0 +1,98 @@
+{
+  "F032": {
+    "status": "fixed",
+    "files": [
+      "src/core/org/bundle.ts",
+      "src/core/org/merge.ts",
+      "src/core/org/policy.ts",
+      "src/core/org/transport.ts",
+      "src/core/org/state.ts",
+      "src/core/org/sync.ts",
+      "src/core/org/audit.ts",
+      "src/core/org/apply.ts",
+      "src/core/org/server.ts",
+      "src/core/org/cli.ts",
+      "src/core/org/startup.ts",
+      "src/core/policy/managed.ts",
+      "src/core/agent/agent.ts",
+      "src/core/tools/web.ts",
+      "src/cli/main.ts",
+      "vscode/src/orgStatus.ts",
+      "vscode/src/chat.ts",
+      "test/parity/parity.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/TESTING.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/orgconfig.test.ts::F032: a member fetches, verifies and applies the bundle; sandbox and approval settings take effect in a real permission check; the audit shows applied",
+      "test/orgconfig.test.ts::F032: key rotation: two pinned keys",
+      "test/orgconfig.test.ts::F032: member reports are signed; the server verifies them, rejects a tampered report and one signed with another key",
+      "test/orgconfig.test.ts::F032: the report queue is bounded, retried with backoff, and folds repeated fetch failures",
+      "test/orgconfig.test.ts::F032: the reference server refuses to publish an unsigned, wrongly signed or older bundle",
+      "test/orgconfig.test.ts::F032: a running session takes a newer bundle at the next turn (tightening only)",
+      "test/orgconfig.test.ts::F032: VS Code status shows the org bundle in force",
+      "test/orgconfig.test.ts::F032 e2e: tug org keygen / sign / serve publishes; a member fetches, applies and is governed; tug org audit shows the applied event",
+      "test/parity/parity.test.ts::bar: org remote config pushes sandbox and approval settings to every member, audited centrally"
+    ],
+    "note": "src/core/org: a signed bundle (Ed25519 over a context-prefixed canonical JSON of {format, org, version, issuedAt, expiresAt, keyId, settings}; keys pinned only in the managed file's new org section, several for rotation) fetched over the hardened HTTPS client on startup (tug, VS Code) when due and every refreshSeconds in a session, applied by applyGovernance as the managed layer on top of the local floor, tighten-only per setting (merge.ts; mode ceiling via the new ManagedPolicy.maxPermissionMode so setMode, flags and the managed extension enforce it; safeMode falls back to plan under a plan ceiling). Each member signs reports with a locally generated 0600 key, queued (bounded, folded, ordered) and POSTed with backoff. tug org keygen/sign/verify/serve/publish/audit/status/sync; tug doctor and the VS Code sandbox status item show the bundle. Outside the area: managed.ts (org/maxPermissionMode fields, combine, forbiddenModes/safeMode, applyGovernance hook), agent.ts setMode (safeMode, one line), web.ts fetchText (optional maxBytes and a truncated flag), main.ts (tug org registration, pre-config fetch, doctor line), vscode chat.ts (pre-config fetch, status item)."
+  },
+  "F033": {
+    "status": "fixed",
+    "files": [
+      "src/core/org/bundle.ts",
+      "src/core/org/sync.ts",
+      "src/core/org/apply.ts",
+      "src/core/org/merge.ts",
+      "src/core/org/transport.ts",
+      "src/core/org/state.ts",
+      "src/core/policy/managed.ts",
+      "src/core/tools/web.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
+    ],
+    "tests": [
+      "test/orgconfig.test.ts::F033: an unsigned bundle is refused and audited",
+      "test/orgconfig.test.ts::F033: a bundle signed with a key that is not pinned is refused and audited",
+      "test/orgconfig.test.ts::F033: a forged bundle claiming the pinned key id (wrong key) is tamper",
+      "test/orgconfig.test.ts::F033: settings tampered with after signing are refused as tamper and audited",
+      "test/orgconfig.test.ts::F033: an expired bundle is refused and audited",
+      "test/orgconfig.test.ts::F033: an endpoint that keeps serving the same expired bundle is reported once",
+      "test/orgconfig.test.ts::F033: a replayed older version is refused and audited",
+      "test/orgconfig.test.ts::F033: the same version with a different hash is tamper, audited",
+      "test/orgconfig.test.ts::F033: a bundle for another org, with an unknown setting or a loosening key (permissions.allow) is refused, audited",
+      "test/orgconfig.test.ts::F033: an http:// endpoint is refused (HTTPS only) and audited",
+      "test/orgconfig.test.ts::F033: a redirect off the org host is refused and audited",
+      "test/orgconfig.test.ts::F033: an oversized response is refused and audited",
+      "test/orgconfig.test.ts::F033: network down (and HTTP errors) keep the last good bundle",
+      "test/orgconfig.test.ts::F033: with no bundle accepted yet, a member refuses to start",
+      "test/orgconfig.test.ts::F033: a tampered stored bundle is refused at load",
+      "test/orgconfig.test.ts::F033: a bundle in force that expires keeps its restrictions",
+      "test/orgconfig.test.ts::F033 loosening: shell.requireSandbox / sandbox.required false cannot turn a required sandbox off",
+      "test/orgconfig.test.ts::F033 loosening: permissionMode can only be stricter",
+      "test/orgconfig.test.ts::F033 loosening: review and the classifier approver cannot be loosened",
+      "test/orgconfig.test.ts::F033 loosening: deny and ask rules only add; allowOnly only removes allow rules",
+      "test/orgconfig.test.ts::F033 loosening: sandbox runner, network, domains, filesystem and shell settings only tighten",
+      "test/orgconfig.test.ts::F033: user and project config cannot set or change the org pin or endpoint",
+      "test/orgconfig.test.ts::F033: verifyBundle refuses a bundle issued in the future and malformed ones",
+      "test/orgconfig.test.ts::F033: hostile bundle content cannot smuggle keys",
+      "test/orgconfig.test.ts::F033 cli: with no bundle in force tug refuses to start",
+      "test/orgconfig.test.ts::F033: over HTTPS the certificate is verified",
+      "test/safety-governance.test.ts::F033: a served N22 remote policy cannot carry an org section"
+    ],
+    "note": "Refusals keep the last good bundle and are reported: unsigned / unpinned key / wrong org / unknown or invalid settings (permissions.allow has no meaning in a bundle) / future issuedAt / not JSON = refused; signature mismatch = tamper; expired = expired; version below the highest accepted = refused; same version, other hash = tamper; http://, redirect off-origin, >256 KB, timeout, network error, non-200 = fetch_failed. A loosening value below the local managed floor is ignored per setting and reported (violation + the applied audit event). Fail closed at load: requireBundle (default true) refuses to start without a bundle; once one was accepted, a stored copy that no longer verifies or a rolled-back state refuses to start regardless; an expired bundle in force keeps its restrictions, warns, and is reported once. HTTPS only with TLS verification required (NODE_TLS_REJECT_UNAUTHORIZED=0 refused), no URL credentials, DNS pinned per request; loopback http only through a code-only test hook. State, high-water mark (+ optional MDM highWaterFile), member key and queue are 0600, written by atomic rename."
+  },
+  "T370": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/settings.ts",
+      "src/core/sandbox/index.ts",
+      "src/core/config.ts"
+    ],
+    "tests": [
+      "test/orgconfig.test.ts::T370: a project sandbox.readOnlyPaths adds to the current defaults"
+    ],
+    "note": "DEFAULT_READ_ONLY_PATHS in sandbox/settings.ts is now the one list: DEFAULT_SANDBOX uses it, and clampProjectLayer unions a project's readOnlyPaths with it instead of an outdated inline copy that lacked T334's .git/commondir, config.worktree, info/attributes and worktrees. The org bundle merge uses the same list."
+  }
+}
