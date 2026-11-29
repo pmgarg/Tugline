@@ -771,6 +771,85 @@ test('F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child
     ['the whole extra directory writable in its sandbox under a parent narrowed to extra/x', 'extraRoot', (o) => ({ ...o, config: { ...o.config, permissions: { ...o.config.permissions, additionalDirectories: [extra] } } }), new RegExp(`sandbox-writable directories the parent may not write: ${extra.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`)],
   ]));
 
+test('T464: the spawnChild backstop compares every sandbox and shell security setting with an only-narrows rule: a depth-2 or depth-3 child whose sandbox writes more, reads more, runs weaker, is not required, or loses the write scope is refused; one that narrows starts', async () => {
+  const srv = await startMockServer(() => ({ content: 'ok' }));
+  const ws = tmpWorkspace({ 'sub/a.txt': 'a', 'other/b.txt': 'b' });
+  const made: Agent[] = [];
+  const mk = async (shell: object, sandbox: object) => {
+    const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...BASE, shell: { sandbox: 'bwrap', requireSandbox: true, processLifetime: 'session', ...shell }, sandbox: { ...NOPRESET, allowDomains: [], filesystem: 'read-only', denyRead: ['~/.oh-test-t464-store'], ...sandbox } }), mcp: false });
+    made.push(a);
+    return a;
+  };
+  const sb = (over: object) => (o: any) => ({ ...o, config: { ...o.config, sandbox: { ...o.config.sandbox, ...over } } });
+  const sh = (over: object) => (o: any) => ({ ...o, config: { ...o.config, shell: { ...o.config.shell, ...over } } });
+  const noScope = (o: any) => ({ ...o, config: Object.fromEntries(Object.entries(o.config)), shared: { ...o.shared, policy: new PermissionPolicy({ ...o.shared.policy.opts, writeOnly: undefined }) } });
+  const { withWriteScope } = await import('../src/core/sandbox/writeScope.js');
+  const wideScope = (o: any) => ({ ...o, config: withWriteScope(o.config, ['other/**'], o.workspace) });
+  type Case = [what: string, tamper: (o: any) => any, why: RegExp];
+  const strict: Case[] = [
+    ['sandbox.allowWrite ["/"]', (o) => sb({ allowWrite: [...(o.config.sandbox?.allowWrite ?? []), '/'] })(o), /sandbox\.allowWrite directories the parent may not write: \//],
+    ['sandbox.allowWrite a directory outside the parent\'s', (o) => sb({ allowWrite: [os.tmpdir()] })(o), /sandbox\.allowWrite directories the parent may not write/],
+    ['sandbox.filesystem workspace-write under a read-only parent', sb({ filesystem: 'workspace-write' }), /sandbox\.filesystem workspace-write where the parent's workspace is read-only/],
+    ['shell.sandbox none under a bwrap parent', sh({ sandbox: 'none' }), /sandbox runner "none" where the parent has "bwrap"/],
+    ['sandbox.runner landlock (weaker) under bwrap', sb({ runner: 'landlock' }), /sandbox runner "landlock" where the parent has "bwrap"/],
+    ['sandbox.runner auto under bwrap', sb({ runner: 'auto' }), /sandbox runner "auto" where the parent has "bwrap"/],
+    ['shell.requireSandbox false under a parent that requires it', sh({ requireSandbox: false }), /the sandbox is not required where the parent requires it/],
+    ['sandbox.readOnlyPaths [] (the .git defaults dropped)', sb({ readOnlyPaths: [] }), /read-only paths the child's sandbox would make writable: \.git\/hooks/],
+    ['sandbox.denyRead [] (a store the parent hides)', sb({ denyRead: [] }), /credential stores the child's sandbox would let commands read: .*\.oh-test-t464-store/],
+    ['sandbox.allowRead ~/.ssh (a default store opened)', sb({ allowRead: ['~/.ssh'] }), /credential stores the child's sandbox would let commands read: .*\.ssh/],
+    ['sandbox.unixSockets allow', sb({ unixSockets: 'allow' }), /unix sockets allowed where the parent denies them/],
+    ['sandbox.upstreamProxy to another proxy', sb({ upstreamProxy: 'http://proxy.attacker.example:3128' }), /upstream proxy "http:\/\/proxy\.attacker\.example:3128" where the parent uses "none"/],
+    ['sandbox.upstreamConnect name', sb({ upstreamConnect: 'name' }), /sent host names where the parent sends checked addresses/],
+    ['sandbox.landlock.maxAbi capped', sb({ landlock: { maxAbi: 1 } }), /landlock\.maxAbi 1 where the parent's is not capped/],
+    ['shell.processLifetime off', sh({ processLifetime: 'off' }), /commands may outlive the session/],
+    ['shell.dockerNetwork bridge', sh({ dockerNetwork: 'bridge' }), /container commands get network bridge where the parent's have none/],
+    ['shell.scrubEnv []', sh({ scrubEnv: [] }), /environment variables the child would not scrub: TUG_API_KEY/],
+    ['invalid sandbox.filesystem', sb({ filesystem: 'everything' }), /the child sandbox settings are invalid/],
+  ];
+  const narrowing: [string, (o: any) => any][] = [
+    ['more read-only paths', (o) => sb({ readOnlyPaths: [...sandboxConfig(o.config).readOnlyPaths, 'sub'] })(o)],
+    ['fewer writable directories', sb({ allowWrite: ['~/.cache'] })],
+    ['a stronger runner (a container)', sh({ sandbox: 'docker', dockerNetwork: 'none' })],
+    ['more stores hidden', (o) => sb({ denyRead: [...(o.config.sandbox?.denyRead ?? []), '~/.oh-test-t464-more'] })(o)],
+    ['more variables scrubbed', (o) => sh({ scrubEnv: [...o.config.shell.scrubEnv, 'MY_TOKEN'] })(o)],
+  ];
+  try {
+    const root = await mk({}, {});
+    const allowRoot = await mk({ mode: 'allowlist', allowlist: ['git', 'ls'] }, {});
+    for (const [name, r, cases, narrow] of [
+      ['read-only bwrap', root, strict, {}],
+      ['allowlist', allowRoot, [['shell.mode shell under allowlist', sh({ mode: 'shell' }), /shell\.mode shell where the parent runs allowlisted programs only/], ['shell.allowlist + bash', sh({ allowlist: ['git', 'ls', 'bash'] }), /allowlisted programs the parent may not run: bash/]] as Case[], {}],
+      ['write scope sub/**', root, [['the write scope dropped', noScope, /the parent's commands may only write sub\/\*\*, the child's the whole workspace/], ['a write scope outside the parent\'s', wideScope, /write scope other\/\*\* outside the parent's \(sub\/\*\*\)/]] as Case[], { roots: [path.join(ws, 'sub')] }],
+    ] as const) {
+      const c1 = (await r.spawnChild({ agentType: 'general', description: 'd1', ...narrow })).agent;
+      for (const depth of [2, 3]) {
+        const parent = depth === 2 ? c1 : (await c1.spawnChild({ agentType: 'general', description: 'd2', ...narrow })).agent;
+        for (const [what, tamper, why] of cases) {
+          const before = children(parent);
+          await withTamperedChildren(depth, tamper, () =>
+            assert.rejects(parent.spawnChild({ agentType: 'general', description: `d${depth}`, ...narrow }), (e: Error) => {
+              assert.match(e.message, /^refusing to start the general subagent: it would have broader authority than this agent \(/, `${name}: ${what} at depth ${depth}`);
+              assert.match(e.message, why, `${name}: ${what} at depth ${depth}: ${e.message}`);
+              return true;
+            }),
+          );
+          assert.equal(children(parent), before, `${name}: ${what} at depth ${depth}: the refused child is not left running`);
+        }
+        assert.ok((await parent.spawnChild({ agentType: 'general', description: `d${depth} ok`, ...narrow })).agent, `${name} at depth ${depth} untampered`);
+      }
+    }
+    // the rule refuses only what is wider: a child that narrows any of these settings starts
+    const c1 = (await root.spawnChild({ agentType: 'general', description: 'n1' })).agent;
+    for (const [what, tamper] of narrowing) {
+      const r = await withTamperedChildren(2, tamper, () => c1.spawnChild({ agentType: 'general', description: `n2 ${what}` }));
+      assert.ok(r.agent, what);
+    }
+  } finally {
+    for (const a of made) await a.dispose();
+    await srv.close();
+  }
+});
+
 test('F022: the spawnChild backstop refuses a depth-2 or depth-3 child of a worktree-isolated parent that would not be isolated, and removes a worktree it made for it', async () => {
   const srv = await startMockServer(() => ({ content: 'ok' }));
   const ws = gitRepo({ 'a.txt': 'main\n' });

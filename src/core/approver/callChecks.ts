@@ -16,6 +16,7 @@
  *    and the caller escalates instead of treating the unscanned rest as clean.
  */
 import { domainToUnicode } from 'node:url';
+import { secretLiteralKind } from '../util/text.js';
 
 // ------------------------------------------------------------ T336 metadata services
 
@@ -114,23 +115,6 @@ export function metadataUrl(text: string): string | null {
 
 // ------------------------------------------------------------ T337 credential literals
 
-/** Credential shapes (the util/text.ts redaction set plus a few more vendors). */
-const SECRET_LITERALS: [RegExp, string][] = [
-  // every armoured private key: PEM (RSA/EC/DSA/ENCRYPTED/plain), OpenSSH, PGP "PRIVATE KEY BLOCK", SSH2 ("---- BEGIN …")
-  [/-{3,}\s*BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+[A-Z0-9]+)*\s*-{3,}/i, 'a private key'],
-  [/\bPuTTY-User-Key-File-\d+\s*:|\bAGE-SECRET-KEY-1[0-9A-Z]{20,}/, 'a private key'],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, 'an AWS access key id'],
-  [/\baws_secret_access_key\s*[=:]\s*["']?[A-Za-z0-9/+]{40}\b/i, 'an AWS secret access key'],
-  [/\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b/, 'a GitHub token'],
-  [/\bglpat-[A-Za-z0-9_-]{20,}\b/, 'a GitLab token'],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, 'a Slack token'],
-  [/\bAIza[0-9A-Za-z_-]{35}\b/, 'a Google API key'],
-  [/\b[sr]k_live_[A-Za-z0-9]{20,}\b/, 'a live Stripe key'],
-  [/\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{32,}\b/, 'an API secret key'],
-  [/\bnpm_[A-Za-z0-9]{36}\b/, 'an npm token'],
-  [/\bgsk_[A-Za-z0-9]{40,}\b/, 'an API secret key'],
-];
-
 /** Percent-decoding, repeated until stable (at most 4 rounds); bytes that are not UTF-8 decode as U+FFFD. */
 export function percentDecoded(text: string): string[] {
   const out: string[] = [];
@@ -168,7 +152,11 @@ function secretForms(text: string): string[] {
 
 /** What kind of credential the text carries literally (in any of its spellings, see secretForms), or null. */
 export function secretLiteral(text: string): string | null {
-  for (const f of secretForms(text)) for (const [re, what] of SECRET_LITERALS) if (re.test(f)) return what;
+  // T461: the shared detector's self-identifying shapes (util/text.ts), the same catalogue every redaction uses
+  for (const f of secretForms(text)) {
+    const what = secretLiteralKind(f);
+    if (what) return what;
+  }
   return null;
 }
 

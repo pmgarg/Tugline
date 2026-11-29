@@ -104,24 +104,67 @@ export function htmlToMarkdown(html: string, baseUrl?: string): { title: string;
   return { title, markdown: md };
 }
 
-/** True for loopback, private, link-local, CGNAT, multicast and metadata addresses (v4 + v6). */
+/** An IPv6 address (any spelling: `::` compression, a dotted IPv4 tail, brackets, a zone id) as 16 bytes, or null. */
+export function ipv6Bytes(ip: string): number[] | null {
+  const v = ip.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+  if (!net.isIPv6(v)) return null;
+  const tail = v.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  let hex = v;
+  if (tail) {
+    const [a, b, c, d] = tail.slice(1).map(Number) as [number, number, number, number];
+    hex = `${v.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, rest] = hex.split('::') as [string, string | undefined];
+  const parse = (part: string) => (part ? part.split(':').map((g) => parseInt(g, 16)) : []);
+  const hi = parse(head);
+  const lo = rest === undefined ? [] : parse(rest);
+  const groups = rest === undefined ? hi : [...hi, ...new Array<number>(Math.max(0, 8 - hi.length - lo.length)).fill(0), ...lo];
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) return null;
+  return groups.flatMap((g) => [g >> 8, g & 255]);
+}
+
+const dotted = (b: number[]) => b.join('.');
+
+/**
+ * F031/T463: every IPv4 address an IPv6 address embeds, so that the IPv4 rules apply to it: IPv4-compatible
+ * ::a.b.c.d (::/96), IPv4-mapped ::ffff:a.b.c.d, IPv4-translated ::ffff:0:a.b.c.d, NAT64 64:ff9b::/96 (RFC 6052),
+ * the local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215: the IPv4 sits where the operator's prefix length puts it, so
+ * every RFC 6052 position from /48 to /96 is a candidate), 6to4 2002::/16, and Teredo 2001::/32 (its server, and the
+ * client address it carries inverted). Empty for any other address (and for an IPv4 or unparsable one).
+ */
+export function embeddedIPv4(ip: string): string[] {
+  const b = ipv6Bytes(ip);
+  if (!b) return [];
+  const at = (...i: number[]) => dotted(i.map((k) => b[k]!));
+  const zero = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
+  const last = at(12, 13, 14, 15);
+  if (zero(0, 12)) return [last]; // compatible (also :: and ::1, as 0.0.0.0 and 0.0.0.1)
+  if (zero(0, 10) && b[10] === 0xff && b[11] === 0xff) return [last]; // mapped
+  if (zero(0, 8) && b[8] === 0xff && b[9] === 0xff && b[10] === 0 && b[11] === 0) return [last]; // translated (SIIT)
+  if (b[0] === 0 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) {
+    if (zero(4, 12)) return [last]; // NAT64, the well-known prefix /96
+    if (b[4] === 0 && b[5] === 1) return [at(6, 7, 9, 10), at(7, 9, 10, 11), at(9, 10, 11, 12), last]; // local-use: /48, /56, /64, /96
+  }
+  if (b[0] === 0x20 && b[1] === 0x02) return [at(2, 3, 4, 5)]; // 6to4
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0 && b[3] === 0) return [at(4, 5, 6, 7), dotted(b.slice(12, 16).map((x) => x ^ 0xff))]; // Teredo: server, client
+  return [];
+}
+
+/** True for loopback, private, link-local, CGNAT, multicast and metadata addresses (v4 + v6, and the IPv4 an IPv6 address embeds). */
 export function isPrivateAddress(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
     return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
   }
-  const v = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (v === '::1' || v === '::') return true;
-  // IPv4-mapped (::ffff:a.b.c.d or ::ffff:7f00:1) and IPv4-compatible (::7f00:1) forms
-  const mapped = v.match(/^::(?:ffff:(?:0:)?)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mapped) {
-    const hi = parseInt(mapped[1], 16);
-    const lo = parseInt(mapped[2], 16);
-    return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
-  }
-  if (v.startsWith('::ffff:')) return isPrivateAddress(v.slice(7));
-  if (/^64:ff9b::/.test(v)) return true; // NAT64 can reach internal v4
-  return /^(fc|fd|fe8|fe9|fea|feb|ff)/.test(v);
+  const bytes = ipv6Bytes(ip);
+  if (!bytes) return true; // not an address that can be checked: refused
+  // T463: the local-use NAT64 prefix is the operator's own translator, which may reach any internal IPv4 network
+  if (bytes[0] === 0 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes[4] === 0 && bytes[5] === 1) return true;
+  // :: and ::1 (as 0.0.0.0 / 0.0.0.1), mapped, compatible, translated, NAT64, 6to4, Teredo: checked as that IPv4
+  if (embeddedIPv4(ip).some((a4) => isPrivateAddress(a4))) return true;
+  const first = (bytes[0]! << 8) | bytes[1]!;
+  // fc00::/7 unique local (AWS fd00:ec2::254 is one), fe80::/10 link-local, fec0::/10 site-local (deprecated), ff00::/8 multicast
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0 || (first & 0xff00) === 0xff00;
 }
 
 /**

@@ -26,7 +26,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { assertPublicUrl, fetchText, guardingProxyFor, UnresolvedHostError } from '../tools/web.js';
+import { assertPublicUrl, embeddedIPv4, fetchText, guardingProxyFor, ipv6Bytes, UnresolvedHostError } from '../tools/web.js';
 import { ToolError } from '../tools/types.js';
 import { redactSecrets } from '../util/text.js';
 import { TUGLINE_VERSION } from '../policy/managed.js';
@@ -185,15 +185,13 @@ export function forbiddenCollectorAddress(ip: string): boolean {
     const [a, b] = v.split('.').map(Number);
     return a === 127 || a === 0 || (a === 169 && b === 254) || a! >= 224 || (a === 100 && b === 100); // 100.100.100.200: Alibaba metadata
   }
-  if (v === '::1' || v === '::' || v === 'fd00:ec2::254') return true;
-  const mapped = v.match(/^::(?:ffff:(?:0:)?)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mapped) {
-    const hi = parseInt(mapped[1]!, 16);
-    const lo = parseInt(mapped[2]!, 16);
-    return forbiddenCollectorAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
-  }
-  if (v.startsWith('::ffff:')) return forbiddenCollectorAddress(v.slice(7));
-  return /^(fe8|fe9|fea|feb|ff)/.test(v);
+  const bytes = ipv6Bytes(v);
+  if (!bytes) return true; // not an address that can be checked
+  if (bytes[0] === 0xfd && bytes[1] === 0 && bytes[2] === 0x0e && bytes[3] === 0xc2) return true; // AWS fd00:ec2::/32 (IMDS, ECS/EKS)
+  // T463: the IPv4 an IPv6 form embeds (::, ::1, mapped, compatible, translated, NAT64 incl. local-use, 6to4, Teredo)
+  if (embeddedIPv4(v).some(forbiddenCollectorAddress)) return true;
+  const first = (bytes[0]! << 8) | bytes[1]!;
+  return (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00; // link-local, multicast
 }
 
 /** Retry-After: delay-seconds or an HTTP date → ms (undefined when absent or unreadable). */

@@ -52,11 +52,13 @@
   },
   "T431": {
     "status": "fixed",
-    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts"],
+    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts", "src/core/sandbox/narrows.ts"],
     "tests": [
-      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider"
+      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider",
+      "test/nesting.test.ts::T464: the spawnChild backstop compares every sandbox and shell security setting",
+      "test/verify-security-2-scratch.test.ts::FIXED (T464) T431"
     ],
-    "note": "the R13 backstop after Agent.create now also refuses a child whose network mode (none < proxy < host, sandbox.network 'auto' resolved by the allowlist) is wider than the parent's, and one whose sandbox-writable directories (config permissions.additionalDirectories) are not inside the parent's policy directories (real paths). The test tampers with the options Agent.create receives at depth 2 and 3 (simulating a regression in the narrowing) and fails on the old code"
+    "note": "the R13 backstop after Agent.create now also refuses a child whose network mode (none < proxy < host, sandbox.network 'auto' resolved by the allowlist) is wider than the parent's, and one whose sandbox-writable directories (config permissions.additionalDirectories) are not inside the parent's policy directories (real paths). The test tampers with the options Agent.create receives at depth 2 and 3 (simulating a regression in the narrowing) and fails on the old code. round 2 (v18-security-2): sandbox.allowWrite, sandbox.filesystem, the runner (shell.sandbox none), readOnlyPaths and the other sandbox fields were not compared; T464 compares every one with an only-narrows rule."
   },
   "T432": {
     "status": "fixed",
@@ -85,5 +87,11 @@
     "files": ["src/core/permissions/authority.ts", "src/core/agent/agent.ts", "src/core/docs/register.ts", "src/core/sandbox/writeScope.ts", "test/sandbox-writescope.test.ts"],
     "tests": ["test/sandbox-writescope.test.ts::T434/T436: a child keeps a write scope narrower than its parent", "test/sandbox-writescope.test.ts::T432 [bwrap]: a child narrowed by roots [\"sub\"] writes sub/ through `node w.js`"],
     "note": "globWithin (a glob is within a parent's <literal dir>/** or **, else only an equal glob) replaces string equality in policyFor, broaderThan, ws12-write-only and writeScopeOf; the depth-2 child narrowed to sub/deep had writeOnly [] (found by the T432 end-to-end test, D2)"
+  },
+  "T464": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/narrows.ts", "src/core/agent/agent.ts", "test/nesting.test.ts", "test/verify-security-2-scratch.test.ts"],
+    "tests": ["test/nesting.test.ts::T464: the spawnChild backstop compares every sandbox and shell security setting", "test/verify-security-2-scratch.test.ts::FIXED (T464) T431"],
+    "note": "sandbox/narrows.ts sandboxWidenings compares every sandbox and shell security setting of the child config with the parent's, each with an order: runner strength (none < auto < landlock < bwrap = seatbelt < docker = podman) as configured and as resolved on this machine, the sandbox requirement, filesystem (read-only < workspace-write), allowWrite (each inside one of the parent's, real paths), readOnlyPaths and the resolved denyRead (supersets), the write scope (kept, globs within the parent's), unixSockets, upstreamProxy/upstreamConnect, session container, Seatbelt profile and macosSeatbelt, landlock.maxAbi, shell processLifetime, dockerNetwork, allowlist mode and list, scrubEnv; invalid child settings too. spawnChild's backstop refuses on any of them, after the existing domain, network-mode, writable-directory, isolation and write-scope checks. The test tampers with the depth-2 and depth-3 options (the T431 method) for 22 settings and checks 5 narrowing tampers still start; it fails on the old code (every tamper started except the T432 scope ones)."
   }
 }

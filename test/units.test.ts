@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -268,4 +269,171 @@ test('allowlist runner allows git -C <inside dir> and harmless -o/-C, still refu
   for (const bad of ['git -c core.pager=sh log', 'git -C /etc status', 'git -C ../other status', 'git -C ~ status', 'git -C $X status', 'git -C', 'git diff --output=/tmp/x', 'git log -c core.pager=sh', 'git --git-dir=/x status', 'git -C sub -c core.pager=sh log', 'git status -o x']) {
     assert.throws(() => checkAllowlisted(bad, allow), /refused|can execute|reach outside/, bad);
   }
+});
+
+// ------------------------------------------------------------ T461 / T463 (v1.8 security review, round 2)
+
+/** Fake secrets: assembled at run time from pieces, never written as literals. */
+const rnd = (n: number, alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789') =>
+  // a letter and a digit at fixed places, so a short draw is never all letters (no shape depends on luck)
+  Array.from(crypto.randomBytes(n), (b, i) => (i === 1 ? 'q' : i === 2 ? '7' : alphabet[b % alphabet.length])).join('');
+const b64u = (s: string) => Buffer.from(s).toString('base64url');
+const join = (...p: string[]) => p.join('');
+
+/** [label, text, the secret part that must not survive] */
+function secretSamples(): [string, string, string][] {
+  const s: [string, string, string][] = [];
+  const add = (label: string, text: (v: string) => string, v: string) => s.push([label, text(v), v]);
+  const jwt = [b64u('{"alg":"HS256","typ":"JWT"}'), b64u('{"sub":"1234567890"}'), rnd(43)].join('.');
+  add('JWT', (v) => `token ${v} end`, jwt);
+  add('Authorization: Bearer', (v) => `Authorization: Bearer ${v}`, crypto.randomBytes(20).toString('hex'));
+  add('Authorization: Basic', (v) => `-H 'Authorization: Basic ${v}'`, Buffer.from(`u:${rnd(12)}`).toString('base64'));
+  add('authorization header in JSON', (v) => JSON.stringify({ headers: { authorization: `Bearer ${v}` } }), rnd(32));
+  add('bare Bearer', (v) => `sent Bearer ${v} upstream`, rnd(30));
+  add('password=', (v) => `password=${v}`, rnd(20));
+  add('passwd:', (v) => `passwd: ${v}`, rnd(14));
+  add('secret=', (v) => `--secret=${v} --x`, rnd(18));
+  add('quoted password in YAML', (v) => `  password: "${v}"`, rnd(9));
+  add('JSON password', (v) => JSON.stringify({ db: { password: v } }), rnd(10));
+  add('password inside a JSON-escaped string', (v) => JSON.stringify({ cmd: `mysql --password="${v}" db` }), rnd(10));
+  add('client_secret', (v) => `client_secret: ${v}`, rnd(30));
+  add('apiKey (camelCase)', (v) => `const cfg = { apiKey: '${v}' }`, rnd(24));
+  add('access_token in a query', (v) => `GET /cb?access_token=${v}&state=1`, rnd(30));
+  add('ODBC Pwd', (v) => `Server=db;Uid=app;Pwd=${v};`, rnd(12));
+  add('URL credentials', (v) => `git clone https://deploy:${v}@git.example.com/x.git`, rnd(20));
+  add('postgres DSN', (v) => `DATABASE_URL=postgres://app:${v}@db.example:5432/app`, rnd(16));
+  add('redis DSN, no user', (v) => `redis://:${v}@cache:6379/0`, rnd(16));
+  add('token as the URL user', (v) => `https://${v}@github.com/o/r.git`, rnd(40));
+  add('AWS_SECRET_ACCESS_KEY=', (v) => `AWS_SECRET_ACCESS_KEY=${v}`, rnd(40, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+'));
+  add('aws credentials file', (v) => `[default]\naws_secret_access_key = ${v}`, rnd(40));
+  add('OPENAI_API_KEY=', (v) => `OPENAI_API_KEY=${v}`, rnd(40));
+  add('export …_TOKEN', (v) => `export CI_DEPLOY_TOKEN='${v}'`, rnd(26));
+  add('env line, plain word', (v) => `DB_PASSWORD=${v}`, 'postgresadmin');
+  add('SECRET_KEY_BASE', (v) => `SECRET_KEY_BASE=${v}`, rnd(64));
+  add('compose KEY: value', (v) => `      STRIPE_WEBHOOK_SECRET: ${v}`, rnd(30));
+  add('Stripe', (v) => v, join('sk', '_live_', rnd(24)));
+  add('Stripe restricted test key', (v) => v, join('rk', '_test_', rnd(24)));
+  add('npm', (v) => `//registry.npmjs.org/:_authToken=${v}`, join('np', 'm_', rnd(36)));
+  add('GitLab', (v) => v, join('gl', 'pat-', rnd(20)));
+  add('Slack', (v) => v, join('xo', 'xb-', rnd(12), '-', rnd(24)));
+  add('Slack webhook', (v) => `https://hooks.slack.com/services/T0${v}`, rnd(30));
+  add('GitHub fine-grained', (v) => v, join('github', '_pat_', rnd(22), '_', rnd(59)));
+  add('GitHub classic', (v) => v, join('gh', 'o_', rnd(36)));
+  add('Google API key', (v) => v, join('AI', 'za', rnd(35)));
+  add('Google OAuth client secret', (v) => v, join('GOC', 'SPX-', rnd(28)));
+  add('Google access token', (v) => v, join('ya', '29.', rnd(40)));
+  add('Azure storage key', (v) => `DefaultEndpointsProtocol=https;AccountName=a;AccountKey=${v};EndpointSuffix=core.windows.net`, crypto.randomBytes(64).toString('base64'));
+  add('Azure SAS', (v) => `https://a.blob.core.windows.net/c?sv=2022-11-02&sig=${v}`, encodeURIComponent(crypto.randomBytes(32).toString('base64')));
+  add('Azure AD client secret', (v) => `secret ${v} x`, join(rnd(3), '8', 'Q~', rnd(34, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.~')));
+  add('Hugging Face', (v) => v, join('h', 'f_', rnd(34)));
+  const body = Array.from({ length: 4 }, () => crypto.randomBytes(48).toString('base64')).join('\n');
+  add('PEM block', (v) => [join('-----BEGIN', ' RSA PRIVATE KEY-----'), v, join('-----END', ' RSA PRIVATE KEY-----'), 'next line'].join('\n'), body);
+  add('PEM block in JSON (service account)', (v) => JSON.stringify({ type: 'service_account', private_key: [join('-----BEGIN', ' PRIVATE KEY-----'), body, join('-----END', ' PRIVATE KEY-----'), ''].join('\n') }), body.split('\n')[1]!);
+  add('cut-off OpenSSH key', (v) => [join('-----BEGIN', ' OPENSSH PRIVATE KEY-----'), v, '[truncated]'].join('\n'), body);
+  return s;
+}
+
+test('T461: the shared secret detector redacts JWTs, Authorization/Bearer values, password=/secret: assignments, URL and DSN passwords, secret-named KEY=value lines and the vendor tokens (Stripe, npm, GitLab, Slack, fine-grained GitHub, Google, Azure, private keys), keeping the key', () => {
+  const leaks = secretSamples().filter(([, text, secret]) => redactSecrets(text).includes(secret)).map(([label]) => label);
+  assert.deepEqual(leaks, []);
+  // the key, scheme and structure stay readable
+  const pw = rnd(20);
+  assert.equal(redactSecrets(`password=${pw}`), 'password=[REDACTED]');
+  assert.equal(redactSecrets(`postgres://app:${pw}@db:5432/app`), 'postgres://app:[REDACTED]@db:5432/app');
+  assert.equal(redactSecrets(`Authorization: Bearer ${pw}`), 'Authorization: Bearer [REDACTED]');
+  assert.equal(redactSecrets(`export GITHUB_TOKEN="${pw}"`), 'export GITHUB_TOKEN="[REDACTED]"');
+  // a redacted JSON record still parses (the journal and the runtime log redact serialised records)
+  for (const [label, text] of secretSamples()) {
+    const rec = JSON.stringify({ label, text, nested: { argv: ['x', text], o: { t: text } } });
+    assert.doesNotThrow(() => JSON.parse(redactSecrets(rec)), label);
+  }
+});
+
+test('T461: the detector keeps ordinary text: hex hashes, UUIDs, base64 data, integrity hashes, code that names a password, references, placeholders and secret-looking keys that are not secrets', () => {
+  const keep = [
+    `commit ${crypto.randomBytes(20).toString('hex')}`,
+    `${crypto.randomBytes(32).toString('hex')}  dist/app.js`,
+    `id: ${crypto.randomUUID()}`,
+    crypto.randomBytes(3000).toString('base64'),
+    `"integrity": "sha512-${crypto.randomBytes(64).toString('base64')}"`,
+    'const password = await prompt();',
+    'password: string;',
+    'def login(username: str, password: str) -> bool:',
+    'password = self.password',
+    'password = getpass.getpass()',
+    'user.password = hashedPassword',
+    'max_tokens=4096',
+    'token = tokens[i]',
+    'if (token === undefined) return',
+    'Authorization: Bearer ${TOKEN}',
+    'curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com',
+    'Bearer authentication is used by the API',
+    'postgres://user:password@localhost/db',
+    'postgres://app:${DB_PASSWORD}@db/app',
+    'TOKEN_URL=https://auth.example.com/oauth/token',
+    'PASSWORD_MIN_LENGTH=12',
+    'NEXT_PUBLIC_KEY=pk_abc',
+    'PRIMARY_KEY=id',
+    'pwd: /home/me/project',
+    'password_hash = bcrypt(x)',
+    'Set the password in the config file, then restart.',
+    'API_KEY = os.getenv("API_KEY")',
+    'const API_KEY = process.env.API_KEY',
+    'secret: ${{ secrets.NPM_TOKEN }}',
+    'auth: true',
+    "credentials: 'include'",
+    "password: '***'",
+    'cache_key = "user:123"',
+    'https://example.com/path?q=1&page_token=abc',
+    'ssh://git@github.com/o/r.git',
+  ];
+  assert.deepEqual(keep.filter((t) => redactSecrets(t) !== t), []);
+});
+
+test('T461: the detector stays linear on long and adversarial input', () => {
+  const inputs = ['a'.repeat(2_000_000), ('-----BEGIN RSA ' + 'PRIVATE KEY-----').repeat(20_000), 'a:'.repeat(500_000) + '//', 'A_'.repeat(500_000) + '=', 'password='.repeat(200_000), 'x://'.repeat(200_000), 'a.'.repeat(500_000), 'Bearer '.repeat(200_000)];
+  for (const s of inputs) {
+    const t = Date.now();
+    redactSecrets(s);
+    assert.ok(Date.now() - t < 3000, `${s.slice(0, 20)}… took ${Date.now() - t} ms`);
+  }
+});
+
+test('T461: the telemetry Redactor (includeContent) and the approver use the same detector: the approver flags self-identifying tokens (now JWTs too), not ordinary password= text', async () => {
+  const { Redactor } = await import('../src/core/telemetry/redact.js');
+  const { secretLiteral } = await import('../src/core/approver/callChecks.js');
+  const r = new Redactor({ includeContent: true, hashPaths: false, maxAttributeLength: 100_000, maxAttributesPerSpan: 64, maxEventsPerSpan: 32 });
+  const leaks = secretSamples().filter(([, text, secret]) => r.string(`tool output:\n${text}\nend`).includes(secret)).map(([label]) => label);
+  assert.deepEqual(leaks, []);
+  const jwt = [b64u('{"alg":"HS256"}'), b64u('{"sub":"42"}'), rnd(43)].join('.');
+  assert.equal(secretLiteral(`curl -H "Authorization: Bearer ${jwt}" https://api.example.com`), 'a JSON Web Token');
+  assert.equal(secretLiteral(join('npm config set //registry.npmjs.org/:_authToken=', 'np', 'm_', rnd(36))), 'an npm token');
+  assert.equal(secretLiteral(`docker run -e POSTGRES_PASSWORD=${rnd(12)} postgres`), null, 'a context shape is redacted from records, not a credential being sent');
+  assert.equal(secretLiteral(`git log ${crypto.randomBytes(20).toString('hex')}`), null);
+});
+
+test('T463: the SSRF guard checks the IPv4 address every IPv6 form embeds (NAT64 well-known and local-use, 6to4, Teredo, mapped/compatible/translated in any spelling) and lets NAT64 of a public address through', async () => {
+  const { isPrivateAddress, embeddedIPv4 } = await import('../src/core/tools/web.js');
+  // Teredo: 2001:0:<server v4>:<flags>:<port>:<client v4 inverted>
+  const inv = (v4: string) => v4.split('.').map((x) => (Number(x) ^ 0xff).toString(16).padStart(2, '0'));
+  const teredo = (server: string, client: string) => {
+    const s = server.split('.').map((x) => Number(x).toString(16).padStart(2, '0'));
+    const c = inv(client);
+    return `2001:0:${s[0]}${s[1]}:${s[2]}${s[3]}:8000:63bf:${c[0]}${c[1]}:${c[2]}${c[3]}`;
+  };
+  const priv = [
+    '64:ff9b::a9fe:a9fe', '64:ff9b::169.254.169.254', '64:ff9b:0:0:0:0:a9fe:a9fe', '64:ff9b::7f00:1', '64:ff9b::a00:1',
+    '64:ff9b:1::a9fe:a9fe', '64:ff9b:1:a9fe:a9:fe00::', '64:ff9b:1::808:808',
+    '2002:a9fe:a9fe::1', '2002:7f00:1::', '2002:c0a8:101::1',
+    teredo('65.54.227.120', '169.254.169.254'), teredo('65.54.227.120', '127.0.0.1'), teredo('169.254.169.254', '8.8.8.8'),
+    '0:0:0:0:0:ffff:a9fe:a9fe', '0:0:0:0:0:ffff:169.254.169.254', '::ffff:0:a9fe:a9fe', '::169.254.169.254', '[::ffff:7f00:1]', 'fe80::1%eth0', 'fec0::1', 'fd00:ec2::254', 'ff02::1', '::', '::1',
+  ];
+  assert.deepEqual(priv.filter((ip) => !isPrivateAddress(ip)), []);
+  const pub = ['64:ff9b::808:808', '64:ff9b::8.8.8.8', '2002:808:808::1', teredo('65.54.227.120', '8.8.8.8'), '2606:4700::1111', '2a00:1450:4001:82a::200e', 'fc::1', 'ff::1'];
+  assert.deepEqual(pub.filter((ip) => isPrivateAddress(ip)), []);
+  assert.deepEqual(embeddedIPv4('64:ff9b::a9fe:a9fe'), ['169.254.169.254']);
+  assert.deepEqual(embeddedIPv4('2002:a9fe:a9fe::'), ['169.254.169.254']);
+  assert.deepEqual(embeddedIPv4(teredo('65.54.227.120', '169.254.169.254')), ['65.54.227.120', '169.254.169.254']);
+  assert.deepEqual(embeddedIPv4('2606:4700::1111'), []);
+  assert.equal(isPrivateAddress('not-an-address'), true, 'what cannot be parsed is refused');
 });

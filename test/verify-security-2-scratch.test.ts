@@ -271,7 +271,7 @@ test('BROKEN T363: a find start path substituted by xargs -I is resolved as the 
 
 // ------------------------------------------------------------ T391: the metering proxy's admission point
 
-test('BROKEN T391: the metering proxy forwards billed model API calls it does not count as model calls (embeddings, rerank) without asking the admission gate', async () => {
+test('FIXED (T462) T391: the metering proxy forwards billed model API calls it does not count as model calls (embeddings, rerank) without asking the admission gate', async () => {
   const { startMeteringProxy } = await import('../src/core/eval/external.js');
   const up = await startMockServer(() => ({ content: 'ok' }));
   let admitted = 0;
@@ -324,7 +324,7 @@ async function withTampered<T>(depth: number, tamper: (o: any) => any, fn: () =>
   }
 }
 
-test('BROKEN T431: the backstop does not compare sandbox.allowWrite, sandbox.filesystem, shell.sandbox or readOnlyPaths: a depth-2 child whose sandbox writes "/", the whole workspace under a read-only parent, or runs unsandboxed is started', async () => {
+test('FIXED (T464) T431: the backstop does not compare sandbox.allowWrite, sandbox.filesystem, shell.sandbox or readOnlyPaths: a depth-2 child whose sandbox writes "/", the whole workspace under a read-only parent, or runs unsandboxed is started', async () => {
   const srv = await startMockServer(() => ({ content: 'ok' }));
   const ws = tmpWorkspace({ 'a.txt': 'a' });
   const root = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...NEST_BASE, shell: { sandbox: 'bwrap', requireSandbox: false }, sandbox: { allowDomains: ['api.example.org'], allowDomainsPreset: [], upstreamProxy: 'none', filesystem: 'read-only' } }), mcp: false });
@@ -362,7 +362,7 @@ test('BROKEN T431: the backstop does not compare sandbox.allowWrite, sandbox.fil
 const alnum = (n: number) => Array.from(crypto.randomBytes(n), (b) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[b % 62]).join('');
 const b64u = (s: string) => Buffer.from(s).toString('base64url');
 
-test('BROKEN T401/F031: with includeContent the redactor lets common credential shapes through (JWT, Bearer, password=, URL and DSN passwords, KEY=value env lines, Stripe/npm/GitLab/fine-grained GitHub tokens that callChecks.ts itself knows)', () => {
+test('FIXED (T461) T401/F031: with includeContent the redactor lets common credential shapes through (JWT, Bearer, password=, URL and DSN passwords, KEY=value env lines, Stripe/npm/GitLab/fine-grained GitHub tokens that callChecks.ts itself knows)', () => {
   const r = new Redactor({ includeContent: true, hashPaths: false, maxAttributeLength: 100_000, maxAttributesPerSpan: 64, maxEventsPerSpan: 32 });
   const secrets: Record<string, [string, string]> = {};
   const add = (k: string, whole: string, secret: string) => (secrets[k] = [whole, secret]);
@@ -392,7 +392,7 @@ test('BROKEN T401/F031: with includeContent the redactor lets common credential 
   assert.deepEqual(leaks, []);
 });
 
-test('BROKEN F031: with allowPrivateNetwork the collector guard misses the metadata address through NAT64 (64:ff9b::a9fe:a9fe), which web.ts\'s own isPrivateAddress knows', () => {
+test('FIXED (T463) F031: with allowPrivateNetwork the collector guard misses the metadata address through NAT64 (64:ff9b::a9fe:a9fe), which web.ts\'s own isPrivateAddress knows', () => {
   assert.equal(forbiddenCollectorAddress('64:ff9b::a9fe:a9fe'), true);
 });
 
