@@ -36,8 +36,8 @@
     "verdict": "confirmed"
   },
   "T201": {
-    "note": "git-ignored files are now 404 (probed notes.ts, build/x.ts, ./notes.ts, src/../notes.ts, %2F-encoded, NOTES.ts, trailing slash, .git/config). Variant still gets through: an in-workspace symlink to an ignored file (src/link.ts -> ../notes.ts) is untracked-but-not-ignored, passes readablePath, and render.ts only refuses symlinks that leave the workspace: GET /__source/src/link.ts returned 200 with the ignored file's content (re-probed after the merge). Fix: apply gitWouldTrack to the realpath's workspace-relative path too. Also gitWouldTrack fails open (true) on any git error (timeout, bad arg), not only outside a repo.",
-    "verdict": "weak"
+    "note": "round 2: readablePath also checks the realpath of an in-workspace symlink (secret, .tuglineignore, gitWouldTrack) and gitWouldTrack fails closed except for 'not a git repository'/no git. Probed: link to ignored file, 2- and 3-link chains, dir link into an ignored dir, file link through that dir link, absolute link to an ignored .env, link via a symlinked parent dir: all 404, no leak; link to a tracked file 200; non-repo workspace still readable. (A path through a symlinked dir to a tracked file is also 404: over-strict, safe.) Test fails on 1.6.1.",
+    "verdict": "confirmed"
   },
   "T202": {
     "note": "only the trailing ' in \"<line>\"' / ': \"...\"' part is stripped, so the reason (unbalanced \"]\") stays; test fails on 1.6.1.",
@@ -76,8 +76,8 @@
     "verdict": "confirmed"
   },
   "T211": {
-    "note": "unparseable schedules.json now throws CorruptStoreError and keeps a .corrupt-<ts> copy (probed '[ {oops' and empty file: refused, file intact). Variant still gets through: valid JSON of the wrong shape ({\"schedules\": {...}}, {\"schedules\": \"x\"}, [], null) is read as an empty list and the next addSchedule overwrites it (probed: file replaced, no copy kept). TokenStore already treats a non-array tokens as corrupt; loadSchedules should do the same.",
-    "verdict": "weak"
+    "note": "round 2: loadSchedules validates the shape; probed {schedules:{...}}, {schedules:'x'}, [], null, {}: all refused with a .corrupt copy, file never overwritten; {schedules:[1,'x',null]} refused (file kept). Unknown extra top-level keys are dropped on the next write (harmless). 'T211 round 2' fails on 1.6.1.",
+    "verdict": "confirmed"
   },
   "T212": {
     "note": "malformed %-escape in the hook path answers 404; test fails on 1.6.1.",
@@ -108,12 +108,12 @@
     "verdict": "confirmed"
   },
   "T225": {
-    "note": "launch logic is right (exit 0 = handoff, look for the window; only non-zero is launch_failed; ran the snippet: confirmed/4242). But the named test passes on 1.6.1: it does `if (r.status !== 0) return` after spawning python, so the old sidecar raising launch_failed (uncaught, exit 1) makes the test return early and pass. The guard should skip only when python3 itself is missing, and fail on a non-zero exit otherwise.",
-    "verdict": "weak"
+    "note": "round 2: the shared test skips only when python3 is missing and asserts exit status 0, so it now fails on 1.6.1 (ran against the old linux_atspi.py); handoff logic re-run here: confirmed/4242.",
+    "verdict": "confirmed"
   },
   "T226": {
-    "note": "quit_app now waits for the pid to be gone (zombie-aware) else quit_pending; same test as T225, which passes on 1.6.1 because a crashing script is treated as 'no python' (if (r.status !== 0) return).",
-    "verdict": "weak"
+    "note": "quit_app waits for the pid to be gone (zombie-aware) else quit_pending; the shared test (round 2: no longer passes when the script crashes) fails on 1.6.1.",
+    "verdict": "confirmed"
   },
   "T235": {
     "note": "numberFlag rejects non-numeric, negative, fractional-where-integer and valueless flags (exit 2); test fails on 1.6.1.",
@@ -168,7 +168,7 @@
     "verdict": "confirmed"
   },
   "T248": {
-    "note": "desktop-replay builds a DesktopSession and every step (apps launch/activate/quit included) goes through replayGuard (kill switch/STOP, self-protect, deny list, destructive rule on the live element name, rate limit); STOP refused before the backend starts; --dry-run validates without a backend; tests fail on 1.6.1. --check keeping the real-replay meaning is a reasonable, documented deviation. Residual: the per-minute limit applies to replays, so a long recording replayed faster than maxActionsPerMinute fails mid-way.",
+    "note": "desktop-replay builds a DesktopSession and every step (apps launch/activate/quit included) goes through replayGuard (kill switch/STOP, self-protect, deny list, destructive rule on the live element name, rate limit); STOP refused before the backend starts; --dry-run validates without a backend; tests fail on 1.6.1. --check keeping the real-replay meaning is a documented deviation. Round 2: replays use their own limiter (max(1000/min, live cap)) and scroll steps carry a counter, so long or scroll-heavy recordings are no longer cut off.",
     "verdict": "confirmed"
   },
   "T249": {
@@ -212,12 +212,12 @@
     "verdict": "confirmed"
   },
   "T266": {
-    "note": "STOP file and kill switch now stop both replays (desktop via T248; browser replayGuard checks assertNotKilled and the STOP file); tests fail on 1.6.1. New regression in the browser replayGuard: replayed scroll/dialog steps are limited with a constant signature ('act:scroll_down:'), unlike the live guard, which adds a counter so scrolling is not a loop. Proved with ActionLimiter(60,3): the 4th identical take is refused, so a recording with 4 consecutive scroll-down steps now fails replay with rate_limited. Also the 60/min cap applies to replays, so a fast replay of a long recording fails after 60 actions. Use the counter (or identicalOk) for scroll/dialog in replayGuard and reconsider the per-minute cap for replays.",
-    "verdict": "weak"
+    "note": "round 2: browser replayGuard uses a separate 1000/min replayLimiter and the live signature scheme (counter for scroll/dialog); STOP, kill switch and destructive checks kept. 'T266 round 2' (6 scrolls, 150 clicks) passes now and fails on the round-1 session.ts (ran it); it passes on 1.6.1 only because 1.6.1 had no replay limiter at all, the expected direction. The earlier T266 tests still fail on 1.6.1.",
+    "verdict": "confirmed"
   },
   "T267": {
-    "note": "chord parser and wider label list work for the cases tested (ctrl+shift+w, cmd+option+esc, alt+F4, shift+delete, Proceed, Confirm and pay, curly Don't Save); test fails on 1.6.1. Variants still get through (probed destructiveChord/desktopDestructiveCheck): raw X keysym modifiers that the Linux sidecar passes straight to xdotool ('Control_L+w', 'Alt_L+F4', 'Super_L+q'); Windows SendKeys metacharacters, since ConvertTo-SendKeys concatenates chords ('^ w' -> ^w = ctrl+w, '% f4' -> alt+F4); bare 'Delete' (deletes in file managers) and 'ctrl+a Delete'; focus a 'Delete' button (exempt) then key Return; and labels 'OK', 'Done', 'Empty', 'Move to Bin', 'Clear history', 'Leave', 'End call'. Normalise modifier names to the backends' real vocabulary (and reject unknown modifiers / SendKeys metachars), and cover OK/Enter on a focused destructive control.",
-    "verdict": "weak"
+    "note": "round 2 probed: X keysyms (Control_L/R, Alt_L, Super_L, Meta_L, Hyper_L, ctrl_l, mod1), SendKeys (^w, '^ w', +^w, ^(w), ^W, ^{w}, %{F4}, %{f4}, '% f4', '% {F4}', {DELETE}, {DEL}, ^{DELETE}), bare Delete/KP_Delete, 'ctrl+a Delete', an unknown modifier (lctrl): all need an expect; OK/Okay/Done/Empty/Move to Bin|Trash/Clear history|browsing data/Leave/End call/Hang up need one; focus 'Delete' then Return/Enter/KP_Enter/space/~/{ENTER} needs one; ctrl+s/ctrl+c/Tab/Escape/'Okapi'/'Bookmark' stay free. Test fails on 1.6.1. Residual (an expect is a verification demand the model can always supply, not a hard boundary): focus a harmless control then Tab to a destructive one and Return, Return on a dialog's default button with no focus action, shift/ctrl+Return on a focused destructive control, and labels Log off, Turn off, Disconnect, Forget this device, Unpair.",
+    "verdict": "confirmed"
   },
   "T268": {
     "note": "identicalOk for type, set_value and single-character keys: 7777 allowed, the 4th identical click on one target still refused; tests fail on 1.6.1.",
@@ -240,7 +240,7 @@
     "verdict": "confirmed"
   },
   "T281": {
-    "note": "otpField is read (submit or verify/continue-style labels need a human) and a pay-named control needs a human without card fields; test fails on 1.6.1. Variant of the exact reported case still passes (probed handoffCheck with no card fields): 'Place your order' (PAY_WORDS has only the adjacent 'place order'), 'Submit order', 'Send money', 'Transfer', 'Donate', 'Book now', 'Confirm booking', 'Start trial'. On an OTP page 'OK'/'Done' and an Enter key press pass (the live guard counts Enter as submit only when cardFields), and replayGuard's submit has no key case at all. Widen PAY_WORDS (place .* order, submit order, send money, donate, book, transfer) and treat Enter on an OTP page as submit.",
+    "note": "round 2 fixed every wording I listed (Place your order, Submit order, Send money, Transfer, Donate, Book now, Confirm booking, Start (free) trial; OTP page OK/Done/Go/Proceed/Finish/Save; Enter/Return/KP_Enter on an OTP or card page in the live and replay guards); 'T281 round 2' fails on 1.6.1. Fresh variants still pass handoffCheck with no card fields: price-only or price-led labels '$9.99', 'Rent HD $3.99', 'Get Premium - $4.99/mo', 'Install ($0.99)', '€4,99', 'Tip $5'; 'Renew subscription', 'Renew now', 'Upgrade now', 'Upgrade to Pro', 'Pledge', 'Enroll now'; non-English (Bestellen, Zahlungspflichtig bestellen, Comprar, Acheter, Weiter zur Kasse). On an OTP page: Unlock, Approve, Allow, Accept, Yes, 'Let me in', and space/{ENTER}/~ key presses. Suggested: treat a currency amount in the label (e.g. /[$€£¥]\\s?\\d|\\d\\s?(€|USD|EUR)/) and renew/upgrade/rent/pledge/enroll as payment, add unlock/approve/allow/accept/yes to the OTP submit words, and count space/{ENTER}/~ as submit like Enter.",
     "verdict": "weak"
   },
   "T282": {
