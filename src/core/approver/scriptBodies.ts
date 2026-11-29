@@ -58,10 +58,28 @@ export interface ScriptBody {
   /** The directory the body runs in. */
   cwd: string;
 }
+/**
+ * A setting that swaps the program scripts or recipes run under (`.npmrc script-shell=`, `pnpmfile=`, `--userconfig F`,
+ * a makefile `SHELL =`, a justfile `set shell` …). Recorded, not thrown: the analysis goes on, so every configuration
+ * file it would read is still read (and logged for the fingerprint). `files` are the files the setting names (each
+ * relative value resolved against every directory it may be relative to); `unresolved` says why a value names no file
+ * that can be fingerprinted (computed, found on PATH, flags that cannot be read). ask-once (projectCode.ts) remembers
+ * an approval under a swap only when every named file is fingerprinted (final review, T410).
+ */
+export interface Swap {
+  why: string;
+  files: string[];
+  unresolved?: string;
+}
+
 export interface Bodies {
   bodies: ScriptBody[];
   /** Why what runs cannot be determined (the caller fails closed), when it cannot. */
   unknown?: string;
+  /** The program-swapping settings found (also the reason in `unknown` when nothing else is unknown). */
+  swaps?: Swap[];
+  /** `unknown` is only program-swapping settings (`swaps`): every file was read. */
+  onlySwaps?: boolean;
 }
 
 class Unknown extends Error {}
@@ -69,23 +87,126 @@ const unknown = (why: string): never => {
   throw new Unknown(why);
 };
 
+/** The swaps of the scriptBodies call running now (innermost last). */
+const swapStack: Swap[][] = [];
+/** Record a program-swapping setting (see Swap); outside an analysis it is unknown. */
+function swap(why: string, files: string[] = [], unresolved?: string): void {
+  const top = swapStack[swapStack.length - 1];
+  if (!top) unknown(why);
+  else top.push({ why, files: [...new Set(files)], ...(unresolved ? { unresolved } : {}) });
+}
+
+/**
+ * The files a setting's value names, resolved against `bases` (a superset: each base it may be relative to), or why
+ * it names none that can be fingerprinted. `kind`: a program (a bare name is looked up on PATH: not a project file),
+ * a file or directory path, or a module specifier (a bare one is a dependency in node_modules, not a project file).
+ */
+function refFiles(value: string, bases: string[], kind: 'program' | 'file' | 'module'): { files: string[]; unresolved?: string } {
+  const v = value.trim().replace(/^(["'])(.*)\1$/, '$2');
+  if (!v) return { files: [] };
+  if (computed(v) || /\{\{/.test(v)) return { files: [], unresolved: `${v} is only known when it runs` };
+  if (kind === 'module' && !/^(?:\.{1,2}[\\/]|[\\/]|~[\\/]|file:)/.test(v)) return { files: [] };
+  const p = v.replace(/^file:\/\//, '').replace(/^file:/, '');
+  if (kind === 'program' && !/[\\/]/.test(p)) return { files: [], unresolved: `${v} is a program found on PATH, not a project file` };
+  const abs = p.startsWith('~') ? [path.join(os.homedir(), p.slice(1))] : path.isAbsolute(p) ? [p] : bases.map((b) => path.resolve(b, p));
+  return { files: [...new Set(abs)] };
+}
+
+/** node-options words that name code or settings to load (`--require F`, `--import F`, `--env-file F` …) as files. */
+function nodeOptionRefs(value: string, bases: string[]): { files: string[]; unresolved?: string } {
+  const words = value.trim().replace(/^(["'])(.*)\1$/, '$2').split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let unresolved: string | undefined;
+  for (let i = 0; i < words.length; i++) {
+    const m = words[i]!.match(/^(-r|--require|--import|--loader|--experimental-loader|--env-file|--env-file-if-exists|--openssl-config|--snapshot-blob)(?:=(.*))?$/);
+    if (!m) continue;
+    const v = m[2] ?? words[++i];
+    if (v === undefined) continue;
+    const r = refFiles(v, bases, /^--(?:env-file|openssl|snapshot)/.test(m[1]!) ? 'file' : 'module');
+    out.push(...r.files);
+    unresolved ??= r.unresolved;
+  }
+  return { files: out, ...(unresolved ? { unresolved } : {}) };
+}
+
 /** v1.8 ask-once: while set, every file the analysis reads (or tries to read) is added here (projectCode.ts fingerprints them). */
 let readLog: Set<string> | null = null;
+/** Final review: glob patterns (absolute) whose matches the analysis read (`include $(wildcard mk/*.mk)`): the fingerprint lists them again. */
+let globLog: Set<string> | null = null;
+/**
+ * Final review: what the analysis passed over that the fingerprint cannot cover (an `-include` whose name is only known
+ * when make runs: make ignores a missing one, so the floor does not stop there, but nothing may be remembered).
+ */
+let gapLog: Set<string> | null = null;
+const gap = (why: string) => void gapLog?.add(why);
 
 /**
  * Run `fn` and return, besides its value, every file the analysis read or tried to read meanwhile (manifests, makefiles
- * and the files they include, recipe files, settings): the build configuration the command depends on.
+ * and the files they include, recipe files, settings): the build configuration the command depends on; the glob
+ * patterns whose matches it read; and the gaps the fingerprint cannot cover.
  */
-export function withReadLog<T>(fn: () => T): { value: T; files: string[] } {
-  const outer = readLog;
+export function withReadLog<T>(fn: () => T): { value: T; files: string[]; globs: string[]; gaps: string[] } {
+  const outer = [readLog, globLog, gapLog] as const;
   const log = new Set<string>();
+  const globs = new Set<string>();
+  const gaps = new Set<string>();
   readLog = log;
+  globLog = globs;
+  gapLog = gaps;
   try {
     const value = fn();
-    return { value, files: [...log] };
+    return { value, files: [...log], globs: [...globs], gaps: [...gaps] };
   } finally {
-    readLog = outer;
-    if (outer) for (const f of log) outer.add(f);
+    [readLog, globLog, gapLog] = outer;
+    for (const f of log) readLog?.add(f);
+    for (const g of globs) globLog?.add(g);
+    for (const g of gaps) gapLog?.add(g);
+  }
+}
+
+/**
+ * The files an absolute glob pattern matches (`*`, `?`, `[…]` in any segment, as make's `$(wildcard)` and the shell
+ * expand them; no `**`), sorted; bounded. Shared by the analysis and the fingerprint (projectCode.ts), which lists the
+ * pattern again on every check, so a new matching file is noticed.
+ */
+export function globFiles(pattern: string, limit = 4096): string[] {
+  const abs = path.resolve(pattern);
+  const root = path.parse(abs).root;
+  const segs = abs.slice(root.length).split(path.sep).filter(Boolean);
+  let cur = [root];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    const last = i === segs.length - 1;
+    const next: string[] = [];
+    for (const d of cur) {
+      if (!/[*?[]/.test(seg)) {
+        const p = path.join(d, seg);
+        if (last ? fs.existsSync(p) : isDir(p)) next.push(p);
+        continue;
+      }
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(d);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        if (n.startsWith('.') && !seg.startsWith('.')) continue;
+        if (!picomatch.isMatch(n, seg, { dot: seg.startsWith('.') })) continue;
+        const p = path.join(d, n);
+        if (last || isDir(p)) next.push(p);
+        if (next.length > limit) throw new Unknown(`${pattern} matches more than ${limit} files`);
+      }
+    }
+    cur = next;
+  }
+  return cur.sort();
+}
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
   }
 }
 
@@ -117,7 +238,10 @@ const MAKEFILES = ['GNUmakefile', 'makefile', 'Makefile'];
 const JUSTFILES = ['justfile', 'Justfile', '.justfile', 'JUSTFILE'];
 const TASKFILES = ['Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml', 'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml', 'taskfile.dist.yml', 'taskfile.dist.yaml'];
 const CONFIGS = ['.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs', 'bunfig.toml', 'lerna.json'];
-const RECORDED = new Set([MANIFEST, ...MAKEFILES, ...JUSTFILES, ...TASKFILES, ...CONFIGS]);
+const RECORDED_SET = new Set([MANIFEST, ...MAKEFILES, ...JUSTFILES, ...TASKFILES, ...CONFIGS]);
+/** T493 final review: just finds its justfile in any case (`JustFile`), so any casing is recorded. */
+const isJustfile = (n: string) => /^\.?justfile$/i.test(n);
+const RECORDED = { has: (n: string) => RECORDED_SET.has(n) || isJustfile(n) };
 /** Directories never walked: dependencies, VCS data, and directories marked as caches or virtualenvs. */
 const SKIP_DIRS = new Set(['node_modules', '.git', '.hg', '.svn', '.jj']);
 const CACHE_MARKERS = ['CACHEDIR.TAG', 'pyvenv.cfg'];
@@ -241,12 +365,18 @@ function inventory(root: string): Inventory {
 function addDir(inv: Inventory, dir: string): void {
   if (inv.files.has(dir)) return;
   const here = new Set<string>();
-  for (const n of RECORDED) {
+  for (const n of RECORDED_SET) {
     try {
       if (fs.statSync(path.join(dir, n)).isFile()) here.add(n);
     } catch {
       /* absent */
     }
+  }
+  // a justfile in any casing (T493 final review)
+  try {
+    for (const n of fs.readdirSync(dir)) if (isJustfile(n) && !here.has(n) && fs.statSync(path.join(dir, n)).isFile()) here.add(n);
+  } catch {
+    /* unreadable */
   }
   inv.files.set(dir, here);
 }
@@ -400,26 +530,27 @@ const STD_SHELL_PATH = /^(?:(?:\/usr(?:\/local)?|\/opt\/homebrew|\/opt\/local)?\
 /** node-options values that load no code (heap sizes, warnings, inspection off …). */
 const NODE_OPTION_LOADS = /(?:^|\s)(?:-r|--require|--import|--loader|--experimental-loader|--experimental-(?:vm-)?modules?-?\w*|--env-file|--env-file-if-exists|--watch|--test|--eval|-e|--print|-p|--inspect\w*|--openssl-config|--redirect-warnings|--snapshot-blob|--experimental-\w*)(?:[=\s]|$)/;
 
-/** Why the configuration in `dir` makes `tool` run project code under another program, or null. */
-function settingsHit(dir: string, tool: 'npm' | 'pnpm' | 'yarn' | 'bun'): string | null {
+/** Quoted strings of a TOML/YAML value (`"a"`, `['a', 'b']`), or the bare value's comma-separated words. */
+function valueStrings(v: string): string[] {
+  const q = [...v.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2] ?? '');
+  if (q.length) return q.filter(Boolean);
+  const bare = v.replace(/\s+#.*$/, '').replace(/^\[|\]$/g, '').trim();
+  return bare ? bare.split(/\s*,\s*/).filter(Boolean) : [];
+}
+
+/**
+ * The settings in `dir` that make `tool` run project code under another program, with the files they name (final
+ * review, T410: those files are fingerprinted, or nothing is remembered). `bases`: other directories a relative value
+ * may be relative to (the file's own directory comes first). A `userconfig`/`globalconfig` named there is read and
+ * checked as settings too (bounded).
+ */
+function settingsSwaps(dir: string, tool: 'npm' | 'pnpm' | 'yarn' | 'bun', bases: string[]): Swap[] {
   const at = (f: string) => path.join(dir, f);
-  const npmrcKeys = (text: string, file: string): string | null => {
-    for (const line of text.split(/\r?\n/)) {
-      const m = line.match(/^\s*([\w.@/:-]+)\s*=\s*(.*?)\s*$/);
-      if (!m) continue;
-      const k = m[1]!.toLowerCase().replace(/_/g, '-');
-      const v = m[2]!.replace(/^["']|["']$/g, '');
-      if ((k === 'script-shell' || k === 'shell') && v && !STD_SHELL_PATH.test(v)) return `${file} ${k} = ${v}`;
-      if (k === 'node-options' && NODE_OPTION_LOADS.test(v)) return `${file} node-options = ${v}`;
-      if ((k === 'git' && v && !/^(?:(?:\/usr(?:\/local)?)?\/bin\/)?git$/.test(v)) || k === 'node-gyp' || k === 'onload-script' || k === 'prefix' || k === 'userconfig' || k === 'globalconfig' || k === 'pnpmfile' || k === 'global-pnpmfile' || k === 'init-module') return `${file} ${k} = ${v}`;
-    }
-    return null;
-  };
+  const out: Swap[] = [];
+  const base = [dir, ...bases];
+  const add = (why: string, r: { files: string[]; unresolved?: string }) => out.push({ why, files: [...new Set(r.files)], ...(r.unresolved ? { unresolved: r.unresolved } : {}) });
   const npmrc = readSmall(at('.npmrc')) ?? (path.basename(dir) === 'pnpm' ? readSmall(at('rc')) : null);
-  if (npmrc !== null) {
-    const h = npmrcKeys(npmrc, rel(dir, at('.npmrc')));
-    if (h) return h;
-  }
+  if (npmrc !== null) out.push(...npmrcSwaps(npmrc, rel(dir, at('.npmrc')), base, 0));
   if (tool === 'pnpm') {
     const y = readSmall(at('pnpm-workspace.yaml'));
     if (y !== null) {
@@ -427,23 +558,42 @@ function settingsHit(dir: string, tool: 'npm' | 'pnpm' | 'yarn' | 'bun'): string
         const m = line.match(/^\s*["']?(scriptShell|shellEmulator|nodeOptions|pnpmfile|globalPnpmfile|script-shell|node-options)["']?\s*:\s*(.*?)\s*$/);
         if (!m) continue;
         const v = m[2]!.replace(/^["']|["']$/g, '').replace(/\s+#.*$/, '');
-        if (/^(?:scriptShell|script-shell)$/.test(m[1]!) && v && !STD_SHELL_PATH.test(v)) return `pnpm-workspace.yaml ${m[1]}: ${v}`;
-        if (/^(?:nodeOptions|node-options)$/.test(m[1]!) && NODE_OPTION_LOADS.test(v)) return `pnpm-workspace.yaml ${m[1]}: ${v}`;
-        if (/pnpmfile/i.test(m[1]!)) return `pnpm-workspace.yaml ${m[1]}: ${v}`;
+        if (/^(?:scriptShell|script-shell)$/.test(m[1]!) && v && !STD_SHELL_PATH.test(v)) add(`pnpm-workspace.yaml ${m[1]}: ${v}`, refFiles(v, base, 'program'));
+        if (/^(?:nodeOptions|node-options)$/.test(m[1]!) && NODE_OPTION_LOADS.test(v)) add(`pnpm-workspace.yaml ${m[1]}: ${v}`, nodeOptionRefs(v, base));
+        if (/pnpmfile/i.test(m[1]!)) add(`pnpm-workspace.yaml ${m[1]}: ${v}`, refFiles(v, base, 'file'));
       }
     }
-    for (const f of ['.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs']) if (fs.existsSync(at(f))) return `${f} (pnpm loads its hooks as code)`;
+    for (const f of ['.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs']) if (fs.existsSync(at(f))) add(`${f} (pnpm loads its hooks as code)`, { files: [at(f)] });
   }
   if (tool === 'yarn') {
     const yml = readSmall(at('.yarnrc.yml'));
-    if (yml !== null) for (const line of yml.split(/\r?\n/)) {
-      const m = line.match(/^\s*["']?(yarnPath|plugins|injectEnvironmentFiles)["']?\s*:\s*(.*?)\s*$/);
-      if (m && !(m[1] === 'plugins' && /^\[\s*\]$/.test(m[2]!)) && !(m[1] === 'injectEnvironmentFiles' && /^\[\s*\]$/.test(m[2]!))) return `.yarnrc.yml ${m[1]}: ${m[2] || '…'} (yarn loads it as code on every command)`;
+    if (yml !== null) {
+      const lines = yml.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i]!.match(/^\s*["']?(yarnPath|plugins|injectEnvironmentFiles)["']?\s*:\s*(.*?)\s*$/);
+        if (!m || (m[1] !== 'yarnPath' && /^\[\s*\]$/.test(m[2]!))) continue;
+        const why = `.yarnrc.yml ${m[1]}: ${m[2] || '…'} (yarn loads it as code on every command)`;
+        // a list on the lines that follow (`- path: .yarn/plugins/x.cjs`, `- .env.yarn`): every entry names a file
+        const vals = m[2] ? valueStrings(m[2]) : [];
+        if (!m[2]) for (let k = i + 1; k < lines.length && !/^\S/.test(lines[k]!); k++) {
+          const e = lines[k]!.match(/^\s*-?\s*(?:path\s*:\s*)?(.*?)\s*$/);
+          if (e && e[1] && !/^(?:spec|checksum)\s*:/.test(e[1]) && !e[1].startsWith('#')) vals.push(...valueStrings(e[1]));
+        }
+        const files: string[] = [];
+        let unresolved: string | undefined;
+        for (const v of vals) {
+          const r = refFiles(v.replace(/\?$/, ''), base, 'file');
+          files.push(...r.files);
+          unresolved ??= r.unresolved;
+        }
+        if (!vals.length) unresolved ??= 'its entries cannot be read';
+        add(why, { files, unresolved });
+      }
     }
     const y1 = readSmall(at('.yarnrc'));
     if (y1 !== null) for (const line of y1.split(/\r?\n/)) {
       const m = line.match(/^\s*["']?(yarn-path|script-shell|--?[\w.-]*script-shell)["']?\s+(.*?)\s*$/);
-      if (m && !(/script-shell/.test(m[1]!) && STD_SHELL_PATH.test(m[2]!.replace(/^["']|["']$/g, '')))) return `.yarnrc ${m[1]} ${m[2]}`;
+      if (m && !(/script-shell/.test(m[1]!) && STD_SHELL_PATH.test(m[2]!.replace(/^["']|["']$/g, '')))) add(`.yarnrc ${m[1]} ${m[2]}`, refFiles(m[2]!, base, /script-shell/.test(m[1]!) ? 'program' : 'file'));
     }
   }
   if (tool === 'bun') {
@@ -455,24 +605,81 @@ function settingsHit(dir: string, tool: 'npm' | 'pnpm' | 'yarn' | 'bun'): string
         if (s) section = s[1]!.trim();
         const m = line.match(/^\s*([\w.-]+)\s*=\s*(.*?)\s*$/);
         if (!m) continue;
-        if (/preload/i.test(m[1]!)) return `bunfig.toml ${section ? section + '.' : ''}${m[1]} = ${m[2]}`;
-        if ((section === 'run' && m[1] === 'shell' && !/^["']?(?:bun|system)["']?$/.test(m[2]!)) || (section === 'run' && m[1] === 'bun')) return `bunfig.toml run.${m[1]} = ${m[2]}`;
+        const why = `bunfig.toml ${section ? section + '.' : ''}${m[1]} = ${m[2]}`;
+        if (/preload/i.test(m[1]!)) {
+          const files: string[] = [];
+          let unresolved: string | undefined = /^\[[^\]]*$/.test(m[2]!) ? 'a preload list over several lines' : undefined;
+          for (const v of valueStrings(m[2]!)) {
+            const r = refFiles(v, base, 'module');
+            files.push(...r.files);
+            unresolved ??= r.unresolved;
+          }
+          add(why, { files, unresolved });
+        } else if (section === 'run' && m[1] === 'shell' && !/^["']?(?:bun|system)["']?$/.test(m[2]!)) add(why, refFiles(m[2]!, base, 'program'));
+        else if (section === 'run' && m[1] === 'bun') add(why, { files: [] });
       }
     }
   }
-  return null;
+  return out;
+}
+
+/** The .npmrc keys that swap the program (T410), with the files they name; a userconfig/globalconfig named there is read too. */
+function npmrcSwaps(text: string, file: string, bases: string[], depth: number): Swap[] {
+  const out: Swap[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([\w.@/:-]+)\s*=\s*(.*?)\s*$/);
+    if (!m) continue;
+    const k = m[1]!.toLowerCase().replace(/_/g, '-');
+    const v = m[2]!.replace(/^["']|["']$/g, '');
+    const why = `${file} ${k} = ${v}`;
+    const push = (r: { files: string[]; unresolved?: string }) => out.push({ why, files: r.files, ...(r.unresolved ? { unresolved: r.unresolved } : {}) });
+    if ((k === 'script-shell' || k === 'shell') && v && !STD_SHELL_PATH.test(v)) push(refFiles(v, bases, 'program'));
+    else if (k === 'node-options' && NODE_OPTION_LOADS.test(v)) push(nodeOptionRefs(v, bases));
+    else if (k === 'git' && v && !/^(?:(?:\/usr(?:\/local)?)?\/bin\/)?git$/.test(v)) push(refFiles(v, bases, 'program'));
+    else if (k === 'node-gyp' || k === 'onload-script' || k === 'pnpmfile' || k === 'global-pnpmfile' || k === 'init-module') push(refFiles(v, bases, 'file'));
+    // `prefix` in a settings file is where GLOBAL installs go (npm docs): still a swap for the floor, but it names no project file
+    else if (k === 'prefix') push({ files: [] });
+    else if (k === 'userconfig' || k === 'globalconfig') {
+      const r = refFiles(v, bases, 'file');
+      push(r);
+      if (depth < 4) for (const f of r.files) {
+        const t = readSmall(f);
+        if (t !== null) out.push(...npmrcSwaps(t, f, [path.dirname(f), ...bases], depth + 1));
+      }
+    }
+  }
+  return out;
 }
 
 /** Environment words (prefix assignments and exports on the line) that change what a package manager runs. */
 const NPM_ENV_OK = /^(?:loglevel|color|progress|fund|audit|update[-_]notifier|yes|workspaces?|include[-_]workspace[-_]root|if[-_]present|ignore[-_]scripts|foreground[-_]scripts|cache|registry|production|omit|include|legacy[-_]peer[-_]deps|engine[-_]strict|unicode|timing|logs[-_]dir|logs[-_]max|save|save[-_]exact|save[-_]dev|offline|prefer[-_]offline|prefer[-_]online|strict[-_]ssl|ca|cafile|user[-_]agent|frozen[-_]lockfile|store[-_]dir|virtual[-_]store[-_]dir)$/i;
-function envHit(env: string[]): string | null {
+/** npm settings (in the environment) that swap the program and name it: a swap with the files they name (final review). */
+const NPM_ENV_SWAP = /^(?:userconfig|globalconfig|script[-_]shell|shell|node[-_]options|git|node[-_]gyp|onload[-_]script|pnpmfile|global[-_]pnpmfile|init[-_]module)$/i;
+function envHit(env: string[], bases: string[]): string | null {
   for (const e of env) {
-    const m = e.match(/^([A-Za-z_][\w]*)=/);
+    const m = e.match(/^([A-Za-z_][\w]*)=([\s\S]*)$/);
     if (!m) continue;
     const n = m[1]!;
+    const v = m[2]!.replace(/^(["'])([\s\S]*)\1$/, '$2');
     const npm = n.match(/^npm_config_(.+)$/i);
+    if (npm && NPM_ENV_SWAP.test(npm[1]!)) {
+      for (const s of npmrcSwaps(`${npm[1]!.toLowerCase()}=${v}`, `${n} in the environment:`, bases, 0)) swap(s.why, s.files, s.unresolved);
+      continue;
+    }
     if (npm && !NPM_ENV_OK.test(npm[1]!)) return `${n} in the environment changes what the package manager runs`;
-    if (/^(?:YARN_YARN_PATH|YARN_PLUGINS|YARN_RC_FILENAME|YARN_INJECT_ENVIRONMENT_FILES|PNPM_HOME|BUN_CONFIG_PRELOAD)$/i.test(n)) return `${n} in the environment changes what the package manager runs`;
+    if (/^(?:YARN_YARN_PATH|YARN_RC_FILENAME|YARN_PLUGINS|YARN_INJECT_ENVIRONMENT_FILES|BUN_CONFIG_PRELOAD)$/i.test(n)) {
+      const files: string[] = [];
+      let unresolved: string | undefined;
+      for (const w of v.split(/[;,]/).filter(Boolean)) {
+        // YARN_RC_FILENAME names the settings file yarn looks for in each directory
+        const r = /RC_FILENAME/i.test(n) ? { files: bases.map((b) => path.resolve(b, w)), unresolved: computed(w) ? `${w} is only known when it runs` : undefined } : refFiles(w, bases, /PRELOAD/i.test(n) ? 'module' : 'file');
+        files.push(...r.files);
+        unresolved ??= r.unresolved;
+      }
+      swap(`${n}=${v} in the environment changes what the package manager runs`, files, unresolved);
+      continue;
+    }
+    if (/^PNPM_HOME$/i.test(n)) return `${n} in the environment changes what the package manager runs`;
   }
   return null;
 }
@@ -526,6 +733,8 @@ interface PmRun {
   lines: string[];
   /** Directories and files named by option values (`--prefix`, `-C`, `--dir`, `--cwd` …), resolved later. */
   paths: string[];
+  /** Program-swapping settings given as options (`--userconfig F`), resolved where the command runs. */
+  settings: { key: string; value: string | undefined; why: string }[];
 }
 
 function withHooks(names: Iterable<string>, into: Set<string>): void {
@@ -534,7 +743,7 @@ function withHooks(names: Iterable<string>, into: Set<string>): void {
 
 /** What `argv` (prog first: npm/pnpm/yarn/bun) can run; `scripts` are the names defined anywhere in the inventory. */
 function analysePm(tool: Tool, argv: string[], scripts: ReadonlySet<string>): PmRun {
-  const run: PmRun = { names: new Set(), lines: [], paths: [] };
+  const run: PmRun = { names: new Set(), lines: [], paths: [], settings: [] };
   const names = run.names as Set<string>;
   let all = false;
   const words: string[] = [];
@@ -559,7 +768,9 @@ function analysePm(tool: Tool, argv: string[], scripts: ReadonlySet<string>): Pm
       if (value === undefined && PM_VALUE_OPTS.has(name) && !(tool === 'pnpm' && name === '-w') && !(tool === 'bun' && name === '-p')) value = argv[++i];
       // an option not known to take no value, before the subcommand, may take the next word: both readings count
       else if (value === undefined && !words.length && !PM_FLAG_OPTS.has(name) && !/^--no-/.test(name)) ambiguous = true;
-      if (name === '--script-shell' || name === '--node-options' || name === '--shell' || name === '--userconfig' || name === '--globalconfig' || name === '--onload-script' || name === '--node-gyp') unknown(`${argv[0]} ${name} changes the program scripts run under`);
+      // settings given as options (`--userconfig F`, `--script-shell X`, pnpm's `--config.pnpmfile=F`): swaps, with what they name
+      const key = name.replace(/^--(?:config\.)?/, '');
+      if (/^--/.test(name) && key !== 'prefix' && NPM_ENV_SWAP.test(key)) run.settings.push({ key: key.toLowerCase().replace(/_/g, '-'), value, why: `${argv[0]} ${name} changes the program scripts run under` });
       if (value !== undefined) {
         if (computed(value)) computedAt.push(i);
         if (/\s/.test(value)) run.lines.push(value);
@@ -680,6 +891,8 @@ interface PatternRule {
   where: string;
 }
 interface MakeDb {
+  /** Directories `-I` / `--include-dir` name: make looks for a relative include there too. */
+  incDirs?: string[];
   first?: string;
   defaultGoal?: string;
   rules: Map<string, MakeRule[]>;
@@ -786,14 +999,24 @@ function parseMake(file: string, db: MakeDb, depth: number, optional: boolean, b
       cur = [];
       if (depth >= 8) unknown('makefiles include each other too deeply to check');
       const opt = !!inc[1];
-      for (const alt of expandAll(inc[2]!, db, 0)) for (const w of alt.split(/\s+/).filter(Boolean)) {
-        if (/MAKEVAR/.test(w)) {
-          if (!opt) unknown(`include ${w} names a makefile only known when make runs`);
-          continue;
-        }
-        // `include .env`: values only (secrets); never read them into recipes or reasons
+      // T335/T492 final review: the line is evaluated as make does while reading ($(wildcard …) is a glob, not a file
+      // named `wildcard`); a name only known when make runs stops the analysis for `include` and, for `-include`
+      // (make ignores a missing one), leaves a gap: nothing is remembered
+      const ev = includeWords(inc[2]!.replace(/\s+#.*$/, ''), db, base);
+      if (ev.computed) {
+        if (!opt) unknown(`include ${inc[2]!.trim()} names a makefile only known when make runs`);
+        gap(`${label}: -include ${inc[2]!.trim()} names makefiles only known when make runs`);
+      }
+      for (const g of ev.globs) globLog?.add(g);
+      for (const w of ev.words) {
+        // a relative name is looked up where make runs, then in the -I directories (and, as the analysis always did,
+        // next to the including makefile): every candidate is logged for the fingerprint
+        const cands = path.isAbsolute(w) ? [w] : [...new Set([base, dir, ...(db.incDirs ?? [])].map((d) => path.resolve(d, w)))];
+        for (const c of cands) readLog?.add(c);
+        // `include .env`: values only (secrets); never read into recipes or reasons, but in the fingerprint (logged above)
         if (/^\.env(?:\.|$)/.test(path.basename(w))) continue;
-        const files = /[*?[]/.test(w) ? globIn(dir, w) : [path.resolve(dir, w)];
+        const files = /[*?[]/.test(w) ? [...new Set(cands.flatMap((c) => globFiles(c)))] : [cands.find((c) => fs.existsSync(c)) ?? cands.find((c) => c === path.resolve(dir, w)) ?? cands[0]!];
+        if (/[*?[]/.test(w)) for (const c of cands) globLog?.add(c);
         for (const f of files) parseMake(f, db, depth + 1, opt, base);
       }
       continue;
@@ -870,14 +1093,190 @@ function parseMake(file: string, db: MakeDb, depth: number, optional: boolean, b
   }
 }
 
-function globIn(dir: string, pattern: string): string[] {
-  const abs = path.resolve(dir, pattern);
-  const d = path.dirname(abs);
-  try {
-    return fs.readdirSync(d).filter((n) => picomatch.isMatch(n, path.basename(abs))).map((n) => path.join(d, n));
-  } catch {
-    return [];
+/**
+ * T335/T492 final review: the file names of an include line, as GNU make evaluates them while reading: variables (every
+ * definition so far, a superset; CURDIR, MAKEFILE_LIST; an undefined one is only known when make runs: the environment decides it), substitution
+ * references and the file-name functions (wildcard as a glob relative to where make runs, addprefix, addsuffix,
+ * patsubst, subst, sort, strip, notdir, dir, basename, suffix, firstword, lastword, filter, filter-out, abspath,
+ * realpath). Anything else (`$(shell …)`, `$(call …)`, an automatic variable, a `!=` value) cannot be told: `computed`.
+ */
+function includeWords(text: string, db: MakeDb, base: string): { words: string[]; globs: string[]; computed?: boolean } {
+  const ev = { db, base, globs: [] as string[], budget: 20_000 };
+  const alts = evalMake(text, ev, 0);
+  const words = new Set<string>();
+  for (const a of alts ?? []) for (const w of a.split(/\s+/)) if (w) words.add(w);
+  if (!alts || [...words].some((w) => /MAKEVAR/.test(w))) return { words: [...words].filter((w) => !/MAKEVAR/.test(w)), globs: ev.globs, computed: true };
+  return { words: [...words], globs: ev.globs };
+}
+
+type MakeEv = { db: MakeDb; base: string; globs: string[]; budget: number };
+const MAX_INCLUDE_ALTS = 64;
+const wordsOf = (s: string) => s.split(/\s+/).filter(Boolean);
+
+/** Every value `text` can expand to (alternatives), or null when it cannot be told. */
+function evalMake(text: string, ev: MakeEv, depth: number): string[] | null {
+  if (depth > 32 || --ev.budget < 0) return null;
+  let alts = [''];
+  let i = 0;
+  while (i < text.length) {
+    const j = text.indexOf('$', i);
+    if (j < 0) {
+      alts = alts.map((a) => a + text.slice(i));
+      break;
+    }
+    alts = alts.map((a) => a + text.slice(i, j));
+    const c = text[j + 1];
+    let inner: string;
+    let next: number;
+    if (c === '$') {
+      alts = alts.map((a) => a + '$');
+      i = j + 2;
+      continue;
+    }
+    if (c === '(' || c === '{') {
+      const close = c === '(' ? ')' : '}';
+      let d = 0;
+      let k = j + 1;
+      for (; k < text.length; k++) {
+        if (text[k] === c) d++;
+        else if (text[k] === close && --d === 0) break;
+      }
+      if (k >= text.length) return null;
+      inner = text.slice(j + 2, k);
+      next = k + 1;
+    } else if (c && /[A-Za-z_]/.test(c)) {
+      inner = c;
+      next = j + 2;
+    } else return null; // $@ $< $^ … or a trailing $
+    const vals = evalRef(inner, ev, depth);
+    if (!vals) return null;
+    const out: string[] = [];
+    for (const a of alts) for (const v of vals) {
+      if (!out.includes(a + v)) out.push(a + v);
+      if (out.length > MAX_INCLUDE_ALTS) return null;
+    }
+    alts = out;
+    i = next;
   }
+  return alts;
+}
+
+/** Split function arguments at top-level commas. */
+function makeArgs(s: string): string[] {
+  const out: string[] = [];
+  let d = 0;
+  let cur = '';
+  for (const ch of s) {
+    if (ch === '(' || ch === '{') d++;
+    else if (ch === ')' || ch === '}') d--;
+    if (ch === ',' && d === 0) {
+      out.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/** make's `%` pattern match: the stem, or null. */
+function makeStem(pattern: string, w: string): string | null {
+  const i = pattern.indexOf('%');
+  if (i < 0) return pattern === w ? '' : null;
+  const pre = pattern.slice(0, i);
+  const suf = pattern.slice(i + 1);
+  return w.length >= pre.length + suf.length && w.startsWith(pre) && w.endsWith(suf) ? w.slice(pre.length, w.length - suf.length) : null;
+}
+
+function evalRef(inner: string, ev: MakeEv, depth: number): string[] | null {
+  const fn = inner.match(/^([a-z-]+)[ \t]+([\s\S]*)$/);
+  if (fn) {
+    const args = makeArgs(fn[2]!);
+    const each = (k: number) => evalMake(args[k] ?? '', ev, depth + 1);
+    const combine = (lists: (string[] | null)[], f: (...xs: string[]) => string): string[] | null => {
+      if (lists.some((l) => !l)) return null;
+      let acc: string[][] = [[]];
+      for (const l of lists as string[][]) {
+        acc = acc.flatMap((xs) => l.map((x) => [...xs, x]));
+        if (acc.length > MAX_INCLUDE_ALTS) return null;
+      }
+      return [...new Set(acc.map((xs) => f(...xs)))];
+    };
+    const perWord = (g: (w: string) => string) => combine([each(0)], (l) => wordsOf(l).map(g).join(' '));
+    switch (fn[1]) {
+      case 'wildcard': {
+        const a = each(0);
+        if (!a) return null;
+        const out = new Set<string>();
+        for (const alt of a) for (const w of wordsOf(alt)) {
+          const abs = path.resolve(ev.base, w);
+          ev.globs.push(abs);
+          for (const m of globFiles(abs)) out.add(path.isAbsolute(w) ? m : path.relative(ev.base, m));
+        }
+        return [[...out].join(' ')];
+      }
+      case 'addprefix':
+        return combine([each(0), each(1)], (p, l) => wordsOf(l).map((w) => p.trim() + w).join(' '));
+      case 'addsuffix':
+        return combine([each(0), each(1)], (s, l) => wordsOf(l).map((w) => w + s.trim()).join(' '));
+      case 'patsubst':
+        return combine([each(0), each(1), each(2)], (p, r, l) => wordsOf(l).map((w) => { const st = makeStem(p.trim(), w); return st === null ? w : r.trim().replace('%', st); }).join(' '));
+      case 'subst':
+        return combine([each(0), each(1), each(2)], (f, t, l) => (f ? l.split(f).join(t) : l));
+      case 'sort':
+        return combine([each(0)], (l) => [...new Set(wordsOf(l))].sort().join(' '));
+      case 'strip':
+        return combine([each(0)], (l) => wordsOf(l).join(' '));
+      case 'notdir':
+        return perWord((w) => w.slice(w.lastIndexOf('/') + 1));
+      case 'dir':
+        return perWord((w) => (w.includes('/') ? w.slice(0, w.lastIndexOf('/') + 1) : './'));
+      case 'basename':
+        return perWord((w) => w.replace(/\.[^./]*$/, ''));
+      case 'suffix':
+        return perWord((w) => (/\.[^./]*$/.exec(w)?.[0] ?? ''));
+      case 'abspath':
+      case 'realpath':
+        return perWord((w) => path.resolve(ev.base, w));
+      case 'firstword':
+        return combine([each(0)], (l) => wordsOf(l)[0] ?? '');
+      case 'lastword':
+        return combine([each(0)], (l) => wordsOf(l).slice(-1)[0] ?? '');
+      case 'filter':
+      case 'filter-out':
+        return combine([each(0), each(1)], (p, l) => wordsOf(l).filter((w) => wordsOf(p).some((x) => makeStem(x, w) !== null) === (fn[1] === 'filter')).join(' '));
+      default:
+        return null; // shell, call, eval, foreach, if, value, origin, file …: only known when make runs
+    }
+  }
+  // a substitution reference `$(OBJS:.o=.d)` / `$(SRC:%.c=%.d)`
+  const sr = inner.match(/^([^:=\s]+):([^=]*)=(.*)$/);
+  if (sr) {
+    const vals = evalRef(sr[1]!, ev, depth + 1);
+    if (!vals) return null;
+    const from = sr[2]!.includes('%') ? sr[2]! : `%${sr[2]}`;
+    const to = sr[3]!.includes('%') ? sr[3]! : `%${sr[3]}`;
+    return [...new Set(vals.map((v) => wordsOf(v).map((w) => { const st = makeStem(from, w); return st === null ? w : to.replace('%', st); }).join(' ')))];
+  }
+  // a variable (its name may be computed: `$($(X)_MK)`)
+  const names = /\$/.test(inner) ? evalMake(inner, ev, depth + 1) : [inner];
+  if (!names) return null;
+  const out: string[] = [];
+  for (const name of names) {
+    let vals: string[];
+    if (name === 'MAKEFILE_LIST') vals = [ev.db.files.map((f) => path.relative(ev.base, f) || f).join(' ')];
+    else if (/^[@<^?*+|%][DF]?$/.test(name)) return null;
+    else if (ev.db.vars.has(name)) {
+      vals = [];
+      for (const v of ev.db.vars.get(name)!) {
+        const e = evalMake(v, ev, depth + 1);
+        if (!e) return null;
+        vals.push(...e);
+      }
+    } else return null; // not defined by the makefiles or the line: the environment make runs in decides it
+    for (const v of vals) if (!out.includes(v)) out.push(v);
+    if (out.length > MAX_INCLUDE_ALTS) return null;
+  }
+  return out;
 }
 
 /**
@@ -944,10 +1343,12 @@ interface MakeCall {
   /** Directories and files named by option values (the fallback reads them too). */
   named: string[];
   extraMakefiles: string[];
+  /** `-I` / `--include-dir` directories. */
+  incDirs: string[];
 }
 
 function parseMakeArgs(argv0: string[], dir: string, env: string[]): MakeCall {
-  const call: MakeCall = { dir, files: [], targets: [], overrides: new Map(), named: [], extraMakefiles: [] };
+  const call: MakeCall = { dir, files: [], targets: [], overrides: new Map(), named: [], extraMakefiles: [], incDirs: [] };
   let argv = argv0;
   // MAKEFLAGS / GNUMAKEFLAGS / MFLAGS hold options (old style without the dash: `kj4`); MAKEFILES names makefiles read first
   for (const e of env) {
@@ -996,6 +1397,7 @@ function parseMakeArgs(argv0: string[], dir: string, env: string[]): MakeCall {
       if (name === '--eval') unknown('make --eval runs makefile text from the command line');
       if (name === '--directory' && val !== undefined) setDir(val);
       if ((name === '--file' || name === '--makefile') && val !== undefined) call.files.push(val);
+      if (name === '--include-dir' && val !== undefined) call.incDirs.push(val);
       if (val !== undefined) call.named.push(val);
       continue;
     }
@@ -1009,6 +1411,7 @@ function parseMakeArgs(argv0: string[], dir: string, env: string[]): MakeCall {
             if (c === 'E') unknown('make -E runs makefile text from the command line');
             if (c === 'C') setDir(val);
             if (c === 'f') call.files.push(val);
+            if (c === 'I') call.incDirs.push(val);
             call.named.push(val);
           }
           break;
@@ -1063,6 +1466,8 @@ function patternStem(pattern: string, name: string): string | null {
 /** Recipes of one make invocation (exact) or, with `all`, of every rule of the makefiles. */
 function makeRecipes(call: MakeCall, makefiles: string[], label: string, all: boolean): { bodies: ScriptBody[]; db: MakeDb } {
   const db = newDb();
+  db.incDirs = call.incDirs.map((d) => path.resolve(call.dir, d));
+  db.vars.set('CURDIR', [call.dir]);
   for (const [k, v] of call.overrides) {
     db.vars.set(k, [v]);
     if (k === 'SHELL' || k === '.SHELLFLAGS') setVar(db, k, '=', v, 'the command line');
@@ -1072,9 +1477,29 @@ function makeRecipes(call: MakeCall, makefiles: string[], label: string, all: bo
   for (const f of call.extraMakefiles) parseMake(path.resolve(call.dir, f), db, 1, true, call.dir);
   for (const f of makefiles) parseMake(f, db, 0, false, call.dir);
   for (const k of overridden) if (!db.vars.get(k)?.includes(call.overrides.get(k)!)) db.vars.set(k, [call.overrides.get(k)!, ...(db.vars.get(k) ?? [])]);
-  if (db.shellSwap) unknown(`${db.shellSwap}, which replaces the program every recipe runs under`);
-  for (const sh of expandAll('$(SHELL)', db, 0)) if (!STANDARD_SHELL.test(sh.trim())) unknown(`the makefile runs every recipe with SHELL = ${sh}`);
-  for (const fl of expandAll('$(.SHELLFLAGS)', db, 0)) if (fl.trim() && !/^MAKEVAR/.test(fl) && !STANDARD_FLAGS.test(fl)) unknown(`the makefile runs every recipe with .SHELLFLAGS = ${fl}`);
+  // a swap is recorded with the program it names (every possible value of SHELL; words of .SHELLFLAGS that are not
+  // options name files, `--rcfile x`); the recipes are still collected (final review, T410)
+  if (db.shellSwap) swap(`${db.shellSwap}, which replaces the program every recipe runs under`);
+  for (const sh of expandAll('$(SHELL)', db, 0)) {
+    if (STANDARD_SHELL.test(sh.trim())) continue;
+    const prog = sh.trim().split(/\s+/)[0] ?? '';
+    // a definition that calls a function (`SHELL = $(shell which sh)`) is only known when make runs
+    const fnCall = (db.vars.get('SHELL') ?? []).some((v) => /\$[({][a-z-]+[ \t]/.test(v));
+    const r = /MAKEVAR/.test(sh) || fnCall ? { files: [], unresolved: `SHELL = ${sh} is only known when make runs` } : refFiles(prog, [call.dir], 'program');
+    swap(`the makefile runs every recipe with SHELL = ${sh}`, r.files, r.unresolved);
+  }
+  for (const fl of expandAll('$(.SHELLFLAGS)', db, 0)) {
+    if (!fl.trim() || /^MAKEVAR/.test(fl) || STANDARD_FLAGS.test(fl)) continue;
+    const files: string[] = [];
+    let unresolved: string | undefined = /MAKEVAR/.test(fl) ? `.SHELLFLAGS = ${fl} is only known when make runs` : undefined;
+    for (const w of fl.trim().split(/\s+/)) {
+      if (w.startsWith('-') || w.startsWith('+')) continue;
+      const r = refFiles(w, [call.dir], 'file');
+      files.push(...r.files);
+      unresolved ??= r.unresolved;
+    }
+    swap(`the makefile runs every recipe with .SHELLFLAGS = ${fl}`, files, unresolved);
+  }
   const out: ScriptBody[] = [];
   const recipe = (where: string, lines: string[]) => {
     const text = lines.filter(Boolean).join('\n');
@@ -1174,7 +1599,12 @@ function lineBodies(files: string[], kind: 'just' | 'task', cwdOf: (f: string) =
       if (!line || (line.startsWith('#') && !line.startsWith('#!'))) continue;
       if (kind === 'just') {
         const set = line.match(/^set\s+(shell|windows-shell|script-interpreter|windows-powershell)\s*:?=\s*(.*)$/);
-        if (set && !(set[1] === 'shell' && /^\[\s*["'](?:(?:\/usr)?\/bin\/)?(?:sh|bash|zsh|dash)["']\s*(?:,\s*["']-[a-z]+["']\s*)*\]$/.test(set[2]!.trim()))) unknown(`${f} sets ${set[1]} := ${set[2]}, which replaces the program its recipes run under`);
+        if (set && !(set[1] === 'shell' && /^\[\s*["'](?:(?:\/usr)?\/bin\/)?(?:sh|bash|zsh|dash)["']\s*(?:,\s*["']-[a-z]+["']\s*)*\]$/.test(set[2]!.trim()))) {
+          // the program is the list's first string (`set shell := ["./x", "-c"]`); `windows-powershell := true` names none here
+          const prog = valueStrings(set[2]!)[0];
+          const r = set[1] === 'windows-powershell' ? { files: [] } : prog ? refFiles(prog, [path.dirname(f), ...new Set(files.map((x) => path.dirname(x)))], 'program') : { files: [], unresolved: `${set[2]} cannot be read` };
+          swap(`${f} sets ${set[1]} := ${set[2]}, which replaces the program its recipes run under`, r.files, r.unresolved);
+        }
         line = line.replace(/^[@-]+/, '');
       } else line = line.replace(/^-\s+/, '').replace(/^(?:cmd|cmds|sh|task)\s*:\s*/, '').replace(/^["']|["']$/g, '');
       if (line) out.push({ where: `${path.basename(f)} line`, body: line, cwd: cwdOf(f) });
@@ -1205,6 +1635,14 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
     return { bodies: [], unknown: 'the command cannot be parsed to find what it runs' };
   }
   const out: ScriptBody[] = [];
+  const swaps: Swap[] = [];
+  swapStack.push(swaps);
+  // a swap found before the analysis stopped keeps its place as the reason (as when swaps stopped it)
+  const done = (u?: string): Bodies => {
+    const uniq = [...new Map(swaps.map((s) => [`${s.why}\0${s.files.join('\0')}\0${s.unresolved ?? ''}`, s])).values()];
+    const why = uniq[0]?.why ?? u;
+    return { bodies: dedupe(out), ...(why ? { unknown: why } : {}), ...(uniq.length ? { swaps: uniq } : {}), ...(uniq.length && !u ? { onlySwaps: true } : {}) };
+  };
   try {
     if (depth > 4) unknown('shells nested too deeply to find what they run');
     let invCache: Inventory | undefined;
@@ -1245,7 +1683,8 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
         for (const d of [...dirs]) {
           const sub = scriptBodies(inner, d, root, depth + 1);
           out.push(...sub.bodies);
-          if (sub.unknown) unknown(sub.unknown);
+          swaps.push(...(sub.swaps ?? []));
+          if (sub.unknown && !sub.onlySwaps) unknown(sub.unknown);
         }
       }
       if (!RUNNERS.has(prog0)) continue;
@@ -1294,10 +1733,20 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
         if (raw.length === 2 && /^(?:--version|-V|--help|-h|--list|-l|--list-all|-a|--summary)$/.test(raw[1]!)) continue;
         if (inv.incomplete) unknown(inv.incomplete);
         const names = prog === 'just' ? JUSTFILES : TASKFILES;
+        const is = (n: string) => (prog === 'just' ? isJustfile(n) : names.includes(n));
+        /** the recipe files in a directory (just: any casing, T493 final review) */
+        const recipeFiles = (x: string) => {
+          if (prog !== 'just') return names.filter((f) => fs.existsSync(path.join(x, f)));
+          try {
+            return fs.readdirSync(x).filter(isJustfile);
+          } catch {
+            return [];
+          }
+        };
         const files = new Set<string>();
-        for (const [d, ns] of inv.files) for (const f of names) if (ns.has(f)) files.add(path.join(d, f));
+        for (const [d, ns] of inv.files) for (const f of ns) if (is(f)) files.add(path.join(d, f));
         for (const d of where) for (let x = d, k = 0; k < 64; x = path.dirname(x), k++) {
-          for (const f of names) if (fs.existsSync(path.join(x, f))) files.add(path.join(x, f));
+          for (const f of recipeFiles(x)) files.add(path.join(x, f));
           if (path.dirname(x) === x) break;
         }
         for (let k = 1; k < raw.length; k++) {
@@ -1308,7 +1757,7 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
           for (const d of where) {
             const p = path.resolve(d, v);
             if (fs.existsSync(p) && fs.statSync(p).isFile()) files.add(p);
-            else for (const f of names) if (fs.existsSync(path.join(p, f))) files.add(path.join(p, f));
+            else for (const f of recipeFiles(p)) files.add(path.join(p, f));
           }
         }
         out.push(...lineBodies([...files], prog === 'just' ? 'just' : 'task', (f) => path.dirname(f)));
@@ -1316,10 +1765,12 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
       if (out.length > MAX_BODIES) unknown(`the command runs more than ${MAX_BODIES} scripts`);
     }
   } catch (e) {
-    if (e instanceof Unknown) return { bodies: dedupe(out), unknown: e.message };
+    if (e instanceof Unknown) return done(e.message);
     throw e;
+  } finally {
+    swapStack.pop();
   }
-  return { bodies: dedupe(out) };
+  return done();
 }
 
 function dedupe(out: ScriptBody[]): ScriptBody[] {
@@ -1351,7 +1802,7 @@ function execIn(line: string, ms: Manifest[], where: string[], label: string): S
 
 function pmBodies(tool: Tool, argv: string[], where: string[], env: string[], inv: Inventory): ScriptBody[] {
   if (argv.length === 2 && /^(?:--version|-v|-V|--help|-h)$/.test(argv[1]!) && tool !== 'yarn') return [];
-  const e = envHit(env);
+  const e = envHit(env, where);
   if (e) unknown(e);
   const ms0 = allManifests(inv, where);
   const scripts = new Set(ms0.flatMap((m) => Object.keys(m.scripts)));
@@ -1392,9 +1843,15 @@ function pmBodies(tool: Tool, argv: string[], where: string[], env: string[], in
       if (m[1] === 'XDG_CONFIG_HOME') cfgDirs.add(path.join(base, tool));
     }
   }
-  for (const d of cfgDirs) {
-    const s = settingsHit(d, tool);
-    if (s) unknown(`${s} replaces the program ${tool} runs scripts under`);
+  // every directory is read (a swap is recorded, not thrown: the fingerprint must hold every settings file)
+  const bases = [...new Set([...where, ...extra, ...ms.map((m) => m.dir)])];
+  for (const d of cfgDirs) for (const s of settingsSwaps(d, tool, bases)) swap(`${s.why} replaces the program ${tool} runs scripts under`, s.files, s.unresolved);
+  for (const s of run.settings) {
+    if (s.value === undefined) {
+      swap(s.why, [], `${s.why}: its value is not on the line`);
+      continue;
+    }
+    for (const x of npmrcSwaps(`${s.key}=${s.value}`, `${tool} --${s.key}:`, bases, 0)) swap(s.why, x.files, x.unresolved);
   }
   const out = namedScripts(ms, run.names, where[0]!);
   for (const line of new Set(run.lines)) out.push(...execIn(line, ms, [...where, ...extra], `${tool} runs`));

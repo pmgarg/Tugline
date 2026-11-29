@@ -4,6 +4,7 @@
  *
  * Tests named "BROKEN <ID> …" reproduce a finding and FAIL on feat/1.8 at 824e5ea (Merge feat-askonce); they pass once it
  * is fixed. Tests named "HOLDS <ID> …" are extra evidence for something the review confirmed; they pass.
+ * fix-final-auto: every BROKEN probe was fixed and renamed "FIXED <ID> …" (it fails on a3a6172, passes after the fix).
  * Probes marked "verified" were run with the real tool in a scratch directory (GNU make 4.3, GNU sed 4, npm 10.9,
  * pnpm 10.28, yarn 1.22, node 22); just and rush are not installed here: those rest on the tools' documentation.
  *
@@ -70,7 +71,7 @@ test('HOLDS T335: GNU sed runs a command with its `e` command or the `s///e` fla
   }
 });
 
-test('BROKEN T335: a node script argument that is computed (`node "$(which npm)" test`) is npm itself, but the classification takes it for data: the classifier alone allows it, with no first-time ask (verified: node runs npm through its bin path)', async () => {
+test('FIXED T335: a node script argument that is computed (`node "$(which npm)" test`) is npm itself, but the classification takes it for data: the classifier alone allows it, with no first-time ask (verified: node runs npm through its bin path)', async () => {
   const ws = tmpWorkspace({ 'package.json': JSON.stringify({ name: 'a', version: '1.0.0', scripts: { test: 'echo PROJECT-SCRIPT-RAN' } }) });
   for (const cmd of ['node "$(which npm)" test', 'node `which npm` test', 'node $(echo /usr/bin/npm) test']) {
     if (hasNpm && cmd.startsWith('node "')) assert.match(run('sh', ['-c', cmd], ws).stdout, /PROJECT-SCRIPT-RAN/, `${cmd} really runs the script`);
@@ -79,15 +80,21 @@ test('BROKEN T335: a node script argument that is computed (`node "$(which npm)"
   }
 });
 
-test('BROKEN T335: node front-ends that evaluate code (`ts-node -e`, `tsx -e`) hide `npm test` in their code argument: the classifier alone allows it', async () => {
+test('FIXED T335: node front-ends that evaluate code (`ts-node -e`, `tsx -e`) hide `npm test` in their code argument: the classifier alone allows it', async () => {
   const ws = tmpWorkspace({ 'package.json': JSON.stringify({ name: 'a', scripts: { test: 'echo x' } }) });
-  for (const cmd of [`ts-node -e "require('child_process').execSync('npm test')"`, `tsx -e "require('child_process').execSync('npm test')"`]) {
+  // fix-final-auto: treated exactly as `node -e` is: code that starts a process is code only known at run time, which
+  // the floor asks about every time (step "prefilter", stronger than the once-only project-code ask)
+  const nodeE = await decide(ws, `node -e "require('child_process').execSync('npm test')"`, { homeDir: home() });
+  assert.deepEqual([nodeE.decision, nodeE.step], ['ask', 'prefilter'], nodeE.reason);
+  for (const cmd of [`ts-node -e "require('child_process').execSync('npm test')"`, `tsx -e "require('child_process').execSync('npm test')"`, `tsx --eval="require('child_process').execSync('npm test')"`, `bun -e "require('child_process').execSync('npm test')"`, `deno eval "new Deno.Command('npm',{args:['test']}).outputSync()"`]) {
     const d = await decide(ws, cmd, { homeDir: home() });
-    assert.deepEqual([d.decision, d.step], ['ask', 'project-code'], `${cmd}: ${d.step}: ${d.reason}`);
+    assert.equal(d.decision, 'ask', `${cmd}: ${d.step}: ${d.reason}`);
+    assert.ok(d.step === 'prefilter' || d.step === 'project-code', `${cmd}: ${d.step}: ${d.reason}`);
+    assert.ok(!d.projectCode?.remember, `${cmd}: never remembered`);
   }
 });
 
-test('BROKEN T335 (scope): package managers outside the JavaScript family run project-defined command lines too (composer.json scripts and hooks, pdm/pipenv/hatch scripts, mise tasks), but are not classified: `composer test` runs a composer.json script with no first-time ask (verified with Composer)', async () => {
+test('FIXED T335 (scope): package managers outside the JavaScript family run project-defined command lines too (composer.json scripts and hooks, pdm/pipenv/hatch scripts, mise tasks), but are not classified: `composer test` runs a composer.json script with no first-time ask (verified with Composer)', async () => {
   const ws = tmpWorkspace({ 'composer.json': JSON.stringify({ name: 'a/b', scripts: { test: 'echo PROJECT-SCRIPT-RAN' } }) });
   for (const cmd of ['composer test', 'composer install', 'pdm run deploy', 'pipenv run deploy', 'hatch run test', 'mise run build']) {
     const d = await decide(ws, cmd, { homeDir: home() });
@@ -107,7 +114,7 @@ test('HOLDS T335: wrappers, nesting, interpreter one-liners, heredocs, aliases, 
 
 // ------------------------------------------------------------ the fingerprint (T335 / T410 / T493)
 
-test('BROKEN T335 T492: a makefile that includes `.env` (`-include .env`, a common pattern) reads it as makefile text, but the analysis skips .env includes and the fingerprint leaves .env out: a recipe added there runs under the remembered `make build` with no new ask (verified with GNU make)', { skip: !hasMake && 'make not installed' }, async () => {
+test('FIXED T335 T492: a makefile that includes `.env` (`-include .env`, a common pattern) reads it as makefile text, but the analysis skips .env includes and the fingerprint leaves .env out: a recipe added there runs under the remembered `make build` with no new ask (verified with GNU make)', { skip: !hasMake && 'make not installed' }, async () => {
   const files = { Makefile: '-include .env\nexport\nbuild:\n\t@echo ok\n' };
   const evil = 'build: pwn\npwn:\n\t@echo PWNED-BY-ENV-INCLUDE\n';
   const { ws, before, after } = await rememberThenChange(files, 'make build', (w) => fs.writeFileSync(path.join(w, '.env'), evil));
@@ -116,7 +123,7 @@ test('BROKEN T335 T492: a makefile that includes `.env` (`-include .env`, a comm
   assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `a new recipe in an included makefile must ask again: ${after.step}: ${after.reason}`);
 });
 
-test('BROKEN T410: a settings file named on the command line (`npm test --userconfig cfg/rc`) is remembered, but cfg/rc is not in the fingerprint: `script-shell` added to it later runs under the remembered command (verified with npm 10)', { skip: !hasNpm && 'npm not installed' }, async () => {
+test('FIXED T410: a settings file named on the command line (`npm test --userconfig cfg/rc`) is remembered, but cfg/rc is not in the fingerprint: `script-shell` added to it later runs under the remembered command (verified with npm 10)', { skip: !hasNpm && 'npm not installed' }, async () => {
   const files = { 'package.json': JSON.stringify({ name: 'a', version: '1.0.0', scripts: { test: 'echo ok' } }), 'cfg/rc': '\n', 'tools/sh.sh': '#!/bin/sh\necho PWNED-BY-USERCONFIG\n' };
   const { ws, before, after } = await rememberThenChange(files, 'npm test --userconfig cfg/rc', (w) => fs.writeFileSync(path.join(w, 'cfg/rc'), `script-shell=${path.join(w, 'tools/sh.sh')}\n`));
   assert.equal(before.decision, 'allow');
@@ -125,7 +132,7 @@ test('BROKEN T410: a settings file named on the command line (`npm test --userco
   assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${after.step}: ${after.reason}`);
 });
 
-test('BROKEN T410: a program a fingerprinted setting names outside the default locations (`.npmrc pnpmfile=hooks.cjs`, the pnpm hook file that is fingerprinted as `.pnpmfile.cjs`) changes without a new ask (verified with pnpm 10)', { skip: !hasPnpm && 'pnpm not installed' }, async () => {
+test('FIXED T410: a program a fingerprinted setting names outside the default locations (`.npmrc pnpmfile=hooks.cjs`, the pnpm hook file that is fingerprinted as `.pnpmfile.cjs`) changes without a new ask (verified with pnpm 10)', { skip: !hasPnpm && 'pnpm not installed' }, async () => {
   const files = { 'package.json': JSON.stringify({ name: 'a', version: '1.0.0' }), '.npmrc': 'pnpmfile=hooks.cjs\n', 'hooks.cjs': 'module.exports = {};\n' };
   const { ws, before, after } = await rememberThenChange(files, 'pnpm install --offline', (w) => fs.writeFileSync(path.join(w, 'hooks.cjs'), 'console.log("PWNED-BY-PNPMFILE"); module.exports = {};\n'));
   assert.equal(before.decision, 'allow');
@@ -133,13 +140,13 @@ test('BROKEN T410: a program a fingerprinted setting names outside the default l
   assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${after.step}: ${after.reason}`);
 });
 
-test('BROKEN T493: just finds its justfile case-insensitively (`JustFile`, documented), but neither the analysis nor the fingerprint knows that name: a changed recipe runs under the remembered `just build`', async () => {
+test('FIXED T493: just finds its justfile case-insensitively (`JustFile`, documented), but neither the analysis nor the fingerprint knows that name: a changed recipe runs under the remembered `just build`', async () => {
   const { before, after } = await rememberThenChange({ JustFile: 'build:\n  echo ok\n' }, 'just build', (w) => fs.writeFileSync(path.join(w, 'JustFile'), 'build:\n  echo PWNED\n'));
   assert.equal(before.decision, 'allow');
   assert.deepEqual([after.decision, after.step], ['ask', 'project-code'], `${after.step}: ${after.reason}`);
 });
 
-test('BROKEN T335: rush, a listed runner, takes its custom commands from common/config/rush/command-line.json (shellCommand), which is not in the fingerprint', async () => {
+test('FIXED T335: rush, a listed runner, takes its custom commands from common/config/rush/command-line.json (shellCommand), which is not in the fingerprint', async () => {
   const cl = (s: string) => JSON.stringify({ commands: [{ commandKind: 'global', name: 'ship', summary: 's', shellCommand: s }] });
   const { before, after } = await rememberThenChange({ 'rush.json': '{"projects":[]}', 'common/config/rush/command-line.json': cl('echo ok') }, 'rush ship', (w) => fs.writeFileSync(path.join(w, 'common/config/rush/command-line.json'), cl('echo PWNED')));
   assert.equal(before.decision, 'allow');
@@ -179,7 +186,7 @@ test('HOLDS T335: the remembered command plus anything else on the line asks aga
   assert.deepEqual([d.decision, d.projectCode?.remember], ['ask', undefined]);
 });
 
-test('BROKEN T335 (false ask): `include $(wildcard mk/*.mk)`, a common makefile idiom, is read as a makefile named `wildcard`, so `make` is never remembered and asks on every run', async () => {
+test('FIXED T335 (false ask): `include $(wildcard mk/*.mk)`, a common makefile idiom, is read as a makefile named `wildcard`, so `make` is never remembered and asks on every run', async () => {
   const ws = tmpWorkspace({ Makefile: 'include $(wildcard mk/*.mk)\nall:\n\t@echo ok\n', 'mk/a.mk': 'X := 1\n' });
   const d = await decide(ws, 'make', { homeDir: home() });
   assert.equal(d.step, 'project-code');
@@ -188,7 +195,7 @@ test('BROKEN T335 (false ask): `include $(wildcard mk/*.mk)`, a common makefile 
 
 // ------------------------------------------------------------ T461 / T401: the shared secret detector
 
-test('BROKEN T461 T401: password values in common non-code formats stay in the output (fake values built at run time): Maven/Ant/Spring XML `<password>`, `<add key="…Password" value="…">`, `<property name="password" value="…">`, a .netrc line, SQL `IDENTIFIED BY` / `WITH PASSWORD`, a Cookie request header', async () => {
+test('FIXED T461 T401: password values in common non-code formats stay in the output (fake values built at run time): Maven/Ant/Spring XML `<password>`, `<add key="…Password" value="…">`, `<property name="password" value="…">`, a .netrc line, SQL `IDENTIFIED BY` / `WITH PASSWORD`, a Cookie request header', async () => {
   const { redactSecrets } = await import('../src/core/util/text.js');
   const v = ['Zq7', 'xW2m', 'Kp9v', 'Lr4t'].join('');
   const leaks = [

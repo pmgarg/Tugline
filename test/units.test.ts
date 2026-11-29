@@ -412,6 +412,8 @@ function adversarialUnits(): string[] {
     'aws_secret_access_key=', join('-----BEG', 'IN '), join('---BEG', 'IN RSA PRIV', 'ATE KEY---'), 'BEGIN ', 'PRIVATE KEY', 'PuTTY-User-Key-File-2', 'Private-Lines: 1', join('AGE-SEC', 'RET-KEY-1'), 'aaa1Q~', 'hooks.slack.com/services/',
     'Authorization: ', 'Authorization: Bearer ', 'Bearer ', 'a://', 'a://u:', 'AccountKey=', '?sig=', 'password=', 'password: ', 'password: a', 'password="', 'password=\\"', 'aToken=', 'PGPASSWORD=', 'export ', 'export A_KEY=', 'A_TOKEN=', 'A_KEY=ab',
     '-u ', '-u a:', '--user ', '--password ', '-p ', '-p', 'curl -u ', 'docker login -p ', 'mysql -p', 'sshpass -p ', 'curl ', 'mysql ', '\\n',
+    // final review (T461/T401): XML, .netrc, SQL, cookies
+    '<password>', '<a b', 'key="password"', 'value="x"', 'machine x', 'login a password', 'password', 'identified by', 'password for', "with password '", 'Cookie:', 'Set-Cookie: a=b;',
   ];
   const seps = ['', '-', '.', '_', ' ', ':', '=', '/', 'a', '0', '"', '\\', '\n', '~'];
   return [...chars, ...prefixes.flatMap((p) => seps.map((s) => p + s))];
@@ -556,6 +558,54 @@ test('T461 round 4: a one-word password is redacted where the context is not cod
     'secret: isProd ? a : b', 'password = new SecretBox(k)', 'user.password = plaintext', 'password=$(cat pw)', 'password: changeme',
   ];
   assert.deepEqual(keep.filter((t) => redactSecrets(t) !== t).map((t) => `${t} -> ${redactSecrets(t)}`), []);
+});
+
+test('T461 T401 final review: passwords in XML elements and key/value attributes (Maven settings.xml, NuGet/web.config, Spring/Ant), .netrc entries, SQL (CREATE/ALTER USER|ROLE … PASSWORD, IDENTIFIED BY, SET PASSWORD FOR) and HTTP Cookie / Set-Cookie values are redacted; the structure, prose and references stay; still linear', async () => {
+  const { Redactor } = await import('../src/core/telemetry/redact.js');
+  const v = rnd(16);
+  const leak = [
+    `<server><id>repo</id><username>bob</username><password>${v}</password></server>`,
+    `<password><![CDATA[${v}]]></password>`,
+    `<add key="ClearTextPassword" value="${v}" />`,
+    `<add value="${v}" key="ClearTextPassword" />`,
+    `<property name="password" value="${v}"/>`,
+    `<entry key="db.password">${v}</entry>`,
+    `<setting name="ApiKey" value="${v}"/>`,
+    `machine api.example.com login bob password ${v}`,
+    `machine h\n  login bob\n  password ${v}\n`,
+    `default login bob password ${v}`,
+    `CREATE USER bob WITH PASSWORD '${v}';`,
+    `ALTER ROLE bob PASSWORD '${v}';`,
+    `ALTER USER bob WITH ENCRYPTED PASSWORD '${v}'`,
+    `GRANT ALL ON *.* TO 'bob'@'%' IDENTIFIED BY '${v}';`,
+    `CREATE USER 'u'@'%' IDENTIFIED WITH mysql_native_password BY '${v}';`,
+    `CREATE USER scott IDENTIFIED BY ${v};`,
+    `SET PASSWORD FOR 'bob'@'%' = '${v}';`,
+    `> Cookie: session=${v}`,
+    `Set-Cookie: sid=${v}; Path=/; HttpOnly`,
+    `curl -H "Cookie: a=${v}; b=${v}" https://x`,
+    JSON.stringify({ headers: { cookie: `sid=${v}` } }),
+  ];
+  assert.deepEqual(leak.filter((s) => redactSecrets(s).includes(v)), []);
+  const r = new Redactor({ includeContent: true, hashPaths: false, maxAttributeLength: 100_000, maxAttributesPerSpan: 64, maxEventsPerSpan: 32 });
+  assert.deepEqual(leak.filter((s) => r.string(`tool output:\n${s}\nend`).includes(v)), [], 'telemetry (T401) uses the same detector');
+  // the structure stays readable
+  assert.equal(redactSecrets(`<password>${v}</password>`), '<password>[REDACTED]</password>');
+  assert.equal(redactSecrets(`<add key="ClearTextPassword" value="${v}" />`), '<add key="ClearTextPassword" value="[REDACTED]" />');
+  assert.equal(redactSecrets(`machine h login bob password ${v}`), 'machine h login bob password [REDACTED]');
+  assert.equal(redactSecrets(`Set-Cookie: sid=${v}; Path=/; HttpOnly`), 'Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly');
+  // kept: references, placeholders, other elements, prose, code that names a cookie
+  const keep = ['<password>${DB_PASSWORD}</password>', '<password>***</password>', '<passwordHash>abcdefgh</passwordHash>', '<add key="Timeout" value="30"/>', '<property name="password" value="${pw}"/>', '<name>password</name>', '<auth>true</auth>',
+    'Set the password in the config file, then restart.', 'the issue was identified by reviewers', 'Enter your password below', 'use password authentication', 'password reset link sent',
+    'cookie: { secure: true }', "res.cookie('sid', token)", 'Cookie: theme=dark', 'Set-Cookie: sid=; Path=/'];
+  assert.deepEqual(keep.filter((t) => redactSecrets(t) !== t).map((t) => `${t} -> ${redactSecrets(t)}`), []);
+  // linear on the new shapes' prefixes (1 MB each)
+  for (const u of ['<password>', '<password>x</password>', '<a b>', 'key="password" ', 'name="x" ', 'value="x" ', 'machine x ', 'login a password ', 'password ', 'identified by ', 'password for ', "WITH PASSWORD '", 'Cookie: ', 'Cookie: a=b; ', 'Set-Cookie: ']) {
+    const s = u.repeat(Math.ceil(1_000_000 / u.length));
+    const t0 = performance.now();
+    redactSecrets(s);
+    assert.ok(performance.now() - t0 < 3000, `${JSON.stringify(u)}: ${Math.round(performance.now() - t0)} ms`);
+  }
 });
 
 test('T461 round 4: the registry-login check is linear (dense `docker -p ` was ~2 s/MB: the login pattern backtracked over every 400-character window)', () => {

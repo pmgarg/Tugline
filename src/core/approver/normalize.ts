@@ -677,7 +677,7 @@ function shellCode(argv: string[]): string | undefined {
   return hasC ? argv[k] : undefined;
 }
 
-const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
+const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|tsx|ts-node(?:-esm|-script|-cwd|-transpile-only)?|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
 
 /**
  * Round 4: why a simple command runs code only known at run time, or undefined: a shell or interpreter that reads
@@ -871,6 +871,16 @@ function spawnedStrings(argv: string[], stdinCode?: string): string[] | undefine
   } else if (INTERPRETER.test(p) && code === undefined) {
     const k = argv.findIndex((a, x) => x > 0 && /^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(a));
     code = k > 0 ? argv[k + 1] : (p === 'deno' || p === 'bun') && argv[1] === 'eval' ? argv[2] : undefined;
+    // T335 final review: the attached forms (`--eval=CODE`, `--print=CODE`, python `-cCODE`, perl/ruby `-eCODE`)
+    if (code === undefined) {
+      for (const a of argv.slice(1)) {
+        const m = a.match(/^--(?:eval|print)=([\s\S]+)$/) ?? (/^(?:python|pypy)/i.test(p) ? a.match(/^-[bBdEhiIOPqRsSuvVx]*c([\s\S]+)$/) : /^(?:perl|ruby)$/i.test(p) ? a.match(/^-[a-df-zA-DF-Z]*[eE]([\s\S]+)$/) : null);
+        if (m) {
+          code = m[1];
+          break;
+        }
+      }
+    }
   }
   if (!code || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)))) return undefined;
   const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\bq[qxw]?\(([^)]*)\)/g)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
