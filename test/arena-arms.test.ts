@@ -47,6 +47,7 @@ const PRICING = { inputPerM: 1, outputPerM: 2 };
 
 /** "good" reads, fixes add() and stops; "lazy" does nothing; "greedy" never stops; "meh" writes a note. */
 function model(body: any) {
+  if (!Array.isArray(body.messages)) return { content: '' }; // an embedding or rerank request (T462): the mock answers with usage
   const tools = body.messages.filter((m: any) => m.role === 'tool').length;
   if (body.model === 'good') {
     if (tools === 0) return { toolCalls: [{ name: 'read_file', arguments: { path: 'mathx.py' } }] };
@@ -81,6 +82,13 @@ const conf = get('--config');
 if (a[0] === 'auth') { fs.mkdirSync(conf, { recursive: true }); fs.writeFileSync(conf + '/base.txt', get('-b')); process.exit(0); }
 const base = fs.readFileSync(conf + '/base.txt', 'utf8');
 const calls = /twice/.test(a[a.length - 1]) ? 2 : 1;
+// T462: "embed" in the prompt: an embedding and a rerank request first (billed calls a model client makes besides chat)
+if (/embed/.test(a[a.length - 1])) {
+  for (const [p, body] of [['/embeddings', { model: get('-m'), input: ['def add(a, b)', 'return a - b'] }], ['/rerank', { model: get('-m'), query: 'add', documents: ['mathx.py', 'README.md'] }]]) {
+    const r = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify(body) });
+    if (r.status >= 400) { console.log('cline: ' + p + ' refused: ' + r.status + ' ' + (await r.text()).slice(0, 300)); process.exit(1); }
+  }
+}
 for (let i = 0; i < calls; i++) {
   const r = await fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), messages: [{ role: 'user', content: a[a.length - 1] + ' #' + i }] }) });
   if (r.status >= 400) { console.log('cline: model call refused: ' + r.status + ' ' + (await r.text()).slice(0, 300)); process.exit(1); }
@@ -457,6 +465,88 @@ test('T391 an external contestant\'s model calls go through the admission point:
     assert.equal(lines[0]!.session, c3.sessionId);
     assert.ok(lines[0]!.promptTokens > 0);
   });
+});
+
+test('T462 an external contestant\'s embedding and rerank requests are admitted and metered too: a refusing budget stops them before the endpoint, --max-turns counts them, and each is a ledger line priced per input token', { timeout: 240_000 }, async () => {
+  const ws = repo();
+  const m = await mock();
+  const config = externalReady({ url: m.url, cfg: { profiles: { default: { pricing: PRICING } } } });
+  const embeds = () => m.requests.filter((b) => b.model === 'mock-model' && !Array.isArray(b.messages)).length;
+  await withCline(async () => {
+    // a cost budget of 0: the embedding request (the contestant's first) is refused and never forwarded
+    const r = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'embed, then fix add() in mathx.py', mode: 'yolo', discard: true, budget: { maxCostUsd: 0 } });
+    const c = r.entries.find((e) => e.kind === 'external')!;
+    assert.equal(c.stopReason, 'budget', `${c.stopReason}: ${c.finalText}`);
+    assert.match(c.finalText, /\/embeddings refused: 429 [\s\S]*budget is exhausted/);
+    assert.equal(embeds(), 0, 'the refused embedding request never reached the endpoint');
+    // --max-turns 1: the embedding request is the one admitted request, the rerank is refused
+    const r2 = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'embed, then fix add() in mathx.py', mode: 'yolo', discard: true, budget: { maxTurns: 1 } });
+    const c2 = r2.entries.find((e) => e.kind === 'external')!;
+    assert.equal(c2.stopReason, 'budget', c2.finalText);
+    assert.match(c2.finalText, /\/rerank refused: 429 [\s\S]*made 1 of its 1 model requests/);
+    assert.equal(embeds(), 1);
+    // admitted: one ledger line per request (embedding, rerank, chat), the billed-per-input ones with no output tokens
+    const ext = () => m.requests.filter((b) => b.model === 'mock-model').length;
+    const before = ext();
+    const r3 = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'embed, then fix add() in mathx.py', mode: 'yolo', discard: true });
+    const c3 = r3.entries.find((e) => e.kind === 'external')!;
+    assert.equal(c3.error, undefined, c3.finalText);
+    assert.equal(ext() - before, 3, 'embedding, rerank and the chat call were forwarded');
+    const lines = readLedger(config.homeDir, localDate()).filter((l) => (l as any).kind === 'arena' && l.session === c3.sessionId);
+    assert.equal(lines.length, 3, JSON.stringify(lines));
+    const inputOnly = lines.filter((l) => l.completionTokens === 0);
+    assert.equal(inputOnly.length, 2, JSON.stringify(lines));
+    for (const l of inputOnly) {
+      assert.ok(l.promptTokens > 0);
+      assert.ok(Math.abs(l.costUsd - (l.promptTokens * PRICING.inputPerM) / 1e6) < 1e-12, `priced per input token: ${JSON.stringify(l)}`);
+    }
+    assert.ok(c3.usage && c3.usage.promptTokens >= inputOnly.reduce((s, l) => s + l.promptTokens, 0), 'and counted in the contestant\'s usage');
+  });
+});
+
+test('T462 the metering proxy fails closed: every forwarded path has a class (model call, embedding/rerank, free model list), a billed one always asks the gate, and a free one carries no real body', async () => {
+  const { proxyCallKind, startMeteringProxy } = await import('../src/core/eval/external.js');
+  const { MODEL_API_PATHS } = await import('../src/core/util/upstream.js');
+  const up = new URL('https://api.example.com/v1');
+  for (const p of ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages']) assert.equal(proxyCallKind(up, new URL(p, up)), 'generate', p);
+  for (const p of ['/v1/embeddings', '/v1/rerank']) assert.equal(proxyCallKind(up, new URL(p, up)), 'embed', p);
+  for (const p of ['/v1/models', '/v1/models/gpt-x', '/v1']) assert.equal(proxyCallKind(up, new URL(p, up)), 'free', p);
+  const root = new URL('http://localhost:11434');
+  for (const p of ['/api/chat', '/api/generate']) assert.equal(proxyCallKind(root, new URL(p, root)), 'generate', p);
+  for (const p of ['/api/embed', '/api/embeddings']) assert.equal(proxyCallKind(root, new URL(p, root)), 'embed', p);
+  for (const p of ['/api/tags', '/api/show', '/api/version', '/api/ps', '/props', '/health', '/']) assert.equal(proxyCallKind(root, new URL(p, root)), 'free', p);
+  for (const p of ['/api/pull', '/api/create', '/v1/files', '/v1/audio/speech', '/elsewhere/chat/completions']) assert.equal(proxyCallKind(root, new URL(p, root)), undefined, p);
+  // every path the shared allowlist forwards is classified (a new allowlisted path must get a class, or it is refused)
+  const samples = ['/chat/completions', '/v1/completions', '/embeddings', '/v1/responses', '/messages', '/rerank', '/models', '/v1/models/m', '/api/chat', '/api/generate', '/api/tags', '/api/show', '/api/embed', '/api/embeddings', '/api/version', '/api/ps', '/', '/props', '/health'];
+  for (const p of samples) {
+    assert.ok(MODEL_API_PATHS.some((re) => re.test(p)), `sample ${p} is allowlisted`);
+    assert.ok(proxyCallKind(root, new URL(p, root)), p);
+  }
+  // end to end: a refusing gate stops every billed path (OpenAI and Ollama shapes); the model list is forwarded un-admitted
+  const s = await startMockServer(() => ({ content: 'ok' }));
+  const admitted: string[] = [];
+  const proxy = await startMeteringProxy(s.url.replace(/\/v1\/?$/, ''), { admit: (b: Buffer) => (admitted.push(b.toString('utf8')), 'budget is exhausted'), settle: () => undefined });
+  try {
+    const base = proxy.url.replace(/\/v1$/, '');
+    for (const p of ['/v1/chat/completions', '/v1/embeddings', '/v1/rerank', '/api/chat', '/api/generate', '/api/embed', '/api/embeddings']) {
+      const r = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'mock-model', input: 'x', prompt: 'x', messages: [{ role: 'user', content: 'x' }] }) });
+      await r.text();
+      assert.equal(r.status, 429, p);
+    }
+    assert.equal(s.requests.length, 0, 'nothing billed reached the endpoint');
+    assert.equal(admitted.length, 7);
+    assert.equal(admitted.filter((b) => JSON.parse(b).max_tokens === 1).length, 4, 'an embedding is admitted as input with no output');
+    const list = await fetch(base + '/v1/models');
+    assert.equal(list.status, 200);
+    assert.match(await list.text(), /mock-model/);
+    assert.equal(admitted.length, 7, 'the model list is not a billed call');
+    const big = await fetch(base + '/v1/models', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: 'x'.repeat(10_000) }) });
+    await big.text();
+    assert.equal(big.status, 400, 'a free path cannot carry a real request');
+  } finally {
+    await proxy.close();
+    await s.close();
+  }
 });
 
 let pricedRun: Promise<{ r: Awaited<ReturnType<typeof runArena>>; tmp: string }> | undefined;

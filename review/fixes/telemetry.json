@@ -59,12 +59,19 @@
     "status": "fixed",
     "files": [
       "src/core/telemetry/otel.ts",
-      "src/core/telemetry/redact.ts"
+      "src/core/telemetry/redact.ts",
+      "src/core/util/text.ts",
+      "src/core/approver/callChecks.ts"
     ],
     "tests": [
-      "test/telemetry-export.test.ts::T401: with includeContent and an injected OpenTelemetry provider"
+      "test/telemetry-export.test.ts::T401: with includeContent and an injected OpenTelemetry provider",
+      "test/units.test.ts::T461: the shared secret detector redacts",
+      "test/units.test.ts::T461: the detector keeps ordinary text",
+      "test/units.test.ts::T461: the detector stays linear",
+      "test/units.test.ts::T461: the telemetry Redactor (includeContent) and the approver",
+      "test/verify-security-2-scratch.test.ts::FIXED (T461) T401/F031"
     ],
-    "note": "every attribute, event attribute and status message otel.ts writes goes through the Redactor (the built-in tracer applies it inside NativeSpan; an injected SDK provider gets cleaned values in otel.ts clean()); before, content was only clipped to 4000 characters. The test fails with clean() returning the raw attributes (the fake token from the tool output is on the span)."
+    "note": "every attribute, event attribute and status message otel.ts writes goes through the Redactor (the built-in tracer applies it inside NativeSpan; an injected SDK provider gets cleaned values in otel.ts clean()); before, content was only clipped to 4000 characters. The test fails with clean() returning the raw attributes (the fake token from the tool output is on the span). round 2 (v18-security-2): the secret pass itself knew only 8 shapes, so JWTs, Bearer values, password= assignments, URL/DSN passwords, KEY=value lines and Stripe/npm/GitLab/fine-grained GitHub tokens still reached the collector with includeContent; T461 extends the one shared detector."
   },
   "T402": {
     "status": "fixed",
@@ -88,6 +95,38 @@
       "test/config-scope.test.ts::T460: a \"__proto__\" key in a project config file cannot bring back settings",
       "test/verify-security-2-scratch.test.ts::FIXED (T460) T400"
     ],
-    "note": "parseJsonc (every JSONC file Tugline reads: config layers, user config, trust list \u2026) drops \"__proto__\" keys with a JSON.parse reviver, and deepMerge never copies __proto__, constructor or prototype keys whatever parsed the layer. JSON.parse makes \"__proto__\" an own property; deepMerge's out[k] = v then invoked the __proto__ setter. The test fails on the old code (telemetry pointed at the project's collector)."
+    "note": "parseJsonc (every JSONC file Tugline reads: config layers, user config, trust list …) drops \"__proto__\" keys with a JSON.parse reviver, and deepMerge never copies __proto__, constructor or prototype keys whatever parsed the layer. JSON.parse makes \"__proto__\" an own property; deepMerge's out[k] = v then invoked the __proto__ setter. The test fails on the old code (telemetry pointed at the project's collector)."
+  },
+  "T461": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/text.ts",
+      "src/core/approver/callChecks.ts",
+      "test/units.test.ts",
+      "test/verify-security-2-scratch.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/units.test.ts::T461: the shared secret detector redacts",
+      "test/units.test.ts::T461: the detector keeps ordinary text",
+      "test/units.test.ts::T461: the detector stays linear",
+      "test/units.test.ts::T461: the telemetry Redactor (includeContent) and the approver",
+      "test/verify-security-2-scratch.test.ts::FIXED (T461) T401/F031"
+    ],
+    "note": "one catalogue (util/text.ts SECRET_SHAPES) for every redaction (redactSecrets: telemetry Redactor, journal, runtime log, headless output, LSP lines, transcripts, audit) and the approver (callChecks.ts secretLiteral now calls secretLiteralKind on the same catalogue instead of its own SECRET_LITERALS copy). Self-identifying shapes (also used by the approver): PEM/OpenSSH/PGP/SSH2 blocks (whole, inside JSON, or cut off), PuTTY/age, JWT, AWS id and aws_secret_access_key, GitHub classic and github_pat_, GitLab gl*-, Slack xox*/xapp, Google AIza/GOCSPX/ya29, Stripe sk|rk_live|test_ and whsec_, sk-, npm_, gsk_, hf_, SendGrid. Context shapes (redaction only, the key is kept): Authorization values (any scheme), Bearer tokens, URL/DSN passwords and token users, password/passwd/pwd/secret/api_key/client_secret/…_token/credentials/auth assignments (quoted, JSON-escaped or bare), upper-case KEY=value lines whose key names a secret (…_KEY/_TOKEN/_SECRET/PASSWORD…, not …_URL/_FILE/_ID/PUBLIC…), Azure AccountKey/SharedAccessKey/sig=, Azure AD client secrets, Slack webhooks. False redaction: references, placeholders, types, identifiers/member chains, calls and short numbers are kept, hashes/UUIDs/base64 match nothing; replacements never break JSON; every pattern is bounded (a 2 MB adversarial input takes well under a second). The tests fail on the old code (11 of the probe's 11 shapes, 40+ of the samples leak)."
+  },
+  "T463": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts",
+      "test/units.test.ts",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/units.test.ts::T463: the SSRF guard checks the IPv4 address every IPv6 form embeds"
+    ],
+    "note": "web.ts parses an IPv6 address to 16 bytes (ipv6Bytes: any spelling, a dotted tail, brackets, a zone id) and embeddedIPv4 extracts the IPv4 of every form that carries one: compatible, mapped, translated, NAT64 64:ff9b::/96, local-use 64:ff9b:1::/48 (every RFC 6052 position), 6to4 2002::/16, Teredo 2001::/32 (server and inverted client). isPrivateAddress (web_fetch, the sandbox proxy, the browser egress guard) checks those as IPv4, refuses the local-use NAT64 prefix outright and anything it cannot parse, and classifies fc00::/7, fe80::/10, fec0::/10, ff00::/8 by bits (the old string test missed uncompressed spellings such as 0:0:0:0:0:ffff:a9fe:a9fe and 64:ff9b:0:0:0:0:a9fe:a9fe and refused NAT64 of every public address, which broke web_fetch on DNS64 networks). The test fails on the old code (6to4, Teredo, local-use NAT64, uncompressed forms accepted; 64:ff9b::808:808 refused). Not done here: the telemetry collector guard (exporter.ts forbiddenCollectorAddress, file owned by another change) still has its own regex; the probe \"BROKEN F031\" stays red until it calls embeddedIPv4 (a two-line change)."
   }
 }

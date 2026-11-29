@@ -56,6 +56,7 @@ import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workf
 import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
 import { sandboxConfig } from '../sandbox/index.js';
+import { sandboxWidenings } from '../sandbox/narrows.js'; // v1.8 T464
 import { matchDomain } from '../sandbox/proxy.js';
 import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
 import { addToBrief, briefFromMessages, briefToolText, renderBrief, type TaskBrief } from '../context/brief.js';
@@ -3213,8 +3214,11 @@ export class Agent {
     const theirSb = sbOf(child.config);
     const mine = mySb?.allowDomains;
     const theirs = theirSb?.allowDomains;
-    if (theirs === undefined && mine !== undefined) broader.push('the child sandbox settings are invalid');
-    else if (mine !== undefined && theirs !== undefined) {
+    // T464: every other sandbox and shell security setting only narrows (runner, required, filesystem, allowWrite,
+    // readOnlyPaths, denyRead, the write scope, sockets, upstream proxy, session, Seatbelt/Landlock, lifetime, docker
+    // network, allowlist, env scrubbing; invalid child settings too): see sandbox/narrows.ts for each order
+    broader.push(...sandboxWidenings(this.config, child.config));
+    if (mine !== undefined && theirs !== undefined) {
       const extraDomains = theirs.filter((d) => !mine.includes(d) && !mine.includes('*') && (d.includes('*') || !matchDomain(d, mine)));
       if (extraDomains.length) broader.push(`network domains the parent may not reach: ${extraDomains.join(', ')}`);
       // T431: the network mode too (none < proxy to the allowlist < host): an allowlist is no limit when the child's network is "host"

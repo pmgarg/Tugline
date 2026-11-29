@@ -47,9 +47,12 @@
       "src/core/eval/external.ts"
     ],
     "tests": [
-      "test/arena-arms.test.ts::T391 an external contestant"
+      "test/arena-arms.test.ts::T391 an external contestant",
+      "test/arena-arms.test.ts::T462 an external contestant",
+      "test/arena-arms.test.ts::T462 the metering proxy fails closed",
+      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391"
     ],
-    "note": "runExternal takes an optional gate (admit/settle/prepare) for its metering proxy; the arena passes externalGate: admitCall under an AdmissionScope (kind arena, role = the contestant, run = the arm's maxTokens/maxCostUsd with its own spend), --max-turns as a cap on admitted model requests, settleCall writes the ledger line; a refused call is a 429 never forwarded and the entry stops with 'budget'."
+    "note": "runExternal takes an optional gate (admit/settle/prepare) for its metering proxy; the arena passes externalGate: admitCall under an AdmissionScope (kind arena, role = the contestant, run = the arm's maxTokens/maxCostUsd with its own spend), --max-turns as a cap on admitted model requests, settleCall writes the ledger line; a refused call is a 429 never forwarded and the entry stops with 'budget'. round 2 (v18-security-2): only chat-style paths were admitted, while embeddings, rerank and Ollama's native API were forwarded unmetered; T462 classifies every path and admits every billed one."
   },
   "T392": {
     "status": "fixed",
@@ -81,5 +84,20 @@
       "test/arena-arms.test.ts::T394 an external contestant"
     ],
     "note": "The external contestant's mkdtemp state dir is removed in a finally after runExternal returns or throws."
+  },
+  "T462": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/external.ts",
+      "test/arena-arms.test.ts",
+      "test/verify-security-2-scratch.test.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T462 an external contestant",
+      "test/arena-arms.test.ts::T462 the metering proxy fails closed",
+      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391"
+    ],
+    "note": "the metering proxy classifies every forwarded path (proxyCallKind): generate (chat/completions, completions, responses, messages, Ollama /api/chat and /api/generate), embed (embeddings, rerank, Ollama /api/embed and /api/embeddings) and free (the model list and info, /props, /health, the base path); anything else is refused (400), so a path added to MODEL_API_PATHS later fails closed. Generate and embed requests are admitted at the gate (an embedding as its input text with max_tokens 1) and settled to the ledger: an embedding's usage has no output tokens, so it is priced per input token (the profile's input price), else counted; usage is also read from Ollama's prompt_eval_count/eval_count and Cohere-style billed_units. A free request may not carry more than 4 KiB of body. The tests fail on the old code (with a refusing gate /v1/embeddings and /v1/rerank were forwarded with 200; no ledger line)."
   }
 }

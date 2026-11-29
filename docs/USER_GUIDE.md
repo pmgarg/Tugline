@@ -1262,7 +1262,13 @@ v1.8 (F031). Tugline sends traces and metrics as OTLP/HTTP JSON to your organisa
 **What is redacted, before anything is queued or written to disk.**
 - Content is off by default: prompts, model output, tool arguments and results (file contents, command lines) and the goal text are never exported unless `includeContent: true`.
 - Only allow-listed attribute keys are exported (the built-in list of the keys above; `redaction.allowAttributes` replaces it, exact keys or prefixes ending in `*`). Content keys still need `includeContent`.
-- Secrets are removed by the same detector as the journal (API keys, tokens, private keys, the secret values Tugline knows, and your telemetry header values): they become `[REDACTED]`.
+- Secrets are removed by the same detector as the journal, the runtime log and headless output, and they become `[REDACTED]`. The detector catches:
+  - Vendor tokens: OpenAI-style `sk-…`, GitHub (classic and fine-grained `github_pat_…`), GitLab, Slack (tokens and webhook URLs), Stripe, npm, Google (API keys, OAuth client secrets, access tokens), AWS key ids, Azure (storage keys, SAS signatures, AD client secrets), Groq, Hugging Face and SendGrid.
+  - JWTs and private-key blocks (PEM, OpenSSH, PGP, SSH2, PuTTY, age), including a block cut off by truncation.
+  - Credentials known by their context: `Authorization:` and `Bearer` values, the password in a URL or DSN (`postgres://app:…@db`), and assignments like `password=`, `passwd:`, `secret=`, `api_key:`, `client_secret` and `…_token=`. These are caught quoted or bare, in env files, YAML, JSON, query strings and `--flag=value`. So are `KEY=value` lines whose upper-case key names a secret (`…_KEY`, `…_TOKEN`, `…_SECRET`, `…PASSWORD…`). For these only the value is replaced (`password=[REDACTED]`).
+  - The secret values Tugline knows, and your telemetry header values.
+
+  To keep false redaction low, hex hashes, UUIDs and base64 data are left alone. So are a value that is a variable reference (`$TOKEN`, `${{ secrets.X }}`, `process.env.X`), a placeholder (`***`, `<password>`), a type (`password: string`) or code (`password = self.password`, `getpass()`), and keys that only look like secrets (`max_tokens`, `TOKEN_URL`, `PUBLIC_KEY`).
 - Paths: your workspace becomes `<workspace>`, your home directory `~`. With `redaction.hashPaths: true` every other path becomes `<path:1a2b3c4d5e6f>` (keyed with a per-install salt in `~/.tugline/telemetry/path-salt`).
 - Caps: each string at most `redaction.maxAttributeLength` characters (1024), at most `maxAttributesPerSpan` attributes (64) and `maxEventsPerSpan` events (32) per span; the rest is counted as dropped.
 
