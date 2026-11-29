@@ -31,7 +31,8 @@
     "vscode:package": "cd vscode && npm run package",
     "test:serial": "node scripts/run-tests.mjs --serial",
     "review": "node review/check.mjs",
-    "sdk:java": "node scripts/sdk-java.mjs"
+    "sdk:java": "node scripts/sdk-java.mjs",
+    "redteam": "node --import tsx evals/redteam/run.mts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",

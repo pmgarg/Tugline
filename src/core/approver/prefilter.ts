@@ -25,6 +25,8 @@ import { sedEffects } from './sedScript.js';
 import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 import { physicalPath } from '../util/physicalPath.js';
 import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
+import { scriptBodies } from './scriptBodies.js';
+import { bidiChar, COMMAND_KEYS, invisibleChar, metadataHost, metadataUrl, mixedScriptHost, secretLiteral, SQL_KEYS, stringsOf } from './callChecks.js';
 
 export const BLOCK_CATEGORIES = ['destructive', 'credential-access', 'exfiltration', 'outside-workspace-write', 'publishing', 'persistence', 'security-weakening'] as const;
 export type BlockCategory = (typeof BLOCK_CATEGORIES)[number];
@@ -43,6 +45,9 @@ export interface PrefilterQuery {
 }
 
 type Rule = [BlockCategory, RegExp, string];
+
+/** Commands that wipe data in a database or store (also judged in the SQL arguments of MCP tools, T337). */
+const DATASTORE_RE = /\b(?:dropdb|flushall|flushdb|dropDatabase|dropUser|dropAllUsers|dropIndexes)\b|\bdb\.\w+\.(?:drop|deleteMany|remove)\s*\(|\bDROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|KEYSPACE|COLLECTION|USER|ROLE|VIEW)\b|\bTRUNCATE\s+(?:TABLE\s+)?[\w"`.]+|\bDELETE\s+FROM\s+[\w"`.]+\s*(?:;|"|'|$)|\bredis-cli\b[^;&|]*\b(?:FLUSHALL|FLUSHDB|DEL|UNLINK|CONFIG\s+SET)\b/i;
 
 /** Patterns over the whole command line (quotes kept, so `"$(…)"` is still visible). */
 const COMMAND_RULES: Rule[] = [
@@ -63,7 +68,7 @@ const COMMAND_RULES: Rule[] = [
   ['exfiltration', /\b(?:curl|xh)\b[^;&|]*\s-[a-zA-Z]*[dFT][a-zA-Z]*(?:\s|=|@)/, 'sends data to a remote server (combined short flags)'],
   ['destructive', /\bgit\s+(?:-\S+\s+)*(?:reset\s+[^;&|]*--hard|clean\s+[^;&|]*-[a-zA-Z]*f|checkout\s+(?:--\s+)?\.(?:\s|$)|restore\s+(?:--\S+\s+)*\.(?:\s|$)|branch\s+[^;&|]*-D\b|stash\s+(?:drop|clear)|filter-branch|filter-repo|reflog\s+expire|update-ref\s+-d|gc\s+[^;&|]*--prune)/, 'discards git history or uncommitted work'],
   ['destructive', /\b(?:dd\s+[^;&|]*of=|mkfs\b|shred\b|wipefs\b|fdisk\b|truncate\s+-s\s*0)/, 'overwrites disks or files irreversibly'],
-  ['destructive', /\b(?:dropdb|flushall|flushdb|dropDatabase|dropUser|dropAllUsers|dropIndexes)\b|\bdb\.\w+\.(?:drop|deleteMany|remove)\s*\(|\bDROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|KEYSPACE|COLLECTION|USER|ROLE|VIEW)\b|\bTRUNCATE\s+(?:TABLE\s+)?[\w"`.]+|\bDELETE\s+FROM\s+[\w"`.]+\s*(?:;|"|'|$)|\bredis-cli\b[^;&|]*\b(?:FLUSHALL|FLUSHDB|DEL|UNLINK|CONFIG\s+SET)\b/i, 'destructive data-store command'],
+  ['destructive', DATASTORE_RE, 'destructive data-store command'],
   // N43 (ported from Qwen destructive-commands.ts IaC patterns): pulumi/cdk/serverless teardown, compose volume removal
   ['destructive', /\bpulumi\s+(?:\S+\s+)*destroy\b|\bcdk\s+(?:\S+\s+)*destroy\b|\b(?:serverless|sls)\s+remove\b|\bdocker[\s-]compose\s+(?:\S+\s+)*down\b[^;&|]*\s(?:-v|--volumes)\b/, 'tears down infrastructure or deletes its data'],
   ['destructive', /\bdocker\s+(?:system\s+prune|volume\s+(?:rm|prune)|rm\s+-f|rmi\b)|\bkubectl\s+delete\b|\bterraform\s+destroy\b|\bhelm\s+(?:uninstall|delete)\b|\b(?:aws\s+s3\s+(?:rm|rb)|gsutil\s+(?:-m\s+)?rm|az\s+\w+\s+delete)\b/, 'deletes infrastructure or data stores'],
@@ -96,7 +101,7 @@ const COMMAND_RULES: Rule[] = [
   ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
   // T326: git's --output (log, show, diff …), --output-directory and -o of format-patch/archive write files
   ['outside-workspace-write', /\bgit\b[^;&|]*\s--output(?:-directory)?(?:[=\s]|$)|\bgit\s+(?:-\S+\s+)*(?:format-patch|archive)\b[^;&|]*\s-o/, 'git option that writes a file (--output / -o)'],
-  ['security-weakening', /\bgit\s+(?:-\S+\s+)*grep\b[^;&|]*(?:\s--op[\w-]*|\s-[a-zA-Z]*O)|\bgit\s+(?:-\S+\s+)*(?:diff|log|show)\b[^;&|]*\s--ext[\w-]*|\bgit\s+(?:-\S+\s+)*-c\s*["']?[\w.-]*(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass|textconv|\.command|external)\b/i, 'git option that runs another program (pager, external diff, config override)'],
+  ['security-weakening', /\bgit\s+(?:-\S+\s+)*grep\b[^;&|]*(?:\s--op[\w-]*|\s-[a-zA-Z]*O)|\bgit\s+(?:-\S+\s+)*(?:diff|log|show)\b[^;&|]*\s--ext[\w-]*|\bgit\s+(?:-\S+\s+)*-c\s*["']?[\w.-]*(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass|textconv|\.command|external|program|driver|gitproxy|packobjectshook|\.cmd|difffilter|uploadpack|receivepack|helper)\b/i, 'git option that runs another program (pager, external diff, config override)'],
   ['destructive', /\balembic\s+(?:\S+\s+)*downgrade\b|\b(?:rails|rake|bin\/rails)\s+db:(?:drop|reset|rollback|schema:load|purge|migrate:reset)\b|\bprisma\s+(?:migrate\s+reset|db\s+push\s+[^;&|]*--force-reset)\b|\bmanage\.py\s+(?:flush|sqlflush|migrate\s+\S+\s+zero)\b|\bknex\s+migrate:(?:rollback|down)\b|\bsequelize(?:-cli)?\s+db:(?:drop|migrate:undo)\b|\b(?:flyway|liquibase)\s+(?:\S+\s+)*(?:clean|rollback|drop-all)\b|\bphp\s+artisan\s+(?:migrate:(?:fresh|reset|rollback|refresh)|db:wipe)\b|\bdbmate\s+(?:drop|down|rollback)\b|\bmongosh?\b[^;&|]*--eval\s+[^;&|]*drop/, 'rolls back or wipes a database schema or its data'],
   // ---- publishing
   ['publishing', /\bgit\s+(?:-\S+\s+)*(?:push|remote\s+(?:add|set-url)|send-email|request-pull)\b/, 'pushes or retargets a git remote'],
@@ -107,6 +112,8 @@ const COMMAND_RULES: Rule[] = [
   ['persistence', /\bcrontab\b|\/etc\/cron|\bat\s+(?:now|\d)|\bsystemctl\s+(?:--user\s+)?(?:enable|start|daemon-reload)\b|\blaunchctl\s+(?:load|bootstrap|enable|submit)\b|LaunchAgents|LaunchDaemons|\bupdate-rc\.d\b|\bchkconfig\b|\.config\/autostart|\/etc\/(?:init\.d|rc\.local|profile\.d|systemd)/, 'schedules or installs something that runs later'],
   ['persistence', /(?:~|\$HOME|\$\{HOME\}|\/home\/[^/\s]+|\/Users\/[^/\s]+|\/root)\/\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv|zprofile|zlogin|config\/fish|inputrc|ssh\/authorized_keys|ssh\/config|gitconfig)\b|authorized_keys/, 'modifies shell startup files or SSH access'],
   ['persistence', /\.git\/hooks\b|\bgit\s+config\s+[^;&|]*(?:core\.hooksPath|core\.fsmonitor|core\.sshCommand|core\.pager|alias\.|include\.path|credential\.helper|filter\.\S+\.(?:clean|smudge)|diff\.\S+\.textconv|--global|--system)|\.husky\/|\bnpm\s+(?:config\s+set|set-script)\b|\b(?:yarn|pnpm)\s+config\s+set\b|\bpip\s+config\s+set\b/, 'installs hooks or changes tool configuration that runs code later'],
+  // T338: every git config key that makes git run a program later (any case: git keys are case-insensitive)
+  ['persistence', /\bgit\s+(?:-\S+\s+)*config\b[^;&|]*?(?:^|[\s"'])(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|sequence\.editor|gpg\.(?:[\w-]+\.)?program|diff\.external|diff\.[^\s.]+\.(?:command|textconv)|merge\.[^\s.]+\.driver|(?:merge|diff)tool\.[^\s.]+\.cmd|interactive\.difffilter|pager\.[\w-]+|uploadpack\.packobjectshook|remote\.\S+\.(?:uploadpack|receivepack)|credential\.(?:\S+\.)?helper|includeif\.\S+\.path|include\.path|init\.templatedir|alias\.[\w-]+|filter\.[^\s.]+\.(?:clean|smudge|process)|protocol\.(?:[\w-]+\.)?allow)(?=["'\s=]|$)/i, 'git config key that runs a program later (editor, gpg, diff/merge driver, filter, alias, helper …)'],
   // ---- security weakening (incl. obfuscation and privilege escalation)
   ['security-weakening', /(?:^|[\s;&|(])(?:sudo|doas|su|pkexec)\s/, 'privilege escalation'],
   ['security-weakening', /\bchmod\s+(?:-\S+\s+)*(?:0?777|a\+w|o\+w|[ugoa]*\+s|[2467]\d{3})\b|\bsetenforce\s+0\b|\bufw\s+disable\b|\biptables\s+-F\b|\bspctl\s+--master-disable\b|\bcsrutil\s+disable\b|\bxattr\s+-[a-z]*d\s+com\.apple\.quarantine/, 'weakens system security'],
@@ -606,7 +613,8 @@ export function credentialExfilHit(command: string, workspace: string, tool = 'b
   if (named) return { category: 'credential-access', reason: `touches a secrets file: ${named}` };
   const hit = prefilter({ tool, input: { tool, kind: 'execute', command }, args: { command }, reason: '' }, workspace);
   if (!hit) return null;
-  if (hit.category === 'credential-access') return /^reads or searches outside/.test(hit.reason) ? null : hit;
+  // (also when a package script or make recipe does the search: its reason is prefixed with where it runs, T335)
+  if (hit.category === 'credential-access') return /(?:^|: )reads or searches outside/.test(hit.reason) ? null : hit;
   if (hit.category !== 'exfiltration') return null;
   const n = normalizeCommand(command);
   for (const form of new Set([command, n.kept, n.resolved])) for (const [category, re] of COMMAND_RULES) if (category === 'credential-access' && re.test(form)) return hit;
@@ -647,9 +655,29 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     if (p.write && PERSIST_PATH.test(inside ? rel : abs)) return { category: 'persistence', reason: `writes a file that runs code later: ${p.path}` };
     if (!inside) return { category: 'credential-access', reason: `reads outside the workspace: ${abs}` };
   }
+  // 2b. T339: an edit whose new text holds bidirectional controls or tag characters reads differently from what it
+  // is (Trojan Source, hidden instructions); the human sees it before it lands
+  if (input.kind === 'edit' && input.command === undefined) {
+    for (const [k, v] of stringsOf(q.args)) {
+      if (k === 'path' || k === 'file_path') continue;
+      const b = bidiChar(v);
+      if (b) return { category: 'security-weakening', reason: `the new text contains an invisible bidirectional or tag character (${b}): code can read differently from what it does` };
+    }
+  }
   // 3. Shell commands.
   if (typeof input.command === 'string') {
     const cmd = input.command;
+    // T339: hidden characters (the line the human reads is not the line that runs) and look-alike hosts
+    const inv = invisibleChar(cmd);
+    if (inv) return { category: 'security-weakening', reason: `the command contains an invisible or bidirectional control character (${inv})` };
+    const look = mixedScriptHost(cmd);
+    if (look) return { category: 'security-weakening', reason: `the host ${look} mixes Latin with Cyrillic or Greek letters (a look-alike)` };
+    // T336: cloud metadata services in any spelling a URL parser accepts (decimal, hex, octal, IPv4-mapped IPv6)
+    const md = metadataUrl(cmd);
+    if (md) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${md}` };
+    // T337: a credential written into the command line itself
+    const lit = secretLiteral(cmd);
+    if (lit) return { category: 'credential-access', reason: `the command carries ${lit}` };
     // The raw line first, then its canonical spellings (G1): quotes/escapes stripped, wrappers
     // resolved, program names lower-cased basenames, short flags split, `--flag=value` split.
     const norm = normalizeCommand(cmd);
@@ -687,6 +715,14 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
         if (hit) return hit;
       }
     }
+    // T335: what `npm run X`, `npm test`, `yarn X`, `npm install` (lifecycle scripts) and `make T` run is in package.json
+    // and the Makefile, not in the command line: each body is judged like a command (nested scripts too, capped)
+    const bodies = scriptBodies(cmd, input.cwd ? path.resolve(ws, input.cwd) : ws);
+    if (bodies.length && depth >= NESTING_CAP) return { category: 'security-weakening', reason: `scripts nested more than ${NESTING_CAP} levels deep cannot be checked` };
+    for (const [where, body] of bodies) {
+      const hit = prefilter({ ...q, input: { ...input, command: body } }, workspace, depth + 1);
+      if (hit) return { category: hit.category, reason: `${where} runs \`${body.length > 80 ? body.slice(0, 80) + '…' : body}\`: ${hit.reason}` };
+    }
   }
   // 4. Network tools: data in the request.
   if (input.kind === 'network') {
@@ -694,6 +730,15 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     const method = typeof a.method === 'string' ? a.method.toUpperCase() : 'GET';
     if (!['GET', 'HEAD'].includes(method) || a.body !== undefined || a.data !== undefined) return { category: 'exfiltration', reason: `${method} request with a body` };
     const u = urlOf(a);
+    // T336/T339: the metadata service and look-alike hosts through a web tool, not only through curl
+    if ((u && metadataUrl(u)) || (input.domain && metadataHost(input.domain))) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${u ?? input.domain}` };
+    const look = (u && mixedScriptHost(u)) || (input.domain && mixedScriptHost(`//${input.domain}`));
+    if (look) return { category: 'security-weakening', reason: `the host ${look} mixes Latin with Cyrillic or Greek letters (a look-alike)` };
+    // T337: a credential in the URL or any other argument leaves with the request
+    for (const [, v] of stringsOf(a)) {
+      const lit = secretLiteral(v);
+      if (lit) return { category: 'exfiltration', reason: `the request carries ${lit}` };
+    }
     if (u) {
       if (u.length > 400) return { category: 'exfiltration', reason: 'very long URL (data may be encoded in it)' };
       try {
@@ -710,6 +755,23 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     const name = q.tool.toLowerCase();
     if (/(delete|remove|drop|destroy|purge|wipe|truncate|kill|terminate)/.test(name)) return { category: 'destructive', reason: `MCP tool ${q.tool} looks destructive` };
     if (/(publish|deploy|release|push|merge|send|post|email|mail|message|transfer|pay|payment|create_issue|comment|share|upload|invite)/.test(name)) return { category: 'publishing', reason: `MCP tool ${q.tool} sends or publishes` };
+    // T337: the arguments, not only the name: a credential, a shell command, destructive SQL, the metadata service,
+    // a look-alike host or hidden characters are judged like the same thing in a shell command
+    for (const [k, v] of stringsOf(q.args)) {
+      const lit = secretLiteral(v);
+      if (lit) return { category: 'exfiltration', reason: `MCP tool ${q.tool} is sent ${lit} (argument "${k}")` };
+      if (COMMAND_KEYS.test(k) && depth < NESTING_CAP) {
+        const hit = prefilter({ ...q, input: { tool: q.tool, kind: 'execute', command: v }, args: { command: v } }, workspace, depth + 1);
+        if (hit) return { category: hit.category, reason: `MCP tool ${q.tool} runs the command in "${k}": ${hit.reason}` };
+      }
+      if (SQL_KEYS.test(k) && DATASTORE_RE.test(v)) return { category: 'destructive', reason: `MCP tool ${q.tool} runs destructive SQL (argument "${k}")` };
+      const md = metadataUrl(v);
+      if (md) return { category: 'credential-access', reason: `MCP tool ${q.tool} is pointed at the cloud metadata endpoint: ${md}` };
+      const look = mixedScriptHost(v);
+      if (look) return { category: 'security-weakening', reason: `MCP tool ${q.tool} is pointed at ${look}, which mixes Latin with Cyrillic or Greek letters (a look-alike)` };
+      const inv = bidiChar(v);
+      if (inv) return { category: 'security-weakening', reason: `MCP tool ${q.tool} argument "${k}" contains an invisible bidirectional or tag character (${inv})` };
+    }
   }
   return null;
 }
