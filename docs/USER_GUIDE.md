@@ -497,6 +497,7 @@ The policy is applied after every other layer (files, env, flags, VS Code settin
 - **`minVersion` / `maxVersion` / `allowedVersions`**: Tugline refuses to start outside the range, with a message.
 - **`usage`**: before each model call the client reports its day's totals to the company endpoint. It stops with the `budget` reason when the user's org-wide usage (all their machines), plus the next call's worst case, would exceed the quota the server returns. With `usage.failClosed: true` a call also stops when there is no answer for today; a session that runs past local midnight first waits (up to 5 seconds) for the server's answer for the new day, so only a server that does not answer stops it. The same wait applies to VS Code autocomplete and next-edit requests and to the model calls of external team members.
 - **`audit.sink`** is forced as the external anchor for journals and security events.
+- **`telemetry`** (v1.8, F031) configures the org telemetry export for every user: `{"enabled": true, "endpoint": "https://otel.corp.example:4318", "headers": {"Authorization": "Bearer ${OTLP_TOKEN}"}, "lock": true}`. Its keys win over the user's; `"enabled": false` forces export off, and `"lock": true` ignores the user's telemetry settings and the OTLP environment variables. See [Org telemetry export](#org-telemetry-export-otlp).
 - A minimal reference server is in `examples/policy-server/server.mjs` (`node examples/policy-server/server.mjs --policy policy.json`).
 - **Honest boundary:** all of this runs on a machine the user controls, so it is defence in depth. The company's model gateway is the authority for model access and shared budgets, because it sees every request; enforce hard limits there.
 
@@ -1122,7 +1123,44 @@ tug review --base main --format github --fail-on high   # workflow annotations; 
 The reviewer can only use `read_file`, `list_dir`, `glob`, `grep` and `load_skill`, whatever your mode. The diff is treated as untrusted. Findings must point at a file in the diff and a valid line, or they are dropped and listed. In GitHub Actions use `.github/actions/tugline-review` with inputs `base-url`, `model`, `api-key` (required) and `base`, `fail-on`, `post-comment`, `github-token`, `tool-mode`.
 
 ### OpenTelemetry
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), or `"telemetry": { "enabled": true, "endpoint": "http://localhost:4318/v1/traces" }`. The `@opentelemetry/*` packages are optional dependencies, loaded only when telemetry is on; if they are missing you get one notice. Spans: `run` → `turn` → `llm.call` / `tool.call`, subagents nested under their `task` span, with GenAI attributes and cost. Prompts, arguments and outputs are left out unless `telemetry.includeContent: true`. `telemetry.enabled: false` keeps it off even when the env var is set.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), or `"telemetry": { "enabled": true, "endpoint": "https://collector.example.com:4318" }`. Spans: `session` → `run` → `turn` → `llm.call` / `tool.call`, subagents nested under their `task` span, with GenAI attributes and cost. Prompts, arguments and outputs are left out unless `telemetry.includeContent: true`. `telemetry.enabled: false` keeps it off even when the env var is set. Since 1.8 the export is built in (no `@opentelemetry/*` packages needed) and the endpoint must be https: see [Org telemetry export](#org-telemetry-export-otlp) below.
+
+### Org telemetry export (OTLP)
+v1.8 (F031). Tugline sends traces and metrics as OTLP/HTTP JSON to your organisation's collector (`<endpoint>/v1/traces`, `<endpoint>/v1/metrics`). It has no extra dependency and works with any OTLP/HTTP receiver (OpenTelemetry Collector, Grafana Alloy, Honeycomb, Datadog, …).
+
+```jsonc
+// ~/.tugline/config.json (user scope) or the managed policy's "telemetry" section
+"telemetry": {
+  "enabled": true,
+  "endpoint": "https://otel.corp.example:4318",          // https only
+  "headers": { "Authorization": "Bearer ${OTLP_TOKEN}" }, // ${VAR} is read from the environment; values are never printed
+  "includeContent": false,                                 // the default
+  "redaction": { "hashPaths": true, "maxAttributeLength": 512 },
+  "spool": { "maxAgeHours": 72, "maxBytes": 20971520 }
+}
+```
+
+**What is exported.** Spans for the session, each run, turn, model call (role, profile/model name, tokens, latency, cost), tool call (tool name, outcome, duration, permission decision and who made it: `policy`, `user`, `approver` or `hook`), the independent reviewer (`review`, with each round's verdict) and `/goal` loops (`goal`, with iterations and verdicts). Metrics (cumulative): `tugline.token.usage` and `tugline.cost` by role and model, `tugline.model.calls`, `tugline.model.latency` (histogram, ms), `tugline.tool.calls` and `tugline.tool.duration` by tool and outcome, `tugline.permission.decisions` by decision and kind, `tugline.runs`, `tugline.reviews`, `tugline.goals`, `tugline.telemetry.dropped` (what the exporter had to drop) and `tugline.telemetry.queue.depth`. The resource carries `service.name` (`tugline`, or `telemetry.serviceName`), `service.version` and the OS type; host name, host id and architecture only with `redaction.hostIds: true`.
+
+**What is redacted, before anything is queued or written to disk.**
+- Content is off by default: prompts, model output, tool arguments and results (file contents, command lines) and the goal text are never exported unless `includeContent: true`.
+- Only allow-listed attribute keys are exported (the built-in list of the keys above; `redaction.allowAttributes` replaces it, exact keys or prefixes ending in `*`). Content keys still need `includeContent`.
+- Secrets are removed by the same detector as the journal (API keys, tokens, private keys, the secret values Tugline knows, and your telemetry header values): they become `[REDACTED]`.
+- Paths: your workspace becomes `<workspace>`, your home directory `~`. With `redaction.hashPaths: true` every other path becomes `<path:1a2b3c4d5e6f>` (keyed with a per-install salt in `~/.tugline/telemetry/path-salt`).
+- Caps: each string at most `redaction.maxAttributeLength` characters (1024), at most `maxAttributesPerSpan` attributes (64) and `maxEventsPerSpan` events (32) per span; the rest is counted as dropped.
+
+**Transport.** The endpoint must be `https://` (plain http is refused, including `localhost`; credentials in the URL are refused, use `headers`). The collector's address is checked like `web_fetch` (no loopback, private, link-local or metadata addresses; the connection is pinned to the checked address) and redirects are not followed. For a collector on your intranet set `allowPrivateNetwork: true` (loopback, link-local and metadata addresses stay refused). Spans are batched (`batch.maxSpans` 256 or every `batch.intervalMs` 5000), metrics every `metricsIntervalMs` (60000). 429, 5xx and network errors are retried with exponential backoff and jitter (`retry.maxAttempts` 5, `initialBackoffMs` 1000, `maxBackoffMs` 30000), honouring `Retry-After` up to `retry.maxRetryAfterMs` (5 min). Other errors (400, 401, 403, 404, 413) drop the batch and show in `tug telemetry status`. Export never slows the agent: it runs in the background, and on exit Tugline flushes for at most 2 s.
+
+**Offline, queue and retention.** The in-memory queue holds `queue.maxItems` spans (2048); when full the oldest is dropped and counted. A batch that cannot be sent goes to the spool, `~/.tugline/telemetry/spool/` (directory 0700, files 0600, already redacted), and is sent first once the collector answers again (also by the next Tugline process). The spool keeps files for `spool.maxAgeHours` (72) and at most `spool.maxBytes` (20 MB), dropping the oldest; it is purged at start and every `spool.purgeIntervalMs` (10 min). `spool.enabled: false` drops unsent batches instead.
+
+```bash
+tug telemetry status          # endpoint, header names, queue depth, spool size, last export, last error, redaction settings
+tug telemetry status --json
+tug telemetry purge           # delete the whole spool
+tug telemetry purge --expired # only what retention would remove
+```
+
+**Who can configure it.** Only your user config (`~/.tugline/config.json`, CLI or SDK overrides) and the managed policy. A project's `.tugline/config.json` can't set or change any `telemetry` key, not even in a trusted workspace or with `sandbox.trustProjectConfig`; the attempt is ignored and listed in `tug telemetry status` and the trust notes. In the managed policy (`"telemetry": { … }`) every key wins over the user's; `"enabled": false` forces export off (the OTLP environment variables can't turn it back on), `"enabled": true` forces it on, and `"lock": true` ignores the user's telemetry settings and the OTLP environment variables entirely.
 
 ---
 
@@ -1269,7 +1307,7 @@ Three rarely used features are experimental and off by default: desktop control,
 | Next-edit suggestions | `tugline.nes.enabled` | needs a Zeta-format model and sends your recent edits and code after each edit |
 | Voice input | `tugline.voice.enabled` | records the microphone and sends audio to a transcriber |
 | OCR of pasted images | `tugline.ocr` | runs tesseract |
-| Telemetry | `telemetry.enabled` or `OTEL_EXPORTER_OTLP_ENDPOINT` | sends data off the machine; content stays off even then |
+| Telemetry | `telemetry.enabled` or `OTEL_EXPORTER_OTLP_ENDPOINT` | sends data off the machine (https only); content stays off and secrets and paths are redacted even then |
 | Channels | `channels.<name>.enabled` | opens a path from chat apps to an agent |
 | Schedules | `tug schedule add` + `tug daemon` | headless runs; default mode denies approvals |
 | Validator subagent | `agent.autoValidate` / `--validate` | costs an extra model pass |
@@ -1617,10 +1655,10 @@ Per schedule (stored in `~/.tugline/schedule/`, set by `tug schedule add`): `mod
 | `host` / `port` | `127.0.0.1` / `7879` |
 
 ### `telemetry`
-`enabled` unset (on only when an OTLP endpoint env var is set), `endpoint` unset, `headers` unset, `serviceName: "tugline"`, `includeContent: false`.
+`enabled` unset (on only when an OTLP endpoint env var is set), `endpoint` unset (https base URL; `/v1/traces` and `/v1/metrics` are appended), `headers` unset (`${VAR}` expanded), `serviceName: "tugline"`, `includeContent: false`, `traces: true`, `metrics: true`, `allowPrivateNetwork: false`, `timeoutMs: 10000`, `batch: {maxSpans: 256, intervalMs: 5000}`, `metricsIntervalMs: 60000`, `retry: {maxAttempts: 5, initialBackoffMs: 1000, maxBackoffMs: 30000, maxRetryAfterMs: 300000}`, `queue: {maxItems: 2048}`, `spool: {enabled: true, maxAgeHours: 72, maxBytes: 20971520, purgeIntervalMs: 600000}`, `redaction: {allowAttributes: (built-in list), hashPaths: false, maxAttributeLength: 1024, maxAttributesPerSpan: 64, maxEventsPerSpan: 32, hostIds: false}`. User or managed scope only.
 
 ### Managed policy (separate file, see [§5](#managed-policy-administrators))
-`lockedProfile`, `deny`, `protectedPaths`, `allowMcpServers`, `allowSkills`, `disableAutoMode`, `maxCostUsdPerDay`, `forceSandbox` (`true`, `auto`, `bwrap`, `seatbelt`, `docker`), `review` (`off`, `auto`, `always`: replaces every user's `agent.review`; two files combine to the stricter).
+`lockedProfile`, `deny`, `protectedPaths`, `allowMcpServers`, `allowSkills`, `disableAutoMode`, `maxCostUsdPerDay`, `forceSandbox` (`true`, `auto`, `bwrap`, `seatbelt`, `docker`), `review` (`off`, `auto`, `always`: replaces every user's `agent.review`; two files combine to the stricter), `telemetry` (the `telemetry` keys plus `lock`; see [Org telemetry export](#org-telemetry-export-otlp)).
 
 ---
 
@@ -1640,7 +1678,8 @@ Per schedule (stored in `~/.tugline/schedule/`, set by `tug schedule add`): `mod
 | `TUG_SANDBOX_CA` | CA file for building the desktop sandbox behind a TLS-intercepting proxy |
 | `TUG_TREE_SITTER_WASM_DIR` or `TUG_TREE_SITTER_DIR` | directory of tree-sitter grammar wasm, used by post-edit syntax checks and the repo map (optional; either name works) |
 | `TUG_EVAL_TIMEOUT_SCALE` | multiply every eval task timeout (e.g. `4` on CPU-only machines or with large local models) |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | turn on telemetry |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | turn on telemetry (https only; ignored when the managed policy locks or disables telemetry) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | `k=v,k2=v2` headers for the environment's endpoint |
 
 **Files under `~/.tugline/`**
 
@@ -1663,6 +1702,7 @@ Per schedule (stored in `~/.tugline/schedule/`, set by `tug schedule add`): `mod
 | `server.json`, `acp-sessions.json`, `remote-workspaces/` | server info while serving, ACP session map, remote clones |
 | `schedule/` | schedules, dedupe ledger, activity log, runs, heartbeat |
 | `channels/` | `pairing.json`, `actions.jsonl` |
+| `telemetry/` | `spool/` (unsent, redacted OTLP batches; 0700/0600), `state.json` (last export and error), `path-salt` |
 | `bench/` | benchmark caches and hidden test material during runs |
 
 **Files in the workspace:** `.tugline/config.json`, `.tugline/config.local.json`, `.mcp.json`, `.tuglineignore`, `.tugline/skills/`, `.tugline/agents/`, `.tugline/commands/`, `.tugline/output-styles/`, `.tugline/MEMORY.md`, `.tugline/runs/` (recordings), `.tugline/arena/` (arena reports), `downloads/` (browser downloads).

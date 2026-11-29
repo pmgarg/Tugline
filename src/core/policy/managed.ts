@@ -29,6 +29,8 @@
  *                    reporting and per-user quotas at admission (policy/orgUsage.ts)
  *   audit            N23 / R6: { sink: "<https URL | absolute file>" } forced as `audit.sink`, where
  *                    journal hashes (WS4 R6) and security events (N23) are anchored
+ *   telemetry        F031: the `telemetry` settings (telemetry/settings.ts), winning key by key over the user's;
+ *                    `enabled: false` forces export off, `enabled: true` on, `lock: true` ignores the user's keys
  *
  * `applyGovernance` is the ONE call WS3 adds to loadConfig (SPEC §2). It runs
  * after every other layer (files, env vars, CLI/VS Code overrides), so managed
@@ -53,6 +55,7 @@ import { compareVersions, loadRemotePolicy, versionRefusal, type RemotePolicyCon
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { projectAllowProblem } from '../approver/ruleScope.js';
 import { parseJsonc } from '../util/jsonc.js';
+import type { ManagedTelemetry } from '../telemetry/settings.js';
 
 export interface ManagedPolicy {
   lockedProfile?: Partial<ModelProfile>;
@@ -76,6 +79,8 @@ export interface ManagedPolicy {
   audit?: { sink?: string };
   /** v1.8 F007: the independent reviewer before the final answer, for every user (replaces agent.review). */
   review?: 'off' | 'auto' | 'always';
+  /** v1.8 F031: org telemetry export; read by telemetry/settings.ts (resolveTelemetry), never applied to cfg.telemetry. */
+  telemetry?: ManagedTelemetry;
 }
 
 export interface OrgUsagePolicy {
@@ -144,7 +149,7 @@ export function systemManagedPath(platform: NodeJS.Platform = process.platform, 
   return '/etc/tugline/managed.json';
 }
 
-const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', '$schema', 'comment']);
+const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'telemetry', '$schema', 'comment']);
 
 function validate(p: any, file: string): ManagedPolicy {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`managed policy ${file}: expected a JSON object`);
@@ -176,6 +181,13 @@ function validate(p: any, file: string): ManagedPolicy {
   if (p.audit !== undefined && (typeof p.audit !== 'object' || (p.audit.sink !== undefined && (typeof p.audit.sink !== 'string' || !(/^https?:\/\//.test(p.audit.sink) || path.isAbsolute(p.audit.sink))))))
     throw new Error(`managed policy ${file}: audit.sink must be an http(s) URL or an absolute file path`);
   if (p.review !== undefined && !['off', 'auto', 'always'].includes(p.review)) throw new Error(`managed policy ${file}: review must be "off", "auto" or "always"`);
+  if (p.telemetry !== undefined) {
+    const t = p.telemetry;
+    if (!t || typeof t !== 'object' || Array.isArray(t)) throw new Error(`managed policy ${file}: telemetry must be an object`);
+    for (const k of ['enabled', 'lock', 'includeContent']) if (t[k] !== undefined && typeof t[k] !== 'boolean') throw new Error(`managed policy ${file}: telemetry.${k} must be true or false`);
+    if (t.endpoint !== undefined && (typeof t.endpoint !== 'string' || !/^https:\/\//.test(t.endpoint))) throw new Error(`managed policy ${file}: telemetry.endpoint must be an https URL`);
+    if (t.headers !== undefined && (!t.headers || typeof t.headers !== 'object' || Array.isArray(t.headers) || Object.values(t.headers).some((v) => typeof v !== 'string'))) throw new Error(`managed policy ${file}: telemetry.headers must map header names to strings`);
+  }
   return p as ManagedPolicy;
 }
 
@@ -205,6 +217,17 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     audit: a.audit || b.audit ? { sink: a.audit?.sink ?? b.audit?.sink } : undefined,
     // v1.8 F007: the stricter review setting (off < auto < always)
     review: [a.review, b.review].filter((x): x is NonNullable<ManagedPolicy['review']> => !!x).sort((x, y) => REVIEW_ORDER.indexOf(x) - REVIEW_ORDER.indexOf(y)).at(-1),
+    // F031: the first source's keys win; off and content-off from either source stick, and so does a lock
+    telemetry:
+      a.telemetry || b.telemetry
+        ? {
+            ...(b.telemetry ?? {}),
+            ...(a.telemetry ?? {}),
+            ...(a.telemetry?.enabled === false || b.telemetry?.enabled === false ? { enabled: false } : {}),
+            ...(a.telemetry?.includeContent === false || b.telemetry?.includeContent === false ? { includeContent: false } : {}),
+            ...(a.telemetry?.lock || b.telemetry?.lock ? { lock: true } : {}),
+          }
+        : undefined,
   };
 }
 

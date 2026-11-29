@@ -357,9 +357,16 @@
     "note": "events whose id comes from the body hash carry dedupeTtlMs (24 h); markSeen retires an older ledger entry (atomic rename) after the window; sender delivery ids stay duplicates forever."
   },
   "T254": {
-    "status": "deferred",
-    "files": [],
-    "tests": [],
-    "note": "Metrics need an OTel MeterProvider plus an OTLP metric exporter (new dependency, config keys, instruments for tokens, cost, latency, tool outcomes) next to the trace-only pipeline in telemetry/otel.ts: a feature, not a fix. Not started."
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/metrics.ts",
+      "src/core/telemetry/otlp.ts",
+      "src/core/telemetry/exporter.ts",
+      "src/core/telemetry/otel.ts"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::T254 metrics: token and cost counters by role/model"
+    ],
+    "note": "v1.8 F031: metrics are exported over OTLP/HTTP JSON (/v1/metrics) by the built-in exporter, no MeterProvider dependency: cumulative sums tugline.token.usage and tugline.cost (role, model), tugline.model.calls, tugline.tool.calls (tool, outcome), tugline.permission.decisions (decision, by), tugline.runs/reviews/goals, tugline.telemetry.dropped; histograms tugline.model.latency and tugline.tool.duration (ms); gauge tugline.telemetry.queue.depth. Attribute values pass the telemetry redactor; series per metric capped (overflow series). The test reconciles tokens and cost with the C7 ledger."
   }
 }

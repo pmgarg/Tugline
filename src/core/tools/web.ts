@@ -176,8 +176,19 @@ export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promis
 
 const MAX_BODY = 5_000_000;
 
+/** What fetchText returns. `retryAfter` (F031): the raw Retry-After header, for callers that retry (telemetry export). */
+export interface FetchTextResult {
+  status: number;
+  type: string;
+  text: string;
+  finalUrl: string;
+  location?: string;
+  retryAfter?: string;
+}
+const headerOne = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
+
 /** One request to `url` that connects to `address` (already checked) while keeping the Host header and TLS name. */
-function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string): Promise<FetchTextResult> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const lib = u.protocol === 'https:' ? https : http;
@@ -203,7 +214,7 @@ function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, addr
         let total = 0;
         const done = () => {
           const loc = res.headers.location;
-          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, retryAfter: headerOne(res.headers['retry-after']) });
         };
         res.on('data', (c: Buffer) => {
           total += c.length;
@@ -246,7 +257,7 @@ export function guardingProxyFor(u: URL, cfg: { web?: { proxyBlocksPrivate?: boo
 }
 
 /** One request to `url` explicitly through `proxy` (CONNECT for https, absolute-form for http); the proxy resolves the name. */
-function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, proxy: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, proxy: URL): Promise<FetchTextResult> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const headers: Record<string, string> = {};
@@ -260,7 +271,7 @@ function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, pro
       let total = 0;
       const done = () => {
         const loc = res.headers.location;
-        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc });
+        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, retryAfter: headerOne(res.headers['retry-after']) });
       };
       res.on('data', (c: Buffer) => {
         total += c.length;
@@ -313,7 +324,7 @@ function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, pro
  * Fetch a URL as text. `pin` (from assertPublicUrl) makes the connection go to that exact address, keeping the
  * Host header and TLS server name, so the name cannot resolve to something else between the check and the request.
  */
-export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string, viaProxy?: URL): Promise<{ status: number; type: string; text: string; finalUrl: string; location?: string }> {
+export async function fetchText(url: string, init: RequestInit, signal: AbortSignal, timeoutMs = 30_000, pin?: string, viaProxy?: URL): Promise<FetchTextResult> {
   const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   if (viaProxy) return proxiedRequest(url, init, sig, viaProxy);
   if (pin) return pinnedRequest(url, init, sig, pin);
@@ -335,7 +346,7 @@ export async function fetchText(url: string, init: RequestInit, signal: AbortSig
       }
     }
   }
-  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined };
+  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined, retryAfter: res.headers.get('retry-after') ?? undefined };
 }
 
 async function searchDuckDuckGo(q: string, n: number, signal: AbortSignal): Promise<SearchResult[]> {

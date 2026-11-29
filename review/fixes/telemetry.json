@@ -1,0 +1,78 @@
+{
+  "F031": {
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/otel.ts",
+      "src/core/telemetry/otlp.ts",
+      "src/core/telemetry/exporter.ts",
+      "src/core/telemetry/metrics.ts",
+      "src/core/telemetry/redact.ts",
+      "src/core/telemetry/settings.ts",
+      "src/core/telemetry/cli.ts",
+      "src/core/telemetry/testHooks.ts",
+      "src/core/config.ts",
+      "src/core/policy/managed.ts",
+      "src/core/tools/web.ts",
+      "src/core/schedule/register.ts",
+      "vscode/src/extension.ts",
+      "test/telemetry-export.test.ts",
+      "test/telemetry.test.ts",
+      "test/parity/parity.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/TESTING.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::F031 OTLP shape: an agent run reaches the collector as OTLP/HTTP JSON traces",
+      "test/telemetry-export.test.ts::T254 metrics: token and cost counters by role/model",
+      "test/telemetry-export.test.ts::F031 goal and review spans",
+      "test/telemetry-export.test.ts::F031 redaction: content is off by default and no secret",
+      "test/telemetry-export.test.ts::F031 redaction with includeContent: secrets become [REDACTED]",
+      "test/telemetry-export.test.ts::F031 redaction allow-list",
+      "test/telemetry-export.test.ts::F031 redaction caps: per-attribute size, attributes per span and events per span",
+      "test/telemetry-export.test.ts::T400: a project config cannot set or change telemetry",
+      "test/telemetry-export.test.ts::F031 managed scope: managed policy forces telemetry off",
+      "test/telemetry-export.test.ts::F031 https enforcement",
+      "test/telemetry-export.test.ts::F031 retry: 429 and 5xx are retried with exponential backoff and jitter, Retry-After is honoured",
+      "test/telemetry-export.test.ts::F031 bounded queue: when full the oldest span is dropped and counted",
+      "test/telemetry-export.test.ts::F031 offline then recovery",
+      "test/telemetry-export.test.ts::F031 retention: the spool drops files older than spool.maxAgeHours",
+      "test/telemetry-export.test.ts::F031 flush on shutdown",
+      "test/telemetry.test.ts::H4: the OTLP/HTTP exporter really sends the spans to a collector endpoint",
+      "test/parity/parity.test.ts::bar: org-level telemetry export (OTLP) with enterprise retention and redaction controls"
+    ],
+    "note": "Built-in OTLP/HTTP JSON export (no runtime dependency): otlp.ts encodes ExportTraceServiceRequest/ExportMetricsServiceRequest (hex ids, decimal-string int64/ns, cumulative sums, explicit-bucket histograms, gauges) and provides a native tracer for otel.ts's span tree (session -> goal -> run -> turn -> llm.call/tool.call, review; permission decision + by on tool spans); metrics.ts closes T254. redact.ts runs when an attribute is set (before queue/spool/wire): allow-list (TELEMETRY_ATTRIBUTES or redaction.allowAttributes), content keys only with includeContent, shared redactSecrets + knownSecretValues + header values, home/workspace -> ~/<workspace>, optional HMAC path hashing (per-install 0600 salt), length/count caps with dropped counts. exporter.ts: bounded queue (drop-oldest, counted), batching, retry on 429/5xx/network with exponential backoff + equal jitter + Retry-After (capped), give-up after maxAttempts -> 0700/0600 spool drained oldest-first with rename claims; retention by age/size at start, on a timer and before writes; state.json for status; flush on beforeExit/VS Code deactivate within 2 s, synchronous spool on exit; never awaited by the loop. Transport through tools/web.ts (assertPublicUrl + pinned address, guardingProxyFor, fetchText with redirect manual; fetchText now also returns Retry-After); https only, re-checked at send; http only to loopback via setTelemetryTestHooks (no config path). settings.ts: user config + OTLP env + managed policy (keys win; enabled false/true forces; lock ignores user keys and env); config.ts clampTelemetryLayer drops telemetry from every project layer; managed.ts validates/combines the telemetry section. tug telemetry status|purge."
+  },
+  "T400": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::T400: a project config cannot set or change telemetry"
+    ],
+    "note": "clampTelemetryLayer removes `telemetry` from every trusted project layer (in noProjectLoosening and clampProjectLayer, so sandbox.trustProjectConfig does not lift it) with a trust note; untrusted layers already dropped it. The test fails with the two clamp calls removed (cfg.telemetry kept the project's endpoint and includeContent)."
+  },
+  "T401": {
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/otel.ts",
+      "src/core/telemetry/redact.ts"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::T401: with includeContent and an injected OpenTelemetry provider"
+    ],
+    "note": "every attribute, event attribute and status message otel.ts writes goes through the Redactor (the built-in tracer applies it inside NativeSpan; an injected SDK provider gets cleaned values in otel.ts clean()); before, content was only clipped to 4000 characters. The test fails with clean() returning the raw attributes (the fake token from the tool output is on the span)."
+  },
+  "T402": {
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/otel.ts"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::T402: a slow tracer provider flush never holds up the end of a run"
+    ],
+    "note": "onRunEnd at depth 0 starts the flush (exporter.kick() or void provider.forceFlush()) instead of awaiting forceFlush; the test (a provider whose flush takes 4 s) took 4.3 s per run with the old await and passes in well under 3 s now."
+  }
+}

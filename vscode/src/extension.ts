@@ -26,6 +26,7 @@ import { isKilled } from '../../src/core/automation/policy/index.js';
 import { clearStop, emergencyStop } from '../../src/core/automation/desktop/killswitch.js';
 import { ideConfig } from '../../src/core/host/vscode-contract.js';
 import { configureTreeSitter } from '../../src/core/edit/treesitter.js';
+import { shutdownTelemetry } from '../../src/core/telemetry/otel.js';
 import { autocompleteAdmission, clientProfile, explicitSettings, ideFromSettings, mergeIde } from './settingsConfig.js';
 import { ChatViewProvider, ProposedContent, PROPOSED_SCHEME } from './chat.js';
 import { DiagnosticsWatch } from './host.js';
@@ -315,4 +316,7 @@ export function activate(ctx: vscode.ExtensionContext): TuglineApi {
   return api;
 }
 
-export function deactivate(): void {}
+/** F031: queued telemetry is flushed (short deadline) or spooled for the next start; VS Code waits for the promise. */
+export function deactivate(): Promise<void> {
+  return shutdownTelemetry({ deadlineMs: 1_500 });
+}
