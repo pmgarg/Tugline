@@ -16,6 +16,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { skipWrapper, WRAPPERS, type WrapperEffects } from './wrappers.js';
+import { gitConfigWrites, parseGitGlobal } from './gitConfigKeys.js';
 
 /**
  * A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands.
@@ -764,7 +765,7 @@ function gitSettingEffect(key: string, value: string, out: SettingEffect, how: s
  * `core.pager="rm -rf x"` is `rm -rf x`, `alias.p=push` is `git push`); a computed value, a key naming a file
  * (core.hooksPath, include.path) and `--config-env` are unknown.
  */
-function gitCommandSettings(argv: string[]): SettingEffect | undefined {
+function gitCommandSettings(argv: string[], raw: string[] = argv.slice(1)): SettingEffect | undefined {
   if (argv[0] !== 'git') return undefined;
   const out: SettingEffect = { code: [] };
   const sub = 1 + gitSubcommandIndex(argv.slice(1));
@@ -777,12 +778,11 @@ function gitCommandSettings(argv: string[]): SettingEffect | undefined {
       if (GIT_CMD_KEY.test(key!)) out.why ??= `git --config-env ${key} names a program to run`;
     }
   }
-  if (argv[sub] === 'config') {
-    const rest = argv.slice(sub + 1).filter((a) => !/^--(?:global|system|local|worktree|add|replace-all|unset|unset-all|type|bool|int|path)$/.test(a) && !/^--type=/.test(a));
-    const fileAt = rest.findIndex((a) => a === '-f' || a === '--file' || a === '--blob');
-    const words = fileAt >= 0 ? rest.filter((_, k) => k !== fileAt && k !== fileAt + 1) : rest;
-    const key = words[0] && !words[0].startsWith('-') ? words[0] : undefined;
-    if (key && words.length > 1) gitSettingEffect(key, words.slice(1).join(' '), out, 'git config');
+  // T501: `git config` read by git's parse-options grammar on the words as written (gitConfigWrites: `--glob`, `--fil F`,
+  // `-fF`, `--replace` are options, not the key), at every position the subcommand may be (parseGitGlobal)
+  for (const at of parseGitGlobal(['git', ...raw]).subs) {
+    if (raw[at - 1] !== 'config') continue;
+    for (const [key, value] of gitConfigWrites(raw.slice(at)).writes) if (value !== '') gitSettingEffect(key, value, out, 'git config');
   }
   // `ext::CMD` URLs run CMD (when protocol.ext.allow lets them)
   for (const a of argv.slice(1)) if (/^ext::/.test(a)) out.why ??= 'git ext:: URL runs a command';
@@ -984,7 +984,7 @@ function inlineCall(fns: Map<string, SimpleCommand[]>, name: string, args: strin
 }
 
 /** Global options of git that take a value (in the canonical spelling, where `--opt=value` is two words). */
-const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path', '--attr-source', '--list-cmds']);
+export const GIT_GLOBAL_VALUE: ReadonlySet<string> = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path', '--attr-source', '--list-cmds']);
 
 /** Index of git's subcommand in `args` (argv after `git`), skipping its global options and their values. */
 export function gitSubcommandIndex(args: string[]): number {
@@ -1170,7 +1170,7 @@ export function normalizeCommand(command: string): Normalized {
         nested.push(...spawned);
       }
       // round 5: git settings and options whose value is a command (core.pager, core.sshCommand, alias.*, …)
-      for (const fx of [gitCommandSettings(real), optionRunsCommand(real, words.slice(at + 1))]) {
+      for (const fx of [gitCommandSettings(real, words.slice(at + 1)), optionRunsCommand(real, words.slice(at + 1))]) {
         if (!fx) continue;
         if (fx.why) dynamic.push(fx.why);
         nested.push(...fx.code);

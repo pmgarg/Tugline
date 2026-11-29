@@ -95,7 +95,9 @@ export function shortId(prefix = ''): string {
  * False redaction is kept low: hex hashes, UUIDs and base64 data match nothing by themselves (no prefix, no
  * secret-named key); a value that is a variable reference (`$X`, `${X}`, `%X%`, `{{x}}`, `process.env.X`), a
  * placeholder (`***`, `xxx`, `<password>`, `changeme` …), a type (`password: string`), a code identifier or member
- * chain (`password = self.password`), a call (`password = getpass()`) or a short number is kept; keys that only
+ * chain (`password = self.password`), a call (`password = getpass()`) or a short number is kept (T461 round 4: a bare
+ * word is an identifier only in code context, see literalContext: `password=letmein`, `passwd: letmein` and the
+ * connection-string forms are values); keys that only
  * resemble secrets (`max_tokens`, `TOKEN_URL`, `PASSWORD_MIN_LENGTH`, `PUBLIC_KEY`, `password_hash`) are not secrets.
  * Replacements never take a quote or a backslash escape apart, so a redacted JSON record still parses. Every pattern
  * is bounded and starts at a literal, so a long input cannot make it slow.
@@ -119,22 +121,61 @@ function ci(word: string): string {
 
 /** A variable reference or template, not a value: $X, ${X}, $(cmd), %X%, {{x}}, <x>, process.env.X, os.environ[…]. */
 // secret://… is Tugline's own secret reference (and op://… 1Password's): a name for a secret, never the secret itself
-const REFERENCE = /^\$|\$\{|\$\(|\{\{|^<[^>]*>?$|^%[\w.]+%$|^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|getenv|env\.|secrets\.|vars\.)|^(?:secret|op):\/\//i;
-const PLACEHOLDER = /^(?:x{3,}|\*{3,}.*|\.{3}|…|null|nil|none|undefined|true|false|yes|no|on|off|empty|required|optional|changeme|change[_-]?me|password|passwd|secret|token|redacted|example|placeholder|dummy|your[\w-]*|my[_-]?(?:password|secret|token|key)|\[.*)$/i;
+// a YAML tag that resolves the value elsewhere (`!Ref DbPassword`, `!Sub …`, `!secret db_pw`, `!vault |`) is one too
+const REFERENCE = /^\$|\$\{|\$\(|\{\{|^<[^>]*>?$|^%[\w.]+%$|^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|getenv|env\.|secrets\.|vars\.)|^(?:secret|op):\/\/|^![A-Za-z][\w:]*$/i;
+const PLACEHOLDER = /^(?:x{3,}|\*{3,}.*|\.{3}|…|null|nil|none|undefined|true|false|yes|no|on|off|empty|required|optional|changeme|change[_-]?me|password|passwd|passphrase|secret|token|redacted|example|placeholder|dummy|your[\w-]*|my[_-]?(?:password|secret|token|key)|\[.*)$/i;
 const TYPE_NAME = /^(?:str|string|int|integer|number|float|double|bool|boolean|bytes|any|object|unknown|never|void|char|secretstr|optional|buffer|string\[\])$/i;
 const MEMBER_CHAIN = /^[A-Za-z_$][\w$]*(?:(?:\.|->|::)[A-Za-z_$][\w$]*)+$/;
 
-/** Is `v` (an assignment's value) a plausible literal secret? `weak`: the key is only a hint (token, auth, credentials). */
-function secretValue(v: string, quoted: boolean, weak: boolean, envLine = false): boolean {
+/**
+ * Is `v` (an assignment's value) a plausible literal secret? `weak`: the key is only a hint (token, auth, credentials).
+ * `literal`: the assignment is written where a bare word IS a value, not code (see literalContext): there a one-word
+ * password (`password=letmein`) is a secret; elsewhere (`user.password = hashedPassword`) a bare word is an identifier.
+ */
+function secretValue(v: string, quoted: boolean, weak: boolean, literal = false): boolean {
   if (!v || v.includes(REDACTED) || REFERENCE.test(v) || PLACEHOLDER.test(v) || TYPE_NAME.test(v)) return false;
   if (/^\d{1,7}$/.test(v)) return false; // a count, a port, a flag
   if (MEMBER_CHAIN.test(v) && !/\d/.test(v)) return false; // self.password, config.db.secret
   if (weak) return v.length >= 12 && [/[a-z]/, /[A-Z]/, /\d/].filter((r) => r.test(v)).length >= 2;
   if (quoted) return v.length >= 3;
   if (v.length >= 20) return true;
-  // a bare word is a code identifier (password = password), except on an env-file line (DB_PASSWORD=postgres)
-  if (!envLine && /^[A-Za-z_]+$/.test(v)) return false;
+  // a bare word is a code identifier (password = password), except where it can only be a value
+  if (!literal && /^[A-Za-z_]+$/.test(v)) return false;
   return v.length >= 4;
+}
+
+/**
+ * T461 round 4 (v18-security-4): where a bare word after a secret-named key is a VALUE (redacted) rather than code.
+ *
+ * Code context, kept: the value is a reference (`$VAR`, `${…}`, `process.env.X`, `secret://…`), a member chain
+ * (`self.password`, `this.cfg.pw`), a call or an index (`getpass()`, `getpass.getpass()`, `tokens[i]`, `Optional[str]`),
+ * a type (`password: str`), a placeholder (`changeme`, `<password>`, `***`), or it goes on as an expression on the same
+ * line (`password: isProd ? a : b`, `x = pw + salt`: the next character after it is one of `( [ { } ) ? + * / % ! =`).
+ *
+ * Literal context, redacted: `key=value` written with no space around `=` (an env/properties/INI/query/CLI-option
+ * assignment: `password=letmein`, `spring.datasource.password=letmein`, `wget --http-password=letmein`, the libpq
+ * conninfo `user=me password=letmein host=db`, the ADO.NET/ODBC `Password=letmein;`), or a key at the start of its
+ * line (YAML `passwd: letmein`, INI `password = letmein`, a properties line), unless the value is code as above.
+ * Anywhere else (`user.password = hashedPassword`, `const password = input;`) a bare word stays an identifier.
+ */
+function literalContext(all: string, keyOffset: number, sep: string, value: string, valueEnd: number): boolean {
+  const next = all.slice(valueEnd, valueEnd + 72);
+  // an expression goes on (`? :`, an operator, a call or index, an object entry's comma), or a keyword starts a call
+  // (`password = await prompt()`, `= new Secret(…)`)
+  if (/^[ \t]{0,8}[(\[{})?+*/%!=,]/.test(next) || /^[ \t]{1,8}[A-Za-z_$][\w$.]{0,40}[ \t]{0,4}\(/.test(next)) return false;
+  if (/^(?:\\?["'])?=$/.test(sep)) return true;
+  // `a.b.secret: v` (a properties/YAML-ish path at the line start) is config; `user.password = v` is a member assignment
+  const path = /:(?!=)/.test(sep) ? (/[\w.-]{1,128}$/.exec(all.slice(Math.max(0, keyOffset - 128), keyOffset))?.[0].length ?? 0) : 0;
+  if (!lineHead(all, keyOffset - path)) return false;
+  // a spaced `key = value` line is also a statement in Python/Ruby/shell-less code: there an identifier-shaped value
+  // (snake_case or camelCase: `password = hashed_pw`, `secret = derivedKey`) is a variable; a one-word value is not
+  return !(/=/.test(sep) && /\s/.test(sep) && /[a-z0-9]_[A-Za-z]|[a-z][A-Z]/.test(value));
+}
+
+/** T461 round 4: a multi-word value that names its own key word (`passphrase: Passphrase for the key`) describes the field: it is not the secret. */
+function describesKey(key: string, phrase: string): boolean {
+  const stem = key.toLowerCase().replace(/[_-]/g, '').replace(/(?:word|wd|phrase)$/, '');
+  return new RegExp(String.raw`(?:^|[^a-z])(?:${stem}(?:word|wd|phrase)?|secret|key|credentials?)(?:[^a-z]|$)`, 'i').test(phrase);
 }
 
 /**
@@ -183,7 +224,16 @@ function commandBefore(all: string, offset: number): string {
   return s.slice(cut);
 }
 const MYSQL_CMD = /(?:^|[\s/"'])(?:mysql|mariadb|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlpump|mysqlsh|mariadb-dump|mariadb-admin)(?:\s|$)/;
-const LOGIN_CMD = /(?:^|[\s/"'])(?:docker|podman|nerdctl|buildah|skopeo|oras|crane|helm|finch)\s(?:[^\n]*\s)?login(?:\s|$)/;
+/**
+ * T461 round 4: a registry login command (docker/podman/… login): the program, then a `login` word after it. Two
+ * single scans (the old `prog\s(?:[^\n]*\s)?login` backtracked over the whole window from every program word: dense
+ * `docker -p ` took ~2 s/MB).
+ */
+const LOGIN_PROG = /(?:^|[\s/"'])(?:docker|podman|nerdctl|buildah|skopeo|oras|crane|helm|finch)\s/;
+function loginCmd(cmd: string): boolean {
+  const m = LOGIN_PROG.exec(cmd);
+  return !!m && /\slogin(?:\s|$)/.test(cmd.slice(m.index + m[0].length - 1));
+}
 const SSHPASS_CMD = /(?:^|[\s/"'])sshpass(?:\s|$)/;
 const CURL_CMD = /(?:^|[\s/"'])curl(?:\s|$)/;
 /** a command-line password value: a literal (not a reference, a placeholder or an option), 3+ characters */
@@ -302,13 +352,19 @@ const SECRET_SHAPES: SecretShape[] = [
       // `pwd: /home/me/project` is the working directory; `auth: oauth2-client-credentials` names a scheme
       // `secret://site/pw` is a URL scheme followed by its path, not `secret:` assigned `//site/pw`
       const scheme = sep === ':' && all.startsWith('//', offset + key.length + sep.length);
-      const ok = (v: string, quoted: boolean) => !scheme && !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak) && !(weak && schemeWords(v));
+      // T461 round 4: a bare word is a value where the assignment is not code (literalContext)
+      const literal = bare !== undefined && literalContext(all, offset, sep, bare, valueEnd);
+      // a value that only repeats its key (`apiKey: apiKey`, object shorthand written out) names it, like a placeholder
+      const self = (v: string) => v.toLowerCase().replace(/[_-]/g, '') === k;
+      const ok = (v: string, quoted: boolean) => !scheme && !self(v) && !(k === 'pwd' && /^(?:~|\.{1,2})?\//.test(v)) && secretValue(v, quoted, weak, literal) && !(weak && schemeWords(v));
       // T461 round 3: a password that is a passphrase (`password: correct horse battery staple`) is the rest of the
       // line (or of the quoted string): after `password:` or on a `password = …` line of its own, when its first word
       // is not code (a type, a reference, a placeholder, a member chain)
       if (more !== undefined && bare !== undefined && /^pass(?:word|wd|phrase)$/.test(k) && (/:(?!=)/.test(sep) || lineHead(all, offset))) {
         const first = bare;
         const phrase = first + more;
+        // T461 round 4: a description of the field (`passphrase: Passphrase for the key`) is kept whole
+        if (describesKey(k, phrase)) return m;
         if (!REFERENCE.test(first) && !PLACEHOLDER.test(first) && !TYPE_NAME.test(first) && !(MEMBER_CHAIN.test(first) && !/\d/.test(first)) && phrase.trim().length >= 8 && !phrase.includes(REDACTED)) return `${key}${sep}${REDACTED}`;
       }
       return (assignment(key + sep, dq, sq, jq, bare, after, ok) ?? m.slice(0, m.length - (more?.length ?? 0))) + (more ?? '');
@@ -347,7 +403,7 @@ const SECRET_SHAPES: SecretShape[] = [
     redact: (m: string, flag: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
       const cmd = commandBefore(all, offset);
       const mysql = MYSQL_CMD.test(cmd);
-      const ok = flag.startsWith('--') ? !mysql : flag === '-p' ? mysql || SSHPASS_CMD.test(cmd) : LOGIN_CMD.test(cmd) || SSHPASS_CMD.test(cmd);
+      const ok = flag.startsWith('--') ? !mysql : flag === '-p' ? mysql || SSHPASS_CMD.test(cmd) : loginCmd(cmd) || SSHPASS_CMD.test(cmd);
       if (!ok) return m;
       const after = all.slice(offset + m.length, offset + m.length + 1);
       return assignment(flag, dq, sq, jq, bare, after, (v) => cliSecret(v)) ?? m;

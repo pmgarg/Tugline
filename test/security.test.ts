@@ -563,7 +563,8 @@ test('T137 round 2: the harness check prompt and the VS Code approvals honour no
     await srv.close();
   }
   const main = fs.readFileSync(path.join(import.meta.dirname, '../vscode/media/main.js'), 'utf8');
-  assert.match(main, /r\.noAlways \|\| !r\.suggestedRule \? '' : `<button class="secondary" data-d="always"/, 'the webview hides "Always allow"');
+  // (v1.8 ask-once: "Always allow" is also offered for a remembered approval, `r.remember`, never with noAlways)
+  assert.match(main, /r\.noAlways \|\| !\(r\.suggestedRule \|\| r\.remember\) \? '' : `<button class="secondary" data-d="always"/, 'the webview hides "Always allow"');
   const view = fs.readFileSync(path.join(import.meta.dirname, '../vscode/src/agentsView.ts'), 'utf8');
   assert.match(view, /req\.noAlways \? \['allow', 'deny'\]/, 'the Agents view quick pick drops "always"');
   const { newRow, sessionReduce } = await import('../vscode/src/agents.js');

@@ -16,12 +16,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BRACE_CAP, braceExpand, braceWords, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, scopeActions, type SimpleCommand } from '../approver/normalize.js';
+import { BRACE_CAP, braceExpand, braceWords, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, GIT_GLOBAL_VALUE, gitSubcommandIndex, normalizeCommand, progName, scopeActions, type SimpleCommand } from '../approver/normalize.js';
 import picomatch from 'picomatch';
 import { sedEffects } from '../approver/sedScript.js';
 import { patternByFlag, READ_ONLY_PROGRAMS, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
 import { genericOutputs, NAMED_WRITERS, namedWrites } from './shellWriters.js';
 import { WRAPPER_NAMES } from '../approver/wrappers.js';
+import { parseGitArgs } from '../approver/optionGrammar.js';
+import { parseGitGlobal } from '../approver/gitConfigKeys.js';
 
 export interface ShellWrite {
   /** Absolute path (lexically resolved against the command's cwd; symlinks are resolved by the caller). */
@@ -321,11 +323,13 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
       break;
     }
     case 'git': {
-      let i = 0;
+      // T501: git's global options by git.c's grammar (the canonical form: `--opt=value` is two words), so
+      // `--attr-source X`, `--config-env X`, `--super-prefix X`, `--exec-path=X` do not hide the subcommand
       let gcwd = cwd;
-      while (i < args.length && args[i]!.startsWith('-')) {
-        if (args[i] === '-C' && args[i + 1]) gcwd = path.resolve(gcwd, args[i + 1]!);
-        i += ['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(args[i]!) ? 2 : 1;
+      const i = gitSubcommandIndex(args);
+      for (let k = 0; k < i; k++) {
+        if (args[k] === '-C' && args[k + 1]) gcwd = path.resolve(gcwd, args[k + 1]!);
+        if (GIT_GLOBAL_VALUE.has(args[k]!)) k++;
       }
       const sub = args[i];
       const rest = args.slice(i + 1);
@@ -336,13 +340,20 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
         // T479 (round 3 campaign): git config's own options as written (the canonical split of `-fpackage.json` used
         // git's GLOBAL value letters: -f -p -a -c kage.json), `--opt=value` split
         const raw = c.rawArgv ?? c.argv;
-        const ci = raw.indexOf('config');
+        const ci = parseGitGlobal(raw).subs.find((k) => raw[k] === 'config') ?? -1;
         const own = ci >= 0 ? raw.slice(ci + 1).flatMap((a) => (/^--[\w-]+=/.test(a) ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a])) : rest;
         for (const t of gitConfigTarget(own, gcwd, globalGitDir(args.slice(0, i), cwd), c.env)) add(t, 'write', 'git config');
       }
       // round 4: git clone URL DIR writes DIR
       if (sub === 'clone') {
-        const pos = positionals(rest, ['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '--filter', '-j', '--jobs', '--shallow-since', '--shallow-exclude']);
+        // T501: the operands by git's parse-options grammar over clone's full option list, on the words as written
+        // (`--dep 1`, `-b main`, `-qb main` take a value); an option it cannot place counts every word as an operand
+        const raw = c.rawArgv ?? c.argv;
+        const ci = parseGitGlobal(raw).subs.find((k) => raw[k] === 'clone') ?? -1;
+        const parsed = ci >= 0 ? parseGitArgs('clone', raw.slice(ci + 1)) : undefined;
+        const pos = parsed && !parsed.problems.length ? parsed.operands : positionals(rest, ['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '--filter', '-j', '--jobs', '--shallow-since', '--shallow-exclude']);
+        // (an unplaceable option: every later word may be the directory)
+        if (parsed?.problems.length) for (const w of raw.slice(ci + 1).filter((x) => !x.startsWith('-')).slice(1)) if (w !== pos[1]) out.push({ path: computedTarget(expandHome(w)) ? `${UNKNOWN_CWD}/${w}` : path.resolve(gcwd, expandHome(w)), op: 'write', by: 'git clone' });
         if (pos[1]) out.push(...(computedTarget(expandHome(pos[1])) ? [{ path: `${UNKNOWN_CWD}/${pos[1]}`, op: 'write' as const, by: 'git clone' }] : [{ path: path.resolve(gcwd, expandHome(pos[1])), op: 'write' as const, by: 'git clone' }]));
       }
       // T326: `--output FILE` (log, show, diff, format-patch …) and `-o` of format-patch (a directory) and archive write files
@@ -760,11 +771,34 @@ function findGitDir(dir: string): string | undefined {
  * undefined when it only reads (`--get*`, `--list`, `-l`, a key with no
  * value, `git config get/list`).
  */
-function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined, env: Record<string, string> = {}): string[] {
+function gitConfigTarget(args0: string[], cwd: string, gitDir: string | undefined, env: Record<string, string> = {}): string[] {
   const words: string[] = [];
   let file: string | undefined;
   let scope: 'local' | 'global' | 'system' | 'worktree' = 'local';
   let writeOp = false;
+  // T501: git config's options by parse-options' grammar (`--glob`, `--fil F`, `--sys`, `--replace`): each option
+  // in its full spelling, attached values split off (`-fF` stays as written: T479/T476 read it below)
+  const p = parseGitArgs('config', args0)!;
+  const args: string[] = [];
+  for (let k = 0; k < args0.length; k++) {
+    const opt = p.options.find((x) => x.at === k);
+    const a = args0[k]!;
+    if (!opt || !a.startsWith('--') || opt.negated) {
+      args.push(a);
+      continue;
+    }
+    args.push(`--${opt.id}`);
+    if (a.includes('=')) args.push(a.slice(a.indexOf('=') + 1));
+  }
+  // an ambiguous or unknown option may be --global / --system / --file: every one of those files counts, and the
+  // word after it (or its `=value`) may be the file
+  const unsure = p.problems.length > 0;
+  const maybeFiles: string[] = [];
+  if (unsure) for (let k = 0; k < args0.length; k++) if (/^--/.test(args0[k]!) && !p.options.some((x) => x.at === k)) {
+    const a = args0[k]!;
+    const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args0[k + 1];
+    if (v !== undefined && !v.startsWith('-')) maybeFiles.push(v);
+  }
   for (let k = 0; k < args.length; k++) {
     const a = args[k]!;
     if (/^(?:--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|--list|-l)$/.test(a)) return [];
@@ -782,7 +816,7 @@ function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined
   // git ≥ 2.46 subcommands
   if (words[0] === 'get' || words[0] === 'list') return [];
   if (/^(?:set|unset|rename-section|remove-section|edit)$/.test(words[0] ?? '')) writeOp = true;
-  if (!writeOp && words.length < 2) return [];
+  if (!writeOp && words.length < 2 && !unsure) return [];
   // the repository's own config is not reported: identity and tracking edits (`git config user.name x`) are kept by
   // design (permissions/gitConfigAdopt.ts), a key that runs a program is analysed as that program or unknown
   // (approver/normalize.ts gitCommandSettings), and the adoption guard restores such keys after the command
@@ -805,8 +839,9 @@ function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined
     const f = at(env.GIT_CONFIG);
     if (!own(f)) out.push(f);
   }
-  if (scope === 'global') out.push(path.join(os.homedir(), '.gitconfig'), ...(env.GIT_CONFIG_GLOBAL ? [at(env.GIT_CONFIG_GLOBAL)] : []));
-  if (scope === 'system') out.push('/etc/gitconfig', ...(env.GIT_CONFIG_SYSTEM ? [at(env.GIT_CONFIG_SYSTEM)] : []));
+  for (const f of maybeFiles) out.push(at(f));
+  if (scope === 'global' || unsure) out.push(path.join(os.homedir(), '.gitconfig'), ...(env.GIT_CONFIG_GLOBAL ? [at(env.GIT_CONFIG_GLOBAL)] : []));
+  if (scope === 'system' || unsure) out.push('/etc/gitconfig', ...(env.GIT_CONFIG_SYSTEM ? [at(env.GIT_CONFIG_SYSTEM)] : []));
   return out;
 }
 

@@ -228,17 +228,30 @@ function embedAdmissionBody(body: Buffer): Buffer {
 const FREE_BODY_MAX = 4096;
 
 /** A pass-through proxy in front of the real endpoint that meters every model request. */
+/** What one forwarded billed request used (undefined: it never reached the model, e.g. the upstream failed). */
+export type ProxyUsage = { prompt: number; completion: number; estimated: boolean } | undefined;
+
+/** T391 round 4: one admitted call. Its own `settle` is called exactly once, with that call's usage. */
+export interface AdmittedCall {
+  settle(usage: ProxyUsage): void;
+}
+
 /**
  * v1.2 N34: a gate in front of the upstream for agents whose model calls must be admitted (an external CLI as a
- * team member): `admit` may refuse a model call (answered 429, never forwarded); `settle` gets the usage after it.
+ * team member): `admit` may refuse a model call (a reason: answered 429, never forwarded).
+ * T391 round 4 (v18-security-4): a gate that holds something per call (a budget reservation) returns that call's own
+ * AdmittedCall, and the proxy settles exactly that one when THIS request's response ends: requests complete in any
+ * order (a short call started after a long one finishes first), so pairing settles with admissions by arrival order
+ * released the wrong reservation and let the run go over its budget. `settle` on the gate is only for gates that keep
+ * nothing per call (meters, tests): it gets every settled call's usage.
  */
 export interface ProxyGate {
-  admit(body: Buffer): string | undefined;
+  admit(body: Buffer): string | undefined | AdmittedCall;
   /** T127: awaited before `admit` (bounded), e.g. the org-usage answer for a new day */
   prepare?(): Promise<void>;
   /** F11: headers the proxy sets on every forwarded request (the real credentials; the agent only ever had a dummy key) */
   headers?: Record<string, string>;
-  settle(usage: { prompt: number; completion: number; estimated: boolean } | undefined): void;
+  settle?(usage: ProxyUsage): void;
 }
 
 /**
@@ -301,16 +314,27 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
           /* not JSON */
         }
       }
+      // T391 round 4: this request's own settle, called at most once whatever ends it (response end, upstream error,
+      // redirect, a response cut off), never another request's
+      let settleThis: (u: ProxyUsage) => void = () => undefined;
       if (billed && gate) {
         if (gate.prepare) await gate.prepare().catch(() => undefined);
-        const why = gate.admit(isModelCall ? body : embedAdmissionBody(body));
-        if (why) {
+        const admitted = gate.admit(isModelCall ? body : embedAdmissionBody(body));
+        if (typeof admitted === 'string' && admitted) {
           meter.requests++;
           meter.latenciesMs.push(0);
           res.writeHead(429, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: why, type: 'budget' } }));
+          res.end(JSON.stringify({ error: { message: admitted, type: 'budget' } }));
           return;
         }
+        const call = typeof admitted === 'object' && admitted ? admitted : undefined;
+        let settled = false;
+        settleThis = (u) => {
+          if (settled) return;
+          settled = true;
+          if (call) call.settle(u);
+          else gate.settle?.(u);
+        };
       }
       const started = Date.now();
       // G4: the client's cookies and hop-by-hop headers are dropped; with a gate (team members) its credentials too,
@@ -324,7 +348,7 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
         // G4: never follow (or pass on) a redirect from the upstream
         if ((r.statusCode ?? 0) >= 300 && (r.statusCode ?? 0) < 400) {
           r.resume();
-          if (billed) gate?.settle(undefined);
+          settleThis(undefined);
           res.writeHead(502, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: { message: 'metering proxy: the model endpoint answered with a redirect, which the proxy does not follow' } }));
           return;
@@ -335,6 +359,9 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
           seen.push(c);
           res.write(c);
         });
+        // a response cut off before its end: what was generated so far is billed (estimated), and the reservation of
+        // this call is released (settleThis is once-only, so a later 'end' or 'error' changes nothing)
+        r.on('close', () => r.complete || settleThis({ prompt: Math.ceil(body.length / 4), completion: isModelCall ? Math.ceil(Buffer.concat(seen).length / 4) : 0, estimated: true }));
         r.on('end', () => {
           res.end();
           if (!billed) return;
@@ -354,11 +381,11 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
             meter.promptTokens += est.prompt;
             meter.completionTokens += est.completion;
           }
-          gate?.settle(u ? { ...u, estimated: false } : { ...est, estimated: true });
+          settleThis(u ? { ...u, estimated: false } : { ...est, estimated: true });
         });
       });
       out.on('error', (e) => {
-        if (billed) gate?.settle(undefined);
+        settleThis(undefined);
         if (billed) {
           meter.requests++;
           meter.latenciesMs.push(Date.now() - started);
@@ -502,7 +529,7 @@ export async function runExternal(o: ExternalRunOptions): Promise<ExternalRunRes
   // real credentials on the way out, so the key is never in its argv, env, state dir, output or workspace.
   const dummyKey = `oh-ext-${crypto.randomBytes(12).toString('hex')}`;
   const realHeaders: Record<string, string> = { ...(o.profile.headers ?? {}), ...(o.profile.apiKey ? { authorization: `Bearer ${o.profile.apiKey}` } : {}) };
-  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: o.gate?.admit ?? (() => undefined), settle: o.gate?.settle ?? (() => undefined), ...(o.gate?.prepare ? { prepare: o.gate.prepare } : {}) });
+  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: o.gate?.admit ?? (() => undefined), ...(o.gate?.settle ? { settle: o.gate.settle } : {}), ...(o.gate?.prepare ? { prepare: o.gate.prepare } : {}) });
   let bridge: net.Server | undefined;
   try {
     fs.mkdirSync(o.stateDir, { recursive: true, mode: 0o700 });

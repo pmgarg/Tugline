@@ -422,3 +422,9 @@ test('ask-once (SDK): the onPermission callback gets the same fields (reason, pr
   assert.ok(seen[0]!.projectCode && seen[0]!.remember?.note);
   assert.equal(readApprovals(h).approvals.length, 1);
 });
+
+test('ask-once: the union (information, and the prefilter elsewhere) follows `env -C`/`env --chd=` through the wrapper grammar', async () => {
+  const { scriptBodies } = await import('../src/core/approver/scriptBodies.js');
+  const ws = tmpWorkspace({ 'ops/Makefile': 'ship:\n\techo shipped-from-ops\n' });
+  for (const c of ['env -C ops make ship', 'env --chdir=ops make ship', 'env --chd=ops make ship', 'env --chdir ops make ship']) assert.ok(scriptBodies(c, ws, ws).bodies.some((b) => /shipped-from-ops/.test(b.body)), c);
+});

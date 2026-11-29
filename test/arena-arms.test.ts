@@ -94,6 +94,18 @@ if (/parallel/.test(a[a.length - 1])) {
   const st = await Promise.all([0, 1, 2, 3, 4].map((i) => fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), max_tokens: 400, messages: [{ role: 'user', content: 'p' + i }] }) }).then(async (r) => (await r.text(), r.status))));
   console.log('cline: parallel admitted ' + st.filter((x) => x < 400).length + ' of 5');
 }
+// T391 round 4: "mixed" in the prompt: a large call A (slow) is in flight while two small calls started after it finish
+// first, then a large call C asks while A is still in flight
+if (/mixed/.test(a[a.length - 1])) {
+  const send = (mt, tag) => fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), max_tokens: mt, messages: [{ role: 'user', content: tag }] }) }).then(async (r) => (await r.text(), r.status));
+  const pA = send(700, 'A');
+  await new Promise((r) => setTimeout(r, 200));
+  const sB = await send(20, 'B');
+  const sB2 = await send(20, 'B2');
+  const sC = await send(700, 'C');
+  const sA = await pA;
+  console.log('cline: mixed A=' + sA + ' B=' + sB + ' B2=' + sB2 + ' C=' + sC);
+}
 for (let i = 0; i < calls; i++) {
   const r = await fetch(base + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + get('-k') }, body: JSON.stringify({ model: get('-m'), messages: [{ role: 'user', content: a[a.length - 1] + ' #' + i }] }) });
   if (r.status >= 400) { console.log('cline: model call refused: ' + r.status + ' ' + (await r.text()).slice(0, 300)); process.exit(1); }
@@ -556,6 +568,98 @@ test('T391 round 3: an external contestant\'s concurrent model calls each reserv
     });
   } finally {
     await new Promise<void>((r) => slow.close(() => r()));
+  }
+});
+
+test('T391 round 4: an external contestant\'s calls of mixed sizes that complete out of order each release their OWN reservation: two small calls that finish before a large one do not free its reservation, so a second large call is refused while the first is in flight', { timeout: 240_000 }, async () => {
+  const ws = repo();
+  const http = await import('node:http');
+  // the endpoint answers in proportion to max_tokens (a large call is slow) and uses all of it
+  const seen: { tag: string; at: number; done?: number }[] = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+        return;
+      }
+      const body = JSON.parse(raw || '{}');
+      const mt = Number(body.max_tokens ?? 10);
+      const rec = { tag: String(body.messages?.[0]?.content ?? ''), at: Date.now() } as { tag: string; at: number; done?: number };
+      seen.push(rec);
+      setTimeout(() => {
+        rec.done = Date.now();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: mt } }));
+      }, mt >= 500 ? 2000 : 40);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(srv.address() as any).port}/v1`;
+  try {
+    const config = externalReady({ url });
+    await withCline(async () => {
+      const r = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'mixed, then fix add() in mathx.py', mode: 'yolo', discard: true, budget: { maxTokens: 1000 } });
+      const c = r.entries.find((e) => e.kind === 'external')!;
+      const m = /mixed A=(\d+) B=(\d+) B2=(\d+) C=(\d+)/.exec(c.finalText);
+      assert.ok(m, c.finalText);
+      const [, sA, sB, sB2, sC] = m!.map(Number);
+      assert.deepEqual([sA, sB, sB2], [200, 200, 200], c.finalText);
+      // the small calls really completed before A (out of order), and C asked while A was still in flight
+      const at = (t: string) => seen.find((x) => x.tag === t);
+      assert.ok(at('B')!.done! < at('A')!.done! && at('B2')!.done! < at('A')!.done!, JSON.stringify(seen));
+      assert.equal(sC, 429, `C was admitted while A (~720 tokens reserved) was in flight under a 1000-token budget: ${JSON.stringify(seen)}`);
+      assert.equal(at('C'), undefined, 'the refused call never reached the endpoint');
+      const used = (c.usage?.promptTokens ?? 0) + (c.usage?.completionTokens ?? 0);
+      assert.ok(used <= 1000, `${used} tokens used under --budget-tokens 1000`);
+      // every admitted call settled once, with its own usage: A's ledger line has A's 700 output tokens
+      const lines = readLedger(config.homeDir, localDate()).filter((l) => (l as any).kind === 'arena' && l.session === c.sessionId);
+      assert.deepEqual(lines.map((l) => l.completionTokens).sort((x, y) => x - y), [20, 20, 700], JSON.stringify(lines));
+    });
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('T391 round 4: the metering proxy settles each request with its own admission, whatever order the responses end in, and exactly once', async () => {
+  const { startMeteringProxy } = await import('../src/core/eval/external.js');
+  const http = await import('node:http');
+  // the upstream answers the first request last
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      const b = JSON.parse(raw || '{}');
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: b.max_tokens } }));
+      }, b.max_tokens === 300 ? 600 : b.max_tokens === 200 ? 300 : 20);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const settled: [number, number | undefined][] = [];
+  const proxy = await startMeteringProxy(`http://127.0.0.1:${(srv.address() as any).port}/v1`, {
+    admit: (body: Buffer) => {
+      const mine = JSON.parse(body.toString('utf8')).max_tokens as number;
+      return { settle: (u) => settled.push([mine, u?.completion]) };
+    },
+  });
+  try {
+    const send = (mt: number) => fetch(`${proxy.url}/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', max_tokens: mt, messages: [{ role: 'user', content: 'q' }] }) }).then((r) => r.text());
+    const a = send(300);
+    await new Promise((r) => setTimeout(r, 50));
+    const b = send(200);
+    await new Promise((r) => setTimeout(r, 50));
+    await send(100);
+    await Promise.all([a, b]);
+    await new Promise((r) => setTimeout(r, 50));
+    // completion order 100, 200, 300 (the reverse of the requests): each settle carries its own request's usage
+    assert.deepEqual(settled, [[100, 100], [200, 200], [300, 300]]);
+  } finally {
+    await proxy.close();
+    await new Promise<void>((r) => srv.close(() => r()));
   }
 });
 

@@ -531,6 +531,48 @@ test('T463: the SSRF guard checks the IPv4 address every IPv6 form embeds (NAT64
   assert.equal(isPrivateAddress('not-an-address'), true, 'what cannot be parsed is refused');
 });
 
+test('T461 round 4: a one-word password is redacted where the context is not code: key=value without spaces (env, properties, query, CLI options, libpq conninfo, ADO.NET/ODBC), a YAML or INI key at the start of its line; the key and the rest of the line stay', () => {
+  const w = join('hunt', 'ress');
+  const cases: [string, string][] = [
+    [`pwd=${w}`, 'pwd=[REDACTED]'],
+    [`db.password=${w}`, 'db.password=[REDACTED]'],
+    [`app.datasource.secret: ${w}`, 'app.datasource.secret: [REDACTED]'],
+    [`jdbc:postgresql://db/app?user=me&password=${w}&ssl=true`, 'jdbc:postgresql://db/app?user=me&password=[REDACTED]&ssl=true'],
+    [`host=db port=5432 dbname=app user=me password=${w} sslmode=require`, 'host=db port=5432 dbname=app user=me password=[REDACTED] sslmode=require'],
+    [`Data Source=db;Initial Catalog=app;User Id=me;Password=${w};`, 'Data Source=db;Initial Catalog=app;User Id=me;Password=[REDACTED];'],
+    [`Driver={x};Server=db;Uid=me;PWD=${w}`, 'Driver={x};Server=db;Uid=me;PWD=[REDACTED]'],
+    [`curl --proxy-password=${w} https://example.org`, 'curl --proxy-password=[REDACTED] https://example.org'],
+    [`  - passwd: ${w}`, '  - passwd: [REDACTED]'],
+    [`db:\n  secret: ${w}\n`, 'db:\n  secret: [REDACTED]\n'],
+    [`[client]\nuser = me\npassword = ${w}\n`, '[client]\nuser = me\npassword = [REDACTED]\n'],
+    [JSON.stringify({ out: `mysql.password=${w}` }), JSON.stringify({ out: 'mysql.password=[REDACTED]' })],
+  ];
+  assert.deepEqual(cases.filter(([t, want]) => redactSecrets(t) !== want).map(([t]) => `${t} -> ${redactSecrets(t)}`), []);
+  // code context: a reference, a member chain, a call or index, a type, a placeholder, an expression that goes on, an
+  // identifier-shaped variable in a spaced statement, a value that repeats its key, a YAML tag; a field description
+  const keep = [
+    'password = await prompt();', 'password: hashed,', 'connect(host=h, password=dbpass)', 'password = hashedPassword', 'password = password_from_env',
+    'apiKey: apiKey', 'password: !Ref DbPassword', 'passphrase: Passphrase for the key', 'password: The password for the database user',
+    'secret: isProd ? a : b', 'password = new SecretBox(k)', 'user.password = plaintext', 'password=$(cat pw)', 'password: changeme',
+  ];
+  assert.deepEqual(keep.filter((t) => redactSecrets(t) !== t).map((t) => `${t} -> ${redactSecrets(t)}`), []);
+});
+
+test('T461 round 4: the registry-login check is linear (dense `docker -p ` was ~2 s/MB: the login pattern backtracked over every 400-character window)', () => {
+  const t = (n: number) => {
+    const s = 'docker -p '.repeat(n / 10);
+    const t0 = performance.now();
+    redactSecrets(s);
+    return performance.now() - t0;
+  };
+  t(64 << 10);
+  const mb = t(1 << 20);
+  assert.ok(mb < 1000, `${Math.round(mb)} ms for 1 MB of dense docker -p`);
+  // still a password after docker login -p, and still not one after docker run -p
+  assert.equal(redactSecrets(`docker login -u me -p ${join('hunt', 'ress9')} r.example`), 'docker login -u me -p [REDACTED] r.example');
+  assert.equal(redactSecrets('docker run -p 8080:80 img'), 'docker run -p 8080:80 img');
+});
+
 test('T510: a secret REFERENCE (secret://…, op://…) is not redacted: it names a secret and is what the audit trail must keep', async () => {
   const { redactSecrets } = await import('../src/core/util/text.js');
   for (const s of ['{"secret":"secret://site/pw"}', 'secret: secret://site/pw', 'typed secret://site/pw into the field', 'password: op://vault/item/pw']) assert.equal(redactSecrets(s), s, s);

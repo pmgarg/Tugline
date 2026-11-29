@@ -9,7 +9,10 @@
  * attached; long options take `=VALUE` or (when required) the next word, and may be abbreviated to a unique prefix
  * (getopt_long). An option the table does not know, or an operand that cannot be what the program expects (a
  * timeout duration, a priority, a CPU mask), makes the line unknown: the analysis cannot tell which word runs.
+ * T411 round 4: the long-option rule is optionGrammar.ts getoptLong, shared with git's; what a wrapper's options do
+ * (`env --chd=DIR`, `sudo -DDIR`) reaches the other layers as SimpleCommand.chdir/…, never by re-reading the words.
  */
+import { getoptLong } from './optionGrammar.js';
 
 export type BeforeKind = 'duration' | 'priority' | 'mask' | 'lockfile' | 'root' | 'any' | 'dir';
 
@@ -184,12 +187,9 @@ export interface WrapperEffects {
   replace?: string[];
 }
 
-/** The long option `a` names (exact, or a unique prefix among the wrapper's long options), or undefined. */
+/** The long option `a` names (exact, or a unique prefix among the wrapper's long options: getopt_long), or undefined. */
 function longName(spec: WrapperSpec, a: string): string | undefined {
-  const all = [...(spec.long ?? []), ...(spec.optLong ?? []), ...(spec.longFlags ?? [])];
-  if (all.includes(a)) return a;
-  const hits = all.filter((x) => x.startsWith(a));
-  return hits.length === 1 ? hits[0] : undefined;
+  return getoptLong([...(spec.long ?? []), ...(spec.optLong ?? []), ...(spec.longFlags ?? [])], a);
 }
 
 /**
