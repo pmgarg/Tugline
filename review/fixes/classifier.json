@@ -173,7 +173,10 @@
     "status": "fixed",
     "files": [
       "src/core/approver/gitConfigKeys.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/optionGrammar.ts",
+      "src/core/approver/normalize.ts",
+      "test/git-option-grammar.test.ts"
     ],
     "tests": [
       "test/safety-approver.test.ts::T338: every git config key that runs a program later",
@@ -181,9 +184,11 @@
       "test/verify-security-scratch.test.ts::FIXED T338: git config keys that run a program, behind a git global option or not in the old list, are stopped by the floor",
       "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
       "test/verify-sec3-scratch.test.ts::FIXED T338",
-      "test/safety-floor-r3.test.ts::T338 r3: config keys set through any subcommand"
+      "test/safety-floor-r3.test.ts::T338 r3: config keys set through any subcommand",
+      "test/git-option-grammar.test.ts::T338 round 4: config and templates through prefixes",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
     ],
-    "note": "Round 2 (verdict 'wrong'): new gitConfigKeys.ts replaces the regex over the text. git's global options are tokenised per git.c (-C/-c separate; --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source separate or =; --exec-path/--list-cmds attached; the flag options), on the words as written and in canonical form; an unknown option makes every later `config` word a candidate. `git config` writes are parsed (2.46+ set/rename-section subcommands, --add/--replace-all, read modes --get*/--list/--unset*/--edit, value options -f/--file/--blob/--type/--default/--comment/--value/--url; an unknown option makes every key-shaped word a candidate). Keys are judged by pattern over git-config(1): a `!` or ext:: value; every key of alias/pager/include/includeIf/hook/filter; any name ending in command/cmd/program/prog/helper/driver/editor/pager/askPass/gitProxy/hook/hooksPath/tunnel/textconv/external/diffFilter/uploadPack/receivePack/smtpServer/httpd/templateDir/fsmonitor/clean/smudge/process/vcs/viewer/browser (a boolean only exempts pager/fsmonitor); <section>.<tool>.path except submodule.<n>.path; protocol.*allow but never; safe.* (security-weakening); remote.*.url/pushurl and url.*.insteadOf (publishing). The same predicate judges -c and --config-env. The old key-list regex rule was removed; core.quotePath, color.pager false, --get/--unset/--list now stay with the classifier (fewer false asks). Round 3 (verdict weak): design changed to judging config from every source a git invocation reads: -c/--config/--config=/-c<kv> of ANY subcommand (clone -c, clone --config=\u2026), a template directory (--template[=] of any subcommand, GIT_TEMPLATE_DIR: hooks or program keys in its config ask, a missing or computed one asks), GIT_CONFIG_PARAMETERS and GIT_CONFIG_KEY_n/VALUE_n pairs, and the files HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM point at (gitConfigSourceHit); each key by the existing gitProgramKey patterns; a source that cannot be read asks."
+    "note": "Round 2 (verdict 'wrong'): new gitConfigKeys.ts replaces the regex over the text. git's global options are tokenised per git.c (-C/-c separate; --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source separate or =; --exec-path/--list-cmds attached; the flag options), on the words as written and in canonical form; an unknown option makes every later `config` word a candidate. `git config` writes are parsed (2.46+ set/rename-section subcommands, --add/--replace-all, read modes --get*/--list/--unset*/--edit, value options -f/--file/--blob/--type/--default/--comment/--value/--url; an unknown option makes every key-shaped word a candidate). Keys are judged by pattern over git-config(1): a `!` or ext:: value; every key of alias/pager/include/includeIf/hook/filter; any name ending in command/cmd/program/prog/helper/driver/editor/pager/askPass/gitProxy/hook/hooksPath/tunnel/textconv/external/diffFilter/uploadPack/receivePack/smtpServer/httpd/templateDir/fsmonitor/clean/smudge/process/vcs/viewer/browser (a boolean only exempts pager/fsmonitor); <section>.<tool>.path except submodule.<n>.path; protocol.*allow but never; safe.* (security-weakening); remote.*.url/pushurl and url.*.insteadOf (publishing). The same predicate judges -c and --config-env. The old key-list regex rule was removed; core.quotePath, color.pager false, --get/--unset/--list now stay with the classifier (fewer false asks). Round 3 (verdict weak): design changed to judging config from every source a git invocation reads: -c/--config/--config=/-c<kv> of ANY subcommand (clone -c, clone --config=\u2026), a template directory (--template[=] of any subcommand, GIT_TEMPLATE_DIR: hooks or program keys in its config ask, a missing or computed one asks), GIT_CONFIG_PARAMETERS and GIT_CONFIG_KEY_n/VALUE_n pairs, and the files HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM point at (gitConfigSourceHit); each key by the existing gitProgramKey patterns; a source that cannot be read asks. round 4 (v18-security-4): clone's -c/--config and clone/init --template are read by the shared parse-options matcher (optionGrammar.ts): `clone --conf=k=v`, `--con k=v`, `-qck=v`, `--templ=DIR`, `init --temp DIR` are those options; git config's own options too (gitConfigWrites: `--fil F`, `--glob`, `--replace`; an ambiguous or unknown one makes every key-shaped word a candidate), and normalize's command-valued config reading (gitCommandSettings) now uses gitConfigWrites on the words as written."
   },
   "T339": {
     "status": "fixed",
@@ -220,14 +225,20 @@
     "status": "fixed",
     "files": [
       "src/core/approver/gitConfigKeys.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/wrappers.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
     ],
     "tests": [
       "test/safety-floor-r2.test.ts::T411: git run in, or pointed at, another repository is judged by that repository",
       "test/verify-sec3-scratch.test.ts::FIXED T411",
-      "test/safety-floor-r3.test.ts::T411 r3: git pointed at another repository or config"
+      "test/safety-floor-r3.test.ts::T411 r3: git pointed at another repository or config",
+      "test/git-option-grammar.test.ts::T411 round 4: env --chd=/--chdi",
+      "test/git-option-grammar.test.ts::T411 round 4: getopt_long",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
     ],
-    "note": "git run in another repository (a nested repo or vendored bare repo in the workspace, or one outside it) runs that repository's configured programs (core.fsmonitor, diff textconv, \u2026) and hooks, which no command-line check sees. gitRepoHit follows every directory a git command may run in (cd/pushd, -C per git's grammar, --git-dir, GIT_DIR on the command or exported on the line; a computed directory checks every repository under the workspace, bounded, failing closed past the bound) and judges the found repository's config with the T338 predicate (remote URLs excluded) and any non-sample hook; the repository the workspace belongs to (and its other worktrees) is skipped. --exec-path=DIR and GIT_EXEC_PATH (git runs its subcommands from DIR) are hits, and GIT_EXEC_PATH/GIT_TEMPLATE_DIR joined the command-valued environment rule. Round 3 (verdict weak): env -C/--chdir/-C<dir> in front of git moves it like git -C (gitRepoHit), and HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM (prefix or exported anywhere on the line, and set for a shell whose nested code runs git: T492) make the floor read and judge that config file; a computed value asks."
+    "note": "git run in another repository (a nested repo or vendored bare repo in the workspace, or one outside it) runs that repository's configured programs (core.fsmonitor, diff textconv, \u2026) and hooks, which no command-line check sees. gitRepoHit follows every directory a git command may run in (cd/pushd, -C per git's grammar, --git-dir, GIT_DIR on the command or exported on the line; a computed directory checks every repository under the workspace, bounded, failing closed past the bound) and judges the found repository's config with the T338 predicate (remote URLs excluded) and any non-sample hook; the repository the workspace belongs to (and its other worktrees) is skipped. --exec-path=DIR and GIT_EXEC_PATH (git runs its subcommands from DIR) are hits, and GIT_EXEC_PATH/GIT_TEMPLATE_DIR joined the command-valued environment rule. Round 3 (verdict weak): env -C/--chdir/-C<dir> in front of git moves it like git -C (gitRepoHit), and HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM (prefix or exported anywhere on the line, and set for a shell whose nested code runs git: T492) make the floor read and judge that config file; a computed value asks. round 4 (v18-security-4): gitRepoHit and prefilter's lineDirs re-read `env -C/--chdir` from the words with exact names, while GNU env takes getopt_long prefixes (`env --chd=DIR`): they now use SimpleCommand.chdir, which the wrappers' own getopt grammar fills (wrappers.ts longName is optionGrammar.ts getoptLong: exact, else unique prefix, ambiguous = unknown) for env, sudo -D, run0, unshare -w \u2026 GIT_ENV (gitConfigKeys.ts) lists every git variable that changes which repository, config, hooks or programs git uses: GIT_DIR, GIT_COMMON_DIR (config and hooks are read from it: judged like a foreign repository, computed = every repository in the workspace), GIT_WORK_TREE; GIT_EXEC_PATH; HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL/SYSTEM, GIT_CONFIG, GIT_TEMPLATE_DIR, GIT_CONFIG_PARAMETERS/COUNT/KEY_n/VALUE_n; GIT_SSH, GIT_SSH_COMMAND, GIT_ASKPASS, SSH_ASKPASS, GIT_EDITOR, GIT_SEQUENCE_EDITOR, GIT_PAGER, PAGER, EDITOR, VISUAL, GIT_EXTERNAL_DIFF, GIT_MAN_VIEWER, GIT_PROXY_COMMAND (a hit when set); GIT_ALLOW_PROTOCOL naming ext; the others (GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_NAMESPACE, GIT_ATTR_SOURCE \u2026) name data, not config or programs. GIT_SEQUENCE_EDITOR joined the command-valued environment rule. Not changed here: scriptBodies.ts's own env -C reading (another agent's file)."
   },
   "T444": {
     "status": "fixed",
@@ -257,12 +268,19 @@
     "status": "fixed",
     "files": [
       "src/core/approver/gitConfigKeys.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts",
+      "test/verify-sec4-scratch.test.ts"
     ],
     "tests": [
-      "test/safety-floor-r3.test.ts::T491: programs named in git"
+      "test/safety-floor-r3.test.ts::T491: programs named in git",
+      "test/git-option-grammar.test.ts::T491 round 4: the shared matcher reads every prefix",
+      "test/git-option-grammar.test.ts::T491 round 4: the option tables hold every option",
+      "test/git-option-grammar.test.ts::T491 round 4: a program named through a prefix",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
     ],
-    "note": "gitProgramOptions: --upload-pack, --receive-pack, --exec (not rebase) and clone/ls-remote -u name a program git runs in place of its own: a hit whatever the value; the command lines of rebase -x/--exec, difftool -x/--extcmd, bisect run and submodule foreach are judged by the prefilter like any command line (so `git rebase -x \"npm test\"` stays ordinary)."
+    "note": "gitProgramOptions: --upload-pack, --receive-pack, --exec (not rebase) and clone/ls-remote -u name a program git runs in place of its own: a hit whatever the value; the command lines of rebase -x/--exec, difftool -x/--extcmd, bisect run and submodule foreach are judged by the prefilter like any command line (so `git rebase -x \"npm test\"` stays ordinary). round 4 (v18-security-4): root cause, by class: every layer compared git's option names as exact strings, while git's parse-options takes any unambiguous prefix of a long option (`--upl=`, `--exe=`) and an attached short value (`-u./x`, `-qu./x`). New src/core/approver/optionGrammar.ts is THE matcher: one table per git subcommand with its FULL option list (from `git <sub> --git-completion-helper-all` of git 2.43, plus later gits' options: clone, init, fetch, pull, ls-remote, push, send-pack, archive, rebase, difftool, config, reset, clean, branch, instaweb) read by parse_long_opt's own rules (exact name, `no-X` negation, the positive form of a `no-X` option, unique prefix, negated abbreviation, `--n`/`--no`, no negated candidates with `=value`, NONEG next to a `no-X` sibling, aliases, short clusters with attached or next-word values, `--end-of-options`, `--help`); an ambiguous or unknown option, or a word only known at run time, is a hit (fail closed). gitProgramOptions parses clone/fetch/pull/ls-remote/push/send-pack/archive/instaweb (programs) and rebase/difftool (nested code) with it. A test compares the matcher with `git rev-parse --parseopt` (the same library) on 500+ generated words of every table, and the tables with the installed git's option lists. Kept from the previous (unreviewed) partial work: the matcher and its tables, with fixes: `at` of a long option at the end of the words, the value rule (git compares negated abbreviations with the `=value` attached), NONEG pairs (branch --contains/--no-contains, config --type/--no-type), branch --with/--without, `--help`."
   },
   "T492": {
     "status": "fixed",
@@ -285,5 +303,17 @@
       "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest"
     ],
     "note": "just and task/go-task are followed: every line of every justfile/Taskfile in the inventory and in the shell's directories and their parents, and of files named by --justfile/--taskfile/--dir, is judged as a command line (union); a justfile `set shell`/`windows-shell`/`script-interpreter` other than a standard shell asks; only --list/--summary/--version/--help run nothing."
+  },
+  "T500": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/git-option-grammar.test.ts::T500: programs named in the options of other git subcommands"
+    ],
+    "note": "round 4 (v18-security-4), found with T491: gitProgramOptions also judges git instaweb --httpd/--browser (-d/-b; instaweb parses with `git rev-parse --parseopt`, so its prefixes count: an option table in optionGrammar.ts), git svn --authors-prog (Getopt::Long: any prefix longer than the ambiguous `--authors-`) and git daemon --access-hook= (daemon.c's exact parsing): each runs that program."
   }
 }

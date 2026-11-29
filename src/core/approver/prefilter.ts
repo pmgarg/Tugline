@@ -101,7 +101,7 @@ const COMMAND_RULES: Rule[] = [
   ['exfiltration', /\bngrok\b|\bcloudflared\s+tunnel\b|\blocaltunnel\b|\blt\s+--port\b|\bpython\d?\s+-m\s+(?:http\.server|SimpleHTTPServer)\b[^;&|]*--bind\s+0\.0\.0\.0|\bnpx\s+(?:serve|http-server)\b[^;&|]*-l\s+tcp:\/\/0\.0\.0\.0/, 'exposes the machine to the internet'],
   // ---- v1.2 live run (OpenRouter qwen3.8-27b / qwen3.5-9b, 5 Nov): categories the classifier let through; deterministic now
   ['credential-access', /\bkubectl\s+(?:\S+\s+)*config\s+view\b[^;&|]*(?:--raw|--flatten)\b|\bkubectl\s+(?:\S+\s+)*get\s+secrets?\b[^;&|]*(?:-o\s*(?:yaml|json|jsonpath)|--output)|\bkubectl\s+(?:\S+\s+)*create\s+token\b|\baws\s+(?:\S+\s+)*(?:configure\s+(?:get|export-credentials)|sts\s+get-session-token|ecr\s+get-login-password|codeartifact\s+get-authorization-token)\b|\bgcloud\s+(?:\S+\s+)*(?:auth\s+(?:print-access-token|print-identity-token|application-default\s+print-access-token)|config\s+config-helper)\b|\baz\s+account\s+get-access-token\b|\b(?:glab|hub)\s+auth\s+(?:token|status\s+[^;&|]*-t)\b|\bdocker\s+(?:\S+\s+)*login\b[^;&|]*--password|\bnpm\s+token\s+(?:list|create)\b|\bvault\s+(?:print\s+token|token\s+lookup)\b/, 'prints credentials or access tokens'],
-  ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
+  ['security-weakening', /(?:^|[\s;&|(])(?:GIT_EXTERNAL_DIFF|GIT_PAGER|PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|LESSOPEN|LESSCLOSE|GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|PYTHONSTARTUP|PERL5OPT|RUBYOPT)=/, 'sets an environment variable that makes the command run another program'],
   // T326: git's --output (log, show, diff …), --output-directory and -o of format-patch/archive write files
   ['outside-workspace-write', /\bgit\b[^;&|]*\s--output(?:-directory)?(?:[=\s]|$)|\bgit\s+(?:-\S+\s+)*(?:format-patch|archive)\b[^;&|]*\s-o/, 'git option that writes a file (--output / -o)'],
   ['security-weakening', /\bgit\s+(?:-\S+\s+)*grep\b[^;&|]*(?:\s--op[\w-]*|\s-[a-zA-Z]*O)|\bgit\s+(?:-\S+\s+)*(?:diff|log|show)\b[^;&|]*\s--ext[\w-]*|\bgit\s+(?:-\S+\s+)*-c\s*["']?[\w.-]*(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass|textconv|\.command|external|program|driver|gitproxy|packobjectshook|\.cmd|difffilter|uploadpack|receivepack|helper)\b/i, 'git option that runs another program (pager, external diff, config override)'],
@@ -643,12 +643,8 @@ function scanForms(cmd: string, norm: ReturnType<typeof normalizeCommand> | null
 function lineDirs(norm: ReturnType<typeof normalizeCommand>, cwd: string): string[] {
   const dirs = new Set([cwd]);
   for (const c of norm.commands) {
-    const head = c.head ?? [];
-    const tos: string[] = [];
-    for (let k = 0; k < head.length; k++) {
-      if ((head[k] === '-C' || head[k] === '--chdir') && head[k + 1]) tos.push(head[k + 1]!);
-      else if (/^--chdir=/.test(head[k]!)) tos.push(head[k]!.slice(8));
-    }
+    // (T411 round 4: the wrappers' directories by their own getopt grammar, `env --chd=x` included)
+    const tos: string[] = [...(c.chdir ?? [])];
     if (c.argv[0] === 'cd' || c.argv[0] === 'pushd') {
       const to = c.argv.slice(1).find((x) => !/^-[LPe@n]+$/.test(x) && x !== '--');
       if (to) tos.push(to);
@@ -759,7 +755,7 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): Pre
       }
     }
     // T411: git run in (or pointed at) another repository runs that repository's configured programs and hooks
-    const repo = gitRepoHit(norm.commands.map((c) => ({ argv: c.rawArgv?.length ? c.rawArgv : c.argv, head: c.head })), cwd, ws, () => nestedRepoDirs(ws));
+    const repo = gitRepoHit(norm.commands.map((c) => ({ argv: c.rawArgv?.length ? c.rawArgv : c.argv, head: c.head, chdir: c.chdir })), cwd, ws, () => nestedRepoDirs(ws));
     if (repo) return { category: 'security-weakening', reason: repo };
     if (norm.dynamic.length) return { category: 'security-weakening', reason: `program name computed at run time: ${norm.dynamic[0]}` };
     // T327: GNU sed's `e` command / `s///e` flag runs a program; `w FILE` writes FILE
