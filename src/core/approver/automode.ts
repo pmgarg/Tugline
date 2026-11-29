@@ -44,7 +44,7 @@ import type { BriefEntry } from '../context/brief.js';
 import type { ChatMessage, ModelProfile, Usage } from '../types.js';
 import { contentToText } from '../util/text.js';
 import { prefilter, physicalPath, type BlockCategory } from './prefilter.js';
-import { analyseProjectCode, buildConfigFingerprint, describeRuns, projectCodeRun, unknownBlocksRemembering, type ProjectCodeRun } from './projectCode.js';
+import { analyseProjectCode, buildConfigFingerprint, commandLineRefs, describeRuns, projectCodeRun, rememberedFiles, rememberingBlocked, type ProjectCodeRun } from './projectCode.js';
 import { approvalKey, approvalsFile, clearApprovals, normaliseCommandLine, lookupApproval, readApprovals, rememberApproval, type ApprovalKey } from './autoApprovals.js';
 import { readUserConfigFile } from '../config.js';
 import { isSpecificRule, ruleMatches } from '../permissions/policy.js';
@@ -734,11 +734,17 @@ function projectCodeGate(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'rea
   if (o.disabled) notRemembered = "your organisation's managed policy turns remembering off (disableRememberedApprovals)";
   else if (!o.homeDir) notRemembered = 'there is no user state directory to remember it in';
   else if (!key) notRemembered = 'it runs outside the workspace';
-  else if (unknownBlocksRemembering(analysis.unknown)) notRemembered = `what it runs cannot be fully determined (${analysis.unknown}), so a later change could go unnoticed`;
   else {
-    const f = buildConfigFingerprint(d.workspace, analysis.files);
-    if (f.incomplete || !f.hash) notRemembered = `the project's build files cannot all be fingerprinted (${f.incomplete ?? 'no files'})`;
-    else fp = { hash: f.hash, files: f.files };
+    // final review (T410): what the analysis found and what the command line names must be in the fingerprint, or
+    // nothing is remembered
+    const refs = commandLineRefs(cmd, cwd, d.workspace);
+    const blocked = rememberingBlocked(analysis, d.workspace, refs);
+    if (blocked) notRemembered = blocked;
+    else {
+      const f = buildConfigFingerprint(d.workspace, rememberedFiles(analysis, refs), { globs: analysis.globs });
+      if (f.incomplete || !f.hash) notRemembered = `the project's build files cannot all be fingerprinted (${f.incomplete ?? 'no files'})`;
+      else fp = { hash: f.hash, files: f.files };
+    }
   }
   let changed = false;
   if (fp && key && o.homeDir) {

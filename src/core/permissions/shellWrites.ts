@@ -509,7 +509,7 @@ function maybePaths(words: string[], cwd: string): string[] {
 function inlineCode(c: SimpleCommand): { lang: string; codes: string[] } | undefined {
   const [p, ...a] = c.argv;
   if (!p) return undefined;
-  const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/.test(p) ? 'python' : /^(?:node|nodejs|deno|bun)$/.test(p) ? 'node' : /^(?:perl|ruby|php|lua|luajit)$/.test(p) ? p.replace(/^luajit$/, 'lua') : undefined;
+  const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/.test(p) ? 'python' : /^(?:node|nodejs|deno|bun|tsx|ts-node(?:-\w+)?)$/.test(p) ? 'node' : /^(?:perl|ruby|php|lua|luajit)$/.test(p) ? p.replace(/^luajit$/, 'lua') : undefined;
   if (!lang) return undefined;
   const codes: string[] = [];
   if ((p === 'deno' || p === 'bun') && a[0] === 'eval' && a[1] !== undefined) codes.push(a[1]);

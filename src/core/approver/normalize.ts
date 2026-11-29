@@ -856,7 +856,7 @@ function shellCode(argv: string[]): string | undefined {
   return hasC ? argv[k] : undefined;
 }
 
-const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
+const INTERPRETER = /^(?:python\d*(?:\.\d+)?|pypy\d*|node|nodejs|tsx|ts-node(?:-esm|-script|-cwd|-transpile-only)?|deno|bun|perl|ruby|php|lua|tclsh|rscript|osascript)$/i;
 
 /**
  * Round 4: why a simple command runs code only known at run time, or undefined: a shell or interpreter that reads
@@ -898,8 +898,8 @@ function scriptOperand(argv: string[]): string | undefined {
   const shell = SHELLS.test(p);
   if (!shell && !INTERPRETER.test(p)) return undefined;
   if (shell && shellCode(argv) !== undefined) return undefined;
-  const values = shell ? /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/ : /^python|^pypy/i.test(p) ? /^(?:-[WX]|--check-hash-based-pycs)$/ : /^(?:node|nodejs|bun|deno)$/i.test(p) ? /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--input-type|--env-file|--title)$/ : /^(?:-[IMmx]|-C)$/;
-  const inline = shell ? /^-[A-Za-z]*s$/ : /^python|^pypy/i.test(p) ? /^-[A-Za-z]*[cm]$/ : /^(?:node|nodejs|bun)$/i.test(p) ? /^(?:-[pe]+|--eval|--print)$/ : /^(?:-[A-Za-z]*[eE]|-r)$/;
+  const values = shell ? /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/ : /^python|^pypy/i.test(p) ? /^(?:-[WX]|--check-hash-based-pycs)$/ : /^(?:node|nodejs|bun|deno|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--input-type|--env-file|--title)$/ : /^(?:-[IMmx]|-C)$/;
+  const inline = shell ? /^-[A-Za-z]*s$/ : /^python|^pypy/i.test(p) ? /^-[A-Za-z]*[cm]$/ : /^(?:node|nodejs|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-[pe]+|--eval|--print)$/ : /^(?:-[A-Za-z]*[eE]|-r)$/;
   for (let k = 1; k < argv.length; k++) {
     const a = argv[k]!;
     if (a === '--' || a === '-') return argv[k + 1] ?? (a === '-' ? '-' : undefined);
@@ -1162,12 +1162,17 @@ function spawnedStrings(argv: string[], stdinCode?: string): string[] | undefine
     for (let k = 1; k < argv.length; k++) {
       if (argv[k] === '--') break;
       if (!/^(?:-[A-Za-z]*[ceE]|-r|--eval|--print|-p|-Command|-command|-script)$/.test(argv[k]!)) continue;
-      const v = /^(?:node|nodejs|bun)$/.test(p) && /^[pe]$/.test(argv[k + 1] ?? '') ? argv[k + 2] : argv[k + 1];
+      const v = /^(?:node|nodejs|bun|tsx|ts-node(?:-\w+)?)$/.test(p) && /^[pe]$/.test(argv[k + 1] ?? '') ? argv[k + 2] : argv[k + 1];
       if (v !== undefined) codes.push(v);
     }
     if ((p === 'deno' || p === 'bun') && argv[1] === 'eval' && argv[2] !== undefined) codes.push(argv[2]);
+    // T335 final review: the attached forms (`--eval=CODE`, `--print=CODE`, python `-cCODE`, perl/ruby `-eCODE`)
+    for (const a of argv.slice(1)) {
+      const m = a.match(/^--(?:eval|print)=([\s\S]+)$/) ?? (/^(?:python|pypy)/i.test(p) ? a.match(/^-[bBdEhiIOPqRsSuvVx]*c([\s\S]+)$/) : /^(?:perl|ruby)$/i.test(p) ? a.match(/^-[a-df-zA-DF-Z]*[eE]([\s\S]+)$/) : null);
+      if (m) codes.push(m[1]!);
+    }
   }
-  const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/i.test(p) ? 'python' : /^(?:node|nodejs|deno|bun)$/i.test(p) ? 'node' : /^(?:perl|ruby|php|lua)$/i.test(p) ? p.toLowerCase() : /^luajit$/i.test(p) ? 'lua' : undefined;
+  const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/i.test(p) ? 'python' : /^(?:node|nodejs|deno|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? 'node' : /^(?:perl|ruby|php|lua)$/i.test(p) ? p.toLowerCase() : /^luajit$/i.test(p) ? 'lua' : undefined;
   const code = codes.join('\n');
   if (!codes.length || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)) || (lang && SPAWN_MASKED[lang]!.test(maskStrings(code))) || (lang === 'python' && pythonModuleAliasSpawns(maskStrings(code))))) return undefined;
   const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\bq[qxw]?\(([^)]*)\)/g)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
