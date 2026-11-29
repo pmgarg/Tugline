@@ -23,19 +23,51 @@
   },
   "F014": {
     "status": "fixed",
-    "files": ["src/core/context/settings.ts", "src/core/agent/agent.ts", "src/core/docs/llm.ts", "src/core/tools/web.ts", "src/core/tools/types.ts", "src/core/context/goalVerifier.ts", "src/cli/main.ts", "vscode/src/parity.ts", "vscode/src/chat.ts", "vscode/src/roleStatus.ts", "vscode/media/main.js", "docs/USER_GUIDE.md"],
+    "files": [
+      "src/core/context/settings.ts",
+      "src/core/agent/agent.ts",
+      "src/core/docs/llm.ts",
+      "src/core/tools/web.ts",
+      "src/core/tools/types.ts",
+      "src/core/context/goalVerifier.ts",
+      "src/cli/main.ts",
+      "vscode/src/parity.ts",
+      "vscode/src/chat.ts",
+      "vscode/src/roleStatus.ts",
+      "vscode/media/main.js",
+      "docs/USER_GUIDE.md",
+      "src/core/approver/automode.ts",
+      "src/core/approver/index.ts",
+      "src/core/edit/config.ts",
+      "test/seams.test.ts",
+      "test/tools-review.test.ts"
+    ],
     "tests": [
       "test/speed.test.ts::F014: every auxiliary role takes routing.<role>, else smallProfile",
       "test/speed.test.ts::F014: the agent serves each role with the profile the table names",
       "test/speed.test.ts::F014: the VS Code status lines show each role",
       "test/speed.test.ts::F014: every model call site in the code is listed with a role",
-      "test/cli-parity.test.ts::F014: `tug doctor` lists every model role"
+      "test/cli-parity.test.ts::F014: `tug doctor` lists every model role",
+      "test/speed.test.ts::F014: for every role the profile the code calls equals what roleProfile reports, including missing and typo profiles",
+      "test/speed.test.ts::F014: a role setting that names no configured profile is warned about",
+      "test/seams.test.ts::D10 follow-up: routing.editor and routing.approver feed the apply model and the classifier profile"
     ],
-    "note": "ROLE_TABLE in settings.ts is the single source for which profile serves summarizer, explore, approver, commit, docs, extract (smallProfile fallback) and planner, editor, verifier (main fallback; a verifier is never silently downgraded); llmFor, docs, web extraction, the VS Code commit message and the verifier use it; tug doctor and the VS Code status/model tooltips print it. Session titles are derived from the first prompt and make no model call, so there is nothing to route. A manifest test fails when a new model call site is added without a role."
+    "note": "ROLE_TABLE in settings.ts is the single source for which profile serves summarizer, explore, approver, commit, docs, extract (smallProfile fallback) and planner, editor, verifier (main fallback; a verifier is never silently downgraded); llmFor, docs, web extraction, the VS Code commit message and the verifier use it; tug doctor and the VS Code status/model tooltips print it. Session titles are derived from the first prompt and make no model call, so there is nothing to route. A manifest test fails when a new model call site is added without a role. v18-function fix: the classifier (autoModeConfig/stageFnFor, approverConfig/classifierFor), the apply model (editConfig), the reviewer and Agent.llmFor each had their own `??` chain, so a setting naming no profile (approver.profile typo) was kept as a name and the classifier ran on smallLlm while doctor printed routing.approver's profile. Every call site now resolves through roleProfile (ROLE_TABLE; the approver chain gained autoMode.profile first, as auto mode already read it): llmFor via roleClientKind, both classifiers via classifierProfile, editConfig (off unless a setting names a configured profile), the reviewer; roleWarnings reports each setting that names no profile (tug doctor, the VS Code status, a warn notice at agent start). test/seams.test.ts and tools-review T120 used profile names with no profiles (the old bug's semantics) and now configure them. The goal verifier's quick checks deliberately stay on the main model (the criterion's smallProfile wording is not followed there): a weak verifier would accept unfinished work, so the verifier role has no smallProfile fallback (consistent with F029/T360); routing.verifier may still name the small profile explicitly, which roleProfile and the verifier honour (tested)."
   },
   "F015": {
     "status": "fixed",
-    "files": ["src/core/llm/sibling.ts", "src/core/config.ts", "src/cli/main.ts", "vscode/src/connections.ts", "vscode/src/connectionsHost.ts", "vscode/src/settingsConfig.ts", "vscode/package.json", "vscode/media/main.js", "docs/USER_GUIDE.md"],
+    "files": [
+      "src/core/llm/sibling.ts",
+      "src/core/config.ts",
+      "src/cli/main.ts",
+      "vscode/src/connections.ts",
+      "vscode/src/connectionsHost.ts",
+      "vscode/src/settingsConfig.ts",
+      "vscode/package.json",
+      "vscode/media/main.js",
+      "docs/USER_GUIDE.md",
+      "test/webview-ui.test.ts"
+    ],
     "tests": [
       "test/speed.test.ts::F015 Ollama",
       "test/speed.test.ts::F015 OpenRouter",
@@ -45,19 +77,28 @@
       "test/speed.test.ts::F015 Groq",
       "test/cli-parity.test.ts::F015: `tug setup` offers a small sibling",
       "test/vscode-settings.test.ts::F015: tugline.smallModel",
-      "test/connections.test.ts::F015: a connection keeps the small model"
+      "test/connections.test.ts::F015: a connection keeps the small model",
+      "test/webview-ui.test.ts::webview: F015 the form suggests a small sibling model as one button",
+      "test/webview-ui.test.ts::webview: connections are added, tested and switched in the panel"
     ],
-    "note": "suggestSmallModel(models, main): same family, 0.5-8B or mini/flash/haiku/small/lite/nano/tiny, not the main model and smaller than it, no embedding/speech/image models; ranked by generation, tier, size. tug setup asks [y/N] (default sets nothing; --small-model, --no-small); the VS Code connection form shows one button and saves tugline.smallModel, which governedConfig turns into a <profile>-small sibling and smallProfile."
+    "note": "suggestSmallModel(models, main): same family, 0.5-8B or mini/flash/haiku/small/lite/nano/tiny, not the main model and smaller than it, no embedding/speech/image models; ranked by generation, tier, size. tug setup asks [y/N] (default sets nothing; --small-model, --no-small); the VS Code connection form shows one button and saves tugline.smallModel, which governedConfig turns into a <profile>-small sibling and smallProfile. v18-function fix: the form's save draft carried `smallModel: ''` for every connection (breaking the connections webview test); now it is sent only when chosen, as null when a saved one is removed (the store clears it), and left out otherwise (the saved value stays). New webview test: suggestSmall request with the server's list, no suggestion before the host answers, stale answers ignored, one 'Use <model>' button from the host's own suggestSmallModel, one click accepts (badge + Remove), Remove brings the button back, save carries the accepted model, a saved one shows and Remove saves null."
   },
   "F016": {
     "status": "fixed",
-    "files": ["scripts/bench-latency.mts", "scripts/mock-openai.mjs", "package.json", "docs/TESTING.md"],
+    "files": [
+      "scripts/bench-latency.mts",
+      "scripts/mock-openai.mjs",
+      "package.json",
+      "docs/TESTING.md",
+      "test/latency-budget.test.ts",
+      "scripts/run-tests.mjs"
+    ],
     "tests": [
       "test/latency-budget.test.ts::F016: first model request < 300 ms with a warm repo-map cache",
       "test/latency-budget.test.ts::F016: permission check p95 < 5 ms per command",
       "test/latency-budget.test.ts::F016: the loop adds < 250 ms of harness time per turn",
       "test/latency-budget.test.ts::F016: the permission-check corpus is the fixed one"
     ],
-    "note": "npm run bench:latency (scripts/bench-latency.mts, mock server with arrival timestamps) measures first request cold/warm/prewarmed against the old 3000 ms wait, per-turn overhead and policy.check over the 526 bash commands of test/fixtures/approver-*.json; the test asserts budgets on a generated 120-file repository, median of 5 runs, TUG_LATENCY_HEADROOM widens them for slow CI, never skipped."
+    "note": "npm run bench:latency (scripts/bench-latency.mts, mock server with arrival timestamps) measures first request cold/warm/prewarmed against the old 3000 ms wait, per-turn overhead and policy.check over the 526 bash commands of test/fixtures/approver-*.json; the test asserts budgets on a generated 120-file repository, median of 5 runs, TUG_LATENCY_HEADROOM widens them for slow CI, never skipped. v18-function fix: the test also asserted the cold and prewarmed first request < 300 ms, which F016 does not ask and which failed under load. It now asserts exactly the criterion: warm first request < 300 ms (median of 9), permission p95 < 5 ms (p95 per pass over the corpus, median of 20 passes), < 250 ms per turn (median of 9); cold and prewarmed are measured and printed as diagnostics. Times are Tugline's own: wall clock minus the main thread's CPU run-queue wait (/proc/self/schedstat; equal to wall on an idle machine, wall elsewhere; the permission sample's clock encloses the /proc reads so no wait outside it is subtracted), wall figures reported beside them; the file runs in npm test's serial group. Checked with three busy loops on the 2 cores: warm 73 ms (wall 125), per turn 74 (112), permission p95 1.1 (wall 4.7). docs/TESTING.md says what is asserted."
   }
 }

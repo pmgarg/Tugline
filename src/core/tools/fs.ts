@@ -29,7 +29,7 @@ import { editConfig, type EditConfig } from '../edit/config.js';
 import { clearFailures, failureCount, firstTime, noteFailure, recordRead, seenVersion } from '../edit/state.js';
 import { afterEdit, runFormatter, snapshotDiagnostics } from '../edit/verify.js';
 import { lspVerifies, verifyHost } from '../nav/diagnostics.js';
-import { documentWritten } from '../nav/servers.js';
+import { fileChanged } from '../nav/servers.js';
 import { EDIT_FAMILIES, readModelStats, recordEditOutcome, resolveEditFormat, switchAdvice } from '../edit/routing.js';
 import { parsePatch, patchPaths, planPatch, PatchError, type PlannedChange } from '../edit/applyPatch.js';
 import { runApplyModel } from '../edit/applyModel.js';
@@ -163,9 +163,17 @@ async function commit(ctx: ToolContext, abs: string, text: string, label: string
   confineAtWrite(ctx, abs);
   const { version } = await hostOf(ctx).writeText(abs, text, { label });
   recordRead(ctx.ledger, abs, version);
-  // F026: a running language server for this file gets didChange (next version) + didSave now, so its view of the file is ours
-  if (ctx.config) documentWritten({ config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId }, abs, text.replace(/^\uFEFF/, ''));
+  lspFileChanged(ctx, abs, text);
   return version;
+}
+
+/**
+ * F026: after every write or delete by a tool, the running language servers of the session see it: an open document
+ * gets didChange (next version) + didSave, a deleted one didClose, so diagnostics and references match what is on disk
+ * now. Every write path of the file tools goes through here (commit, apply_patch's rename and its rollback, deletes).
+ */
+export function lspFileChanged(ctx: ToolContext, abs: string, text: string | null): void {
+  if (ctx.config) fileChanged({ config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId }, abs, text);
 }
 
 // ------------------------------------------------------------ read_file
@@ -799,10 +807,12 @@ async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promi
       if (c.kind === 'delete') {
         await host.delete(c.path);
         ctx.ledger.forget(c.path);
+        lspFileChanged(ctx, c.path, null);
       } else if (disk) {
         fs.renameSync(staged.get(c)!, targetOf(c));
         staged.delete(c);
         recordRead(ctx.ledger, c.path, String(fs.statSync(c.path).mtimeMs));
+        lspFileChanged(ctx, c.path, c.after ?? '');
       } else {
         await commit(ctx, c.path, c.after ?? '', `apply_patch ${rel(ctx, c.path)}`);
       }
@@ -816,6 +826,7 @@ async function writeAllOrNone(ctx: ToolContext, changes: PlannedChange[]): Promi
         if (c.kind === 'delete' || c.before !== null) await host.writeText(c.path, c.before ?? '', { label: 'apply_patch rollback' });
         else await host.delete(c.path);
         ctx.ledger.forget(c.path);
+        lspFileChanged(ctx, c.path, c.kind === 'delete' || c.before !== null ? (c.before ?? '') : null);
       } catch {
         failed.push(rel(ctx, c.path));
       }

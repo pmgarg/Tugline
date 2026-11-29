@@ -13,11 +13,16 @@ same protocol (`src/server/protocol.ts`) and is checked against both by the cros
 
 ```bash
 npm run sdk:java                     # from the repository root: compile (-Xlint:all -Werror), test, Javadoc, jar
-mvn -f sdk/java/pom.xml verify       # the same with Maven directly
+mvn -f sdk/java/pom.xml verify       # Maven directly (the integration tests are skipped: no server)
 ```
 
-The unit tests run against a small in-process WebSocket server (no Node, no network). `ServeIntegrationTest` runs
-against a real `tug serve` and is driven by `test/platform-sdk.test.ts`.
+The unit tests run against a small in-process WebSocket server (no Node, no network). `ServeIntegrationTest` and
+`ServeReviewIntegrationTest` run against real `tug serve` processes that `npm run sdk:java` (and
+`test/platform-sdk.test.ts`) start with a mock LLM (`scripts/sdk-java-serve.mjs`): one with `agent.review: "off"` (the
+SDK's protocol), one with the default config, the in-product reviewer on (review events in the stream, the reviewer's
+own tool calls never reach the client's permission handler). `npm run sdk:java` says before Maven runs when it cannot
+start `tug serve` (no `npm install`, no build) and why, and fails when the servers ran but an integration test was
+skipped anyway.
 
 To use it from another project, `mvn -f sdk/java/pom.xml install` and depend on `dev.tugline:tugline-sdk:1.0.0`.
 

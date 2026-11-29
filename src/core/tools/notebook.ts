@@ -12,7 +12,7 @@ import path from 'node:path';
 import { recordRead } from '../edit/state.js';
 import { registerToolProvider } from './registry.js';
 import { ToolError, type ToolDef } from './types.js';
-import { confineAtWrite, requireFreshRead, requireFreshReadSync, resolvePath } from './fs.js';
+import { confineAtWrite, lspFileChanged, requireFreshRead, requireFreshReadSync, resolvePath } from './fs.js';
 
 interface Cell {
   cell_type: 'code' | 'markdown' | 'raw';
@@ -207,6 +207,7 @@ export const notebookEditTool: ToolDef<Args> = {
     confineAtWrite(ctx, abs, 'notebook_edit');
     const written = await ctx.host.writeText(abs, after, { label: `notebook_edit ${a.op}` });
     recordRead(ctx.ledger, abs, written.version); // T103: the new version counts as read (like edit_file), so a second edit in a row works
+    lspFileChanged(ctx, abs, after);
     const cells = parseNotebook(after).cells.length;
     return { output: `${a.op === 'delete' ? 'Deleted' : a.op === 'insert' ? 'Inserted' : 'Replaced'} cell ${a.cell_id ?? a.cell_index} in ${a.path} (now ${cells} cell(s)).`, meta: { changedFile: abs, before: cur.text, after } };
   },

@@ -168,6 +168,20 @@ export class CheckpointManager {
       // The agent must re-read restored files before editing them (stale-read guard).
       const ledger = opts.agent?.ledger;
       if (ledger && typeof ledger.forget === 'function') for (const p of [...r.restored, ...r.removed]) ledger.forget(path.join(this.workspace, p));
+      // F026: the session's language servers see the restored and removed files (open documents: didChange + didSave / didClose)
+      if (opts.agent?.config && opts.agent.sessionId) {
+        const { fileChanged } = await import('../nav/servers.js');
+        const t = { config: opts.agent.config as HarnessConfig, workspace: this.workspace, sessionId: String(opts.agent.sessionId) };
+        for (const p of r.restored) {
+          const abs = path.join(this.workspace, p);
+          try {
+            fileChanged(t, abs, fs.readFileSync(abs, 'utf8'));
+          } catch {
+            /* unreadable now: the next request re-syncs from disk */
+          }
+        }
+        for (const p of r.removed) fileChanged(t, path.join(this.workspace, p), null);
+      }
     }
     if (opts.conversation) {
       const agent = opts.agent;

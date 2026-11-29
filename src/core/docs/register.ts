@@ -26,6 +26,7 @@ import { generateDocs, onlyDocsChanged, parseDocArgs, type DocEdit } from './doc
 import { langOf } from './inventory.js';
 import type { HarnessConfig } from '../config.js';
 import type { LLMClient } from '../llm/client.js';
+import { fileChanged } from '../nav/servers.js';
 
 registerCliCommand({
   name: 'wiki',
@@ -178,7 +179,7 @@ registerCliCommand({
 });
 
 /** `/doc` and `tug doc`: shared body. `approve` decides about the edit (permission engine first). */
-async function docCommand(args: string, o: { config: HarnessConfig; workspace: string; write: (t: string) => void; client?: LLMClient; policy?: PermissionPolicy; host?: { readText(abs: string): Promise<{ text: string } | undefined>; writeText(abs: string, text: string, opts?: { label?: string }): Promise<unknown> }; approve: (question: string) => Promise<boolean>; dryRun?: boolean }): Promise<DocEdit | undefined> {
+async function docCommand(args: string, o: { config: HarnessConfig; workspace: string; sessionId?: string; write: (t: string) => void; client?: LLMClient; policy?: PermissionPolicy; host?: { readText(abs: string): Promise<{ text: string } | undefined>; writeText(abs: string, text: string, opts?: { label?: string }): Promise<unknown> }; approve: (question: string) => Promise<boolean>; dryRun?: boolean }): Promise<DocEdit | undefined> {
   const sel = parseDocArgs(args, o.workspace);
   if (!sel) {
     o.write('usage: /doc <file>[:<line>|#<symbol>] [--all]');
@@ -220,6 +221,7 @@ async function docCommand(args: string, o: { config: HarnessConfig; workspace: s
   }
   if (o.host) await o.host.writeText(abs, edit.after, { label: '/doc' });
   else fs.writeFileSync(abs, edit.after);
+  if (o.sessionId) fileChanged({ config: o.config, workspace: o.workspace, sessionId: o.sessionId }, abs, edit.after); // F026
   o.write(`${sel.rel}: added/refreshed docstrings for ${edit.symbols.join(', ')}\n${preview}`);
   return edit;
 }
@@ -233,6 +235,7 @@ registerSlashCommand({
     await docCommand(args.replace(/\s--dry-run\b/, ''), {
       config: ctx.config,
       workspace: ctx.workspace,
+      sessionId: a?.sessionId,
       write: ctx.write,
       client: a?.llm,
       policy: a?.policy,

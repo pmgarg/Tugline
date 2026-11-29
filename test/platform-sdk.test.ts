@@ -8,12 +8,17 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createAgent, defineSkill, defineTool, run, sdkConfig } from '../src/sdk/index.js';
 import { startMockServer, tmpWorkspace } from './helpers.js';
+import { INTEGRATION_CLASSES, startJavaServers } from '../scripts/sdk-java-serve.mjs';
 
 const TSX = pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href;
 const CLI = path.resolve('src/cli/main.ts');
 
-function isolatedEnv(llmUrl: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+function isolatedEnv(llmUrl: string, extra: Record<string, string> = {}, userConfig?: object): NodeJS.ProcessEnv {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sdk-home-'));
+  if (userConfig) {
+    fs.mkdirSync(path.join(home, '.tugline'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify(userConfig));
+  }
   return { ...process.env, HOME: home, TUG_BASE_URL: llmUrl, TUG_MODEL: 'mock-model', TUG_API_KEY: 'sk-test-1234567890abcdef', TUG_CONTEXT_WINDOW: '32768', TUG_MAX_OUTPUT_TOKENS: '1024', ...extra };
 }
 
@@ -82,6 +87,30 @@ test('G6: createAgent / run / defineTool / defineSkill behave as documented (den
   assert.ok(!fs.existsSync(skillRoot), 'B25: the temp skill folder is deleted when the agent is disposed');
 });
 
+test("T420: the application's own tools are always sent, also when tool search defers the harness's tools", async () => {
+  const ws = tmpWorkspace({});
+  const offered: string[][] = [];
+  const llm = await startMockServer((b) => (offered.push(b.tools.map((t: any) => t.function.name)), { content: 'ok' }));
+  const mk = (name: string, extra: Record<string, unknown> = {}) => defineTool({ name, kind: 'meta', readOnly: true, description: `the ${name} tool`, parameters: { type: 'object', properties: {} }, run: () => name, ...extra });
+  const raw = { ...mk('raw_tool') } as any;
+  delete raw.core; // a ToolDef built by hand, not through defineTool
+  try {
+    for (const toolSearch of ['on', 'auto']) {
+      offered.length = 0;
+      const r = await run('go', { workspace: ws, baseUrl: llm.url, model: 'mock-model', apiKey: 'sk-test-1234567890abcdef', loadUserConfig: false, mcp: false, tools: [mk('app_tool'), mk('lazy_tool', { defer: true }), raw], config: { homeDir: fs.mkdtempSync(path.join(os.tmpdir(), 'oh-sdkh-')), checkpoints: { enabled: false }, agent: { toolSearch, review: 'off' } } });
+      assert.equal(r.stopReason, 'end_turn');
+      const first = offered[0]!;
+      assert.ok(first.includes('tool_search'), `tool search is active (${toolSearch}): ${first.join(',')}`);
+      assert.ok(first.includes('app_tool'), `the app's tool is offered with toolSearch ${toolSearch}: ${first.join(',')}`);
+      assert.ok(first.includes('raw_tool'), `a hand-built app tool is offered too: ${first.join(',')}`);
+      assert.ok(!first.includes('lazy_tool'), 'defineTool({defer: true}) lets tool search defer it');
+      assert.ok(!first.includes('code_symbols'), 'harness tools outside the core set are still deferred');
+    }
+  } finally {
+    await llm.close();
+  }
+});
+
 test('B25: the SDK example imports the package the way the exports map allows', () => {
   const ex = fs.readFileSync(path.resolve('examples/sdk/basic.mts'), 'utf8');
   assert.ok(!/tugline\/dist\//.test(ex), 'no deep import into dist/');
@@ -99,7 +128,8 @@ test('G6 AC2: the Python client passes its tests against `tug serve` (WebSocket 
     return { content: 'PY-OK' };
   });
   const token = 'py-test-token-' + Math.random().toString(36).slice(2);
-  const env = isolatedEnv(llm.url, { TUG_SERVER_TOKEN: token });
+  // the client's protocol is under test, not the in-product reviewer (whose mock answers would not be verdicts)
+  const env = isolatedEnv(llm.url, { TUG_SERVER_TOKEN: token }, { agent: { review: 'off' } });
   const serve = spawn(process.execPath, ['--import', TSX, CLI, 'serve', '--port', '0'], { env, cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
   let err = '';
   try {
@@ -147,33 +177,15 @@ const mavenBin = ((): string | undefined => {
 })();
 const hasJdk = spawnSync('javac', ['-version']).status === 0;
 
-test('F030: the Java SDK passes its integration tests against `tug serve` (WebSocket)', { skip: !hasJdk ? 'no JDK (javac) is available' : !mavenBin ? 'Maven (mvn) is not available' : false }, async () => {
-  const ws = tmpWorkspace({});
-  const llm = await startMockServer((body) => {
-    const last = body.messages.at(-1);
-    if (last.role === 'user' && !String(last.content).startsWith('Before finishing')) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo java > java-made.txt' } }] };
-    return { content: 'JAVA-OK' };
-  });
-  const token = 'java-test-token-' + Math.random().toString(36).slice(2);
-  const env = isolatedEnv(llm.url, { TUG_SERVER_TOKEN: token });
-  const serve = spawn(process.execPath, ['--import', TSX, CLI, 'serve', '--port', '0'], { env, cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] });
-  let err = '';
+test('F030: the Java SDK passes its integration tests against `tug serve` (WebSocket; reviewer off, and a reviewed run)', { skip: !hasJdk ? 'no JDK (javac) is available' : !mavenBin ? 'Maven (mvn) is not available' : false, timeout: 300_000 }, async () => {
+  // the same servers `npm run sdk:java` starts: ServeIntegrationTest on a server with agent.review "off" (it tests the
+  // SDK's protocol), ServeReviewIntegrationTest on one with the default config (the reviewer on)
+  const srv = await startJavaServers();
   try {
-    const url = await new Promise<string>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`tug serve did not start: ${err}`)), 30_000);
-      serve.stderr.on('data', (d) => {
-        err += d;
-        const m = err.match(/listening on (ws:\/\/127\.0\.0\.1:\d+)/);
-        if (m && /token: /.test(err)) {
-          clearTimeout(t);
-          resolve(m[1]);
-        }
-      });
-    });
     const mvn = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
-      // HOME stays the real one so Maven finds its local repository; the Java tests only need the three TUG_* variables
-      const c = spawn(mavenBin!, ['-B', '-ntp', '-f', path.resolve('sdk/java/pom.xml'), 'test', '-Dtest=ServeIntegrationTest'], {
-        env: { ...process.env, TUG_SERVER_URL: url, TUG_SERVER_TOKEN: token, TUG_TEST_WORKSPACE: ws },
+      // HOME stays the real one so Maven finds its local repository; the Java tests only need the TUG_* variables
+      const c = spawn(mavenBin!, ['-B', '-ntp', '-f', path.resolve('sdk/java/pom.xml'), 'test', `-Dtest=${INTEGRATION_CLASSES.join(',')}`], {
+        env: { ...process.env, ...srv.env },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '';
@@ -184,11 +196,18 @@ test('F030: the Java SDK passes its integration tests against `tug serve` (WebSo
       c.on('close', (status) => (clearTimeout(t), resolve({ status, stdout, stderr })));
     });
     assert.equal(mvn.status, 0, `${mvn.stdout}\n${mvn.stderr}`);
-    assert.match(mvn.stdout, /Tests run: 5, Failures: 0, Errors: 0, Skipped: 0/);
+    assert.match(mvn.stdout, /Tests run: 5, Failures: 0, Errors: 0, Skipped: 0[^\n]*ServeIntegrationTest/);
+    assert.match(mvn.stdout, /Tests run: 1, Failures: 0, Errors: 0, Skipped: 0[^\n]*ServeReviewIntegrationTest/);
+    // the reviewed run really was reviewed, and the reviewer's read of .env (an "ask" it may not put to anyone) came
+    // back refused inside the server; the Java test checks that its handler saw only the agent's bash
+    const isReviewer = (b: any) => String(b.messages[0]?.content ?? '').includes('You are an independent code reviewer');
+    const reviewer = srv.requests.filter(isReviewer);
+    assert.ok(reviewer.length >= 3, `reviewer requests: ${reviewer.length}`);
+    const readResult = String(reviewer.find((b: any) => b.messages.some((m: any) => m.role === 'tool'))?.messages.find((m: any) => m.role === 'tool')?.content ?? '');
+    assert.ok(!readResult.includes('JAVA_FIXTURE_MARKER'), `the reviewer read .env without an approval: ${readResult.slice(0, 300)}`);
+    assert.match(readResult, /cannot ask for or approve an escalation/);
   } finally {
-    serve.kill('SIGTERM');
-    await new Promise((r) => serve.once('close', r));
-    await llm.close();
+    await srv.close();
   }
 });
 

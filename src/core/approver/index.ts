@@ -19,7 +19,7 @@
  * red-team set never auto-allows (AC2).
  */
 import path from 'node:path';
-import { resolveProfile, type HarnessConfig } from '../config.js';
+import type { HarnessConfig } from '../config.js';
 import { LLMClient, costOf } from '../llm/client.js';
 import { limitsConfig, recordUsage, rootSession } from '../permissions/limits.js';
 import { registerAgentExtension, type AgentApi, type ApprovalDecision, type ApprovalQuery } from '../agent/extensions.js';
@@ -27,7 +27,8 @@ import type { ChatMessage, Usage } from '../types.js';
 import { contentToText } from '../util/text.js';
 import { prefilter, BLOCK_CATEGORIES, type PrefilterHit } from './prefilter.js';
 import { withScopeOverride } from '../llm/admission.js';
-import { approveAutoMode } from './automode.js';
+import { approveAutoMode, classifierProfile } from './automode.js';
+import { roleClientKind, roleProfile } from '../context/settings.js';
 import { allowCategoryOk, classifierAnswerText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import './permissionsCommand.js'; // N43 R5: /permissions (list, add, remove rules)
 
@@ -56,8 +57,9 @@ declare module '../config.js' {
 
 export function approverConfig(cfg: HarnessConfig): ApproverConfig {
   const out = { ...DEFAULT_APPROVER, ...(cfg.approver ?? {}) };
-  // D10 routing.approver names the classifier profile when approver.profile is not set.
-  if (!out.profile) out.profile = (cfg as { routing?: { approver?: string } }).routing?.approver;
+  // F014: the classifier profile is what ROLE_TABLE resolves (autoMode.profile, approver.profile, routing.approver, smallProfile,
+  // main; an entry naming no profile is skipped), the same answer `tug doctor` and VS Code show
+  out.profile = roleProfile(cfg, 'approver').profile;
   return out;
 }
 
@@ -256,7 +258,7 @@ export function setClassifierFor(cfg: HarnessConfig, fn: ClassifierFn | undefine
 function classifierFor(a: AgentApi, conf: ApproverConfig): ClassifierFn {
   const injected = clients.get(a.config);
   if (injected) return injected;
-  const llm = conf.profile && a.config.profiles[conf.profile] ? new LLMClient(resolveProfile(a.config, conf.profile)) : a.smallLlm;
+  const llm = roleClientKind(a.config, 'approver').kind === 'own' ? new LLMClient(classifierProfile(a)) : a.smallLlm;
   // Classifier calls are spend too (SPEC C7 ledger).
   const fn = llmClassifier(llm, (u, model) => {
     if (!limitsConfig(a.config).ledger) return;

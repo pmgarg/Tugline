@@ -1058,6 +1058,7 @@
       toolMode: c?.toolMode || 'auto',
       vision: !!c?.vision,
       smallModel: c?.smallModel || '',
+      savedSmall: c?.smallModel || '',
       headers: (c?.headerNames || []).map((n) => ({ name: n, saved: true })),
       headersOpen: !!(c?.headerNames || []).length,
       savedCtx: c?.contextWindow || 0,
@@ -1109,7 +1110,8 @@
       maxOutputTokens: out ?? null,
       toolMode: d.toolMode,
       vision: d.vision,
-      smallModel: d.smallModel || '',
+      // F015: only a chosen small model is sent; Remove on a saved one sends null (clear); otherwise the key is left out (the saved value stays)
+      smallModel: d.smallModel || (d.savedSmall ? null : undefined),
       headers: d.headers.filter((h) => h.name.trim()).map((h) => (h.value === undefined || (h.saved && h.value === '') ? { name: h.name.trim() } : { name: h.name.trim(), value: h.value })),
     };
     for (const k of Object.keys(dr)) if (dr[k] === undefined) delete dr[k];

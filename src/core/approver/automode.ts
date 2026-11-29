@@ -53,6 +53,7 @@ import { archiveExtraction } from './extractors.js';
 import { classifyTwoStage, type ClassifierHints, type StageFn, type StageRecord } from './classifier.js';
 import { DEFAULT_TRANSCRIPT_LIMITS, type TranscriptLimits } from './transcript.js';
 import { hardenedGitSync } from '../context/worktreeGit.js';
+import { roleClientKind, roleProfile } from '../context/settings.js';
 import {
   DEFAULT_DENIAL_LIMITS,
   DENIAL_GUIDANCE,
@@ -72,7 +73,7 @@ import {
 // ------------------------------------------------------------ config
 
 export interface AutoModeConfig extends DenialLimits {
-  /** Model profile for the classifier (default: approver.profile, routing.approver, smallProfile, else the main model). */
+  /** Model profile for the classifier. Resolved by roleProfile(cfg, 'approver'): autoMode.profile, approver.profile, routing.approver, smallProfile, else the main model. */
   profile?: string;
   /** Local models: stage 1 must answer fast; a timeout is "unavailable" → the human, never an allow. */
   stage1TimeoutMs: number;
@@ -112,7 +113,9 @@ declare module '../config.js' {
 
 export function autoModeConfig(cfg: HarnessConfig): AutoModeConfig {
   const o = { ...DEFAULT_AUTO_MODE, ...(cfg.autoMode ?? {}) };
-  if (!o.profile) o.profile = (cfg as { approver?: { profile?: string } }).approver?.profile ?? (cfg as { routing?: { approver?: string } }).routing?.approver ?? cfg.smallProfile;
+  // F014: the classifier profile is what ROLE_TABLE resolves (autoMode.profile, approver.profile, routing.approver,
+  // smallProfile, main; an entry naming no profile is skipped), the same answer `tug doctor` and VS Code show
+  o.profile = roleProfile(cfg, 'approver').profile;
   for (const k of ['maxConsecutiveBlocks', 'maxTotalBlocks', 'maxConsecutiveUnavailable'] as const) if (!(Number.isFinite(o[k]) && o[k] >= 1)) o[k] = DEFAULT_AUTO_MODE[k];
   // a timeout below 1 s turns every call into "unavailable" (Qwen keeps the same floor)
   for (const k of ['stage1TimeoutMs', 'stage2TimeoutMs'] as const) if (!(Number.isFinite(o[k]) && o[k] >= 1000)) o[k] = DEFAULT_AUTO_MODE[k];
@@ -691,12 +694,22 @@ export function llmStageFn(llm: LLMClient, onUsage?: (u: Usage, model: string) =
   };
 }
 
+/**
+ * F014: the classifier's model (auto mode and the C3 approver), resolved only through ROLE_TABLE's roleProfile: the
+ * shared small client when the role resolves to smallProfile or (with no smallProfile) to the main profile, else the
+ * named profile.
+ */
+export function classifierProfile(a: Pick<AgentApi, 'config' | 'smallLlm'>): ModelProfile {
+  const { profile, kind } = roleClientKind(a.config, 'approver');
+  return kind === 'own' ? resolveProfile(a.config, profile) : { ...a.smallLlm.profile };
+}
+
 function stageFnFor(a: AgentApi, conf: AutoModeConfig): StageFn {
   const inj = injected.get(a.config);
   if (inj) return inj;
   const known = clients.get(a.config);
   if (known) return known;
-  const base: ModelProfile = conf.profile && a.config.profiles[conf.profile] ? resolveProfile(a.config, conf.profile) : { ...a.smallLlm.profile };
+  const base: ModelProfile = classifierProfile(a);
   const extra = conf.extraBody ?? (conf.thinking === 'off' ? thinkingOffBody(base) : {});
   const llm = new LLMClient({ ...base, temperature: 0, extraBody: { ...(base.extraBody ?? {}), ...extra } });
   const fn = llmStageFn(llm, (u, model) => {

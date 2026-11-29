@@ -188,7 +188,8 @@ test('T107 write_file reports the real number of lines', async () => {
 
 test('T120 a multi_edit that failed twice does not call the apply model', async () => {
   const ws = tmpWorkspace({ 'f.ts': 'const a = 1;\nconst b = 2;\n' });
-  const ctx = editCtx(ws, { cfg: { edit: { applyModel: 'rescue-model' } } });
+  // F014: the apply model names a configured profile (a name that is no profile leaves the apply model off)
+  const ctx = editCtx(ws, { cfg: { edit: { applyModel: 'rescue-model' }, profiles: { 'rescue-model': { baseUrl: 'http://127.0.0.1:9/v1', model: 'rescue' } } } });
   await readFileTool.run({ path: 'f.ts' }, ctx);
   const bad = { path: 'f.ts', edits: [{ old_string: 'const zzz = 1;', new_string: 'x' }, { old_string: 'const b = 2;', new_string: 'const b = 3;' }] };
   await assert.rejects(multiEditTool.run(bad, ctx), /not found/);

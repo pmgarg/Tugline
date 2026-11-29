@@ -221,6 +221,78 @@ test('F014: the agent serves each role with the profile the table names', async 
   }
 });
 
+/**
+ * F014: for every role, the profile the code really calls is the one roleProfile (what `tug doctor` and VS Code print)
+ * reports, also when a setting names a profile that does not exist (typos, removed profiles) at any place in a chain.
+ */
+test('F014: for every role the profile the code calls equals what roleProfile reports, including missing and typo profiles', async () => {
+  const { autoModeConfig, classifierProfile } = await import('../src/core/approver/automode.js');
+  const { approverConfig } = await import('../src/core/approver/index.js');
+  const { editConfig } = await import('../src/core/edit/config.js');
+  const { docsProfileName } = await import('../src/core/docs/llm.js');
+  const scenarios: Record<string, any> = {
+    'the reviewer probe: approver.profile typo, routing.approver big': { smallProfile: 'small', approver: { profile: 'typo-profile' }, routing: { approver: 'big' } },
+    'autoMode.profile typo, approver.profile big': { smallProfile: 'small', autoMode: { profile: 'nope' }, approver: { profile: 'big' } },
+    'autoMode.profile valid wins': { smallProfile: 'small', autoMode: { profile: 'verify' }, approver: { profile: 'big' } },
+    'smallProfile typo (every small role falls to main)': { smallProfile: 'smol', routing: { commit: 'big' } },
+    'a typo in every routing entry, valid smallProfile': { smallProfile: 'small', routing: Object.fromEntries(ROLE_TABLE.filter((r) => r.role !== 'main').map((r) => [r.role, `${r.role}-typo`])) },
+    'typos in the first entries of the long chains': { smallProfile: 'small', edit: { applyModel: 'ed-typo' }, docs: { profile: 'docs-typo' }, goal: { verifierModel: 'v-typo' }, routing: { editor: 'big', verifier: 'small', docs: 'nope', explore: 'big' } },
+    'routing names the main profile explicitly': { smallProfile: 'small', routing: { approver: 'default', summarizer: 'default', reviewer: 'big' } },
+    'nothing set': {},
+  };
+  for (const [name, extra] of Object.entries(scenarios)) {
+    const cfg: any = cfgWith(extra);
+    const agent = await Agent.create({ workspace: tmpWorkspace({}), config: cfg, mcp: false });
+    try {
+      const modelOf = (p: string) => cfg.profiles[p]!.model;
+      const reported = (role: string) => roleProfile(cfg, role).profile;
+      for (const r of ROLE_TABLE) {
+        const want = modelOf(reported(r.role));
+        const where = `${name}: ${r.role} (doctor: ${reported(r.role)} via ${roleProfile(cfg, r.role).source})`;
+        // the agent's own clients (compaction, auto-memory, explore, planner, commit and docs helpers, web extraction)
+        if (r.role === 'main') assert.equal(agent.llm.profile.model, want, where);
+        else assert.equal(agent.llmFor(r.role as any).profile.model, want, where);
+        if (r.role === 'approver') {
+          // both classifiers (auto mode's two stages and the C3 approver) build their client from classifierProfile
+          assert.equal(classifierProfile({ config: cfg, smallLlm: agent.smallLlm }).model, want, `${where}: classifier`);
+          assert.equal(autoModeConfig(cfg).profile, reported('approver'), `${where}: autoModeConfig`);
+          assert.equal(approverConfig(cfg).profile, reported('approver'), `${where}: approverConfig`);
+        }
+        if (r.role === 'editor') assert.equal(editConfig(cfg).applyModel, roleProfile(cfg, 'editor').source === 'main profile' ? undefined : reported('editor'), `${where}: apply model`);
+        if (r.role === 'docs') assert.equal(docsProfileName(cfg), reported('docs'), where);
+      }
+    } finally {
+      await agent.dispose();
+    }
+  }
+  // the probe's exact case: doctor says big, and big is what runs
+  const probe = cfgWith(scenarios['the reviewer probe: approver.profile typo, routing.approver big']);
+  assert.deepEqual([roleProfile(probe, 'approver').profile, roleProfile(probe, 'approver').source], ['big', 'routing.approver']);
+  // routing.verifier may name the small profile explicitly (the verifier never falls back to it by itself)
+  const v = cfgWith({ smallProfile: 'small', routing: { verifier: 'small' } });
+  assert.deepEqual([roleProfile(v, 'verifier').profile, roleProfile(v, 'verifier').source], ['small', 'routing.verifier']);
+  assert.equal(roleProfile(cfgWith({ smallProfile: 'small' }), 'verifier').profile, 'default');
+});
+
+test('F014: a role setting that names no configured profile is warned about (doctor, VS Code, agent start), saying what serves the role instead', async () => {
+  const { roleWarnings } = await import('../src/core/context/settings.js');
+  const cfg: any = cfgWith({ smallProfile: 'small', approver: { profile: 'typo-profile' }, routing: { approver: 'big', commit: 'gone' } });
+  const w = roleWarnings(cfg);
+  assert.equal(w.length, 2, w.join('\n'));
+  assert.match(w.find((x) => x.includes('typo-profile'))!, /^approver\.profile "typo-profile" names no configured profile and is ignored \(approver: big via routing\.approver\)$/);
+  assert.match(w.find((x) => x.includes('gone'))!, /routing\.commit "gone" .*commit: small via smallProfile/);
+  assert.deepEqual(roleWarnings(cfgWith({ smallProfile: 'small', routing: { commit: 'big' } })), []);
+  // a missing smallProfile is reported once, with every role it would have served
+  const s = roleWarnings(cfgWith({ smallProfile: 'smol' }));
+  assert.equal(s.length, 1);
+  assert.match(s[0]!, /^smallProfile "smol" names no configured profile.*summarizer: default via main profile.*approver: default via main profile/);
+  assert.match(roleSummary(cfg), /\nwarning: approver\.profile "typo-profile" names no configured profile/);
+  const logs: string[] = [];
+  const agent = await Agent.create({ workspace: tmpWorkspace({}), config: cfg, mcp: false, ui: { onEvent: (e) => void (e.type === 'notice' && logs.push(`${e.level} ${e.message}`)) } });
+  await agent.dispose();
+  assert.ok(logs.some((l) => /^warn model roles: approver\.profile "typo-profile"/.test(l)), logs.join('\n'));
+});
+
 test('F014: the VS Code status lines show each role with its profile and the setting that chose it', () => {
   const cfg = cfgWith({ smallProfile: 'small', routing: { verifier: 'verify' } });
   const lines = roleLines(cfg);
@@ -240,8 +312,8 @@ const CALL_SITES: Record<string, string> = {
   'src/cli/slash.ts': 'main: /btw answers from the conversation with the main model on purpose',
   'src/core/agent/agent.ts': 'main + completeAs(role) + completeWith(client, role) + summarizer/planner via llmFor',
   'src/core/agent/compaction.ts': 'summarizer (client passed in: llmFor("summarizer"))',
-  'src/core/approver/automode.ts': 'approver (approver.profile, routing.approver, smallProfile)',
-  'src/core/approver/index.ts': 'approver',
+  'src/core/approver/automode.ts': 'approver (classifierProfile: roleProfile(cfg, "approver"))',
+  'src/core/approver/index.ts': 'approver (classifierProfile: roleProfile(cfg, "approver"))',
   'src/core/automation/cascade/controller.ts': 'cascade: smallLlm, else main',
   'src/core/automation/recorder/replay.ts': 'replay: the client the caller gives',
   'src/core/docs/ask.ts': 'docs (docsModel)',
@@ -251,7 +323,7 @@ const CALL_SITES: Record<string, string> = {
   'src/core/docs/judge.ts': 'docs (docsModel)',
   'src/core/docs/llm.ts': 'docs: docs.profile, routing.docs, routing.explore, smallProfile, main',
   'src/core/docs/wiki.ts': 'docs (docsModel)',
-  'src/core/edit/applyModel.ts': 'editor (edit.applyModel, routing.editor)',
+  'src/core/edit/applyModel.ts': 'editor (editConfig: roleProfile(cfg, "editor"); off unless a setting names a profile)',
   'src/core/eval/arena.ts': 'judge: the arena judge profile the user names',
   'src/core/memory/memory.ts': 'summarizer (client passed in: llmFor("summarizer"))',
   'src/core/tools/web.ts': 'extract (ctx.llmFor("extract"))',
