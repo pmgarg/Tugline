@@ -612,10 +612,20 @@ export function credentialExfilHit(command: string, workspace: string, tool = 'b
 /** How many levels of `sh -c` / `$(…)` the prefilter looks into; a line nested deeper is a hit. */
 const NESTING_CAP = 4;
 
+export interface PrefilterOptions {
+  /**
+   * v1.8 ask-once: judge the scripts and recipes a package manager, make or task runner would run (the union of
+   * scriptBodies.ts, step T335). Default true (every mode's credential floor, the C3 approver, project allow-rule
+   * checks). Auto mode passes false: there a command that runs project-defined code asks the human once on its own
+   * (projectCode.ts) and the union is shown as information only.
+   */
+  scripts?: boolean;
+}
+
 /** Return the first block category this call hits, or null. Never returns "allow". */
-export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): PrefilterHit | null {
+export function prefilter(q: PrefilterQuery, workspace: string, depth = 0, opts: PrefilterOptions = {}): PrefilterHit | null {
   // one inventory of the workspace's manifests and makefiles for the whole call, nested scripts included (scriptBodies)
-  return withInventoryScope(() => prefilterOnce(q, workspace, depth));
+  return withInventoryScope(() => prefilterOnce(q, workspace, depth, opts));
 }
 
 /** Longest text the command checks scan; a longer command (or argument) escalates instead of being skipped (T336 r3). */
@@ -655,7 +665,7 @@ function lineDirs(norm: ReturnType<typeof normalizeCommand>, cwd: string): strin
   return [...dirs].slice(0, 8);
 }
 
-function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): PrefilterHit | null {
+function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number, opts: PrefilterOptions): PrefilterHit | null {
   const { input } = q;
   const ws = path.resolve(workspace);
   // 1. Things the policy itself says always need a human.
@@ -750,7 +760,7 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): Pre
       if (po.hit) return { category: 'security-weakening', reason: po.hit };
       for (const inner of po.nested) {
         if (depth >= NESTING_CAP) return { category: 'security-weakening', reason: `commands nested more than ${NESTING_CAP} levels deep cannot be checked` };
-        const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1);
+        const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1, opts);
         if (hit) return { category: hit.category, reason: `git runs \`${inner.slice(0, 80)}\`: ${hit.reason}` };
       }
     }
@@ -786,13 +796,13 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): Pre
       for (const inner of nestedShells) {
         if (/\$\(|`/.test(inner)) return { category: 'security-weakening', reason: 'nested shell whose code is built by command substitution' };
         for (const d of here) {
-          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1);
+          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1, opts);
           if (hit) return hit;
         }
       }
       for (const inner of new Set(norm.subst)) {
         for (const d of here) {
-          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1);
+          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1, opts);
           if (hit) return hit;
         }
       }
@@ -800,10 +810,10 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): Pre
     // T335: what `npm run X`, `npm test`, `yarn X`, `npm install` (lifecycle scripts) and `make T` run is in package.json
     // and the Makefile, not in the command line: each body is judged like a command, in the directory it runs in
     // (nested scripts too, capped); what cannot be determined fails closed
-    const sb = scriptBodies(cmd, cwd, ws);
+    const sb = opts.scripts === false ? { bodies: [] as ReturnType<typeof scriptBodies>['bodies'], unknown: undefined } : scriptBodies(cmd, cwd, ws);
     if (sb.bodies.length && depth >= NESTING_CAP) return { category: 'security-weakening', reason: `scripts nested more than ${NESTING_CAP} levels deep cannot be checked` };
     for (const b of sb.bodies) {
-      const hit = prefilter({ ...q, input: { ...input, command: b.body, cwd: b.cwd } }, workspace, depth + 1);
+      const hit = prefilter({ ...q, input: { ...input, command: b.body, cwd: b.cwd } }, workspace, depth + 1, opts);
       if (hit) return { category: hit.category, reason: `${b.where} runs \`${b.body.length > 80 ? b.body.slice(0, 80) + '…' : b.body}\`: ${hit.reason}` };
     }
     if (sb.unknown) return { category: 'security-weakening', reason: `what the command runs cannot be checked: ${sb.unknown}` };
@@ -872,7 +882,7 @@ function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): Pre
     if (cl.truncated) return { category: 'security-weakening', reason: `MCP tool ${q.tool} is given more commands than can be checked` };
     for (const [k, line] of cl.lines) {
       if (depth >= NESTING_CAP) return { category: 'security-weakening', reason: `MCP tool ${q.tool} runs commands nested too deeply to check` };
-      const hit = prefilter({ ...q, input: { tool: q.tool, kind: 'execute', command: line }, args: { command: line } }, workspace, depth + 1);
+      const hit = prefilter({ ...q, input: { tool: q.tool, kind: 'execute', command: line }, args: { command: line } }, workspace, depth + 1, opts);
       if (hit) return { category: hit.category, reason: `MCP tool ${q.tool} runs the command in "${k}": ${hit.reason}` };
     }
   }

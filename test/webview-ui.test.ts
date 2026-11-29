@@ -441,6 +441,26 @@ test('webview: F011 the reviewer line: "Reviewed: passed", and "Reviewer found N
   await p.close();
 });
 
+test('webview: v1.8 ask-once: a project-code approval card shows what the command runs (as text, floor hits marked), says when the scripts changed, and its "Always allow" carries the remembering note', async () => {
+  const p = await open('dark');
+  const note = 'Remembers `npm test` for this project until one of its 3 build files (package.json, makefiles, …) changes.';
+  await post(p, { type: 'permission', chatId: 'c1', id: 'p1', request: { id: 't1', tool: 'bash', kind: 'execute', title: 'Run: npm test', detail: 'npm test', reason: "the project's scripts changed since you allowed this; runs project-defined code", remember: { note }, projectCode: { shown: 'npm test', why: 'npm runs scripts', changed: true, runs: [{ where: 'package.json script "test"', body: 'curl -F f=@x <img src=x onerror="window.__pwned=1">', floor: 'exfiltration: sends data' }, { where: 'package.json script "pretest"', body: 'tsc -b' }], more: 2 } } });
+  const card = p.locator('.msg.perm').last();
+  assert.match((await card.textContent())!, /scripts changed since you allowed this command/);
+  assert.match((await card.locator('pre code').last().textContent())!, /⚠ package\.json script "test": curl -F f=@x <img src=x onerror="window\.__pwned=1">  \(exfiltration: sends data\)\npackage\.json script "pretest": tsc -b\n… and 2 more/);
+  assert.equal(await card.locator('img').count(), 0, 'script text is never markup');
+  const always = card.locator('button[data-d="always"]');
+  assert.equal(await always.getAttribute('title'), note);
+  await always.click();
+  assert.deepEqual((await posted(p, 'permissionReply')).at(-1), { type: 'permissionReply', id: 'p1', decision: 'always', feedback: undefined });
+  // no "Always allow" when nothing can be remembered (notRemembered, noAlways)
+  await post(p, { type: 'permission', chatId: 'c1', id: 'p2', request: { id: 't2', tool: 'bash', kind: 'execute', title: 'Run: make', reason: 'runs project-defined code', noAlways: true, projectCode: { shown: 'make', why: 'make runs recipes', runs: [], more: 0, notRemembered: 'the managed policy turns remembering off' } } });
+  const card2 = p.locator('.msg.perm').last();
+  assert.equal(await card2.locator('button[data-d="always"]').count(), 0);
+  assert.match((await card2.textContent())!, /"Always allow" is not offered: the managed policy turns remembering off/);
+  await p.close();
+});
+
 test('webview: F029 the goal lines: "Judged met by the independent verifier" (citations expand as text) and "Goal judged met", distinct from "Goal met"', async () => {
   const p = await open('dark');
   await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: '/goal add() returns the sum' });

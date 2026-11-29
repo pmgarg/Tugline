@@ -716,8 +716,15 @@
       for (let i = s; i <= eb && lines.length < 120; i++) lines.push(`<div class="ins">+ ${esc(b[i])}</div>`);
       diff = `<div class="diff">${lines.join('')}</div><div class="hint">The full diff is open in the editor.</div>`;
     }
-    const d = add(msg.chatId, 'perm', `<div class="ptitle">${ic('shield')}<span>${esc(r.title)}</span></div><div class="psub">Needs your approval${r.reason ? `: ${esc(r.reason)}` : ''}</div>${r.detail && !r.diff ? `<pre class="code"><code>${esc(r.detail)}</code></pre>` : ''}${diff}
-      <div class="row acts"><button data-d="allow">Allow</button>${r.noAlways || !r.suggestedRule ? '' : `<button class="secondary" data-d="always" title="${esc(`Adds the rule ${r.suggestedRule}`)}">Always allow</button>`}<button class="ghost" data-d="deny">Deny</button></div>
+    // v1.8 ask-once: a command that runs project-defined code shows what it runs (floor hits highlighted), why it asks
+    // again after a change, and an "Always allow" that remembers the command (no rule) until the build files change
+    const pc = r.projectCode;
+    const pcHtml = pc
+      ? `<div class="pcode">${pc.changed ? `<div class="hint warn">The project's scripts changed since you allowed this command.</div>` : ''}${pc.runs && pc.runs.length ? `<div class="hint">It runs:</div><pre class="code"><code>${pc.runs.map((x) => `${x.floor ? '⚠ ' : ''}${esc(x.where)}: ${esc(x.body)}${x.floor ? `  (${esc(x.floor)})` : ''}`).join('\n')}${pc.more > 0 ? `\n… and ${pc.more} more` : ''}</code></pre>` : ''}${pc.unknown ? `<div class="hint">Not everything it runs can be told: ${esc(pc.unknown)}</div>` : ''}${pc.notRemembered ? `<div class="hint">"Always allow" is not offered: ${esc(pc.notRemembered)}</div>` : ''}</div>`
+      : '';
+    const alwaysTitle = r.remember ? r.remember.note : r.suggestedRule ? `Adds the rule ${r.suggestedRule}` : '';
+    const d = add(msg.chatId, 'perm', `<div class="ptitle">${ic('shield')}<span>${esc(r.title)}</span></div><div class="psub">Needs your approval${r.reason ? `: ${esc(r.reason)}` : ''}</div>${r.detail && !r.diff ? `<pre class="code"><code>${esc(r.detail)}</code></pre>` : ''}${diff}${pcHtml}
+      <div class="row acts"><button data-d="allow">Allow</button>${r.noAlways || !(r.suggestedRule || r.remember) ? '' : `<button class="secondary" data-d="always" title="${esc(alwaysTitle)}">Always allow</button>`}<button class="ghost" data-d="deny">Deny</button></div>${r.remember && !r.noAlways ? `<div class="hint">${esc(r.remember.note)}</div>` : ''}
       <input class="fb" placeholder="Or tell the agent what to do instead" aria-label="Instructions instead">`);
     d.dataset.pid = msg.id;
     d.querySelectorAll('button').forEach((b) => (b.onclick = () => {

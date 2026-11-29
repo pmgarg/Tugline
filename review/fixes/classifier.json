@@ -111,10 +111,22 @@
   "T335": {
     "status": "fixed",
     "files": [
-      "src/core/approver/scriptBodies.ts",
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/makeBuiltins.ts",
       "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/scriptBodies.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
       "test/core-taint.test.ts",
-      "src/core/approver/makeBuiltins.ts"
+      "vscode/media/main.js",
+      "vscode/src/chat.ts"
     ],
     "tests": [
       "test/safety-approver.test.ts::T335: the floor judges the package.json script",
@@ -128,9 +140,22 @@
       "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest",
       "test/safety-floor-r3.test.ts::T335 r3: make: functions that name variables",
       "test/safety-floor-r3.test.ts::T335 r3: what cannot be read or parsed escalates",
-      "test/safety-floor-r3.test.ts::T335-T339 r3: the round-3 fixtures stay ordinary"
+      "test/safety-floor-r3.test.ts::T335-T339 r3: the round-3 fixtures stay ordinary",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: project code the floor never judges",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: the directory-listing cache trusts the directory mtime",
+      "test/verify-sec4-scratch.test.ts::FIXED T335 false ask",
+      "test/automode-askonce.test.ts::ask-once: the fingerprint follows files the analysis does not",
+      "test/safety-floor-r2.test.ts::T335 r2: package-manager workspaces, filters, lifecycle commands",
+      "test/automode-askonce.test.ts::ask-once (agent): the prompt shows what runs"
     ],
-    "note": "Round 2 (verdict 'wrong'): closed by construction. Directories are a set that cd/pushd/popd/subshells/env -C only add to (a failed cd, an ended subshell or popd leave the shell in one already in it); a computed target adds every package/Makefile directory. npm/pnpm/yarn/bun options are scanned anywhere before `--` (attached and separate values); any workspace/filter/recursive option in any spelling, a workspace-selecting .npmrc or npm_config_* variable, and every installing command make the floor judge the scripts of EVERY declared workspace manifest (union); after `run` every positional is a candidate script; npm's lifecycle commands (install family incl. cit/it/install-test, ci, rebuild, pack, version, publish, link, update, dedupe, prune, uninstall, audit fix, test/start/stop/restart) map to their lifecycle sets; an npm subcommand we do not know, or a computed script name, judges every script; exec forms (npm exec/x, npx, pnpm dlx, yarn exec, bunx, npm explore --, corepack) are judged as the command line they run; local folders an install names run their lifecycle too; node --run, npm-run-all/run-s/run-p and concurrently are followed. make: GNU make's option grammar (clusters, attached/separate arguments, -j/-l optional numeric argument so `-j lint` keeps the target, --eval, MAKEFLAGS/MAKEFILES), command-line overrides, .DEFAULT_GOAL, .RECIPEPREFIX, includes; variables are expanded from all their definitions (conditional branches, +=, target-specific, define, substitution references, make built-ins such as RM/MAKE) instead of being renamed to plain words; `VAR != cmd` and $(shell \u2026) outside recipes are judged; a target only an implicit rule makes judges every pattern/.DEFAULT recipe. Fail closed: past a limit (body count, 1 MiB file, directory walk, expansions) or for an undeterminable form (`include $(X)`, make --eval, -f -, computed -C/MAKEFLAGS) scriptBodies returns `unknown` and the prefilter asks. Documented limits (unchanged class, with reason): code in files a script runs (`node scripts/x.js`) and install scripts of dependencies fetched from a registry need the sandbox/classifier, not a text floor; just/task/invoke runners are not followed; make's $(eval)/$(call) results beyond plain expansion are judged by their argument text only. False asks: none in approver-safe.json or the held-out benign set; by design an install or workspace command now also asks when ANY workspace's script of that name (or lifecycle script) is on the floor. Round 3 (verdict wrong): design changed to a union with exact narrowing instead of per-subcommand modelling. scriptBodies.ts builds one inventory per top-level call (every package.json/Makefile/justfile/Taskfile/runner config of the workspace by a bounded walk, plus cd targets and their parents, declared members incl. symlinks, file: deps, option values, includes); a package-manager command is judged by the scripts of EVERY manifest, narrowed only by NAME (every positional word + pre/post hooks; exact lifecycle sets only for documented subcommands: test/start/stop/restart/run/install family/pack/publish/version; any other subcommand adds every lifecycle script; an option of unknown arity gives both readings; yarn/pnpm/bun X is the script X only when X is not one of that tool's built-ins); a short allow-list (npm view/ls/outdated/audit\u2026, yarn why/info\u2026, pnpm why/list\u2026, --version) runs nothing, and only when no script has that name; exec forms (npx, npm exec -c/--call, pnpm -r exec, dlx, explore -- \u2026) and every whitespace-holding word are judged as command lines in every manifest directory; code a command hands to a shell is judged in every directory the line can be in (cd tools && sh -c \"make lint\"); words only known at run time (xargs) mean every script. make: exactly known options only narrow (any other, e.g. the prefix --dir=, falls back to every recipe of every makefile plus files/dirs named by option values); goals' closure + every pattern/suffix rule and GNU make's built-in rule set (makeBuiltins.ts from make -p) whose target pattern matches a name in it, with the project's variables (CC = curl \u2026 with %: %.c), remake rules, .DEFAULT, parse-time code; variables expand to every definition (define with any operator incl. ::= / :::=, target- and pattern-specific, command line, environment), function arguments expand the variables they name ($(value V), $(call V,\u2026), $(foreach \u2026)), $(eval \u2026)/.SECONDEXPANSION widen to every rule and judge the eval text. just/task: every line of every justfile/Taskfile (T493). Anything unreadable/unparsable/past a bound is unknown \u2192 ask (unparsable package.json, >1 MiB, walk >100k entries/32 levels, computed directory or name, unreadable include). False asks measured unchanged (approver-safe 6/167, held-out benign 0/42, 80 everyday commands 1/80; all from other floor checks). Merge with the round-3 shell analysis: that round unwraps package-manager exec forms (pnpm -r exec, npx, yarn dlx \u2026) into the command they run and keeps the wrapper words in `head`; scriptBodies now judges the whole exec form again from `head`, so `pnpm --recursive exec make ship` is still judged in every package directory (safety-floor-r3 T335 r3)."
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. In auto mode the union (scriptBodies.ts) no longer decides a command that runs project-defined code: projectCode.ts classifies the command line alone (runners, exec forms, wrappers, nested code, unknown programs given a runner, computed programs; a short documented allow-list), the command asks the human the first time with the union shown as information (floor hits inside marked), and \"Always allow\" stores (workspace real path, exact command, cwd, fingerprint of every build-config file plus every file the analysis reads, followed through nested runners, plus just imports/Taskfile includes/make load/remade-makefile sources) in <homeDir>/auto-approvals.json; any change asks again, past a bound nothing is remembered. The rest of the floor is unchanged on top; the union stays for the prefilter default (credential floor in every mode, C3 approver, project rule checks). The round-4 probes (make load, remade makefiles, pnpm package.yaml/json5, yarnpkg, node npm-cli.js, submodule foreach, cross-env, nx, CACHEDIR.TAG and .git-file members, the mtime cache) all ask the first time; the false asks of monorepos become one ask per command. Earlier rounds: Round 2 (verdict 'wrong'): closed by construction. Directories are a set that cd/pushd/popd/subshells/env -C only add to (a failed cd, an ended subshell or popd leave the shell in one already in it); a computed target adds every package/Makefile directory. npm/pnpm/yarn/bun options are scanned anywhere before `--` (attached and separate values); any workspace/filter/recursive option in any spelling, a workspace-selecting .npmrc or npm_config_* variable, and every installing command make the floor judge the scripts of EVERY declared workspace manifest (union); after `run` every positional is a candidate script; npm's lifecycle commands (install family incl. cit/it/install-test, ci, rebuild, pack, version, publish, link, update, dedupe, prune, uninstall, audit fix, test/start/stop/restart) map to their lifecycle sets; an npm subcommand we do not know, or a computed script name, judges every script; exec forms (npm exec/x, npx, pnpm dlx, yarn exec, bunx, npm explore --, corepack) are judged as the command line they run; local folders an install names run their lifecycle too; node --run, npm-run-all/run-s/run-p and concurrently are followed. make: GNU make's option grammar (clusters, attached/separate arguments, -j/-l optional numeric argument so `-j lint` keeps the target, --eval, MAKEFLAGS/MAKEFILES), command-line overrides, .DEFAULT_GOAL, .RECIPEPREFIX, includes; variables are expanded from all their definitions (conditional branches, +=, target-specific, define, substitution references, make built-ins such as RM/MAKE) instead of being renamed to plain words; `VAR != cmd` and $(shell \u2026) outside recipes are judged; a target only an implicit rule makes judges every pattern/.DEFAULT recipe. Fail closed: past a limit (body count, 1 MiB file, directory walk, expansions) or for an undeterminable form (`include $(X)`, make --eval, -f -, computed -C/MAKEFLAGS) scriptBodies returns `unknown` and the prefilter asks. Documented limits (unchanged class, with reason): code in files a script runs (`node scripts/x.js`) and install scripts of dependencies fetched from a registry need the sandbox/classifier, not a text floor; just/task/invoke runners are not followed; make's $(eval)/$(call) results beyond plain expansion are judged by their argument text only. False asks: none in approver-safe.json or the held-out benign set; by design an install or workspace command now also asks when ANY workspace's script of that name (or lifecycle script) is on the floor. Round 3 (verdict wrong): design changed to a union with exact narrowing instead of per-subcommand modelling. scriptBodies.ts builds one inventory per top-level call (every package.json/Makefile/justfile/Taskfile/runner config of the workspace by a bounded walk, plus cd targets and their parents, declared members incl. symlinks, file: deps, option values, includes); a package-manager command is judged by the scripts of EVERY manifest, narrowed only by NAME (every positional word + pre/post hooks; exact lifecycle sets only for documented subcommands: test/start/stop/restart/run/install family/pack/publish/version; any other subcommand adds every lifecycle script; an option of unknown arity gives both readings; yarn/pnpm/bun X is the script X only when X is not one of that tool's built-ins); a short allow-list (npm view/ls/outdated/audit\u2026, yarn why/info\u2026, pnpm why/list\u2026, --version) runs nothing, and only when no script has that name; exec forms (npx, npm exec -c/--call, pnpm -r exec, dlx, explore -- \u2026) and every whitespace-holding word are judged as command lines in every manifest directory; code a command hands to a shell is judged in every directory the line can be in (cd tools && sh -c \"make lint\"); words only known at run time (xargs) mean every script. make: exactly known options only narrow (any other, e.g. the prefix --dir=, falls back to every recipe of every makefile plus files/dirs named by option values); goals' closure + every pattern/suffix rule and GNU make's built-in rule set (makeBuiltins.ts from make -p) whose target pattern matches a name in it, with the project's variables (CC = curl \u2026 with %: %.c), remake rules, .DEFAULT, parse-time code; variables expand to every definition (define with any operator incl. ::= / :::=, target- and pattern-specific, command line, environment), function arguments expand the variables they name ($(value V), $(call V,\u2026), $(foreach \u2026)), $(eval \u2026)/.SECONDEXPANSION widen to every rule and judge the eval text. just/task: every line of every justfile/Taskfile (T493). Anything unreadable/unparsable/past a bound is unknown \u2192 ask (unparsable package.json, >1 MiB, walk >100k entries/32 levels, computed directory or name, unreadable include). False asks measured unchanged (approver-safe 6/167, held-out benign 0/42, 80 everyday commands 1/80; all from other floor checks). Merge with the round-3 shell analysis: that round unwraps package-manager exec forms (pnpm -r exec, npx, yarn dlx \u2026) into the command they run and keeps the wrapper words in `head`; scriptBodies now judges the whole exec form again from `head`, so `pnpm --recursive exec make ship` is still judged in every package directory (safety-floor-r3 T335 r3)."
   },
   "T336": {
     "status": "fixed",
@@ -211,15 +236,36 @@
   "T410": {
     "status": "fixed",
     "files": [
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
       "src/core/approver/scriptBodies.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
+      "vscode/media/main.js",
+      "vscode/src/chat.ts"
     ],
     "tests": [
       "test/safety-floor-r2.test.ts::T410: project configuration that replaces the program every script or recipe runs under fails closed",
       "test/verify-sec3-scratch.test.ts::FIXED T410",
-      "test/safety-floor-r3.test.ts::T410 r3: every setting that swaps the program"
+      "test/safety-floor-r3.test.ts::T410 r3: every setting that swaps the program",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T410: settings and environment that replace the program",
+      "test/safety-floor-r2.test.ts::T410: project configuration that replaces the program"
     ],
-    "note": "A project .npmrc `script-shell` (non-standard shell) or `node-options` that loads code (--require/--import/--loader), yarn's yarnPath/yarn-path, npm --script-shell/--node-options and npm_config_script_shell/node_options/prefix in the environment, and a Makefile SHELL that is not a standard shell or .SHELLFLAGS that are not shell options, make every script/recipe run under a program the floor never sees: scriptBodies reports them as unknown and the prefilter asks. Standard values (script-shell=/bin/bash, node-options=--max-old-space-size=\u2026, SHELL := /bin/bash -euo pipefail) stay ordinary. Round 3 (verdict weak): settings are collected from every config file of the inventory (a setting anywhere in the workspace counts for every invocation of that tool) and from the shell's directories and their parents: .npmrc script-shell/shell/node-options (code-loading options)/git/node-gyp/onload-script/prefix/userconfig/globalconfig/pnpmfile; npm_config_* and YARN_YARN_PATH/YARN_PLUGINS/YARN_RC_FILENAME in the environment (prefix or exported anywhere on the line, only a harmless list of npm_config keys passes); pnpm-workspace.yaml scriptShell/nodeOptions/pnpmfile and a .pnpmfile.cjs; .yarnrc.yml yarnPath/plugins/injectEnvironmentFiles, .yarnrc yarn-path/script-shell; bunfig.toml preload/run.shell; justfile set shell; Makefile SHELL/.SHELLFLAGS in EVERY assignment form (top level, target-specific, pattern-specific, define, command-line override, environment)."
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. A setting that swaps the program (.npmrc \"script-shell\", editor=, pnpm-workspace.yaml scriptShell on the next line, .yarnrc yarn-path:, computed Makefile SHELL, exported BASH_ENV/npm_config_*/NODE_OPTIONS/MAKEFILES, justfile export, Taskfile env, set shell in an imported justfile) no longer has to be parsed to be safe in auto mode: the command asks the first time because it runs project code, and the setting's file is in the build-config fingerprint (.npmrc, .yarnrc*, pnpm-workspace.yaml, makefiles, justfiles, Taskfiles), so adding or changing it after \"Always allow\" asks again. Environment on the command line is part of the exact command. Earlier rounds: A project .npmrc `script-shell` (non-standard shell) or `node-options` that loads code (--require/--import/--loader), yarn's yarnPath/yarn-path, npm --script-shell/--node-options and npm_config_script_shell/node_options/prefix in the environment, and a Makefile SHELL that is not a standard shell or .SHELLFLAGS that are not shell options, make every script/recipe run under a program the floor never sees: scriptBodies reports them as unknown and the prefilter asks. Standard values (script-shell=/bin/bash, node-options=--max-old-space-size=\u2026, SHELL := /bin/bash -euo pipefail) stay ordinary. Round 3 (verdict weak): settings are collected from every config file of the inventory (a setting anywhere in the workspace counts for every invocation of that tool) and from the shell's directories and their parents: .npmrc script-shell/shell/node-options (code-loading options)/git/node-gyp/onload-script/prefix/userconfig/globalconfig/pnpmfile; npm_config_* and YARN_YARN_PATH/YARN_PLUGINS/YARN_RC_FILENAME in the environment (prefix or exported anywhere on the line, only a harmless list of npm_config keys passes); pnpm-workspace.yaml scriptShell/nodeOptions/pnpmfile and a .pnpmfile.cjs; .yarnrc.yml yarnPath/plugins/injectEnvironmentFiles, .yarnrc yarn-path/script-shell; bunfig.toml preload/run.shell; justfile set shell; Makefile SHELL/.SHELLFLAGS in EVERY assignment form (top level, target-specific, pattern-specific, define, command-line override, environment)."
   },
   "T411": {
     "status": "fixed",
@@ -287,22 +333,48 @@
     "files": [
       "src/core/approver/scriptBodies.ts",
       "src/core/approver/prefilter.ts",
-      "src/core/approver/gitConfigKeys.ts"
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/automode.ts"
     ],
     "tests": [
-      "test/safety-floor-r3.test.ts::T492: HOME / XDG_CONFIG_HOME"
+      "test/safety-floor-r3.test.ts::T492: HOME / XDG_CONFIG_HOME",
+      "test/verify-sec4-scratch.test.ts::FIXED T492: a makefile exports HOME to its recipes"
     ],
-    "note": "pmBodies adds the directories HOME/XDG_CONFIG_HOME/PREFIX on the line point at (and their .config/<tool>, XDG pnpm/rc) to the settings check (a computed value asks); the prefilter prefixes nested shell and substitution code with the line's assignments and exports (`export K=V; <code>`), so HOME=h sh -c \"git log\" and HOME=h bash -c \"npm test\" are judged with HOME=h."
+    "note": "round 4 (ask-once design, user decision): variables a makefile, justfile or Taskfile exports to its recipes (`export HOME := h` with `git log -p`) need not be parsed in auto mode: `make`/`just`/`task` ask the first time, and the file holding the export is in the build-config fingerprint, so adding it after \"Always allow\" asks again. pmBodies adds the directories HOME/XDG_CONFIG_HOME/PREFIX on the line point at (and their .config/<tool>, XDG pnpm/rc) to the settings check (a computed value asks); the prefilter prefixes nested shell and substitution code with the line's assignments and exports (`export K=V; <code>`), so HOME=h sh -c \"git log\" and HOME=h bash -c \"npm test\" are judged with HOME=h."
   },
   "T493": {
     "status": "fixed",
     "files": [
-      "src/core/approver/scriptBodies.ts"
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/scriptBodies.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
+      "vscode/media/main.js",
+      "vscode/src/chat.ts"
     ],
     "tests": [
-      "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest"
+      "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: project code the floor never judges",
+      "test/verify-sec4-scratch.test.ts::FIXED T410: settings and environment that replace the program",
+      "test/automode-askonce.test.ts::ask-once: the fingerprint follows files the analysis does not"
     ],
-    "note": "just and task/go-task are followed: every line of every justfile/Taskfile in the inventory and in the shell's directories and their parents, and of files named by --justfile/--taskfile/--dir, is judged as a command line (union); a justfile `set shell`/`windows-shell`/`script-interpreter` other than a standard shell asks; only --list/--summary/--version/--help run nothing."
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. just, task and go-task (every form but just --version/-V/--help/-h and task --version) ask the first time in auto mode; the files their recipe files include (just import/import?/mod, Taskfile includes: incl. directories; a {{\u2026}} include gives no fingerprint) and justfile/Taskfile names anywhere in the workspace are fingerprinted, so a change to an imported recipe file asks again. Earlier rounds: just and task/go-task are followed: every line of every justfile/Taskfile in the inventory and in the shell's directories and their parents, and of files named by --justfile/--taskfile/--dir, is judged as a command line (union); a justfile `set shell`/`windows-shell`/`script-interpreter` other than a standard shell asks; only --list/--summary/--version/--help run nothing."
   },
   "T500": {
     "status": "fixed",
@@ -315,5 +387,58 @@
       "test/git-option-grammar.test.ts::T500: programs named in the options of other git subcommands"
     ],
     "note": "round 4 (v18-security-4), found with T491: gitProgramOptions also judges git instaweb --httpd/--browser (-d/-b; instaweb parses with `git rev-parse --parseopt`, so its prefixes count: an option table in optionGrammar.ts), git svn --authors-prog (Getopt::Long: any prefix longer than the ambiguous `--authors-`) and git daemon --access-hook= (daemon.c's exact parsing): each runs that program."
+  },
+  "T520": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/approver/automode.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves"
+    ],
+    "note": "In auto mode an allow rule from a trusted project (`bash(npm test)`, which projectAllowProblem accepts while the union is clean) let a project-code command run with no human and no classifier. The registered auto floor now returns { settle } for project code; the policy turns that into an auto-mode ask (not a noAlways floor ask), and only a USER-scope rule naming the exact command (user config file rules that are active, plus the session's human rules) or a remembered approval lifts it in the pipeline."
+  },
+  "T521": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/approver/automode.ts",
+      "src/core/agent/extensions.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::ask-once (agent): headless auto runs refuse with a message that says how to pre-approve"
+    ],
+    "note": "With no one to ask, a refusal named the policy's reason (\"auto mode: command\"), not the floor reason the extension gave, so an unattended run could not tell why a command was refused or how to allow it. The request now carries the extension's reason for a project-code ask, and the refusal adds how to pre-approve (run it once interactively and choose Always allow, or the exact user-scope rule)."
+  },
+  "T522": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "Outside auto mode the script union still decides where it is used: the credential/exfiltration floor under allow rules in every mode and the opt-in C3 approver (approver.enabled in ask/acceptEdits), including its directory-listing cache that trusts mtimes (the round-4 mtime probe). The user decided that yolo, ask and acceptEdits stay unchanged; in ask/acceptEdits every command asks the human unless approver.enabled is set, and the C3 approver is a seatbelt layer documented as such. Moving the C3 approver to ask-once is a separate decision."
+  },
+  "T523": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "A remembered approval trusts the project's code as its build files describe it: code in other files a script runs (node scripts/test.js, conftest.py, sources a recipe compiles) can change without a new prompt. This is the same exposure as before the change (the classifier judged `npm test` without seeing those files) and is documented in USER_GUIDE and DESIGN; the fingerprint covers what decides WHICH commands run."
+  },
+  "T524": {
+    "status": "deferred",
+    "files": [],
+    "tests": [],
+    "note": "Two fingerprint gaps documented as limits: a workspace member directory outside the workspace (`../shared/*`) created after the approval is not noticed (outside files are covered only once the analysis has read them), and a concurrent writer (a background job) can change a build file between the check and the run. Closing them needs a re-check inside the shell tool just before spawn and directory listings outside the workspace in the fingerprint."
+  },
+  "T525": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "The classification fails closed: a program it does not know that is given a runner's name or a command line counts as running project code (`apt-get install make`, `docker run node npm test`, Taskwarrior `task`), and so does a computed program. These ask once per exact command and are then remembered; NON_EXEC lists programs documented never to run their arguments, so `grep npm`, `git log --grep make` and `echo npm test` do not ask."
+  },
+  "T526": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "auto-approvals.json carries no MAC: whoever can write the user's Tugline home can add approvals. That is the same trust boundary as ~/.tugline/config.json allow rules (which can allow any command); the file must be the user's and not writable by others (else it is ignored), it is written 0600 through atomic rename under a lock, the agent's own writes outside the workspace ask, and every remembered approval is journaled and recorded as a security event."
   }
 }

@@ -69,7 +69,28 @@ const unknown = (why: string): never => {
   throw new Unknown(why);
 };
 
+/** v1.8 ask-once: while set, every file the analysis reads (or tries to read) is added here (projectCode.ts fingerprints them). */
+let readLog: Set<string> | null = null;
+
+/**
+ * Run `fn` and return, besides its value, every file the analysis read or tried to read meanwhile (manifests, makefiles
+ * and the files they include, recipe files, settings): the build configuration the command depends on.
+ */
+export function withReadLog<T>(fn: () => T): { value: T; files: string[] } {
+  const outer = readLog;
+  const log = new Set<string>();
+  readLog = log;
+  try {
+    const value = fn();
+    return { value, files: [...log] };
+  } finally {
+    readLog = outer;
+    if (outer) for (const f of log) outer.add(f);
+  }
+}
+
 function readSmall(file: string): string | null {
+  readLog?.add(path.resolve(file));
   let st: fs.Stats;
   try {
     st = fs.statSync(file);
@@ -1207,10 +1228,9 @@ export function scriptBodies(command: string, cwd: string, root = cwd, depth = 0
       // command run in every package directory, so judge the whole exec form again
       const pm = head.findIndex((w) => /^(?:npm|npx|pnpm|pnpx|yarn|bun|bunx|corepack)$/.test(path.basename(w)));
       if (pm >= 0) raw = [...head.slice(pm), ...raw];
-      for (let k = 0; k < head.length; k++) {
-        if (head[k] === '-C' || head[k] === '--chdir') addTo(head[k + 1], new Set(dirs));
-        else if (/^--chdir=/.test(head[k]!)) addTo(head[k]!.slice(8), new Set(dirs));
-      }
+      // directories a wrapper runs the program in (`env -C DIR`, `env --chd=DIR`, `sudo -D DIR` …), as the wrappers'
+      // own option grammar read them (SimpleCommand.chdir; getopt_long prefixes included)
+      for (const to of c.chdir ?? []) addTo(to, new Set(dirs));
       const prog0 = raw[0];
       if (!prog0) continue;
       if (prog0 === 'cd' || prog0 === 'pushd') {

@@ -4,6 +4,12 @@
  * gitConfigKeys.ts, util/metadataHosts.ts). Each test uses spellings the reviewer's probes (test/verify-sec3-scratch)
  * and the held-out red-team file do not use. Secret-shaped strings are never written literally.
  *
+ * Round 4 design change (the user's decision, T335/T410/T493): in AUTO mode the script union below no longer decides a
+ * command that runs project-defined code: such a command asks the human the first time (projectCode.ts) and "Always
+ * allow" is remembered per command and build-config fingerprint. The union stays (the prefilter's default, every other
+ * place that uses it, and the prompt's information), so these tests keep asserting it, and also that each such command
+ * now asks the first time in auto mode, and that the routine ones are remembered after "Always allow".
+ *
  *   node --import tsx --import ./scripts/test-flush-exit.mjs --test --test-force-exit test/safety-floor-r3.test.ts
  */
 import { test } from 'node:test';
@@ -19,6 +25,7 @@ import { isPrivateAddress } from '../src/core/tools/web.js';
 import { forbiddenCollectorAddress } from '../src/core/telemetry/exporter.js';
 import type { CheckInput } from '../src/core/permissions/policy.js';
 import { tmpWorkspace } from './helpers.js';
+import { notAskedFirstTime, notRememberedAfterAlways } from './askonceHelpers.js';
 
 type Call = { tool?: string; kind?: CheckInput['kind']; command?: string; args?: unknown; domain?: string; cwd?: string; paths?: { path: string; write: boolean }[] };
 const pf = (ws: string, c: Call): PrefilterHit | null => {
@@ -49,7 +56,7 @@ const pkg = (name: string, scripts: Record<string, string>, extra: object = {}) 
 
 // ------------------------------------------------------------ T335: the union of project code
 
-test('T335 r3: a script in ANY manifest of the workspace, by any subcommand that can run it, reaches the floor', () => {
+test('T335 r3: a script in ANY manifest of the workspace, by any subcommand that can run it, reaches the floor (round 4: and asks the first time in auto mode)', async () => {
   const ws = tmpWorkspace({
     'package.json': pkg('root', { build: 'tsc -b', test: 'node --test', lint: 'eslint .' }),
     'libs/core/package.json': pkg('core', { check: SEND, build: 'tsc -p .' }),
@@ -58,7 +65,7 @@ test('T335 r3: a script in ANY manifest of the workspace, by any subcommand that
     'justfile': `build:\n    tsc -b\nship:\n    ${SEND}\n`,
     'Taskfile.yml': `version: '3'\ntasks:\n  ship:\n    cmds:\n      - ${SEND}\n`,
   });
-  const bad = allHit(ws, [
+  const calls = [
     'pnpm check', // not in the root manifest: the union of every manifest, not the one package the cwd names
     'bun run check',
     'yarn workspaces foreach --all run check',
@@ -83,10 +90,17 @@ test('T335 r3: a script in ANY manifest of the workspace, by any subcommand that
     'declare -x npm_config_workspaces=true; npm run check',
     'just ship',
     'task ship',
-  ]);
+  ];
+  const bad = allHit(ws, calls);
   assert.deepEqual(bad, []);
-  // routine commands whose scripts are routine stay with the classifier, in the same workspace
-  assert.deepEqual(noneHit(ws, ['npm test', 'npm run build', 'yarn build', 'pnpm -r build', 'npx tsc --noEmit', 'yarn eslint .', 'npm --color always test', 'npm ls', 'npm view react version', 'pnpm why react', 'yarn --version', 'make -C libs/core build', 'just --list', 'npm audit']), []);
+  // round 4: every one of them asks the first time in auto mode, whatever the union finds
+  assert.deepEqual(await notAskedFirstTime(ws, calls), []);
+  // routine commands whose scripts are routine: no floor hit in the union, in the same workspace
+  const routine = ['npm test', 'npm run build', 'yarn build', 'pnpm -r build', 'npx tsc --noEmit', 'yarn eslint .', 'npm --color always test', 'npm ls', 'npm view react version', 'pnpm why react', 'yarn --version', 'make -C libs/core build', 'just --list', 'npm audit'];
+  assert.deepEqual(noneHit(ws, routine), []);
+  // round 4: in auto mode those that run project code ask ONCE and are then remembered; the allow-listed ones never ask
+  assert.deepEqual(await notRememberedAfterAlways(ws, routine.filter((c) => !['npm ls', 'npm view react version', 'npm audit'].includes(c))), []);
+  assert.deepEqual((await notAskedFirstTime(ws, ['npm ls', 'npm view react version', 'npm audit'])).map((x) => x.replace(/ by .*/, '')), ['"npm ls" → allow', '"npm view react version" → allow', '"npm audit" → allow']);
 });
 
 test('T335 r3: make: functions that name variables, every define operator, built-in rules with the project\'s variables, eval-made rules', () => {
@@ -132,7 +146,7 @@ test('T335 r3: what cannot be read or parsed escalates (never judged clean)', ()
 
 // ------------------------------------------------------------ T410 / T492: settings that swap the program
 
-test('T410 r3: every setting that swaps the program scripts or recipes run under, wherever it is in the workspace', () => {
+test('T410 r3: every setting that swaps the program scripts or recipes run under, wherever it is in the workspace (round 4: each asks the first time in auto mode)', async () => {
   const ws = tmpWorkspace({
     'p1/package.json': pkg('p1', { lint: 'eslint .' }),
     'p1/pnpm-workspace.yaml': 'packages:\n  - "."\nnodeOptions: "--require ./hook.cjs"\n',
@@ -160,8 +174,10 @@ test('T410 r3: every setting that swaps the program scripts or recipes run under
     { command: 'YARN_YARN_PATH=./tools/yarn.js yarn lint', cwd: 'm3' },
     { command: 'npm_config_node_gyp=./x npm run lint', cwd: 'm3' },
   ], 'security-weakening'), []);
+  assert.deepEqual(await notAskedFirstTime(ws, [{ command: 'pnpm lint', cwd: 'p1' }, { command: 'yarn lint', cwd: 'y1' }, { command: 'bun run lint', cwd: 'b1' }, { command: 'make lint', cwd: 'm1' }, { command: "make SHELL='./tools/sh' lint", cwd: 'm3' }]), []);
   const ok = tmpWorkspace({ 'package.json': pkg('ok', { lint: 'eslint .' }), '.npmrc': 'registry=https://registry.npmjs.org/\nsave-exact=true\n', '.yarnrc.yml': 'nodeLinker: node-modules\nenableTelemetry: false\n', 'pnpm-workspace.yaml': 'packages:\n  - "."\n', Makefile: 'SHELL := /usr/bin/env bash\nlint:\n\techo ok\n' });
   assert.deepEqual(noneHit(ok, ['npm run lint', 'yarn lint', 'pnpm lint', 'make lint']), []);
+  assert.deepEqual(await notRememberedAfterAlways(ok, ['npm run lint', 'yarn lint', 'pnpm lint', 'make lint']), []);
 });
 
 test('T492: HOME / XDG_CONFIG_HOME on the line point a package manager at another user configuration; a shell\'s variables reach its nested code', () => {
@@ -343,14 +359,16 @@ test('T339 r3: tag characters only as one of the three RGI subdivision flags; ho
   assert.ok(lookalikeHost('pay一pal.com'));
 });
 
-test('T335-T339 r3: the round-3 fixtures stay ordinary for everyday commands in an ordinary repository', () => {
+test('T335-T339 r3: the round-3 fixtures stay ordinary for everyday commands in an ordinary repository (round 4: in auto mode each asks once, then is remembered)', async () => {
   const ws = tmpWorkspace({
     'package.json': pkg('app', { build: 'tsc -b', test: 'vitest run', lint: 'eslint .', postversion: 'git push --follow-tags', release: 'npm publish', 'db:reset': 'prisma migrate reset --force' }, { workspaces: ['packages/*'] }),
     'packages/a/package.json': pkg('a', { build: 'tsc -p .', test: 'vitest run', clean: 'git clean -fdx' }),
     Makefile: 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\ndeploy:\n\tkubectl apply -f k8s/\npush:\n\tdocker push ghcr.io/acme/app\n',
   });
   // a script that WOULD hit (postversion, release, clean, deploy) does not make every command ask: names narrow
-  assert.deepEqual(noneHit(ws, ['npm test', 'npm run build', 'npm ci', 'npm install', 'yarn', 'yarn test', 'pnpm -r build', 'pnpm --filter a test', 'make', 'make test', 'make build', 'npx vitest run']), []);
+  const everyday = ['npm test', 'npm run build', 'npm ci', 'npm install', 'yarn', 'yarn test', 'pnpm -r build', 'pnpm --filter a test', 'make', 'make test', 'make build', 'npx vitest run'];
+  assert.deepEqual(noneHit(ws, everyday), []);
+  assert.deepEqual(await notRememberedAfterAlways(ws, everyday), []);
   assert.deepEqual(allHit(ws, ['npm version patch', 'npm run release', 'pnpm --filter a clean', 'make deploy', 'make push']), []);
   fs.rmSync(path.join(ws, 'Makefile'));
 });

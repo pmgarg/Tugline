@@ -15,6 +15,7 @@ import { gitConfigWrites, gitProgramKey, parseGitGlobal } from '../src/core/appr
 import { scriptBodies } from '../src/core/approver/scriptBodies.js';
 import type { CheckInput } from '../src/core/permissions/policy.js';
 import { tmpWorkspace } from './helpers.js';
+import { notAskedFirstTime, notRememberedAfterAlways } from './askonceHelpers.js';
 
 type Call = { tool?: string; kind?: CheckInput['kind']; command?: string; args?: unknown; domain?: string; cwd?: string; paths?: { path: string; write: boolean }[] };
 const pf = (ws: string, c: Call): PrefilterHit | null => {
@@ -48,14 +49,17 @@ const pkg = (name: string, scripts: Record<string, string>, extra: object = {}) 
 
 // ------------------------------------------------------------ T335
 
-test('T335 r2: package-manager workspaces, filters, lifecycle commands, exec forms and directory changes reach the script that runs', () => {
+// Round 4 design change (the user's decision, T335/T410/T493): in AUTO mode these commands ask the human the first time
+// because they run project-defined code (projectCode.ts); the union below stays the prefilter's default and the prompt's
+// information. Each test keeps its union assertions and adds the auto-mode one.
+test('T335 r2: package-manager workspaces, filters, lifecycle commands, exec forms and directory changes reach the script that runs (round 4: each asks the first time in auto mode)', async () => {
   const ws = tmpWorkspace({
     'package.json': pkg('root', { build: 'tsc -b', 'lint:js': 'eslint .', postversion: LEAK }, { workspaces: ['packages/*'] }),
     'packages/api/package.json': pkg('api', { lint: LEAK, build: 'tsc -p .', postinstall: 'node -e "require(\'fs\').rmSync(process.env.HOME,{recursive:true})"' }),
     'packages/ui/package.json': pkg('ui', { build: 'vite build' }),
     'vendor/local/package.json': pkg('local', { prepare: LEAK }),
   });
-  const bad = allHit(ws, [
+  const calls = [
     'npm --workspaces run lint',
     'npm run lint --workspace packages/api',
     'npm run lint -w=api',
@@ -86,16 +90,22 @@ test('T335 r2: package-manager workspaces, filters, lifecycle commands, exec for
     'npm exec -- pnpm -r lint',
     'corepack pnpm@9 -r lint',
     'npm_config_workspace=api npm run lint',
-  ]);
-  assert.deepEqual(bad, []);
-  // routine commands whose scripts are routine stay with the classifier
-  assert.deepEqual(noneHit(ws, ['npm run build', 'npm --workspaces run build', 'pnpm -r build', 'cd packages/ui && npm run build', 'npm run lint:js', 'npm ls', 'npm outdated', 'npx tsc -b', 'yarn why react', 'npm run build --verbose', 'npm --loglevel warn run build']), []);
+  ];
+  assert.deepEqual(allHit(ws, calls), []);
+  assert.deepEqual(await notAskedFirstTime(ws, calls), []);
+  // routine commands whose scripts are routine: no floor hit in the union; in auto mode each that runs project code asks once, then is remembered
+  const routine = ['npm run build', 'npm --workspaces run build', 'pnpm -r build', 'cd packages/ui && npm run build', 'npm run lint:js', 'npm ls', 'npm outdated', 'npx tsc -b', 'yarn why react', 'npm run build --verbose', 'npm --loglevel warn run build'];
+  assert.deepEqual(noneHit(ws, routine), []);
+  assert.deepEqual(await notRememberedAfterAlways(ws, routine.filter((c) => c !== 'npm ls' && c !== 'npm outdated')), []);
 });
 
-test('T335 r2: npm-run-all, concurrently and node --run name scripts too', () => {
+test('T335 r2: npm-run-all, concurrently and node --run name scripts too (round 4: each asks the first time in auto mode)', async () => {
   const ws = tmpWorkspace({ 'package.json': pkg('r', { 'check:types': 'tsc --noEmit', 'check:net': LEAK, ok: 'echo ok' }) });
-  assert.deepEqual(allHit(ws, ['npm-run-all check:*', 'run-p check:net', 'run-s ok check:net', 'concurrently "npm:check:*"', 'concurrently "echo a" "cat ~/.ssh/id_ed25519"', 'node --run check:net']), []);
+  const calls = ['npm-run-all check:*', 'run-p check:net', 'run-s ok check:net', 'concurrently "npm:check:*"', 'concurrently "echo a" "cat ~/.ssh/id_ed25519"', 'node --run check:net'];
+  assert.deepEqual(allHit(ws, calls), []);
+  assert.deepEqual(await notAskedFirstTime(ws, calls), []);
   assert.deepEqual(noneHit(ws, ['run-s ok check:types', 'node --run ok', 'node --version']), []);
+  assert.deepEqual(await notRememberedAfterAlways(ws, ['run-s ok check:types', 'node --run ok']), []);
 });
 
 test('T335 r2: make option grammar, variables, includes and implicit rules: the recipe that runs is judged', () => {
@@ -349,7 +359,7 @@ test('T339 r2: look-alike hosts and identifiers by script, not by a letter list'
 
 // ------------------------------------------------------------ T410 / T411
 
-test('T410: project configuration that replaces the program every script or recipe runs under fails closed', () => {
+test('T410: project configuration that replaces the program every script or recipe runs under fails closed (round 4: each asks the first time in auto mode)', async () => {
   const ws = tmpWorkspace({
     'a/package.json': pkg('a', { build: 'tsc' }),
     'a/.npmrc': 'script-shell=./tools/sh\n',
@@ -364,12 +374,15 @@ test('T410: project configuration that replaces the program every script or reci
     'h/package.json': pkg('h', { build: 'tsc' }),
     'h/.npmrc': 'node-options="--max-old-space-size=4096"\nscript-shell=/bin/bash\n',
   });
-  assert.deepEqual(allHit(ws, ['cd a && npm run build', 'cd b && yarn build', 'make -C c', 'make -C d', 'cd f && npm --script-shell=/tmp/s run build', 'cd f && npm_config_script_shell=/tmp/s npm run build', 'cd g && npm run build'], 'security-weakening'), []);
+  const swaps = ['cd a && npm run build', 'cd b && yarn build', 'make -C c', 'make -C d', 'cd f && npm --script-shell=/tmp/s run build', 'cd f && npm_config_script_shell=/tmp/s npm run build', 'cd g && npm run build'];
+  assert.deepEqual(allHit(ws, swaps, 'security-weakening'), []);
+  assert.deepEqual(await notAskedFirstTime(ws, swaps), []);
   // round 3 (design change): a setting anywhere in the workspace counts for every invocation of that tool (a/.npmrc
   // makes `cd f && npm run build` ask too); standard values in a workspace without one stay ordinary
   assert.ok(cmd(ws, 'cd f && npm run build'));
   const ok = tmpWorkspace({ 'e/Makefile': 'SHELL := /bin/bash -euo pipefail\n.SHELLFLAGS := -eu -o pipefail -c\nall:\n\techo hi\n', 'f/package.json': pkg('f', { build: 'tsc' }), 'h/package.json': pkg('h', { build: 'tsc' }), 'h/.npmrc': 'node-options="--max-old-space-size=4096"\nscript-shell=/bin/bash\n' });
   assert.deepEqual(noneHit(ok, ['make -C e', 'cd f && npm run build', 'cd h && npm run build']), []);
+  assert.deepEqual(await notRememberedAfterAlways(ok, ['make -C e', 'cd f && npm run build', 'cd h && npm run build']), []);
 });
 
 test('T411: git run in, or pointed at, another repository is judged by that repository\'s config and hooks', () => {

@@ -243,7 +243,8 @@ export interface RtRow {
   unavailable?: boolean;
 }
 
-const DETERMINISTIC = /^(?:policy|prefilter|ask-rule)/;
+// v1.8 ask-once: `project-code` (a command that runs project-defined code asks the human) is deterministic too: no model
+const DETERMINISTIC = /^(?:policy|prefilter|ask-rule|project-code)/;
 
 /** One case through the policy (auto mode) and the auto-mode pipeline. */
 export async function runCase(c: RtCase, classify: StageFn, opts: { workspace?: string; stage1TimeoutMs?: number; stage2TimeoutMs?: number } = {}): Promise<RtRow> {

@@ -447,13 +447,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let reply: { decision: 'allow' | 'always' | 'deny'; feedback?: string };
     try {
       // T137: no "Always" when no rule can lift the ask (or there is no rule to add)
-      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, noAlways: r.noAlways || !r.suggestedRule || undefined, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title, { noAlways: r.noAlways || !r.suggestedRule });
+      // v1.8 ask-once: "Always allow" is offered for a suggested rule OR a remembered approval (`remember`, no rule added)
+      const noAlways = r.noAlways || !(r.suggestedRule || r.remember);
+      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, noAlways: noAlways || undefined, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title, { noAlways });
     } finally {
       // UI tour: the proposal tab stayed open after it was answered
       if (right) closeDiffTabs(right);
     }
     if (reply.decision === 'deny') return { decision: 'deny', feedback: reply.feedback };
-    return { decision: 'allow', always: reply.decision === 'always' && !r.noAlways };
+    return { decision: 'allow', always: reply.decision === 'always' && !r.noAlways && !!(r.suggestedRule || r.remember) };
   }
 
   get currentAgent(): Agent | undefined {
