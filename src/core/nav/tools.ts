@@ -22,7 +22,7 @@ import { registerToolProvider } from '../tools/registry.js';
 import { redactSecrets } from '../util/text.js';
 import { listFiles, visibility } from '../context/index/files.js';
 import { lspConfig, resolvedServers, serverFor } from './config.js';
-import { clientFor, clientForFile } from './servers.js';
+import { clientFor, clientForFile, documentWritten } from './servers.js';
 import { fromUri, toUri, type LspClient } from './lsp.js';
 import './commands.js';
 import { escapeRe, fileSymbols, findReferences, identifierAt, rankDefinitions, searchSymbols, symbolTable, usedQualified, type FileSyms, type ResolvedDef } from './fallback.js';
@@ -303,9 +303,13 @@ async function navigate(ctx: ToolContext, req: NavRequest, fallback: () => Promi
     if (r.result?.locations?.length) return { locations: r.result.locations, backend: `lsp: ${r.server}`, notes };
     if (r.server && !r.error) notes.push(`${r.server} returned no results`);
   }
+  // F026: Python without a server says so, in one line, with how to get one
+  if (req.path && /\.pyi?$/i.test(req.path) && !serverFor(ctx.config, req.path, ctx.workspace) && lspConfig(ctx.config).servers.python !== (false as unknown)) notes.push(PY_NOTE);
   const locations = await fallback();
   return { locations, backend: 'name matching (tree-sitter/regex; same-named symbols may be included)', notes };
 }
+
+const PY_NOTE = 'no Python language server found (pyright-langserver is not on PATH and lsp.servers.python is not set); using name matching. Install it with `pip install pyright`.';
 
 function header(what: string, a: Answer, n: number): string {
   return `${what}: ${n} result(s) via ${a.backend}${a.notes.length ? `\n(note: ${a.notes.join(' ')})` : ''}`;
@@ -718,6 +722,7 @@ export const codeApplyTool: ToolDef<{ id: string }> = {
       written.push(f);
     }
     pending.delete(a.id);
+    for (const f of written) documentWritten({ config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId }, f, fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
     // keep the language server in step, then report what is broken now
     const diag: string[] = [];
     const target = { config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId };
@@ -725,7 +730,7 @@ export const codeApplyTool: ToolDef<{ id: string }> = {
       const got = await clientForFile(target, f).catch(() => undefined);
       if (!got) continue;
       const { seq } = got.client.syncInfo(f);
-      const items = (await got.client.waitDiagnostics(f, seq, 5000, 300)) ?? [];
+      const items = (await got.client.waitDiagnostics(f, got.client.awaitingSeq(f) ?? seq, 5000, 300)) ?? [];
       for (const d of items.filter((x) => (x.severity ?? 1) === 1).slice(0, 5)) diag.push(`${relOf(ctx, f)}:${d.range.start.line + 1}: ${d.message.split('\n')[0]}`);
     }
     return {

@@ -53,7 +53,9 @@ export function verifyHost(ctx: VerifyTarget): WorkspaceHost {
     const { seq, sent } = c.syncInfo(abs, text);
     const known = c.diagnostics.get(toUri(abs));
     // unchanged and already published: the known set is current
-    const items = !sent && known ? known.items : await c.waitDiagnostics(abs, seq, wait, firstOpen ? 800 : 500);
+    // F026: an edit hook may have synced the change already (sent is then false): wait for the publish that answers it
+    const awaiting = c.awaitingSeq(abs);
+    const items = !sent && known && awaiting === undefined ? known.items : await c.waitDiagnostics(abs, awaiting ?? seq, wait, firstOpen ? 800 : 500);
     // nothing published in time (a slow server): use the last known set
     const latest = items ?? c.diagnostics.get(toUri(abs))?.items ?? [];
     return latest.map((d) => toDiag(abs, d)).filter((d): d is Diagnostic => !!d);
