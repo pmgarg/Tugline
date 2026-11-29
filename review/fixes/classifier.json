@@ -107,5 +107,65 @@
       "test/safety-approver.test.ts::T317"
     ],
     "note": "describeCall (the C3 approver's view of the call) now includes the command's working directory when it is not the workspace (relative inside it, absolute outside), and cacheKey includes the cwd, so an allow cached for one directory is not reused in another. The auto-mode classifier already received it through transcript.ts pendingEntry."
+  },
+  "T335": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts",
+      "src/core/approver/prefilter.ts",
+      "test/core-taint.test.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T335: the floor judges the package.json script",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
+    ],
+    "note": "prefilter reads the package.json scripts (pre/post hooks, the install lifecycle, --prefix/-C/--cwd, a preceding cd) and Makefile recipes (target and prerequisites, -C/-f, make variables named as plain words) the command runs and judges each body like a command; nesting past the cap fails closed; code in files a script runs stays a documented limit. Outside the area: test/core-taint.test.ts, where the npm-script and make-target egress cases now ask under taint instead of running contained (their body visibly sends .env out)"
+  },
+  "T336": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T336: cloud metadata endpoints are on the floor",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
+    ],
+    "note": "URLs in commands (also scheme-less numeric, bracketed and *.internal hosts), in web_fetch args/domain and in MCP args are parsed with the WHATWG parser (which normalises decimal/hex/octal IPv4) and checked against 169.254/16, 100.100.100.200, fd00:ec2::254/23, IPv4-mapped/NAT64 forms and the metadata host names"
+  },
+  "T337": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T337: credential-shaped literals in any call",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
+    ],
+    "note": "credential-shaped literals (private keys, AWS/GitHub/GitLab/Slack/Google/Stripe live/npm/API keys) in a command are credential-access and in web or MCP arguments exfiltration; MCP command-like arguments go through the full prefilter, SQL-like arguments through the destructive data-store rule, and every MCP string through the metadata, look-alike host and bidi checks"
+  },
+  "T338": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T338: every git config key that runs a program later",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
+    ],
+    "note": "a case-insensitive persistence rule lists every git config key that runs a program later (editors, gpg programs, external diff and diff/merge drivers, tool cmds, askPass, gitProxy, includeIf paths, packObjectsHook, remote upload/receive packs, filters, aliases, helpers, protocol allow), and the `git -c` rule gained the same program-running key names"
+  },
+  "T339": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T339: invisible and bidirectional characters",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor"
+    ],
+    "note": "commands with bidi, zero-width, word-joiner, BOM, soft-hyphen or tag characters, edits whose new text holds bidi or tag characters (zero-width joiners in emoji stay fine), MCP arguments with them, and host names whose labels mix Latin with Cyrillic, Greek or IPA letters (or are made only of Latin look-alikes under an ASCII TLD) are security-weakening floor hits"
   }
 }
