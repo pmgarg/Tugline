@@ -681,6 +681,7 @@ function mentionedFiles(text: string, rels: string[]): Set<string> {
   return out;
 }
 
+const REPOMAP_SELF_WEIGHT = 30; // about three long-identifier references of evidence; see "Evidence-damped transfer"
 export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {}): Promise<RepoMap> {
   const budget = opts.tokens ?? DEFAULT_CORE_SETTINGS.repoMapTokens;
   const ignored = ignoreMatcher([...readLines(path.join(workspace, '.tuglineignore'))]);
@@ -788,6 +789,12 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
     }
   });
   const outW = edges.map((e) => [...e.values()].reduce((a, b) => a + b, 0));
+  // Evidence-damped transfer: a file passes on rank in proportion to its outgoing weight over (that weight + SELF_WEIGHT).
+  // Plain PageRank hands ALL of a file's rank to whatever few things it references, so a hub that names one helper once
+  // (an interface field that shares a name with a function, an index that re-exports one symbol) funnels its whole rank into
+  // that helper, which then outranks the entry points the whole product calls. The rest returns to the personalisation vector.
+  const SELF_WEIGHT = REPOMAP_SELF_WEIGHT;
+  const outDen = outW.map((w) => (w ? w + SELF_WEIGHT : 0));
 
   // personalised PageRank
   const d = 0.85;
@@ -795,21 +802,23 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   for (let it = 0; it < 30; it++) {
     const next = p.map((x) => (1 - d) * x);
     let dangling = 0;
+    let leaked = 0;
     for (let g = 0; g < N; g++) {
       if (!outW[g]) {
         dangling += rank[g];
         continue;
       }
-      for (const [f, w] of edges[g]) next[f] += (d * rank[g] * w) / outW[g];
+      leaked += (d * rank[g] * SELF_WEIGHT) / outDen[g];
+      for (const [f, w] of edges[g]) next[f] += (d * rank[g] * w) / outDen[g];
     }
-    for (let i = 0; i < N; i++) next[i] += d * dangling * p[i];
+    for (let i = 0; i < N; i++) next[i] += (d * dangling + leaked) * p[i];
     rank = next;
   }
 
   // rank definitions by the rank flowing into them
   const defScore = new Map<string, number>();
   const key = (fi: number, name: string) => `${fi}\u0000${name}`;
-  for (const c of contrib) defScore.set(key(c.f, c.name), (defScore.get(key(c.f, c.name)) ?? 0) + (rank[c.g] * c.w) / (outW[c.g] || 1));
+  for (const c of contrib) defScore.set(key(c.f, c.name), (defScore.get(key(c.f, c.name)) ?? 0) + (rank[c.g] * c.w) / (outDen[c.g] || 1));
   // Fan-in breadth: how many distinct non-test files use a definition. PageRank alone lets a definition used by one
   // highly ranked file (a constant table, an alias map) outrank an API the whole product calls (`Agent.run` from
   // every surface); a central API is one that many files use, so breadth lifts it (logarithmically, so a handful of
