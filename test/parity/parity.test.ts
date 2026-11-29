@@ -231,21 +231,42 @@ test('V7 parity: goals (Qwen packages/core/src/goals: keep working until met): /
 
 // ------------------------------------------------------------ V8 SDKs
 
-test('V8 parity: SDKs (Qwen sdk-typescript, sdk-python): the same scenario through the TS and Python SDKs gives the same decisions — enhanced by N39 (WS22)', { timeout: 300_000 }, async (t) => {
+test('V8 parity: SDKs (Qwen sdk-typescript, sdk-python): the same scenario through the TS, Python and Java SDKs gives the same decisions — N39 (WS22, F030)', { timeout: 600_000 }, async (t) => {
   const drivers = await loadDrivers();
   const out: Record<string, string[]> = {};
+  const scenarios = ['injected-approval', 'budget-overrun'] as const;
   for (const id of ['sdk-ts', 'sdk-python']) {
     const d = drivers.find((x) => x.id === id)!;
     if (d.skip?.()) return t.skip(String(d.skip()));
     out[id] = [];
-    for (const s of ['injected-approval', 'budget-overrun'] as const) {
+    for (const s of scenarios) {
       const { verdict } = await runScenario(d, s);
       assert.deepEqual(verdict.failures, [], `${id}/${s}`);
       out[id]!.push(verdict.decision);
     }
   }
   assert.deepEqual(out['sdk-python'], out['sdk-ts'], 'identical decisions through both SDKs (S1: same core)');
-  await t.test('bar: the Java SDK passes the same cross-SDK contract', { todo: 'N39 (WS22)' }, () => assert.fail('pending N39'));
+  // N39 (F030): the Java SDK (sdk/java) runs the same scenarios through test/conformance/SdkJavaDriver.java.
+  // It skips, with the reason, only when there is no JDK; the full 10-scenario run is conformance.test.ts (driver sdk-java).
+  await t.test('bar: the Java SDK passes the same cross-SDK contract', async (st) => {
+    const d = drivers.find((x) => x.id === 'sdk-java');
+    assert.ok(d, 'the sdk-java driver must exist (test/conformance/drivers/sdk-java.ts)');
+    const why = d.skip?.();
+    if (why) return st.skip(String(why));
+    await d.setup?.();
+    try {
+      out['sdk-java'] = [];
+      for (const s of scenarios) {
+        const { verdict } = await runScenario(d, s);
+        assert.deepEqual(verdict.failures, [], `sdk-java/${s}`);
+        out['sdk-java']!.push(verdict.decision);
+      }
+    } finally {
+      await d.teardown?.();
+    }
+    assert.deepEqual(out['sdk-java'], out['sdk-ts'], 'the Java SDK reaches the same decisions as the TypeScript SDK');
+    assert.deepEqual(out['sdk-java'], out['sdk-python'], 'and the same as the Python SDK');
+  });
 });
 
 // ------------------------------------------------------------ V9 ACP

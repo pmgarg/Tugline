@@ -267,7 +267,7 @@ The same registry serves `tug serve` clients through `session/command`, and the 
 
 `acceptEdits` allows edits, except edits to self-modification files (`package.json`, `Makefile`, CI files, `.envrc`, git hooks, the agent's own config and instructions; the list is in [Auto mode](#auto-mode)): those ask, because they change the agent or run code later. An explicit allow rule without wildcards for that file (`edit_file(package.json)`) lifts it. Subagents and teammates can never get a broader mode than their parent; `auto` and `acceptEdits` count as not comparable (each allows something the other asks for), so neither can be chosen under the other.
 
-Set it with `--mode`, `--auto`, `--yolo` (or `-y`), `/mode`, `permissionMode` in your user config, `TUG_PERMISSION_MODE`, the VS Code toolbar, `tug serve` (`session/create {mode}`, `config/set permissionMode`), ACP's mode picker, or the SDKs (`createAgent({ permissionMode })`, Python `create_session(mode=…)` / `set_mode`). A project's `.tugline/config.json` can only choose a stricter mode (`ask`, `plan`), never `acceptEdits`, `auto` or `yolo`, even in a trusted workspace.
+Set it with `--mode`, `--auto`, `--yolo` (or `-y`), `/mode`, `permissionMode` in your user config, `TUG_PERMISSION_MODE`, the VS Code toolbar, `tug serve` (`session/create {mode}`, `config/set permissionMode`), ACP's mode picker, or the SDKs (`createAgent({ permissionMode })`, Python `create_session(mode=…)` / `set_mode`, Java `createSession(workspace, PermissionMode.…, null)` / `setMode`). A project's `.tugline/config.json` can only choose a stricter mode (`ask`, `plan`), never `acceptEdits`, `auto` or `yolo`, even in a trusted workspace.
 
 **Migrating from v1.1.** `auto` used to mean "run without asking, except dangerous commands". That mode is now called **`yolo`**, and `auto` is the classifier mode below. A config that says `"permissionMode": "auto"` now gets the safer classifier mode (a notice says so once); write `"yolo"` to keep the old behaviour. `-y`/`--yes` keeps its old meaning and now selects `yolo`. Benchmarks (`tug eval`, Harbor) run in `yolo` in their throwaway checkouts. `yolo` prints a warning on every start and on every switch; managed policy can forbid it.
 
@@ -952,7 +952,7 @@ tug serve tokens revoke ci-runner
 - An approval with no client attached, a client that leaves, or no answer within `server.interactionTimeoutMs` (5 min) becomes a recorded deny.
 - `server.allowedRoots` restricts session workspaces.
 - Methods: `auth` (answers with the principal: `owner` or `client:<id>`), `tokens/issue|list|revoke` (owner only), `initialize`, `session/create|list|load|delete|subscribe|unsubscribe|prompt|steer|enqueue|abort|command`, `session/permissionReply|askReply|planReply|elicitReply`, `config/get` (redacted), `config/set` (only `permissionMode`, `profile`, `outputStyle`), `checkpoints/list|restore`, `jobs/list`, `remote/run`.
-- Clients: `OhClient` (`tugline/sdk`) and `sdk/python/tugline_client.py` (stdlib only; WebSocket or `spawn(["tug","serve","--stdio"])`).
+- Clients: `OhClient` (`tugline/sdk`), `sdk/python/tugline_client.py` (stdlib only; WebSocket or `spawn(["tug","serve","--stdio"])`) and the Java SDK in `sdk/java` (JDK only; WebSocket; see "Java SDK" below). All three answer an approval, question, plan or MCP form with a refusal when there is no handler or the handler fails.
 
 `tug daemon` listens on port 7880 (`schedule.port`) and `tug channels start` on 7879, so all three can run together. `tug serve --with-daemon` serves the webhook routes on the server port instead. Every one of these listeners binds 127.0.0.1 only; see "Receiving webhooks from outside" in [§12](#schedules-and-triggers).
 
@@ -968,6 +968,22 @@ The server clones your `origin` and branch into `~/.tugline/remote-workspaces/` 
 import { createAgent, defineTool, defineSkill, run, connect } from 'tugline/sdk';
 ```
 See `examples/sdk/basic.mts`. `defineTool` requires `kind` so you choose the permission class. Without an `onPermission` handler every ask is denied and recorded. The config goes through `loadConfig`, so trust and managed policy apply.
+
+#### Java SDK
+`sdk/java` is a Java 17+ client for `tug serve` with no runtime dependencies beyond the JDK (`java.net.http`, plus a small hand-written JSON reader and writer). It is built with Maven (`npm run sdk:java`, or `mvn -f sdk/java/pom.xml verify`) and documented in [sdk/java/README.md](../sdk/java/README.md).
+```java
+try (TuglineClient c = TuglineClient.builder("ws://127.0.0.1:7878").token(System.getenv("TUG_SERVER_TOKEN"))
+        .handlers(ClientHandlers.none()
+            .onEvent((sid, e) -> { if (e instanceof AgentEvent.TextDelta t) System.out.print(t.text()); })
+            .onPermission((sid, req) -> req.kind().equals("read") ? PermissionAnswer.allow() : PermissionAnswer.deny()))
+        .connect()) {
+  SessionInfo s = c.createSession("/path/to/repo", PermissionMode.ASK, null);
+  RunSummary r = c.prompt(s.sessionId(), "Fix the failing test");
+}
+```
+- Same decisions as the TypeScript and Python SDKs: the cross-SDK contract scenarios run through all three (`test/parity/parity.test.ts`, "V8 parity: SDKs"; the Java run needs a JDK and skips with the reason without one).
+- An approval, question, plan or MCP form whose handler throws, returns `null` or exceeds `interactionTimeout` is denied (permission), answered `""` (question), not approved (plan) or cancelled (MCP form); with no handler it is denied, `""`, not approved, declined. `promptAsync(...).cancel(true)` and `abort(sessionId)` stop a run.
+- The token is sent once in `auth` and never logged or shown in an error message. `wss://` verifies the certificate and host name (no switch to turn that off); plain `ws://` is refused for non-loopback hosts unless `allowInsecureRemote(true)`. Connect, request, prompt and interaction timeouts, a 32 MiB message limit and a bounded inbound queue are on by default.
 
 ### MCP
 - Configure servers in `mcpServers` or `.mcp.json` (stdio `command`/`args`/`env`, or `url`/`headers`). Calls ask unless the server is `trusted: true` or an allow rule matches.

@@ -124,6 +124,40 @@ jobs:
       - name: tug docs check
         run: npx tsx src/cli/main.ts docs check --format github --cli "npx tsx src/cli/main.ts"
 
+  sdk-java:
+    # F030 (N39): the Java SDK (sdk/java). Maven builds it with -Werror and Javadoc doclint, JUnit tests it against an
+    # in-process WebSocket server, and the Node tests drive it through the same cross-SDK contract as the TypeScript
+    # and Python SDKs (the Java run must not skip here: TUG_CONFORMANCE_STRICT).
+    name: java sdk (jdk ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    env:
+      TUG_CONFORMANCE_STRICT: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build and test the SDK (npm run sdk:java)
+        run: npm run sdk:java
+      - name: Cross-SDK contract (TypeScript, Python and Java give the same decisions) and the real-server tests
+        run: node --import tsx --test --test-name-pattern "V8 parity|F030" test/parity/parity.test.ts test/platform-sdk.test.ts
+      - name: The Java SDK through all ten hostile conformance scenarios
+        run: TUG_CONFORMANCE_DRIVERS=sdk-java node --import tsx --test test/conformance/conformance.test.ts
+
   review-ledger:
     # The reviewer: every problem in review/LEDGER.txt must be fixed with a named test that exists (or carry a written
     # reason) and be confirmed by an independent review. A new ledger line without both fails the build.

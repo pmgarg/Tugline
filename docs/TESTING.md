@@ -42,7 +42,8 @@ Latest full run (2026-10-29, branch `ws16-portability` at `c8c77e1`, this contai
 | Agent core (WS4) | `test/core-agent.test.ts test/core-jobs.test.ts test/core-context.test.ts test/cli.test.ts` | starts and kills `python3 -m http.server` and `sleep` |
 | Browser (WS5) | `test/browser-units.test.ts test/browser-driver.test.ts test/browser-agent.test.ts` | ≈ 90 s; real Chromium and tesseract |
 | Desktop (WS6) | `test/desktop-units.test.ts test/desktop-driver.test.ts test/desktop-agent.test.ts` | ≈ 2 min after the sandbox image exists |
-| Platform (WS7) | `test/platform-*.test.ts` | ≈ 2.5 min; spawns `tug --acp` and `tug serve` |
+| Platform (WS7) | `test/platform-*.test.ts` | ≈ 2.5 min; spawns `tug --acp` and `tug serve`; the Python and Java client tests need `python3` / a JDK and Maven (skipped with the reason without them) |
+| Java SDK (F030) | `npm run sdk:java` | ≈ 15 s after the first Maven download; compile with `-Werror`, JUnit, Javadoc with doclint, jar. The cross-SDK contract through Java runs in `test/parity/parity.test.ts` and `test/conformance` (driver `sdk-java`, needs only a JDK) |
 | Automation and evals (WS8) | `test/schedule.test.ts test/channels.test.ts test/telemetry.test.ts test/review.test.ts test/arena.test.ts test/bench.test.ts test/evals-suites.test.ts test/replay-ci.test.ts test/test-ollama.test.ts` | ≈ 2.5 min |
 
 Name a single test with `--test-name-pattern "C2 AC1"`. Test names start with the SPEC item and AC they cover.
