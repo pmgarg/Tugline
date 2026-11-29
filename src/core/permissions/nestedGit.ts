@@ -32,22 +32,25 @@ function isFile(p: string): boolean {
     return false;
   }
 }
-function isDir(p: string): boolean {
-  try {
-    const st = fs.lstatSync(p);
-    return st.isDirectory() && !st.isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-/** Does this directory look like a git dir (HEAD and objects/ + refs/, or HEAD and commondir)? `names` saves a readdir. */
+/**
+ * Does this directory look like a git dir? At least as permissive as git's own is_git_directory (which follows
+ * symlinks and accepts any accessible objects/ and refs/ entry, and a HEAD that is a file or a symlink): a HEAD entry
+ * of any kind plus objects and refs of any kind, or a commondir. T329 round 5 backstop: a HEAD entry next to a
+ * `config` counts too, whatever else is there, so a config git might read is never left unneutralised.
+ * `names` saves a readdir.
+ */
 export function isGitDirLayout(abs: string, names?: string[]): boolean {
-  const has = (n: string) => (names ? names.includes(n) : fs.existsSync(path.join(abs, n)));
+  const has = (n: string) => {
+    if (names && !names.includes(n)) return false;
+    try {
+      fs.lstatSync(path.join(abs, n));
+      return true;
+    } catch {
+      return false;
+    }
+  };
   if (!has('HEAD')) return false;
-  if (!(has('commondir') || (has('objects') && has('refs')))) return false;
-  if (!isFile(path.join(abs, 'HEAD'))) return false;
-  return isFile(path.join(abs, 'commondir')) || (isDir(path.join(abs, 'objects')) && isDir(path.join(abs, 'refs')));
+  return has('commondir') || has('config') || (has('objects') && has('refs'));
 }
 
 /** Is this absolute path a control file of some git dir (config, commondir, hooks/…, info/attributes …)? */
