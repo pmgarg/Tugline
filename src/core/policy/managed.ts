@@ -29,6 +29,8 @@
  *                    reporting and per-user quotas at admission (policy/orgUsage.ts)
  *   audit            N23 / R6: { sink: "<https URL | absolute file>" } forced as `audit.sink`, where
  *                    journal hashes (WS4 R6) and security events (N23) are anchored
+ *   telemetry        F031: the `telemetry` settings (telemetry/settings.ts), winning key by key over the user's;
+ *                    `enabled: false` forces export off, `enabled: true` on, `lock: true` ignores the user's keys
  *
  * `applyGovernance` is the ONE call WS3 adds to loadConfig (SPEC §2). It runs
  * after every other layer (files, env vars, CLI/VS Code overrides), so managed
@@ -57,6 +59,7 @@ import { validateOrgPolicy, type OrgPolicy } from '../org/policy.js';
 import { applyOrgLayer, loadOrgLayer, type OrgInfo } from '../org/apply.js';
 import { stricterCeiling } from '../org/merge.js';
 import { modeWithin } from '../permissions/authority.js';
+import type { ManagedTelemetry } from '../telemetry/settings.js';
 
 export interface ManagedPolicy {
   lockedProfile?: Partial<ModelProfile>;
@@ -87,6 +90,8 @@ export interface ManagedPolicy {
   maxPermissionMode?: 'plan' | 'ask' | 'acceptEdits' | 'auto' | 'yolo';
   /** v1.8 F032: the org remote config (signed bundles, pinned keys, audit endpoint): local managed files only (org/policy.ts). */
   org?: OrgPolicy;
+  /** v1.8 F031: org telemetry export; read by telemetry/settings.ts (resolveTelemetry), never applied to cfg.telemetry. */
+  telemetry?: ManagedTelemetry;
 }
 
 export interface OrgUsagePolicy {
@@ -161,7 +166,7 @@ export function systemManagedPath(platform: NodeJS.Platform = process.platform, 
   return '/etc/tugline/managed.json';
 }
 
-const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'maxPermissionMode', 'org', '$schema', 'comment']);
+const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'maxPermissionMode', 'org', 'telemetry', '$schema', 'comment']);
 
 function validate(p: any, file: string): ManagedPolicy {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`managed policy ${file}: expected a JSON object`);
@@ -195,6 +200,13 @@ function validate(p: any, file: string): ManagedPolicy {
   if (p.review !== undefined && !['off', 'auto', 'always'].includes(p.review)) throw new Error(`managed policy ${file}: review must be "off", "auto" or "always"`);
   if (p.maxPermissionMode !== undefined && !['plan', 'ask', 'acceptEdits', 'auto', 'yolo'].includes(p.maxPermissionMode)) throw new Error(`managed policy ${file}: maxPermissionMode must be plan, ask, acceptEdits, auto or yolo`);
   if (p.org !== undefined) validateOrgPolicy(p.org, file);
+  if (p.telemetry !== undefined) {
+    const t = p.telemetry;
+    if (!t || typeof t !== 'object' || Array.isArray(t)) throw new Error(`managed policy ${file}: telemetry must be an object`);
+    for (const k of ['enabled', 'lock', 'includeContent']) if (t[k] !== undefined && typeof t[k] !== 'boolean') throw new Error(`managed policy ${file}: telemetry.${k} must be true or false`);
+    if (t.endpoint !== undefined && (typeof t.endpoint !== 'string' || !/^https:\/\//.test(t.endpoint))) throw new Error(`managed policy ${file}: telemetry.endpoint must be an https URL`);
+    if (t.headers !== undefined && (!t.headers || typeof t.headers !== 'object' || Array.isArray(t.headers) || Object.values(t.headers).some((v) => typeof v !== 'string'))) throw new Error(`managed policy ${file}: telemetry.headers must map header names to strings`);
+  }
   return p as ManagedPolicy;
 }
 
@@ -228,6 +240,17 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     // (TUG_MANAGED_POLICY) cannot add a pinned key or move the endpoint of an org the system file names
     maxPermissionMode: stricterCeiling(a.maxPermissionMode, b.maxPermissionMode),
     org: a.org ?? b.org,
+    // F031: the first source's keys win; off and content-off from either source stick, and so does a lock
+    telemetry:
+      a.telemetry || b.telemetry
+        ? {
+            ...(b.telemetry ?? {}),
+            ...(a.telemetry ?? {}),
+            ...(a.telemetry?.enabled === false || b.telemetry?.enabled === false ? { enabled: false } : {}),
+            ...(a.telemetry?.includeContent === false || b.telemetry?.includeContent === false ? { includeContent: false } : {}),
+            ...(a.telemetry?.lock || b.telemetry?.lock ? { lock: true } : {}),
+          }
+        : undefined,
   };
 }
 

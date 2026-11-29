@@ -176,7 +176,10 @@ export async function assertPublicUrl(u: URL, allowHosts: string[] = []): Promis
 
 const MAX_BODY = 5_000_000;
 
-/** A fetched response. `truncated`: the body went past the size cap and was cut there (F033: the org client refuses it). */
+/**
+ * A fetched response. `truncated`: the body went past the size cap and was cut there (F033: the org client refuses it).
+ * `retryAfter` (F031): the raw Retry-After header, for callers that retry (telemetry export).
+ */
 export interface FetchedText {
   status: number;
   type: string;
@@ -184,7 +187,11 @@ export interface FetchedText {
   finalUrl: string;
   location?: string;
   truncated?: boolean;
+  retryAfter?: string;
 }
+/** F031 name for the same result. */
+export type FetchTextResult = FetchedText;
+const headerOne = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
 /** One request to `url` that connects to `address` (already checked) while keeping the Host header and TLS name. */
 function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, address: string, maxBytes = MAX_BODY): Promise<FetchedText> {
@@ -213,7 +220,7 @@ function pinnedRequest(url: string, init: RequestInit, signal: AbortSignal, addr
         let total = 0;
         const done = () => {
           const loc = res.headers.location;
-          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, ...(total > maxBytes ? { truncated: true } : {}) });
+          resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, retryAfter: headerOne(res.headers['retry-after']), ...(total > maxBytes ? { truncated: true } : {}) });
         };
         res.on('data', (c: Buffer) => {
           total += c.length;
@@ -270,7 +277,7 @@ function proxiedRequest(url: string, init: RequestInit, signal: AbortSignal, pro
       let total = 0;
       const done = () => {
         const loc = res.headers.location;
-        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, ...(total > maxBytes ? { truncated: true } : {}) });
+        resolve({ status: res.statusCode ?? 0, type: String(res.headers['content-type'] ?? ''), text: Buffer.concat(chunks).toString('utf8'), finalUrl: url, location: Array.isArray(loc) ? loc[0] : loc, retryAfter: headerOne(res.headers['retry-after']), ...(total > maxBytes ? { truncated: true } : {}) });
       };
       res.on('data', (c: Buffer) => {
         total += c.length;
@@ -345,7 +352,7 @@ export async function fetchText(url: string, init: RequestInit, signal: AbortSig
       }
     }
   }
-  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined, ...(total > maxBytes ? { truncated: true } : {}) };
+  return { status: res.status, type, text, finalUrl: res.url || url, location: res.headers.get('location') ?? undefined, retryAfter: res.headers.get('retry-after') ?? undefined, ...(total > maxBytes ? { truncated: true } : {}) };
 }
 
 async function searchDuckDuckGo(q: string, n: number, signal: AbortSignal): Promise<SearchResult[]> {

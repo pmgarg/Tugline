@@ -341,6 +341,17 @@ function clampExperimentalLayer(out: any, source: string, note: (msg: string) =>
 }
 
 /**
+ * v1.8 F031 (N50): telemetry export (where data leaves the machine, with which headers, whether content goes along,
+ * how it is redacted and retained) is user or managed scope. No project layer (trusted, or with
+ * sandbox.trustProjectConfig) can set or change any of it, not even to switch it off.
+ */
+function clampTelemetryLayer(out: any, source: string, note: (msg: string) => void): void {
+  if (out.telemetry === undefined) return;
+  delete out.telemetry;
+  note(`${source}: telemetry ignored: telemetry export is user or managed scope (set it in ~/.tugline/config.json or the managed policy)`);
+}
+
+/**
  * v1.8 F007: the independent reviewer (agent.review / agent.reviewRounds) is the user's or the managed policy's to turn
  * off. A project layer may only make it stricter: a mode at least as strict as the one in effect (off < auto < always)
  * and a whole number of rounds of at least 1. Applied to every trusted project layer, including one the user lets
@@ -417,6 +428,7 @@ function noProjectLoosening(layer: any, source: string, ignored: string[], proje
   }
   clampDesktopLayer(out, source, (m) => ignored.push(m));
   clampExperimentalLayer(out, source, (m) => ignored.push(m));
+  clampTelemetryLayer(out, source, (m) => ignored.push(m));
   clampReviewLayer(out, base, source, (m) => ignored.push(m));
   clampAgentLimitsLayer(out, base, source, (m) => ignored.push(m));
   return out;
@@ -582,6 +594,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
   if (out.permissionMode !== undefined && !modeWithin(String(out.permissionMode), base.permissionMode)) drop(out, 'permissionMode', `permissionMode ${JSON.stringify(out.permissionMode)}`, `it is looser than the user's "${base.permissionMode}"`);
   clampDesktopLayer(out, source, (m) => clamped.push(m));
   clampExperimentalLayer(out, source, (m) => clamped.push(m));
+  clampTelemetryLayer(out, source, (m) => clamped.push(m));
   clampReviewLayer(out, base, source, (m) => clamped.push(m));
   clampAgentLimitsLayer(out, base, source, (m) => clamped.push(m));
   if (isObj(out.approver)) {

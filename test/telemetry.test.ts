@@ -57,7 +57,11 @@ test('H4 AC1: span tree run → turn → llm.call / tool.call, a subagent run ne
   assert.equal(runs.length, 2, 'main run + subagent run');
   const main = runs.find((s: any) => s.attributes['tugline.depth'] === 0)!;
   const child = runs.find((s: any) => s.attributes['tugline.depth'] === 1)!;
-  assert.equal(parentId(main), undefined, 'the main run is the root');
+  // F031: the top-level session is the root span; the main run is its child
+  const sessionSpans = byName('session');
+  assert.equal(sessionSpans.length, 1, 'one session span (the subagent has none)');
+  assert.equal(parentId(sessionSpans[0]), undefined, 'the session is the root');
+  assert.equal(parentId(main), idOf(sessionSpans[0]), 'the main run nests under the session');
   assert.equal(main.attributes['gen_ai.operation.name'], 'invoke_agent');
   assert.equal(main.attributes['gen_ai.request.model'], 'mock-model');
   assert.equal(main.attributes['tugline.stop_reason'], 'end_turn');
@@ -150,11 +154,15 @@ test('H4: telemetry is off by default (no spans), and an OTLP endpoint in the en
   await agent.run('hello');
   await agent.dispose();
   assert.equal(exporter.getFinishedSpans().length, 0);
-  const on = telemetryConfig(cfg, { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318/' });
+  const on = telemetryConfig(cfg, { OTEL_EXPORTER_OTLP_ENDPOINT: 'https://collector:4318/' });
   assert.equal(on.active, true);
-  assert.equal(on.url, 'http://collector:4318/v1/traces');
-  assert.equal(telemetryConfig({ ...cfg, telemetry: { enabled: false } }, { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://c:4318' }).active, false, 'explicit off wins');
-  assert.equal(telemetryConfig({ ...cfg, telemetry: { enabled: true, endpoint: 'http://x:4318/v1/traces' } }, {}).url, 'http://x:4318/v1/traces');
+  assert.equal(on.url, 'https://collector:4318/v1/traces');
+  assert.equal(telemetryConfig({ ...cfg, telemetry: { enabled: false } }, { OTEL_EXPORTER_OTLP_ENDPOINT: 'https://c:4318' }).active, false, 'explicit off wins');
+  assert.equal(telemetryConfig({ ...cfg, telemetry: { enabled: true, endpoint: 'https://x:4318/v1/traces' } }, {}).url, 'https://x:4318/v1/traces');
+  // F031: plain http is refused (no URL), whether it comes from the environment or the config
+  const plain = telemetryConfig(cfg, { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318/' });
+  assert.equal(plain.url, undefined);
+  assert.match(plain.endpointError ?? '', /http is refused/);
 });
 
 test('H4: the OTLP/HTTP exporter really sends the spans to a collector endpoint', async () => {
@@ -177,6 +185,9 @@ test('H4: the OTLP/HTTP exporter really sends the spans to a collector endpoint'
   servers.push(srv);
   const prev = { http: process.env.HTTP_PROXY, https: process.env.HTTPS_PROXY, no: process.env.NO_PROXY };
   process.env.NO_PROXY = '127.0.0.1,localhost';
+  // F031: plain http to a loopback mock collector only through the test hook (no config key can allow it)
+  const { setTelemetryTestHooks } = await import('../src/core/telemetry/testHooks.js');
+  setTelemetryTestHooks({ allowInsecureLoopback: true });
   try {
     const cfg = testConfig(srv.url, { telemetry: { enabled: true, endpoint: `http://127.0.0.1:${port}/v1/traces`, serviceName: 'oh-test' } });
     const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
@@ -188,6 +199,7 @@ test('H4: the OTLP/HTTP exporter really sends the spans to a collector endpoint'
     assert.ok(got[0].bytes > 50);
   } finally {
     process.env.NO_PROXY = prev.no;
+    setTelemetryTestHooks(undefined);
     const { shutdownTelemetry } = await import('../src/core/telemetry/otel.js');
     await shutdownTelemetry();
     await new Promise<void>((r) => collector.close(() => r()));
