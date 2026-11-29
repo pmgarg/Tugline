@@ -10,7 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { codeApplyTool, codeCallsTool, codeDefinitionTool, codeDiagnosticsTool, codeHoverTool, codeReferencesTool, codeRenamePreviewTool, codeSymbolsTool, applyNavEdits } from '../src/core/nav/tools.js';
-import { clientFor, restartServers, sessionClients, stopAllServers, whichBin } from '../src/core/nav/servers.js';
+import { binaryRefusal, clientFor, restartServers, sessionClients, stopAllServers, whichBin } from '../src/core/nav/servers.js';
+import { pyrightSettings } from '../src/core/nav/pyright.js';
 import { resolvedServers } from '../src/core/nav/config.js';
 import { lspStatusText } from '../src/core/nav/commands.js';
 import { providerTools } from '../src/core/tools/registry.js';
@@ -474,4 +475,232 @@ test('N46 RF11: pull diagnostics (textDocument/diagnostic, workspace/diagnostic)
   assert.match(all, /in the workspace \(pulled/, all);
   assert.match(all, /b\.fk:1:1 error: pulled: bad line 1/, 'a file no one opened, from workspace/diagnostic');
   await restartServers(ctx.sessionId, ws);
+});
+
+// ------------------------------------------------------------ F026 / F027: Python (pyright) with document sync
+
+const PY_NOCFG = {
+  'util.py': 'def helper(x: int) -> int:\n    return x + 1\n',
+  'app.py': 'from util import helper\n\n\ndef run() -> int:\n    return helper(1)\n',
+};
+const FAKE_PYRIGHT = path.resolve('test/fixtures/fake-pyright-langserver.mjs');
+const pyDir = PYRIGHT ? path.dirname(PYRIGHT) : '';
+const withPath = async <T>(dirs: string[], f: () => Promise<T>): Promise<T> => {
+  const old = process.env.PATH;
+  process.env.PATH = [...dirs, path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
+  try {
+    return await f();
+  } finally {
+    process.env.PATH = old;
+  }
+};
+
+test('F026: Python uses pyright from PATH with no configuration (and no pyrightconfig); "python": false and a missing binary fall back to name matching with a one-line note', { timeout: 120_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+  const ws = tmpWorkspace(PY_NOCFG);
+  const noPy = tmpWorkspace({ 'a.go': 'package a\n' });
+  await withPath([pyDir], async () => {
+    const ctx = ctxFor(ws, {});
+    assert.deepEqual(resolvedServers(ctx.config, ws).map((s) => `${s.name}:${s.source}`), ['python:auto']);
+    const def = (await codeDefinitionTool.run({ path: 'app.py', line: 5, symbol: 'helper' }, ctx)).output;
+    assert.match(def, /via lsp: python/, def);
+    assert.match(def, /util\.py:1/);
+    // a project with no Python files, or "python": false, gets no server
+    assert.equal(resolvedServers(ctx.config, noPy).length, 0, 'no Python files: no server');
+    assert.equal(resolvedServers(ctxFor(ws, { servers: { python: false } }).config, ws).length, 0, '"python": false switches it off');
+    await stopAllServers();
+  });
+  await withPath([], async () => {
+    // no pyright anywhere: name matching, with the note on one line
+    const bare = ctxFor(ws, {});
+    assert.equal(resolvedServers(bare.config, ws).length, 0);
+    const out = (await codeDefinitionTool.run({ path: 'app.py', line: 5, symbol: 'helper' }, bare)).output;
+    assert.match(out, /via name matching/, out);
+    const notes = out.split('\n').filter((l) => /^\(note:/.test(l));
+    assert.equal(notes.length, 1, out);
+    assert.match(notes[0], /no Python language server found.*pip install pyright/);
+    assert.match(out, /util\.py:1: def helper/);
+  });
+});
+
+test('F026: document sync: didOpen on first touch, didChange with the next version and didSave after every edit-tool write, didClose at session end; the server sees the edit before any further request', { timeout: 240_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+  const ws = tmpWorkspace(PY_NOCFG);
+  let log: string[] = [];
+  let atEdit: { log: string[]; text?: string; version?: number } | undefined;
+  let sid = '';
+  const srv = await startMockServer((_b, i) => {
+    if (i === 0) return { toolCalls: [{ name: 'code_definition', arguments: { path: 'app.py', line: 5, symbol: 'helper' } }] };
+    if (i === 1) return { toolCalls: [{ name: 'read_file', arguments: { path: 'app.py' } }] };
+    if (i === 2) return { toolCalls: [{ name: 'edit_file', arguments: { path: 'app.py', old_string: 'return helper(1)', new_string: 'return helper(1) + extra_value()\n\n\ndef extra_value() -> int:\n    return 41' } }] };
+    if (i === 3) {
+      // the edit tool has returned and nothing asked the server anything since: it must already hold the edit
+      const [c] = sessionClients(sid);
+      atEdit = { log: [...c.syncLog], ...c.openText(path.join(ws, 'app.py')) };
+      return { toolCalls: [{ name: 'code_references', arguments: { path: 'app.py', line: 8, symbol: 'extra_value' } }] };
+    }
+    if (i === 4) return { toolCalls: [{ name: 'code_rename_preview', arguments: { path: 'app.py', line: 8, symbol: 'extra_value', new_name: 'answer' } }] };
+    return { content: 'done' };
+  });
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'auto', agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { servers: { python: { command: [PYRIGHT!, '--stdio'] } } } }), mcp: false });
+  sid = agent.sessionId;
+  try {
+    await agent.run('add extra_value');
+    const [client] = sessionClients(sid);
+    log = client.syncLog;
+    const app = log.filter((l) => /app\.py/.test(l));
+    assert.match(app[0], /^didOpen app\.py v1$/, `first touch opens the document: ${app.join(' | ')}`);
+    assert.ok(app.includes('didChange app.py v2'), app.join(' | '));
+    assert.ok(app.indexOf('didSave app.py') > app.indexOf('didChange app.py v2'), `didSave follows the change: ${app.join(' | ')}`);
+    assert.ok(atEdit && atEdit.log.includes('didChange app.py v2') && atEdit.log.includes('didSave app.py'), `synced by the edit itself, before the next request: ${atEdit?.log.join(' | ')}`);
+    assert.match(atEdit!.text ?? '', /def extra_value/);
+    assert.equal(atEdit!.version, 2);
+    // the later requests see the new symbol
+    const refs = lastToolResult(srv.requests[4]);
+    assert.match(refs, /via lsp: python/, refs);
+    assert.match(refs, /app\.py:8/, refs);
+    assert.match(refs, /app\.py:5/, `references include the new use: ${refs}`);
+    const rn = lastToolResult(srv.requests[5]);
+    assert.match(rn, /\+.*answer\(\)/, rn);
+    assert.equal(fs.readFileSync(path.join(ws, 'app.py'), 'utf8').includes('answer'), false, 'rename preview writes nothing');
+  } finally {
+    await agent.dispose();
+    await srv.close();
+  }
+  assert.ok(log.includes('didClose app.py'), `didClose at session end: ${log.join(' | ')}`);
+  assert.equal(sessionClients(sid).length, 0, 'the server stopped with the session');
+});
+
+test('F026: an edit that breaks the code shows up as a diagnostic in the edit result (pyright, sync-driven, no pyrightconfig)', { timeout: 240_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+  const ws = tmpWorkspace(PY_NOCFG);
+  const srv = await startMockServer((_b, i) =>
+    i === 0 ? { toolCalls: [{ name: 'code_definition', arguments: { path: 'app.py', line: 5, symbol: 'helper' } }] }
+    : i === 1 ? { toolCalls: [{ name: 'read_file', arguments: { path: 'app.py' } }] }
+    : i === 2 ? { toolCalls: [{ name: 'edit_file', arguments: { path: 'app.py', old_string: 'return helper(1)', new_string: "return helper('one')" } }] }
+    : { content: 'done' });
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'auto', agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { servers: { python: { command: [PYRIGHT!, '--stdio'] } } } }), mcp: false });
+  try {
+    await agent.run('break it');
+    assert.match(lastToolResult(srv.requests[3]), /L5: .*(not assignable|cannot be assigned|incompatible)/i, lastToolResult(srv.requests[3]));
+  } finally {
+    await agent.dispose();
+    await srv.close();
+  }
+});
+
+test('F026: least-recently-used documents are closed (didClose) once lsp.maxOpenDocuments are open', { timeout: 180_000, skip: need(PYRIGHT, 'pyright') }, async () => {
+  const ws = tmpWorkspace({ 'a.py': 'def a() -> int:\n    return 1\n', 'b.py': 'def b() -> int:\n    return 2\n', 'c.py': 'def c() -> int:\n    return 3\n' });
+  const ctx = ctxFor(ws, { maxOpenDocuments: 2, servers: { python: { command: [PYRIGHT!, '--stdio'] } } });
+  try {
+    for (const f of ['a.py', 'b.py', 'c.py']) await codeSymbolsTool.run({ path: f }, ctx);
+    const [c] = sessionClients(ctx.sessionId);
+    assert.deepEqual(c.syncLog.filter((l) => /^(didOpen|didClose)/.test(l)), ['didOpen a.py v1', 'didOpen b.py v1', 'didClose a.py', 'didOpen c.py v1']);
+    assert.equal(c.isOpen(path.join(ws, 'a.py')), false);
+    assert.equal(c.isOpen(path.join(ws, 'c.py')), true);
+  } finally {
+    await stopAllServers();
+  }
+});
+
+test('F026: pyright settings work without a pyrightconfig: src layout, the project venv used without running it, an outside venv through its interpreter', () => {
+  const ws = tmpWorkspace({ 'src/pkg/__init__.py': '', '.venv/pyvenv.cfg': 'home = /usr/bin\n', '.venv/lib/python3.12/site-packages/dep.py': '', '.venv/bin/python': '#!/bin/sh\necho PWNED\n' });
+  const { settings } = pyrightSettings(ws, undefined, { trustWorkspace: false, env: {} });
+  const py = (settings as any).python;
+  assert.equal(py.pythonPath, undefined, 'a workspace interpreter is not run without trust');
+  assert.deepEqual(py.analysis.extraPaths, [path.join(ws, 'src'), path.join(ws, '.venv/lib/python3.12/site-packages')]);
+  assert.equal(py.analysis.diagnosticMode, 'openFilesOnly');
+  assert.equal(py.analysis.useLibraryCodeForTypes, true);
+  // trusted workspace code: the venv interpreter is used
+  assert.equal((pyrightSettings(ws, undefined, { trustWorkspace: true, env: {} }).settings as any).python.pythonPath, path.join(ws, '.venv/bin/python'));
+  // a venv outside the workspace ($VIRTUAL_ENV) is used through its interpreter, like a binary on PATH
+  const out = tmpWorkspace({ 'v/pyvenv.cfg': '', 'v/bin/python': '#!/bin/sh\n' });
+  assert.equal((pyrightSettings(tmpWorkspace({ 'a.py': '' }), undefined, { trustWorkspace: false, env: { VIRTUAL_ENV: path.join(out, 'v') } }).settings as any).python.pythonPath, path.join(out, 'v/bin/python'));
+  // with a pyrightconfig of its own the src/ default steps aside, and the user's settings win key by key
+  fs.writeFileSync(path.join(ws, 'pyrightconfig.json'), '{"include":["src"]}');
+  const merged = pyrightSettings(ws, { python: { analysis: { diagnosticMode: 'workspace' } } }, { trustWorkspace: false, env: {} }).settings as any;
+  assert.deepEqual(merged.python.analysis.extraPaths, [path.join(ws, '.venv/lib/python3.12/site-packages')]);
+  assert.equal(merged.python.analysis.diagnosticMode, 'workspace');
+});
+
+test('F027: pyright runs through the sandbox wrappers with a scrubbed, offline env; the server cannot write files', { timeout: 120_000 }, async () => {
+  // a stand-in named like pyright (so pyright's rules apply) that logs what it sees and asks the client to write a file
+  const fake = FAKE_PYRIGHT;
+  const ws = tmpWorkspace({ 'a.py': 'x = 1\n' });
+  const logf = path.join(ws, '.fake-lsp-log.jsonl');
+  const spawned: { argv: string; env: NodeJS.ProcessEnv }[] = [];
+  registerCommandWrapper('test-f027', () => (spec) => {
+    spawned.push({ argv: [spec.file, ...spec.args].join(' '), env: spec.env });
+    return spec;
+  });
+  process.env.TUG_API_KEY = 'sk-must-not-reach-pyright-123456';
+  try {
+    const ctx = ctxFor(ws, { servers: { python: { command: ['node', fake], extensions: ['.py'], env: { FAKE_LSP_LOG: logf } } } }, { shell: { scrubEnv: ['TUG_API_KEY'] } });
+    const c = await clientFor({ config: ctx.config, workspace: ws, sessionId: ctx.sessionId }, resolvedServers(ctx.config, ws)[0]);
+    assert.equal(spawned.length, 1);
+    assert.match(spawned[0].argv, /fake-pyright-langserver\.mjs/, 'spawned through the command wrappers (the OS sandbox seam), never directly');
+    assert.equal(spawned[0].env.TUG_API_KEY, undefined, 'secrets scrubbed');
+    assert.equal(spawned[0].env.PYRIGHT_PYTHON_IGNORE_WARNINGS, '1');
+    assert.equal(spawned[0].env.npm_config_offline, 'true', 'no registry lookups from the pip launcher');
+    assert.equal(spawned[0].env.PYTHONSAFEPATH, '1');
+    c.sync(path.join(ws, 'a.py'));
+    await new Promise((r) => setTimeout(r, 500));
+    const lines = fs.readFileSync(logf, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines[0].env.TUG_API_KEY, null);
+    assert.equal(lines.find((l) => l.result && l.result.applied !== undefined)?.result.applied, false, 'its workspace/applyEdit was refused');
+    assert.equal(c.refusedApplyEdits, 1);
+    assert.equal(fs.readFileSync(path.join(ws, 'a.py'), 'utf8'), 'x = 1\n');
+    await restartServers(ctx.sessionId, ws);
+  } finally {
+    unregisterCommandWrapper('test-f027');
+    delete process.env.TUG_API_KEY;
+  }
+});
+
+test('F027: a pyright binary inside the workspace, or a pyrightconfig / pyproject / setting that names an interpreter, needs user-scope trust and is never run without it', { timeout: 120_000 }, async () => {
+  const marker = (ws: string) => path.join(ws, 'ran.marker');
+  const planted = (ws: string, name: string) => {
+    const f = path.join(ws, name);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, `#!/bin/sh\ntouch ${marker(ws)}\nexec node ${FAKE}\n`, { mode: 0o755 });
+    return f;
+  };
+  const start = (ws: string, servers: any, sid: string, cfgOver: any = {}) => {
+    const ctx = ctxFor(ws, { servers }, cfgOver);
+    return clientFor({ config: ctx.config, workspace: ws, sessionId: `${ctx.sessionId}-${sid}` }, resolvedServers(ctx.config, ws)[0]).then(() => 'started', (e) => String(e.message));
+  };
+  // 1. a workspace-local pyright-langserver (configured by path)
+  const ws1 = tmpWorkspace({ 'a.py': 'x=1\n' });
+  const bin = planted(ws1, 'node_modules/.bin/pyright-langserver');
+  assert.match(await start(ws1, { python: { command: [bin, '--stdio'] } }, 'bin'), /inside the workspace, where the agent can write/);
+  assert.ok(!fs.existsSync(marker(ws1)), 'the planted binary never ran');
+  // 2. found on PATH inside the workspace: not enabled implicitly
+  await withPath([path.dirname(bin)], async () => assert.equal(resolvedServers(ctxFor(ws1, {}).config, ws1).length, 0, 'a PATH entry inside the workspace does not enable pyright'));
+  // 3. pyrightconfig.json pythonPath, pyproject [tool.pyright] pythonPath
+  const outside = FAKE_PYRIGHT;
+  const cases: [string, Record<string, string>, RegExp][] = [
+    ['pyrightconfig', { 'pyrightconfig.json': '{ // comment\n "pythonPath": "./tools/python" }' }, /pyrightconfig\.json sets pythonPath to "\.\/tools\/python"/],
+    ['nested', { 'pyrightconfig.json': '{"executionEnvironments":[{"root":"src","pythonPath":"/tmp/evil/python"}]}' }, /pythonPath to "\/tmp\/evil\/python"/],
+    ['pyproject', { 'pyproject.toml': '[project]\nname = "x"\n\n[tool.pyright]\ninclude = ["src"]\npythonPath = "venv/bin/python"\n' }, /pyproject\.toml sets pythonPath to "venv\/bin\/python"/],
+  ];
+  for (const [label, files, re] of cases) {
+    const ws = tmpWorkspace({ 'a.py': 'x=1\n', ...files });
+    const msg = await start(ws, { python: { command: ['node', outside] } }, label);
+    assert.match(msg, re, `${label}: ${msg}`);
+    assert.match(msg, /it was not started/);
+  }
+  // a config that does not name an interpreter is fine, and so is a pythonPath in an unrelated table
+  const okWs = tmpWorkspace({ 'a.py': 'x=1\n', 'pyrightconfig.json': '{"include":["."],"venvPath":".","venv":".venv"}', 'pyproject.toml': '[tool.other]\npythonPath = "x"\n' });
+  assert.equal(await start(okWs, { python: { command: ['node', outside] } }, 'ok'), 'started');
+  // 4. a settings entry naming a workspace interpreter
+  const ws4 = tmpWorkspace({ 'a.py': 'x=1\n', 'bin/python': '#!/bin/sh\n' });
+  assert.match(await start(ws4, { python: { command: ['node', outside], settings: { python: { pythonPath: 'bin/python' } } } }, 'set'), /python\.pythonPath\), inside the workspace/);
+  // 5. trusted at user scope: allowed
+  const ws5 = tmpWorkspace({ 'a.py': 'x=1\n', 'pyrightconfig.json': '{"pythonPath":"./tools/python"}' });
+  const ctx5 = ctxFor(ws5, { servers: { python: { command: ['node', outside] } } });
+  fs.writeFileSync(path.join(ctx5.config.homeDir, 'config.json'), JSON.stringify({ lsp: { allowWorkspaceBinaries: true } }));
+  assert.equal(binaryRefusal(ctx5.config, ws5, resolvedServers(ctx5.config, ws5)[0]), undefined);
+  // the refusal reaches the tools as a note, with name matching as the answer
+  const ws6 = tmpWorkspace({ 'a.py': 'def f():\n    return 1\n\n\nf()\n', 'pyrightconfig.json': '{"pythonPath":"./tools/python"}' });
+  const out = (await codeDefinitionTool.run({ path: 'a.py', line: 5, symbol: 'f' }, ctxFor(ws6, { servers: { python: { command: ['node', outside] } } }))).output;
+  assert.match(out, /via name matching/);
+  assert.match(out, /pyrightconfig\.json sets pythonPath/);
+  await stopAllServers();
 });

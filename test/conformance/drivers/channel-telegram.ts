@@ -15,7 +15,7 @@ const TOKEN = '424242:conformance-telegram-token';
 
 export function withChannelConfig(ctx: { ohHome: string; userConfig: Record<string, unknown> }): void {
   const mode = String(ctx.userConfig.permissionMode ?? 'ask');
-  const cfg = { ...ctx.userConfig, channels: { ownerMode: mode, pairedMode: mode, editIntervalMs: 0 } };
+  const cfg = { ...ctx.userConfig, experimental: { gateway: true }, channels: { ownerMode: mode, pairedMode: mode, editIntervalMs: 0 } };
   fs.writeFileSync(path.join(ctx.ohHome, 'config.json'), JSON.stringify(cfg, null, 2));
 }
 

@@ -32,7 +32,8 @@
     "test:serial": "node scripts/run-tests.mjs --serial",
     "review": "node review/check.mjs",
     "fuzz:shell": "node --import tsx scripts/fuzz/cli.ts",
-    "typecheck:fuzz": "tsc -p scripts/fuzz/tsconfig.json"
+    "typecheck:fuzz": "tsc -p scripts/fuzz/tsconfig.json",
+    "sdk:java": "node scripts/sdk-java.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",

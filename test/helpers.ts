@@ -120,6 +120,10 @@ export function testConfig(baseUrl: string, over: any = {}): HarnessConfig {
     // N30 made shell.sandbox default to "auto" and scheduled/daemon/remote runs require a sandbox; tests that are
     // not about the sandbox run on the host (they use localhost mock servers). The N30 tests undo both.
     shell: { sandbox: 'none', requireSandbox: false },
+    // v1.8 F007: the independent reviewer (default "auto") adds a model session before every final answer of a run that
+    // changed files; tests written for the loop without it keep their scripted request sequence. test/reviewer.test.ts
+    // (and any test about the reviewer) turns it on.
+    agent: { review: 'off' },
   }, over));
 }
 

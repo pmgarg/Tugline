@@ -32,7 +32,7 @@ after(async () => {
 
 const DESKTOP = (flags: string[] = [], over: any = {}) => ({
   permissionMode: 'yolo',
-  desktop: { enabled: true, backend: 'cua', cuaDriverCommand: process.execPath, cuaDriverArgs: [FAKE, ...flags], autoApproveApps: ['Calculator'], settleMs: 0, ...over },
+  experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: process.execPath, cuaDriverArgs: [FAKE, ...flags], autoApproveApps: ['Calculator'], settleMs: 0, ...over },
 });
 
 function refIn(text: string, re: RegExp): string {
@@ -370,7 +370,7 @@ test('I1 AC1 (desktop): evals/desktop runs through the eval runner and writes re
   const srv = await startMockServer(script);
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-eval-desktop-'));
   try {
-    const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url), tasks: ['d01-calc-multiply'] });
+    const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url, { experimental: { desktop: true } }), tasks: ['d01-calc-multiply'] });
     assert.deepEqual(scored.map((s) => [s.task, s.outcome]), [['d01-calc-multiply', 'pass']]);
     const report = fs.readFileSync(path.join(out, 'report.md'), 'utf8');
     assert.match(report, /## Automation path statistics/);
@@ -469,7 +469,7 @@ test('B23-lead: `tug desktop-replay --dry-run` validates the recording and its p
   const cli = getCliCommand('desktop-replay')!;
   const out: string[] = [];
   // the command line is run with a backend that cannot start: a dry run must not need one
-  const code = await cli.run([dir, '--dry-run'], { config: testConfig('http://127.0.0.1:9/v1', { desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua', autoApproveApps: [] } }), workspace: process.cwd(), write: (t) => out.push(t) });
+  const code = await cli.run([dir, '--dry-run'], { config: testConfig('http://127.0.0.1:9/v1', { experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua', autoApproveApps: [] } }), workspace: process.cwd(), write: (t) => out.push(t) });
   const text = out.join('');
   assert.equal(code, 1, text);
   assert.match(text, /DRY RUN FAIL: 3 problem/);
@@ -508,7 +508,7 @@ test('B23-ch01: a cua-driver whose tool listing fails does not leave its child p
 
 test('B23-ch02: a backend that cannot start is reported as backend_unavailable, not permission_denied', async () => {
   const script: Script = (body, i) => (i === 0 ? { toolCalls: [{ name: 'desktop_windows', arguments: {} }] } : { content: 'done' });
-  const { srv } = await runAgent(script, { permissionMode: 'yolo', desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua-driver', cuaDriverArgs: [], settleMs: 0 } });
+  const { srv } = await runAgent(script, { permissionMode: 'yolo', experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua-driver', cuaDriverArgs: [], settleMs: 0 } });
   const res = lastToolResult(srv.requests[1]);
   assert.match(res, /error_code: backend_unavailable/);
   assert.ok(!/permission_denied/.test(res));

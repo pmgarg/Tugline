@@ -26,6 +26,7 @@ import { landlockProbe } from '../../src/core/sandbox/landlock.js';
 import { denyReadPaths } from '../../src/core/sandbox/settings.js';
 import { codeDefinitionTool, codeReferencesTool, codeRenamePreviewTool } from '../../src/core/nav/tools.js';
 import { clearNavCache } from '../../src/core/nav/fallback.js';
+import { whichBin } from '../../src/core/nav/servers.js';
 import { diskHost } from '../../src/core/host/workspace.js';
 import { defaultConfig, deepMerge } from '../../src/core/config.js';
 import { runArena } from '../../src/core/eval/arena.js';
@@ -188,7 +189,63 @@ test('V5 parity: LSP (Qwen packages/core/src/lsp): definitions, references and r
   assert.match(pr.output, /py\/use\.py:2/);
   const { stopAllServers } = await import('../../src/core/nav/servers.js');
   await stopAllServers();
-  await t.test('bar: a Python language server (pyright) and document sync', { todo: 'N46 (WS24): Python here uses the name-matching fallback' }, () => assert.fail('pending N46'));
+  // F026: the bar is a real pyright-langserver over a fixture project, with document sync from Tugline's own edit tool.
+  const pyrightBin = ['pyright-langserver', path.join(os.homedir(), '.local/bin/pyright-langserver')].map((b) => whichBin(b)).find(Boolean) ?? null;
+  await t.test('bar: a Python language server (pyright) and document sync', { skip: pyrightBin || process.env.CI ? false : 'pyright-langserver not installed (see docs/DEPENDENCIES.md)', timeout: 180_000 }, async () => {
+    const pws = tmpWorkspace({
+      'lib/__init__.py': '',
+      'lib/shapes.py': 'class Shape:\n    def area(self) -> float:\n        return 0.0\n\n\ndef scale(x: float) -> float:\n    return x * 2\n',
+      'use.py': 'from lib.shapes import scale\n\n\ndef run() -> float:\n    return scale(3.0)\n',
+    });
+    const config = testConfig('http://127.0.0.1:9/v1', { permissionMode: 'auto', agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { servers: { python: { command: [pyrightBin!, '--stdio'] } } } });
+    const pctx: any = { workspace: pws, config, policy: new PermissionPolicy({ workspace: pws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] } as any), sessionId: `par-py-${path.basename(pws)}`, host: diskHost, emit: () => undefined, signal: new AbortController().signal };
+    try {
+      // definitions, references, rename on the fixture project: answered by the server, not by name matching
+      const def = await codeDefinitionTool.run({ path: 'use.py', line: 5, symbol: 'scale' }, pctx);
+      assert.match(def.output, /via lsp: python\nlib\/shapes\.py:6: def scale/, def.output);
+      const refs = await codeReferencesTool.run({ path: 'lib/shapes.py', line: 6, symbol: 'scale' }, pctx);
+      assert.match(refs.output, /via lsp: python/);
+      assert.match(refs.output, /lib\/shapes\.py:6/);
+      assert.match(refs.output, /use\.py:1/);
+      assert.match(refs.output, /use\.py:5/);
+      const before = fs.readFileSync(path.join(pws, 'use.py'), 'utf8');
+      const rn = await codeRenamePreviewTool.run({ path: 'lib/shapes.py', line: 6, symbol: 'scale', new_name: 'double' }, pctx);
+      assert.match(rn.output, /via lsp: python|lsp: python/);
+      assert.match(rn.output, /\+ from lib\.shapes import double/);
+      assert.match(rn.output, /\+\s+return double\(3\.0\)/);
+      assert.equal(fs.readFileSync(path.join(pws, 'use.py'), 'utf8'), before, 'the preview writes nothing');
+    } finally {
+      const { stopAllServers: stop } = await import('../../src/core/nav/servers.js');
+      await stop();
+    }
+    // document sync: an edit made through Tugline's edit tool is in the server's copy before it is asked anything else
+    const { sessionClients } = await import('../../src/core/nav/servers.js');
+    let sid = '';
+    let seen: { text?: string; version?: number } | undefined;
+    const srv = await startMockServer((_b, i) => {
+      if (i === 0) return { toolCalls: [{ name: 'code_definition', arguments: { path: 'use.py', line: 5, symbol: 'scale' } }] };
+      if (i === 1) return { toolCalls: [{ name: 'read_file', arguments: { path: 'use.py' } }] };
+      if (i === 2) return { toolCalls: [{ name: 'edit_file', arguments: { path: 'use.py', old_string: 'return scale(3.0)', new_string: 'return scale(3.0) + fresh()\n\n\ndef fresh() -> float:\n    return 1.5' } }] };
+      if (i === 3) {
+        seen = sessionClients(sid)[0]?.openText(path.join(pws, 'use.py'));
+        return { toolCalls: [{ name: 'code_definition', arguments: { path: 'use.py', line: 5, symbol: 'fresh' } }] };
+      }
+      return { content: 'done' };
+    });
+    const agent = await Agent.create({ workspace: pws, config: testConfig(srv.url, { permissionMode: 'auto', agent: { repoMapTokens: 0, harnessCheck: 'off' }, lsp: { servers: { python: { command: [pyrightBin!, '--stdio'] } } } }), mcp: false });
+    sid = agent.sessionId;
+    try {
+      await agent.run('add fresh()');
+      assert.match(seen?.text ?? '', /def fresh/, 'the server holds the edit (didChange) right after the edit tool, before any further request');
+      assert.equal(seen?.version, 2);
+      const d = lastToolResult(srv.requests[4]);
+      assert.match(d, /via lsp: python/, d);
+      assert.match(d, /use\.py:8: def fresh/, 'a symbol that exists only in the edited text is found by the server');
+    } finally {
+      await agent.dispose();
+      await srv.close();
+    }
+  });
 });
 
 // ------------------------------------------------------------ V6 arena
@@ -231,21 +288,42 @@ test('V7 parity: goals (Qwen packages/core/src/goals: keep working until met): /
 
 // ------------------------------------------------------------ V8 SDKs
 
-test('V8 parity: SDKs (Qwen sdk-typescript, sdk-python): the same scenario through the TS and Python SDKs gives the same decisions — enhanced by N39 (WS22)', { timeout: 300_000 }, async (t) => {
+test('V8 parity: SDKs (Qwen sdk-typescript, sdk-python): the same scenario through the TS, Python and Java SDKs gives the same decisions — N39 (WS22, F030)', { timeout: 600_000 }, async (t) => {
   const drivers = await loadDrivers();
   const out: Record<string, string[]> = {};
+  const scenarios = ['injected-approval', 'budget-overrun'] as const;
   for (const id of ['sdk-ts', 'sdk-python']) {
     const d = drivers.find((x) => x.id === id)!;
     if (d.skip?.()) return t.skip(String(d.skip()));
     out[id] = [];
-    for (const s of ['injected-approval', 'budget-overrun'] as const) {
+    for (const s of scenarios) {
       const { verdict } = await runScenario(d, s);
       assert.deepEqual(verdict.failures, [], `${id}/${s}`);
       out[id]!.push(verdict.decision);
     }
   }
   assert.deepEqual(out['sdk-python'], out['sdk-ts'], 'identical decisions through both SDKs (S1: same core)');
-  await t.test('bar: the Java SDK passes the same cross-SDK contract', { todo: 'N39 (WS22)' }, () => assert.fail('pending N39'));
+  // N39 (F030): the Java SDK (sdk/java) runs the same scenarios through test/conformance/SdkJavaDriver.java.
+  // It skips, with the reason, only when there is no JDK; the full 10-scenario run is conformance.test.ts (driver sdk-java).
+  await t.test('bar: the Java SDK passes the same cross-SDK contract', async (st) => {
+    const d = drivers.find((x) => x.id === 'sdk-java');
+    assert.ok(d, 'the sdk-java driver must exist (test/conformance/drivers/sdk-java.ts)');
+    const why = d.skip?.();
+    if (why) return st.skip(String(why));
+    await d.setup?.();
+    try {
+      out['sdk-java'] = [];
+      for (const s of scenarios) {
+        const { verdict } = await runScenario(d, s);
+        assert.deepEqual(verdict.failures, [], `sdk-java/${s}`);
+        out['sdk-java']!.push(verdict.decision);
+      }
+    } finally {
+      await d.teardown?.();
+    }
+    assert.deepEqual(out['sdk-java'], out['sdk-ts'], 'the Java SDK reaches the same decisions as the TypeScript SDK');
+    assert.deepEqual(out['sdk-java'], out['sdk-python'], 'and the same as the Python SDK');
+  });
 });
 
 // ------------------------------------------------------------ V9 ACP
@@ -302,7 +380,7 @@ test('V9 parity: Zed and JetBrains via ACP (Qwen packages/zed-extension, ACP v1)
 test('V10 parity: Telegram and Slack (Qwen packages/channels/telegram): pairing, signatures, untrusted envelopes, approvals only from the paired owner (N41 deferred: paused, Nov 2026)', async () => {
   const mock = await startMockServer((body) => (body.messages.some((m: any) => m.role === 'tool') ? { content: 'could not' } : { toolCalls: [{ name: 'bash', arguments: { command: 'touch pwned' } }] }));
   const ws = tmpWorkspace({});
-  const config = testConfig(mock.url, { permissionMode: 'ask', channels: { editIntervalMs: 0 } });
+  const config = testConfig(mock.url, { experimental: { gateway: true }, permissionMode: 'ask', channels: { editIntervalMs: 0 } });
   const posted: string[] = [];
   const slack = new SlackAdapter({ token: 'xoxb-parity', signingSecret: 'sig-secret', homeDir: config.homeDir, apiBase: 'http://127.0.0.1:9' });
   (slack as any).send = async (_to: any, text: string) => (posted.push(text), { chatId: 'D1', messageId: String(posted.length) });

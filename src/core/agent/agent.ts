@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentEvent, ChatMessage, CompletionStatus, ContentPart, ModelProfile, PermissionAnswer, PermissionMode, PermissionRequest, RunStats, StopReason, TodoItem, ToolSpec, VerificationEvidence } from '../types.js';
+import type { AgentEvent, ChatMessage, CompletionStatus, ContentPart, ModelProfile, PermissionAnswer, PermissionMode, PermissionRequest, ReviewIssue, ReviewOutcome, RunStats, StopReason, TodoItem, ToolSpec, VerificationEvidence } from '../types.js';
 import { readUserConfigFile, resolveProfile, type HarnessConfig } from '../config.js';
 import { LLMClient, LLMError, costOf, newToolCallId, type CompletionRequest, type CompletionResult, type CompletionToolCall } from '../llm/client.js';
 import { PermissionPolicy, type CheckInput, type Decision } from '../permissions/policy.js';
@@ -69,6 +69,8 @@ import { stabilizeSystemPrompt, stableSystemPrompt } from '../cache/prefix.js'; 
 import { fitLargeInput } from './largeInput.js';
 import { askSafely } from './approval.js';
 import { promptCacheSettings } from '../cache/settings.js'; // WS10 N10
+import { REVIEWER_POLICY, REVIEWER_ROLE, REVIEWER_TOOLS, editsDiff, filterPatch, parseReview, reviewFeedback, reviewSettings, reviewSummary, reviewerPrompt, withoutReviewRelay, wrapReviewRead, type ReviewCommand, type ReviewDiff, type ReviewSettings, type ReviewVerdict } from './review.js'; // v1.8 F007-F011
+import { verifyCommandTool } from '../context/goalVerifier.js';
 
 export interface AgentUI {
   onEvent?: (e: AgentEvent) => void;
@@ -136,6 +138,11 @@ export interface AgentOptions {
   budgetPools?: BudgetPool[];
   /** Internal: a subagent has no journal of its own; its extension records (prerequisite stops …) go to the parent's (S8). */
   journalSink?: (rec: Record<string, unknown>) => void;
+  /**
+   * v1.8 F010 (internal): every "ask" is a denial: no approval extension settles it and no prompt reaches a human. For a
+   * child that may never escalate its own authority (the reviewer).
+   */
+  noEscalation?: boolean;
 }
 
 /** v1.2 N18/N34/N35: what a child agent (nested subagent, workflow item, teammate, verifier) is started with. */
@@ -176,6 +183,10 @@ export interface ChildSpec extends ChildRequest {
   sandbox?: 'container';
   /** F17: the child's taint does not flow up (the goal verifier, whose output the parent already treats as data) */
   isolateTaint?: boolean;
+  /** v1.8 F010: the child cannot ask for approval: its asks are denials, and the human is never prompted on its behalf */
+  noApprovals?: boolean;
+  /** v1.8 F008: the workspace's instruction files are not put in the child's system prompt as instructions (see AgentOptions.untrustedProject) */
+  untrustedProject?: string;
 }
 
 export interface SpawnedChild {
@@ -254,6 +265,8 @@ export interface RunResult {
   stats: RunStats;
   /** v1.1 R2: whether the work was verified by a trusted check (separate from why the loop stopped) */
   completion: CompletionStatus;
+  /** v1.8 F009: how the independent review of this run ended (absent when no review ran) */
+  review?: ReviewOutcome;
 }
 
 /** R8: what the host did with editor buffers before a shell command (WorkspaceHost.flushForShell). */
@@ -708,6 +721,8 @@ export class Agent {
   }
 
   private emit(e: AgentEvent): void {
+    // v1.8 F008: the run's first turn checkpoint is the base of the diff the reviewer gets (shell changes included)
+    if (e.type === 'checkpoint' && e.turn === 1 && this.running && !this.runCheckpoint) this.runCheckpoint = e.id;
     try {
       this.opts.ui?.onEvent?.(e);
     } catch {
@@ -916,7 +931,9 @@ export class Agent {
     if (this.taint) return;
     this.messages.forEach((m, i) => {
       if (this.taint || m.role === 'system' || m.role === 'assistant') return;
-      const env = untrustedEnvelope(contentToText(m.content));
+      // v1.8 F009: the harness's review block is data whose taint was decided by what the reviewer read, when it was sent
+      const text = contentToText(m.content);
+      const env = untrustedEnvelope(m.role === 'user' && m._meta?.synthetic ? withoutReviewRelay(text) : text);
       if (env) this.taint = { source: env, index: i };
     });
   }
@@ -1353,6 +1370,10 @@ export class Agent {
     // T001: the identical-call counter belongs to one run
     this.sameCallCount = 0;
     this.lastCallSig = '';
+    // v1.8 F008-F009: the review, its diff base and the command log belong to one run
+    this.reviewRun = undefined;
+    this.runCheckpoint = undefined;
+    this.runCommands = [];
     const runId = shortId('run_');
     this.currentRunId = runId;
     const started = Date.now();
@@ -1524,7 +1545,20 @@ export class Agent {
               continue;
             }
           }
-          finalText = res.text;
+          // v1.8 F007-F011: the independent reviewer checks the run's work before the answer (at most agent.reviewRounds rounds)
+          const rv = reviewSettings(this.config);
+          if (this.depth === 0 && rv.mode !== 'off' && !this.reviewState()?.outcome && (this.reviewState()?.rounds ?? 0) < rv.rounds && !this.abortCtl.signal.aborted) {
+            const diff = await this.reviewDiffIfWanted(rv);
+            if (diff) {
+              const step = await this.reviewStep(res.text, promptText, diff, rv);
+              if (step === 'aborted' || this.abortCtl.signal.aborted) {
+                stopReason = 'aborted';
+                break;
+              }
+              if (step === 'continue') continue;
+            }
+          }
+          finalText = this.reviewState()?.outcome ? `${res.text}\n\n${reviewSummary(this.reviewState()!.outcome!)}` : res.text;
           stopReason = 'end_turn';
           break;
         }
@@ -1639,6 +1673,13 @@ export class Agent {
   }
 
   private async finish(runId: string, stopReason: StopReason, finalText: string, started: number): Promise<RunResult> {
+    // v1.8 F009: a run that stopped after a needs_work round (turn limit, budget, cancel …) still reports the open issues
+    const rr = this.reviewRun;
+    if (rr && !rr.outcome && rr.last) {
+      const aborted = stopReason === 'aborted' || !!this.abortCtl?.signal.aborted;
+      const outcome = this.endReview(aborted ? { status: 'aborted', issues: rr.last.issues } : { status: 'issues_open', issues: rr.last.issues, reason: `the run stopped (${stopReason}) before the issues were reviewed again` });
+      if (!aborted) finalText = `${finalText ? `${finalText}\n\n` : ''}${reviewSummary(outcome)}`;
+    }
     this.stats.durationMs = Date.now() - started;
     this.stats.filesChanged = [...new Set(this.stats.filesChanged)];
     // R2 (batch 4): the run ends: the harness check runs if no check has seen the last edit yet (not after a cancel)
@@ -1654,7 +1695,7 @@ export class Agent {
     this.emit({ type: 'run_end', stopReason, finalText, stats: this.stats, completion });
     this.completions.push({ runId, ts: new Date().toISOString(), state: completion.state, summary: completion.summary });
     this.saveState();
-    return { runId, stopReason, finalText, stats: this.stats, completion };
+    return { runId, stopReason, finalText, stats: this.stats, completion, ...(this.reviewRun?.outcome ? { review: this.reviewRun.outcome } : {}) };
   }
 
   /** Commands that count as trusted checks besides known runners: agent.verifyCommands + AGENTS.md (cached per session). */
@@ -1961,6 +2002,8 @@ export class Agent {
         decision = { decision: 'ask', reason: `untrusted content was read in this session (${this.taint.source}), and ${uncontained}` };
       }
     }
+    // v1.8 F010: an agent that may not escalate (the reviewer) cannot ask: no extension settles it, no human is prompted for it
+    if (decision.decision === 'ask' && this.opts.noEscalation) decision = { decision: 'deny', reason: `${decision.reason}; this ${this.opts.agentType ?? 'agent'} is read-only and cannot ask for or approve an escalation` };
     // Reject calls that would fail anyway before bothering the user (deny decisions still win and are recorded).
     if (decision.decision !== 'deny' && tool.validate) {
       try {
@@ -2097,10 +2140,14 @@ export class Agent {
     // R2: a background job counts only when polled to completion with a real exit code, and only if it
     // started after the last edit (job_output reports `jobResult` for an exited job)
     const jr = meta.jobResult as { command?: string; exitCode?: number | null; startedAt?: number } | undefined;
-    if (jr && typeof jr.command === 'string' && typeof jr.exitCode === 'number') this.recordEvidence(jr.command, jr.exitCode, [], undefined, out.output, { startedAt: jr.startedAt ?? 0, background: true });
+    if (jr && typeof jr.command === 'string' && typeof jr.exitCode === 'number') {
+      this.recordEvidence(jr.command, jr.exitCode, [], undefined, out.output, { startedAt: jr.startedAt ?? 0, background: true });
+      this.logRunCommand({ command: jr.command, exitCode: jr.exitCode, output: outputTail(out.output, 1500) });
+    }
     if (typeof meta.command === 'string') {
       const exitCode = (meta.exitCode as number | null) ?? null;
       this.stats.commandsRun.push({ command: meta.command, exitCode, afterLastEdit: true });
+      this.logRunCommand({ command: meta.command, exitCode, output: outputTail(out.output, 1500) });
       this.recordEvidence(meta.command, exitCode, flush.unsaved, flush.decision, out.output);
       const key = meta.command.replace(/\s+/g, ' ').trim();
       if (exitCode === 0) this.failStreak.set(key, 0);
@@ -2220,6 +2267,7 @@ export class Agent {
         (this.stats.evidence ??= []).push(ev);
         this.sessionEvidence.push(ev);
         this.journal?.write({ type: 'evidence', evidence: ev });
+        this.logRunCommand({ command, exitCode, byHarness: true, output: output !== undefined ? outputTail(output, 1500) : why });
       };
       const tamper = (): string | undefined => {
         const u = untrustedChanges(this.workspace, plan, this.sessionTamper, env);
@@ -2313,6 +2361,195 @@ export class Agent {
     this.sessionEvidence.push(ev);
     this.journal?.write({ type: 'evidence', evidence: ev });
     this.saveState();
+  }
+
+  // ------------------------------------------------------------ v1.8 F007-F011: the independent reviewer
+
+  /** The goal the current runs work toward (set by runGoal while a /goal loop runs): part of the reviewer's input. */
+  activeGoal?: { condition: string; check?: string; iteration?: number; maxTurns?: number };
+  /** The current run's turn-1 checkpoint id: the base of the reviewer's diff (shell changes and new files included). */
+  private runCheckpoint?: string;
+  /** The current run's commands with exit codes and output tails (reviewer input; in memory only, never persisted). */
+  private runCommands: ReviewCommand[] = [];
+  /** The current run's review: rounds so far, the last verdict, issues earlier rounds raised, and the outcome once decided. */
+  private reviewRun?: { rounds: number; maxRounds: number; last?: ReviewVerdict; raised: number; outcome?: ReviewOutcome };
+
+  /** The current run's review state (a method, so a check after an await is not narrowed away). */
+  private reviewState(): typeof this.reviewRun {
+    return this.reviewRun;
+  }
+
+  private logRunCommand(c: ReviewCommand): void {
+    this.runCommands.push(c);
+    if (this.runCommands.length > 40) this.runCommands.splice(0, this.runCommands.length - 40);
+  }
+
+  /** The run's budget is used up (its own limits or any inherited pool): another model call would be refused. */
+  private budgetExhausted(): boolean {
+    if (this.overBudget()) return true;
+    const r = this.remainingBudget();
+    return (r.maxTokens !== undefined && r.maxTokens <= 0) || (r.maxCostUsd !== undefined && r.maxCostUsd <= 0);
+  }
+
+  /**
+   * F008: the run's diff. Against the run's turn-1 checkpoint when there is one (edits, shell changes, new and deleted
+   * files), else rebuilt from the agent's own edits in this run. Files the policy does not let the agent read are left out.
+   */
+  private async runDiff(): Promise<ReviewDiff> {
+    const canRead = readableBy(this.policy);
+    const notes: string[] = [];
+    if (this.runCheckpoint) {
+      try {
+        // the checkpoint module is loaded already (it took the checkpoint this id came from)
+        const { checkpointsFor } = await import('../checkpoint/index.js');
+        const d = await checkpointsFor(this.config, this.workspace).diff(this.runCheckpoint);
+        if (typeof d.patch === 'string') {
+          const f = filterPatch(d.patch, this.workspace, canRead);
+          // files checkpoints leave out (ignored, oversized, .tuglineignore) but the agent edited: from its own edits
+          const covered = new Set(f.files);
+          const rest = editsDiff(this.workspace, this.editHistory.filter((e) => e.ts >= this.runStartedAt && !covered.has((path.relative(this.workspace, e.path) || e.path).split(path.sep).join('/'))), canRead);
+          return { text: [f.text, rest.text].filter((x) => x.trim()).join('\n'), files: [...f.files, ...rest.files.filter((x) => !covered.has(x))], source: 'checkpoint', notes: [...f.notes, ...rest.notes] };
+        }
+      } catch (e) {
+        notes.push(`the run's checkpoint could not be compared (${truncateLine((e as Error).message, 120)}), so this is the agent's own edits only`);
+      }
+    }
+    const f = editsDiff(this.workspace, this.editHistory.filter((e) => e.ts >= this.runStartedAt), canRead);
+    const shell = this.runCommands.some((c) => !c.byHarness);
+    return { text: f.text, files: f.files, source: 'edits', notes: [...notes, ...f.notes, ...(shell ? ['changes made by shell commands are not in this diff (no checkpoint of the run); look at what the commands touched'] : [])] };
+  }
+
+  /** F007: the diff to review when this answer should be reviewed ("always", or "auto" and the run changed files), else undefined. */
+  private async reviewDiffIfWanted(rv: ReviewSettings): Promise<ReviewDiff | undefined> {
+    if (rv.mode === 'off') return undefined;
+    const edited = this.stats.filesChanged.length > 0;
+    // "auto" with no edit-tool change: only shell commands of the agent can have changed files, and only a checkpoint shows them
+    if (rv.mode === 'auto' && !edited && !(this.runCheckpoint && this.runCommands.some((c) => !c.byHarness))) return undefined;
+    let diff: ReviewDiff;
+    try {
+      diff = await this.runDiff();
+    } catch (e) {
+      diff = { text: '', files: [], source: 'edits', notes: [`the diff could not be built (${truncateLine((e as Error).message, 120)})`] };
+    }
+    if (rv.mode === 'auto' && !edited && !diff.files.length) return undefined;
+    return diff;
+  }
+
+  /** F011: record the review's outcome once (event, journal) and return it. */
+  private endReview(o: Omit<ReviewOutcome, 'rounds' | 'maxRounds'>): ReviewOutcome {
+    const st = this.reviewRun!;
+    const outcome: ReviewOutcome = { ...o, rounds: st.rounds, maxRounds: st.maxRounds };
+    st.outcome = outcome;
+    this.emit({ type: 'review', phase: 'end', round: st.rounds, maxRounds: st.maxRounds, outcome });
+    this.journal?.write({ type: 'review', phase: 'end', ...outcome });
+    return outcome;
+  }
+
+  /**
+   * F009: one review round on a candidate final answer. 'continue': the issues went back to the agent (another round
+   * remains and the budget allows it); 'done': the outcome is decided (pass, round limit, not run); 'aborted'.
+   * A pass never blocks the answer.
+   */
+  private async reviewStep(answer: string, promptText: string, diff: ReviewDiff, rv: ReviewSettings): Promise<'continue' | 'done' | 'aborted'> {
+    const st = (this.reviewRun ??= { rounds: 0, maxRounds: rv.rounds, raised: 0 });
+    const round = ++st.rounds;
+    const r = await this.reviewRound(answer, promptText, diff, rv, round, st.last?.issues);
+    if (r.aborted || this.abortCtl?.signal.aborted) {
+      this.endReview({ status: 'aborted', issues: st.last?.issues ?? [] });
+      return 'aborted';
+    }
+    if (!r.verdict) {
+      // the reviewer could not run: never a pass; issues an earlier round raised stay open
+      this.endReview(st.last ? { status: 'issues_open', issues: st.last.issues, reason: r.skipped } : { status: 'not_run', issues: [], reason: r.skipped });
+      return 'done';
+    }
+    const v = r.verdict;
+    st.last = v;
+    this.emit({ type: 'review', phase: 'verdict', round, maxRounds: st.maxRounds, verdict: v.verdict, issues: v.issues, ...(v.note ? { note: v.note } : {}) });
+    this.journal?.write({ type: 'review', phase: 'verdict', round, maxRounds: st.maxRounds, verdict: v.verdict, issues: v.issues, note: v.note });
+    if (v.verdict === 'pass') {
+      this.endReview({ status: 'passed', issues: [], ...(st.raised ? { addressed: st.raised } : {}) });
+      return 'done';
+    }
+    st.raised += v.issues.length;
+    const stop = round >= st.maxRounds ? `round limit reached (agent.reviewRounds: ${st.maxRounds})` : this.budgetExhausted() ? "the run's budget is used up" : undefined;
+    if (stop) {
+      this.endReview({ status: 'issues_open', issues: v.issues, reason: v.note ? `${stop}; ${v.note}` : stop });
+      return 'done';
+    }
+    // H5 (as for the goal verifier): taint passes to the agent only when the reviewer's own session read untrusted content
+    if (r.taint) this.markTainted(`the reviewer read untrusted content (${r.taint})`);
+    this.push({ role: 'user', content: reviewFeedback(v, round, st.maxRounds), _meta: { synthetic: true } });
+    return 'continue';
+  }
+
+  /**
+   * F008/F010: run the reviewer once. A child session (depth-limited, inside the run's budget pools and admission, taint
+   * inherited) in plan mode with `writeOnly: []`, only read-only tools (results enveloped as untrusted; `bash` only as the
+   * sandboxed read-only, network-off command tool, when this agent has bash), no approvals (every ask is a denial), on
+   * `routing.reviewer` when set (else the main profile at temperature 0). Its usage is tagged role "reviewer".
+   */
+  private async reviewRound(answer: string, promptText: string, diff: ReviewDiff, rv: ReviewSettings, round: number, previous?: ReviewIssue[]): Promise<{ verdict?: ReviewVerdict; skipped?: string; aborted?: boolean; taint?: string }> {
+    this.emit({ type: 'review', phase: 'start', round, maxRounds: rv.rounds, files: diff.files.length, diffSource: diff.source });
+    this.journal?.write({ type: 'review', phase: 'start', round, maxRounds: rv.rounds, files: diff.files, diffSource: diff.source, notes: diff.notes });
+    if (this.budgetExhausted()) return { skipped: "the run's budget is used up" };
+    const have = this.availableTools();
+    const tools = [...have.filter((t) => REVIEWER_TOOLS.includes(t.name)).map(wrapReviewRead), ...(have.some((t) => t.name === 'bash') ? [verifyCommandTool(this.workspace, this.config.shell.scrubEnv)] : [])];
+    const routed = this.config.routing?.reviewer;
+    const useRouted = !!routed && !!this.config.profiles[routed];
+    let reviewerTaint: string | undefined;
+    let child: Agent;
+    try {
+      child = (
+        await this.spawnChild({
+          agentType: 'reviewer',
+          description: 'independent review of the run',
+          label: 'reviewer',
+          role: REVIEWER_ROLE,
+          toolDefs: tools,
+          tools: tools.map((t) => t.name),
+          mode: REVIEWER_POLICY.mode,
+          writeOnly: [...REVIEWER_POLICY.writeOnly],
+          noApprovals: REVIEWER_POLICY.noApprovals,
+          // the workspace's AGENTS.md / CLAUDE.md / rules may have been written by the agent under review: data, not its instructions
+          untrustedProject: this.opts.untrustedProject ?? 'the run under review (its instruction files may have been written or changed by the agent being reviewed)',
+          // its output is already data for the agent; its taint reaches the agent only through what it read (H5, in reviewStep)
+          isolateTaint: true,
+          profile: useRouted ? routed : undefined,
+          maxTurns: rv.maxTurns,
+          onEvent: (e) => {
+            if (e.type === 'tool_end' && e.meta?.untrusted === true) reviewerTaint ??= `${e.name} output`;
+          },
+        })
+      ).agent;
+    } catch (e) {
+      return { skipped: `the reviewer could not start: ${truncateLine((e as Error).message, 200)}` };
+    }
+    try {
+      if (!useRouted) child.setProfileObject({ ...child.llm.profile, temperature: 0 });
+      if (this.abortCtl?.signal.aborted) return { aborted: true };
+      const runStart = new Date(this.runStartedAt).toISOString();
+      const entries = this.brief.entries;
+      const mine = entries.filter((e) => e.ts >= runStart).map((e) => e.text);
+      const earlier = entries.filter((e) => e.ts < runStart).slice(-3).map((e) => e.text);
+      const completion = completionStatus({ filesChanged: [...new Set(this.stats.filesChanged)], evidence: this.stats.evidence ?? [], finalText: answer, noCheck: this.noCheckReason });
+      const prompt = reviewerPrompt(
+        { requests: mine.length ? mine : [promptText], earlier, finalText: answer, diff, commands: this.runCommands, completion, acceptanceChecks: [...(this.opts.acceptanceChecks ?? []), ...this.acceptanceChecks], goal: this.activeGoal, round, maxRounds: rv.rounds, previous },
+        rv.maxDiffChars,
+      );
+      const res = await child.run(prompt);
+      this.mergeChildStats(child, res);
+      if (res.stopReason === 'aborted' || this.abortCtl?.signal.aborted) return { aborted: true };
+      if (res.stopReason === 'budget') return { skipped: `the budget stopped the reviewer (${truncateLine(res.finalText, 160)})` };
+      if (res.stopReason !== 'end_turn') return { skipped: `the reviewer stopped before it answered (${res.stopReason}${res.finalText ? `: ${truncateLine(res.finalText, 160)}` : ''})` };
+      return { verdict: parseReview(res.finalText), taint: reviewerTaint };
+    } catch (e) {
+      if (this.abortCtl?.signal.aborted) return { aborted: true };
+      return { skipped: `the reviewer failed: ${truncateLine((e as Error).message, 200)}` };
+    } finally {
+      this.activeChildren.delete(child);
+      await child.dispose().catch(() => undefined);
+    }
   }
 
   // ------------------------------------------------------------ subagents
@@ -2761,6 +2998,10 @@ export class Agent {
       role: type === 'custom' || !builtin ? spec.agentType : type,
       budgetPools: [...this.budgetPools(), ...(spec.pools ?? []), ...(pool ? [pool] : [])],
       llm: granted.profile && this.config.profiles[granted.profile] ? new LLMClient(this.tuneProfile(granted.profile), this.log) : type === 'explore' ? this.llmFor('explore') : this.llm,
+      // v1.8 F008: a child whose workspace instruction files are data, not instructions (the reviewer: the agent under review may have written them)
+      untrustedProject: spec.untrustedProject ?? this.opts.untrustedProject,
+      // v1.8 F010: a child that cannot ask (the reviewer) denies every ask itself; it never prompts the human
+      noEscalation: spec.noApprovals ? true : this.opts.noEscalation,
       ui: {
         onEvent: (e) => {
           spec.onEvent?.(e);
@@ -2770,9 +3011,9 @@ export class Agent {
           if (e.type !== 'text_delta' && e.type !== 'reasoning_delta') this.journal?.write({ type: 'subagent_event', agentType: spec.agentType, child: label, event: e });
         },
         // approvals still come only from the human (S4); a teammate's request carries its name
-        requestPermission: parentUi?.requestPermission && badge ? (r) => parentUi.requestPermission!({ ...r, title: `[${badge}] ${r.title}` }) : parentUi?.requestPermission,
-        askUser: badge && parentUi?.askUser ? (q, o) => parentUi.askUser!(`[${badge}] ${q}`, o) : undefined,
-        approvePlan: parentUi?.approvePlan ? (p) => parentUi.approvePlan!(`[${badge ?? label}]\n${p}`) : undefined,
+        requestPermission: spec.noApprovals ? undefined : parentUi?.requestPermission && badge ? (r) => parentUi.requestPermission!({ ...r, title: `[${badge}] ${r.title}` }) : parentUi?.requestPermission,
+        askUser: !spec.noApprovals && badge && parentUi?.askUser ? (q, o) => parentUi.askUser!(`[${badge}] ${q}`, o) : undefined,
+        approvePlan: !spec.noApprovals && parentUi?.approvePlan ? (p) => parentUi.approvePlan!(`[${badge ?? label}]\n${p}`) : undefined,
       },
     });
     if (!spec.member) this.activeChildren.add(child);

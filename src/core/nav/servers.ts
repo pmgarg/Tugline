@@ -13,7 +13,8 @@ import { buildSpawnSpec, commandWrapperFor, scrubbedEnv } from '../tools/shell.j
 import { registerAgentExtension } from '../agent/extensions.js';
 import { listFiles } from '../context/index/files.js';
 import { LspClient, LspError } from './lsp.js';
-import { languageIdFor, lspConfig, LSP_PRESETS, resolvedServers, serverFor, setAutoDetector, type ResolvedServer } from './config.js';
+import { isPyrightServer, pyrightConfigRefusal, pyrightSettings, PYRIGHT_ENV } from './pyright.js';
+import { languageIdFor, lspConfig, LSP_PRESETS, resolvedServers, serverFor, setAutoDetector, setImplicitServers, type ResolvedServer } from './config.js';
 
 interface Entry {
   client?: LspClient;
@@ -103,6 +104,15 @@ export function binaryRefusal(cfg: HarnessConfig, workspace: string, s: Resolved
   for (const w of pathWords(s.initializationOptions)) {
     const hit = namesWorkspacePath(w, ws);
     if (hit) return `language server "${s.name}" is configured to load ${hit} (initializationOptions), inside the workspace; it was not started. ${how}`;
+  }
+  // F027: pyright runs the interpreter its configuration names (`pythonPath`), and answers settings paths the same way
+  const py = pyrightConfigRefusal(ws, s);
+  if (py) return py;
+  if (isPyrightServer(s)) {
+    // `python.pythonPath` is the interpreter pyright runs; other settings (extraPaths, stubPath) are data
+    const pp = (s.settings as any)?.python?.pythonPath ?? (s.settings as any)?.['python.pythonPath'];
+    const hit = typeof pp === 'string' ? namesWorkspacePath(pp, ws) : undefined;
+    if (hit) return `language server "${s.name}" is configured to run ${hit} (python.pythonPath), inside the workspace, where the agent can write; it was not started. ${how}`;
   }
   return undefined;
 }
@@ -203,10 +213,13 @@ async function startClient(t: LspTarget, s: ResolvedServer, reopen: string[] = [
   const sb = lspSandboxConfig(t.config);
   if (sb.refused) throw new LspError(sb.refused);
   // never import modules from the server's cwd (the workspace): Python's `-m` puts it first on sys.path otherwise
-  const env = { ...scrubbedEnv((t.config as { shell?: { scrubEnv?: string[] } }).shell?.scrubEnv ?? []), PYTHONSAFEPATH: '1', ...(s.env ?? {}) };
+  const scrubbed = scrubbedEnv((t.config as { shell?: { scrubEnv?: string[] } }).shell?.scrubEnv ?? []);
+  const env = { ...scrubbed, PYTHONSAFEPATH: '1', ...(isPyrightServer(s) ? PYRIGHT_ENV : {}), ...(s.env ?? {}) };
+  // F026: pyright works without a pyrightconfig: workspace root, src/ layout, the project's virtual environment
+  if (isPyrightServer(s)) s = { ...s, settings: pyrightSettings(t.workspace, s.settings, { trustWorkspace: userLsp(t.config).allowWorkspaceBinaries === true, env: scrubbed }).settings };
   // SAC1: spawned through the command wrappers (the OS sandbox: bwrap / Landlock / Seatbelt), never directly
   const spec = buildSpawnSpec({ argv: s.argv, cwd: t.workspace, env, wrap: commandWrapperFor(sb.config) });
-  const c = new LspClient(s.name, spec, { root: t.workspace, initializationOptions: s.initializationOptions, requestTimeoutMs: cfg.requestTimeoutMs, startTimeoutMs: s.startTimeoutMs ?? cfg.startTimeoutMs, settings: s.settings, languageId: (abs) => languageIdFor(s, abs) });
+  const c = new LspClient(s.name, spec, { root: t.workspace, initializationOptions: s.initializationOptions, requestTimeoutMs: cfg.requestTimeoutMs, startTimeoutMs: s.startTimeoutMs ?? cfg.startTimeoutMs, settings: s.settings, languageId: (abs) => languageIdFor(s, abs), maxOpenDocuments: cfg.maxOpenDocuments });
   try {
     await c.start();
   } catch (e) {
@@ -258,6 +271,26 @@ export async function clientFor(t: LspTarget, s: ResolvedServer): Promise<LspCli
     return await e.starting!;
   } catch {
     throw new LspError(m.get(s.name)?.error ?? `language server ${s.name} failed to start`);
+  }
+}
+
+/**
+ * F026: Tugline just wrote `abs` (an edit tool, code_apply): tell every RUNNING server of the session that handles it
+ * (didChange with the next version, didSave), so diagnostics, references and renames see the new text before the
+ * next request. A server that is not running is not started for this; one that has not opened the file reads it
+ * from disk when it does. Never throws: the edit already happened.
+ */
+export function documentWritten(t: LspTarget, abs: string, text: string): void {
+  try {
+    const m = sessions.get(`${rootSession(t.sessionId)}\u0000${path.resolve(t.workspace)}`);
+    if (!m) return;
+    const ext = path.extname(abs).toLowerCase();
+    for (const s of resolvedServers(t.config, t.workspace)) {
+      const c = m.get(s.name)?.client;
+      if (c?.alive && s.extensions.includes(ext)) c.documentWritten(abs, text);
+    }
+  } catch {
+    /* the next request re-syncs from disk */
   }
 }
 
@@ -328,4 +361,17 @@ registerAgentExtension({
   async onSessionEnd(a) {
     await stopSession(a.sessionId);
   },
+});
+
+/** F026: presets that are on without configuration: Python, when pyright-langserver is installed outside the workspace and the project has Python files. */
+let implicitMemo: { key: string; at: number; names: string[] } | undefined;
+setImplicitServers((workspace) => {
+  const key = `${process.env.PATH}\u0000${workspace ?? ''}`;
+  if (implicitMemo && implicitMemo.key === key && Date.now() - implicitMemo.at < 5000) return implicitMemo.names;
+  const names: string[] = [];
+  const bin = whichBin(LSP_PRESETS.python.command[0]);
+  // a workspace is needed (and must hold Python files): like autoDetect, nothing starts for a project without the language
+  if (bin && workspace && !inside(realOr(bin), realOr(workspace)) && !inside(path.resolve(bin), realOr(workspace)) && listFiles(workspace, { extensions: new Set(LSP_PRESETS.python.extensions), max: 1 }).length > 0) names.push('python');
+  implicitMemo = { key, at: Date.now(), names };
+  return names;
 });

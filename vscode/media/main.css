@@ -152,9 +152,9 @@ body.vscode-high-contrast .msg.user, body.vscode-high-contrast-light .msg.user {
 .longtext .more { margin-top: 4px; }
 
 /* the work trail: steps hang off a vertical line; each step's leading icon sits on the line */
-.msg.tool, .msg.perm, .msg.refusal, .msg.notice, .msg.error, .msg.completion, .msg.steer, .msg.reasoning { position: relative; padding-left: 24px; margin: 2px 0; }
-.msg.tool::after, .msg.perm::after, .msg.refusal::after, .msg.notice::after, .msg.error::after, .msg.completion::after, .msg.steer::after, .msg.reasoning::after { content: ''; position: absolute; left: var(--rail-x); top: 0; bottom: -2px; width: 1px; background: var(--line); }
-.msg.tool .head > .codicon:first-child, .msg.perm .ptitle > .codicon:first-child, .msg.refusal > .codicon:first-child, .msg.notice > .codicon:first-child, .msg.error > .codicon:first-child, .msg.completion > .codicon:first-child, .msg.steer > .codicon:first-child, .msg.reasoning summary > .codicon:first-child {
+.msg.tool, .msg.perm, .msg.refusal, .msg.notice, .msg.error, .msg.completion, .msg.steer, .msg.reasoning, .msg.review { position: relative; padding-left: 24px; margin: 2px 0; }
+.msg.tool::after, .msg.perm::after, .msg.refusal::after, .msg.notice::after, .msg.error::after, .msg.completion::after, .msg.steer::after, .msg.reasoning::after, .msg.review::after { content: ''; position: absolute; left: var(--rail-x); top: 0; bottom: -2px; width: 1px; background: var(--line); }
+.msg.tool .head > .codicon:first-child, .msg.perm .ptitle > .codicon:first-child, .msg.refusal > .codicon:first-child, .msg.notice > .codicon:first-child, .msg.error > .codicon:first-child, .msg.completion > .codicon:first-child, .msg.steer > .codicon:first-child, .msg.reasoning summary > .codicon:first-child, .msg.review > .codicon:first-child, .msg.review summary > .codicon:first-child {
   position: absolute; left: calc(var(--rail-x) - 8px); top: 5px; z-index: 1; width: 17px; height: 17px; display: flex; align-items: center; justify-content: center; background: var(--bg); color: var(--muted); font-size: 13px;
 }
 .msg.notice, .msg.refusal, .msg.error, .msg.steer { font-size: 12px; color: var(--muted); padding-top: 4px; padding-bottom: 4px; }
@@ -216,6 +216,21 @@ body.vscode-high-contrast .msg.user, body.vscode-high-contrast-light .msg.user {
 .msg.completion.ok > .codicon:first-child, .msg.completion.ok .verdict { color: var(--ok); }
 .msg.completion.fail > .codicon:first-child, .msg.completion.fail .verdict { color: var(--bad); }
 .msg.completion.warn > .codicon:first-child, .msg.completion.warn .verdict { color: var(--warn); }
+/* v1.8 F011: the independent reviewer: "Reviewed: passed" / "Reviewer found N issues" (the issues open below) */
+.msg.review { font-size: 12px; padding-top: 4px; padding-bottom: 4px; }
+.msg.review .verdict { font-weight: 600; }
+.msg.review .why { color: var(--muted); margin-left: 8px; }
+.msg.review summary { cursor: pointer; list-style: none; }
+.msg.review summary::-webkit-details-marker { display: none; }
+.msg.review summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.msg.review .issues { margin: 4px 0 6px; padding-left: 18px; }
+.msg.review .issues li { margin: 3px 0; line-height: 1.45; }
+.msg.review .issues .where { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.msg.review .issues .fix { color: var(--muted); }
+.msg.review.info > .codicon:first-child { color: var(--accent); }
+.msg.review.ok > .codicon:first-child, .msg.review.ok .verdict { color: var(--ok); }
+.msg.review.warn summary > .codicon:first-child, .msg.review.warn > .codicon:first-child, .msg.review.warn .verdict { color: var(--warn); }
+.msg.review.fail summary > .codicon:first-child, .msg.review.fail > .codicon:first-child, .msg.review.fail .verdict { color: var(--bad); }
 .msg.stats { margin: 0 0 6px 24px; font-size: 11.5px; color: var(--muted); }
 .msg.stats .tm { white-space: nowrap; }
 .msg.reasoning details { font-size: 12px; color: var(--muted); }

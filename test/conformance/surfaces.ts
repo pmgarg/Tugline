@@ -23,6 +23,7 @@ export const SURFACES: SurfaceEntry[] = [
   { driver: 'cli-headless', modules: ['src/cli/main.ts'] },
   { driver: 'sdk-ts', modules: ['src/sdk/index.ts'] },
   { driver: 'sdk-python', modules: ['sdk/python/tugline_client.py'] },
+  { driver: 'sdk-java', modules: ['sdk/java/src/main/java/dev/tugline/sdk/'], note: 'N39 (F030): the Java SDK, driven through test/conformance/SdkJavaDriver.java' },
   { driver: 'acp', modules: ['src/acp/agent.ts', 'src/acp/cli.ts'] },
   { driver: 'serve-jsonrpc', modules: ['src/server/server.ts', 'src/server/sessions.ts', 'src/server/rpc.ts'] },
   { driver: 'remote-job', modules: ['src/server/remote.ts'] },
@@ -59,6 +60,8 @@ export const INFRASTRUCTURE: Record<string, string> = {
   'src/acp/host.ts': 'ACP file-system host used by acp/agent.ts',
   'sdk/python/test_tugline_client.py': 'tests of the Python SDK',
   'sdk/python/test_automode.py': 'tests of the Python SDK (N43 auto mode)',
+  // a key ending in "/" covers every file under it
+  'sdk/java/src/test/java/dev/tugline/sdk/': 'JUnit tests of the Java SDK (F030)',
   'src/core/schedule/cron.ts': 'cron expression parser',
   'src/core/schedule/heartbeat.ts': 'daemon liveness file',
   'src/core/schedule/parked.ts': 'parked-wait store; resumed runs go through intake.ts / run.ts (driver scheduler)',
@@ -125,7 +128,7 @@ export function registryProblems(files: string[], driverIds: string[], surfaces 
   }
   for (const f of files) {
     if (!DISCOVERY.some((re) => re.test(f))) continue;
-    if (surfaces.some((s) => s.modules.some((m) => covers(m, f))) || f in infra || f in deferred) continue;
+    if (surfaces.some((s) => s.modules.some((m) => covers(m, f))) || Object.keys(infra).some((k) => covers(k, f)) || f in deferred) continue;
     out.push(`${f} looks like a surface (it matches the discovery patterns) but has no conformance driver: add it to SURFACES with a driver, or to INFRASTRUCTURE with the reason`);
   }
   return out;

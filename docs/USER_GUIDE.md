@@ -267,7 +267,7 @@ The same registry serves `tug serve` clients through `session/command`, and the 
 
 `acceptEdits` allows edits, except edits to self-modification files (`package.json`, `Makefile`, CI files, `.envrc`, git hooks, the agent's own config and instructions; the list is in [Auto mode](#auto-mode)): those ask, because they change the agent or run code later. An explicit allow rule without wildcards for that file (`edit_file(package.json)`) lifts it. Subagents and teammates can never get a broader mode than their parent; `auto` and `acceptEdits` count as not comparable (each allows something the other asks for), so neither can be chosen under the other.
 
-Set it with `--mode`, `--auto`, `--yolo` (or `-y`), `/mode`, `permissionMode` in your user config, `TUG_PERMISSION_MODE`, the VS Code toolbar, `tug serve` (`session/create {mode}`, `config/set permissionMode`), ACP's mode picker, or the SDKs (`createAgent({ permissionMode })`, Python `create_session(mode=…)` / `set_mode`). A project's `.tugline/config.json` can only choose a stricter mode (`ask`, `plan`), never `acceptEdits`, `auto` or `yolo`, even in a trusted workspace.
+Set it with `--mode`, `--auto`, `--yolo` (or `-y`), `/mode`, `permissionMode` in your user config, `TUG_PERMISSION_MODE`, the VS Code toolbar, `tug serve` (`session/create {mode}`, `config/set permissionMode`), ACP's mode picker, or the SDKs (`createAgent({ permissionMode })`, Python `create_session(mode=…)` / `set_mode`, Java `createSession(workspace, PermissionMode.…, null)` / `setMode`). A project's `.tugline/config.json` can only choose a stricter mode (`ask`, `plan`), never `acceptEdits`, `auto` or `yolo`, even in a trusted workspace.
 
 **Migrating from v1.1.** `auto` used to mean "run without asking, except dangerous commands". That mode is now called **`yolo`**, and `auto` is the classifier mode below. A config that says `"permissionMode": "auto"` now gets the safer classifier mode (a notice says so once); write `"yolo"` to keep the old behaviour. `-y`/`--yes` keeps its old meaning and now selects `yolo`. Benchmarks (`tug eval`, Harbor) run in `yolo` in their throwaway checkouts. `yolo` prints a warning on every start and on every switch; managed policy can forbid it.
 
@@ -473,7 +473,7 @@ Place a JSON file at `/etc/tugline/managed.json` (Linux), `/Library/Application 
   "forceSandbox": "auto"
 }
 ```
-`disableAutoMode` forbids both auto and yolo; set `"disableYoloMode": true` instead to forbid only yolo.
+`disableAutoMode` forbids both auto and yolo; set `"disableYoloMode": true` instead to forbid only yolo. `"review": "always"` (or `"off"`) decides the independent reviewer ([§7](#7-agent-features)) for every user.
 The policy is applied after every other layer (files, env, flags, VS Code settings) and re-checked before each model call, so `/mode yolo` or a profile switch cannot escape it. Two files combine restrictively. An invalid file, an unknown field, or a missing `TUG_MANAGED_POLICY` target stops the harness. Attempts to loosen it are reported at session start.
 
 **Central policy, version pinning, org usage and audit (N22/N23).** The local file (installed by MDM) can also say:
@@ -589,6 +589,8 @@ Presets: `typescript` (`typescript-language-server --stdio`; `npm i -g typescrip
 
 **/goal.** `/goal "all tests pass" --check "npm test" --max-turns 30` runs the agent repeatedly until the check exits 0: the result is labelled **verified**. It stops on `GOAL_IMPOSSIBLE`, max turns, budget, abort or thrashing, each with a typed reason.
 
+**Independent reviewer (v1.8).** Before the agent's final answer, a fresh **reviewer** session checks the run's work. `agent.review` is `"auto"` (default: only when the run changed files, through edit tools or, when checkpoints are on, shell commands), `"always"` (every run, even one that changed nothing) or `"off"`. The reviewer receives, all inside one untrusted envelope: your request(s) for this run (the prompt, steers and corrections; earlier requests of the session as context), the full diff of the run (the workspace against the run's first checkpoint, so new and deleted files and shell changes are included; without checkpoints, the agent's own edits; cut at 60 000 characters with a note naming every changed file; files the policy does not let the agent read are left out), the commands run with their exit codes and output tails (the agent's and the harness check's), the goal and verification state, and the agent's answer. It has read-only tools only (`read_file`, `grep`, `glob`, `list_dir`, code search and navigation; `bash` only as the sandboxed read-only, network-off command tool the goal verifier uses), no edit, write, web or `task` tool, its policy is plan mode with no writable path, and every approval it would need is a denial: it never prompts you and cannot approve anything. It answers strictly `{"verdict": "pass" | "needs_work", "issues": [{"file", "line", "problem", "fix"}]}`; reasoning blocks are ignored the way the auto-mode classifier ignores them, and a reply that is not exactly that (no verdict, an unknown one, two that disagree, a "pass" that lists issues) counts as `needs_work` with a note, never as a pass. On `needs_work` the issues go back to the agent as a `[review]` harness message, with the findings as data inside `<untrusted_review_findings>` (not your words: they are not in the task brief), and the agent continues; its next answer is reviewed again, at most `agent.reviewRounds` rounds (default 2, 1 to 5). A pass never holds the answer back. The final answer ends with the outcome: `Reviewed: passed (independent reviewer, 1 of 2 rounds).`, or `Reviewer found N issue(s) still open after …` with each open issue, or `Review: not run (…)` when it could not run (the budget, an error). The reviewer stops when the run is cancelled, its calls are admitted against the run's budgets and cost limits and counted in the run (usage role `reviewer`), it starts tainted when the run is, and it uses `routing.reviewer` when set (else the main profile at temperature 0). Events: `review` (`start`, `verdict` with the issues, `end` with the outcome), journaled; the CLI prints `✓ Reviewed: passed` / `✗ Reviewer found N issues` with the issues, VS Code shows the same line with the issues expandable, and the SDK's `RunResult.review` carries the outcome. Only your user config, `tugline.review` in VS Code (application scope), the SDK's `config` or managed policy (`"review"`) can turn it off; a project's `.tugline/config.json` can only make it stricter (`always`, more rounds). It costs one extra model session per reviewed answer; `agent.autoValidate` (the older validator subagent) is separate.
+
 **Goals without a check (v1.2 N35).** `/goal "greet() returns a greeting and its test passes"` lets an **independent verifier** decide. After each iteration a fresh verifier session (its own system prompt; `goal.verifierModel` or the main model at temperature 0) receives the goal, the full diff since the goal started (deletions included) and the commands that ran, all inside an untrusted envelope, and may read the workspace with read-only tools and run read-only commands (`bash` in a sandbox with a read-only filesystem, no network, the home directory and host sockets absent: bubblewrap on Linux, Seatbelt on macOS; with neither, the verifier has no command tool). It answers `{met, reasons, evidence: [{file, line, quote}]}`. The harness checks every citation (inside the workspace, the line exists and contains the quote, not text addressed to a verifier or reviewer, and not a note, log or doc the agent itself created during the goal: at least one citation must be into code); a "met" needs at least one valid citation into code that existed before the goal and that the diff changes, or into a file the goal names; files the agent created during the goal (unless the goal names them by path or by a file name with an extension) and comments do not count, otherwise "met" becomes "not met". The verdict goes back to the agent as a short harness message (met or not, and the citations as `file:line`); the verifier's findings follow as data inside `<untrusted_verifier_findings>`. The agent counts as having read untrusted content only if the verifier itself did (a web, MCP or other untrusted tool result), not because it read workspace files, so a goal whose work needs the network keeps working across iterations. A met goal is labelled **judged met (independent verifier)**, never "verified". `--verify` adds the verifier on top of a check (both must pass). `--max-tokens N` gives the goal its own budget; the verifier's calls count in it, in the session totals and in the usage ledger. `/goal status`, `/goal pause` (after the current iteration), `/goal resume` (also after a restart: the goal is read from the session journal) and `/goal clear`. Headless: `tug goal "<condition>" --json`; over `tug serve`: `session/command {name: "goal", args}`; events: `goal` (start, iteration, verdict, end with its label).
 
 **Nested subagents (v1.2 N18).** Subagents can start subagents up to `agent.maxDepth` (default 2, at most 4); deeper calls are refused with `Refused (depth_limit)`. A child never has more than its parent: its tools, permission mode, extra directories, network domains, model profile and budget are clamped to the parent's, and every clamp is journaled and shown. Budgets flow down: every model call of a child is admitted against the parent run's remaining budget (`agent.maxTokens` / `agent.maxCostUsd`) and its own cap (`agent.subagentMaxTokens` / `subagentMaxCostUsd`), with in-flight calls reserved. Taint flows both ways: a child of a tainted agent starts tainted, and a child that reads untrusted content taints its parent. `task {fork: true}` starts the child from a copy of the conversation; `task_stop {handle}` stops a background subagent. Agent definitions may set `disallowedTools`, `permissionMode` and `maxTurns` (narrow only), `mcpServers: ["docs"]` (a subset of your configured MCP servers), `hooks: ["PreToolUse:bash"]` (a subset of your hooks; inline hooks as JSON only in your own `~/.tugline/agents/` definitions, or approved project hooks in a trusted workspace), and `executionBackend: container` (its commands run in the docker runner with no network, in `shell.dockerImage` or an image from `agent.containerImages`). Background subagents interrupted by a restart can be resumed: `/tasks` lists them, `/tasks resume <handle>` (or the `task_resume` tool) continues one with its earlier conversation, after checking the session journal and the saved state, and never with more authority than the agent has now.
@@ -624,7 +626,7 @@ Run it with `tug workflow run migrate.json`, the `workflow_run` tool, or by name
 - `tug team watch <teamId> [--tmux]` shows each member's log; with `--tmux`, one display-only pane per member (`tail -F` of its log; approvals stay in your session).
 - Visible in the CLI (`/team status`, `tug team run` progress), the VS Code Agents view (members, tasks and the latest messages under the lead's chat, live) and `tug serve` (`team` events).
 
-**Routing.** `routing.planner` (the main loop in plan mode), `routing.summarizer` (compaction, auto-memory) and `routing.explore` (explore subagents) take profile names. Summarizer and explore fall back to `smallProfile`, then the main profile; planner falls back to the main profile. Every call's usage is tagged with its role. `routing.editor` names the apply model when `edit.applyModel` is not set, and `routing.approver` names the classifier profile when `approver.profile` is not set.
+**Routing.** `routing.planner` (the main loop in plan mode), `routing.summarizer` (compaction, auto-memory), `routing.explore` (explore subagents) and `routing.reviewer` (the independent reviewer) take profile names. Summarizer and explore fall back to `smallProfile`, then the main profile; planner falls back to the main profile. Every call's usage is tagged with its role. `routing.editor` names the apply model when `edit.applyModel` is not set, and `routing.approver` names the classifier profile when `approver.profile` is not set.
 
 **Overlays.** Per-family prompt notes and request defaults for Qwen, gpt-oss, GLM, Kimi, DeepSeek, Llama, Mistral and Gemma. They only fill fields your profile does not set. `agent.modelOverlays: false` turns them off.
 
@@ -680,6 +682,8 @@ If the final answer claims success ("all tests pass", "fixed", "verified", "work
 
 ### Task board and arena (parallel work in worktrees)
 
+> **Experimental (1.8).** The arena is off by default. Enable it with `"experimental": { "arena": true }` in `~/.tugline/config.json` (user or managed scope only; a project config cannot). While it is off, `tug arena` and `/arena` print one line saying so (the CLI exits 2) and the VS Code arena entries are hidden.
+
 **Task board** (`tug board`, `/board` in any chat, *Tugline: Open Task Board* in VS Code). Each card is an agent session in its own git worktree under `~/.tugline/worktrees/<repo>/`, so cards run in parallel without touching your working tree.
 
 ```sh
@@ -721,9 +725,13 @@ Each contestant has its own session, budget, sandbox and protected paths, and is
 
 Turn on a language server per language (`"lsp": {"servers": {"typescript": true, "python": true, "go": true}}`), or `"lsp": {"autoDetect": true}` to enable every preset whose language is in the workspace and whose binary is installed (`tug lsp detect` shows what that would be). Presets: typescript, python (pyright), go (gopls), rust (rust-analyzer), java (jdtls), cpp (clangd). Custom servers take `command`, `args`, `extensions`, `extensionToLanguage`, `env`, `settings` (answers `workspace/configuration`), `initializationOptions`, `startTimeoutMs`, `restartOnCrash`, `maxRestarts`. Trusted plugins can declare servers in `.lsp.json`.
 
+**Python (pyright).** With `pyright-langserver` installed outside the workspace (`pip install pyright` or `npm i -g pyright`) and Python files in the project, Python uses it with no configuration: no `lsp.servers` entry and no `pyrightconfig.json` needed. Pyright analyses the whole workspace (a `src/` folder is on the search path when you have no pyright config), resolves imports through the project's virtual environment (`$VIRTUAL_ENV`, else `.venv/`, `venv/` or `env/` in the project: an environment inside the project is read for its packages but never run, unless you allow workspace code), opens files only, and does no network access. `"lsp": {"servers": {"python": false}}` turns it off; `"python": "pyright-langserver --stdio"` or a spec (`settings` for the `python.analysis.*` options) configures it. Without any Python server the `code_*` tools fall back to name matching and say so in one line (`no Python language server found ...`).
+
+**Document sync.** Tugline keeps the server's copy of each document equal to what its own tools wrote: `didOpen` the first time a file is touched (a navigation request or a post-edit check), `didChange` with the next version and `didSave` after every `edit_file`, `multi_edit`, `write_file`, `apply_patch` and `code_apply` write, and `didClose` when the session ends or when more than `lsp.maxOpenDocuments` (default 64) documents are open (the least recently used is closed). So definitions, references, rename previews and the diagnostics in an edit's result always reflect the edit, before anything is saved elsewhere. A server that is not running is not started by an edit.
+
 Tools: `code_definition`, `code_references`, `code_symbols`, `code_hover` (`kind`: hover, type_definition, implementation), `code_calls` (incoming / outgoing), `code_diagnostics` (`fixes: true` lists quick fixes with ids), `code_rename_preview` (returns an id), `code_apply` (applies a rename or a fix to every file at once: asked like any edit, protected files refused, a checkpoint first, undo with `/rewind <id>`).
 
-Safety: servers always start through the OS sandbox (even with `shell.sandbox: "none"`; where none is available they need `"lsp": {"allowUnsandboxed": true}` in `~/.tugline/config.json`) with a scrubbed environment; code inside the workspace (where the agent can write) is never loaded unless you set `"lsp": {"allowWorkspaceBinaries": true}` there: not a server binary, not a script or `--option=path` argument naming a workspace file, not interpreter code paths (`PYTHONPATH`, `NODE_OPTIONS` …) in the server's env, and not the project's own TypeScript (the TypeScript server is pointed at a tsserver outside the workspace: the one next to the server, Tugline's own, or the global one); in VS Code the `code_*` tools use the editor's language features; `code_diagnostics` pulls diagnostics (LSP 3.17) from servers that offer them, including files no one opened; servers named in an untrusted project config are ignored; a server can never write files (`workspace/applyEdit` is refused) or run its own commands; only stdio servers are supported. A crashed server restarts on the next request with its open files (up to `maxRestarts`). `/lsp` (or `tug lsp`) shows each server's source, state, pid, restarts and errors; `/lsp restart [name]` restarts one.
+Safety (all servers, pyright included): servers always start through the OS sandbox (even with `shell.sandbox: "none"`; where none is available they need `"lsp": {"allowUnsandboxed": true}` in `~/.tugline/config.json`) with a scrubbed environment; code inside the workspace (where the agent can write) is never loaded unless you set `"lsp": {"allowWorkspaceBinaries": true}` there: not a server binary, not a script or `--option=path` argument naming a workspace file, not interpreter code paths (`PYTHONPATH`, `NODE_OPTIONS` …) in the server's env, and not the project's own TypeScript (the TypeScript server is pointed at a tsserver outside the workspace: the one next to the server, Tugline's own, or the global one); in VS Code the `code_*` tools use the editor's language features; `code_diagnostics` pulls diagnostics (LSP 3.17) from servers that offer them, including files no one opened; servers named in an untrusted project config are ignored; a server can never write files (`workspace/applyEdit` is refused) or run its own commands; only stdio servers are supported. For pyright specifically: a `pythonPath` in the project's `pyrightconfig.json` or `[tool.pyright]` (an interpreter pyright would run, in a file the agent can write), or a `python.pythonPath` setting naming a project file, stops the server from starting until you allow workspace code at user scope; a `pyright-langserver` found on a `PATH` entry inside the project is not used. A crashed server restarts on the next request with its open files (up to `maxRestarts`). `/lsp` (or `tug lsp`) shows each server's source, state, pid, restarts and errors; `/lsp restart [name]` restarts one.
 
 ## 8. VS Code
 
@@ -812,6 +820,7 @@ Settings marked *app* are application-scoped: a workspace's `.vscode/settings.js
 | `tugline.shellMode` | `shell` | app | `shell` / `allowlist` |
 | `tugline.protectedPaths` | `[".git/**"]` | | globs the agent may never modify |
 | `tugline.autoValidate` | `false` | app | validator subagent before finishing |
+| `tugline.review` | `auto` | app | independent reviewer before the final answer: `auto` / `always` / `off` (`agent.review`) |
 | `tugline.webSearchProvider` | `duckduckgo` | app | `duckduckgo` / `searxng` / `brave` / `tavily` / `none` |
 | `tugline.searxngUrl` | `""` | app | SearXNG URL |
 | `tugline.mcpServers` | `{}` | app | MCP servers, `.mcp.json` shape |
@@ -889,8 +898,11 @@ Turn it on with `"browser": { "enabled": true }` (or `tugline.browser.enabled`).
 
 ## 10. Desktop automation
 
+> **Experimental (1.8).** Desktop control is off by default and needs `"experimental": { "desktop": true }` in `~/.tugline/config.json` as well as `desktop.enabled`. While it is off, no `desktop_*` tool is offered to the model and `tug desktop-sandbox`, `tug desktop-replay` and `/desktop` print "Desktop control is experimental and off. Enable it with "experimental": { "desktop": true } in ~/.tugline/config.json." (the CLI exits 2). `tug emergency-stop` and `/desktop stop|resume` always work.
+
 Turn it on with:
 ```jsonc
+"experimental": { "desktop": true },
 "desktop": { "enabled": true, "autoApproveApps": ["Calculator"] }
 ```
 Desktop control is user or managed scope only: a project's `.tugline/config.json` can never switch it on, set `autoApproveApps` or choose the driver command. It may only tighten (`enabled: false`, more `denyApps`, `requireExpectForDestructive: true`); anything else is ignored and reported with the other ignored project settings.
@@ -947,7 +959,7 @@ tug serve tokens revoke ci-runner
 - An approval with no client attached, a client that leaves, or no answer within `server.interactionTimeoutMs` (5 min) becomes a recorded deny.
 - `server.allowedRoots` restricts session workspaces.
 - Methods: `auth` (answers with the principal: `owner` or `client:<id>`), `tokens/issue|list|revoke` (owner only), `initialize`, `session/create|list|load|delete|subscribe|unsubscribe|prompt|steer|enqueue|abort|command`, `session/permissionReply|askReply|planReply|elicitReply`, `config/get` (redacted), `config/set` (only `permissionMode`, `profile`, `outputStyle`), `checkpoints/list|restore`, `jobs/list`, `remote/run`.
-- Clients: `OhClient` (`tugline/sdk`) and `sdk/python/tugline_client.py` (stdlib only; WebSocket or `spawn(["tug","serve","--stdio"])`).
+- Clients: `OhClient` (`tugline/sdk`), `sdk/python/tugline_client.py` (stdlib only; WebSocket or `spawn(["tug","serve","--stdio"])`) and the Java SDK in `sdk/java` (JDK only; WebSocket; see "Java SDK" below). All three answer an approval, question, plan or MCP form with a refusal when there is no handler or the handler fails.
 
 `tug daemon` listens on port 7880 (`schedule.port`) and `tug channels start` on 7879, so all three can run together. `tug serve --with-daemon` serves the webhook routes on the server port instead. Every one of these listeners binds 127.0.0.1 only; see "Receiving webhooks from outside" in [§12](#schedules-and-triggers).
 
@@ -963,6 +975,22 @@ The server clones your `origin` and branch into `~/.tugline/remote-workspaces/` 
 import { createAgent, defineTool, defineSkill, run, connect } from 'tugline/sdk';
 ```
 See `examples/sdk/basic.mts`. `defineTool` requires `kind` so you choose the permission class. Without an `onPermission` handler every ask is denied and recorded. The config goes through `loadConfig`, so trust and managed policy apply.
+
+#### Java SDK
+`sdk/java` is a Java 17+ client for `tug serve` with no runtime dependencies beyond the JDK (`java.net.http`, plus a small hand-written JSON reader and writer). It is built with Maven (`npm run sdk:java`, or `mvn -f sdk/java/pom.xml verify`) and documented in [sdk/java/README.md](../sdk/java/README.md).
+```java
+try (TuglineClient c = TuglineClient.builder("ws://127.0.0.1:7878").token(System.getenv("TUG_SERVER_TOKEN"))
+        .handlers(ClientHandlers.none()
+            .onEvent((sid, e) -> { if (e instanceof AgentEvent.TextDelta t) System.out.print(t.text()); })
+            .onPermission((sid, req) -> req.kind().equals("read") ? PermissionAnswer.allow() : PermissionAnswer.deny()))
+        .connect()) {
+  SessionInfo s = c.createSession("/path/to/repo", PermissionMode.ASK, null);
+  RunSummary r = c.prompt(s.sessionId(), "Fix the failing test");
+}
+```
+- Same decisions as the TypeScript and Python SDKs: the cross-SDK contract scenarios run through all three (`test/parity/parity.test.ts`, "V8 parity: SDKs"; the Java run needs a JDK and skips with the reason without one).
+- An approval, question, plan or MCP form whose handler throws, returns `null` or exceeds `interactionTimeout` is denied (permission), answered `""` (question), not approved (plan) or cancelled (MCP form); with no handler it is denied, `""`, not approved, declined. `promptAsync(...).cancel(true)` and `abort(sessionId)` stop a run.
+- The token is sent once in `auth` and never logged or shown in an error message. `wss://` verifies the certificate and host name (no switch to turn that off); plain `ws://` is refused for non-loopback hosts unless `allowInsecureRemote(true)`. Connect, request, prompt and interaction timeouts, a 32 MiB message limit and a bounded inbound queue are on by default.
 
 ### MCP
 - Configure servers in `mcpServers` or `.mcp.json` (stdio `command`/`args`/`env`, or `url`/`headers`). Calls ask unless the server is `trusted: true` or an allow rule matches.
@@ -1029,6 +1057,9 @@ ngrok http 7880
 Then use `https://<public host>/hooks/<id>` as the GitHub payload URL. Forward only `/hooks/*`. The HMAC signature still authenticates every delivery, and `/hooks/_liveness` is best kept internal.
 
 ### Channels
+
+> **Experimental (1.8).** The chat gateway (`tug channels`: Telegram, Slack and the signed webhook) is off by default. Enable it with `"experimental": { "gateway": true }` in `~/.tugline/config.json`. While it is off, `tug channels ...` prints one line saying so and exits 2, and no adapter or route starts.
+
 ```bash
 echo "$BOT_TOKEN" | tug channels token telegram-bot
 # config: "channels": { "telegram": { "enabled": true } }
@@ -1159,6 +1190,19 @@ tug ask "Where is the context window of an Ollama model detected?"
 
 ---
 
+## Experimental features (1.8)
+
+Three rarely used features are experimental and off by default: desktop control, the chat gateway and the arena.
+
+```jsonc
+// ~/.tugline/config.json (user scope) or the managed policy
+"experimental": { "desktop": true, "gateway": true, "arena": true }
+```
+
+- **Scope.** Only the user config, an explicit override or managed policy can set `experimental`. A project's `.tugline/config.json` cannot, even for a trusted workspace and even with `sandbox.trustProjectConfig`; the key is dropped and listed with the ignored project settings.
+- **When off.** The feature's tools are not offered to the model. Its commands (`tug desktop-sandbox`, `tug desktop-replay`, `/desktop`, `tug channels`, `tug arena`, `/arena`) print one line, `<feature> is experimental and off. Enable it with "experimental": { "<key>": true } in ~/.tugline/config.json.`, and the CLI exits 2. In VS Code the arena entries are hidden by the `tugline.experimental.arena` context key. The kill switch (`tug emergency-stop`, `/desktop stop`) is not gated.
+- **Upgrading from 1.7.** If your user config already used a feature the old way (`desktop.enabled: true`, an enabled `channels.*`, a channel pairing store, or earlier arena runs) and says nothing under `experimental` for it, it keeps working. Tugline prints a one-time notice (remembered in `~/.tugline/experimental-notice.json`) saying it is now experimental and which setting keeps it. Set `"experimental": { "<key>": false }` to switch it off for good.
+
 ## What is off by default, and why
 
 | Feature | Turn on with | Why it is off |
@@ -1171,7 +1215,7 @@ tug ask "Where is the context window of an Ollama model detected?"
 | Language servers | `lsp.servers` / `lsp.autoDetect` | a server loads project code (plugins, build scripts) |
 | Board auto-start, repository hooks in harness git | `worktree.autoStart` / `worktree.trustHooks` (user config only) | unattended runs; hooks are code the repository chose |
 | Editor context with prompts | `tugline.ideContext` | sends open file names and the selection to the model |
-| Desktop tools | `desktop.enabled` | controls real apps on your machine; untrusted project config can never turn it on |
+| Desktop tools | `experimental.desktop` and `desktop.enabled` | controls real apps on your machine; untrusted project config can never turn it on |
 | Auto-mode approver | `approver.enabled` | a model would be deciding approvals; you opt in |
 | Background jobs | `agent.backgroundJobs` | long-lived processes outlive a turn |
 | Auto-memory | `agent.autoMemory` | memory persists into future sessions (it still asks) |
@@ -1304,6 +1348,8 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | `maxCostUsd` / `maxTokens` | unset (unlimited); `0` = exhausted |
 | `promptStyle` | `"full"` (`compact`) |
 | `autoValidate` | `false` |
+| `review` | `"auto"` (`always`, `off`): the independent reviewer before the final answer; a project can only make it stricter ([§7](#7-agent-features)) |
+| `reviewRounds` | `2` (1-5): review rounds per run |
 | `requireVerification` | `true` (nudge once when the answer claims success but the harness check did not pass) |
 | `verifyCommands` | `[]` (the project's check, run by the harness itself to verify the work; otherwise AGENTS.md, then detection) |
 | `harnessCheck` | `"auto"` (`off`: the harness never runs a check; runs that change files end `unverified`) |
@@ -1329,7 +1375,7 @@ Config files, later wins: built-in defaults → `~/.tugline/config.json` → `<w
 | `taintShellNetwork` | `"none"` (`registries`): network of sandboxed shell commands while tainted |
 
 ### `routing`
-`planner`, `editor`, `summarizer`, `explore`, `approver`: profile names, all unset. `editor` names the apply model when `edit.applyModel` is not set, and `approver` names the classifier profile when `approver.profile` is not set (see [§7](#7-agent-features)).
+`planner`, `editor`, `summarizer`, `explore`, `approver`, `reviewer`: profile names, all unset. `editor` names the apply model when `edit.applyModel` is not set, and `approver` names the classifier profile when `approver.profile` is not set (see [§7](#7-agent-features)).
 
 ### `skills`
 `dirs: []`, `disabled: []`.
@@ -1529,7 +1575,7 @@ Per schedule (stored in `~/.tugline/schedule/`, set by `tug schedule add`): `mod
 `enabled` unset (on only when an OTLP endpoint env var is set), `endpoint` unset, `headers` unset, `serviceName: "tugline"`, `includeContent: false`.
 
 ### Managed policy (separate file, see [§5](#managed-policy-administrators))
-`lockedProfile`, `deny`, `protectedPaths`, `allowMcpServers`, `allowSkills`, `disableAutoMode`, `maxCostUsdPerDay`, `forceSandbox` (`true`, `auto`, `bwrap`, `seatbelt`, `docker`).
+`lockedProfile`, `deny`, `protectedPaths`, `allowMcpServers`, `allowSkills`, `disableAutoMode`, `maxCostUsdPerDay`, `forceSandbox` (`true`, `auto`, `bwrap`, `seatbelt`, `docker`), `review` (`off`, `auto`, `always`: replaces every user's `agent.review`; two files combine to the stricter).
 
 ---
 

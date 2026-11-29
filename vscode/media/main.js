@@ -669,6 +669,14 @@
     const mono = /[./_\-=]/.test(rest) || name === 'bash';
     return `<div class="head" role="button" tabindex="0" title="${esc(t)}">${ic(icon)}<span class="verb">${esc(verb)}</span>${rest ? `<span class="target${mono ? ' mono' : ''}">${esc(rest)}</span>` : ''}<span class="st"></span><span class="chev">${ic('chevron-right')}</span></div><pre class="out"></pre>`;
   }
+  /** v1.8 F011: a review line: icon, label, detail; with issues, a <details> that lists them (text only, escaped). */
+  function reviewHtml(l) {
+    const head = `${ic(esc(l.icon || 'eye'))}<span class="verdict">${esc(l.label)}</span>${l.detail ? `<span class="why">${esc(l.detail)}</span>` : ''}`;
+    const list = Array.isArray(l.issues) ? l.issues : [];
+    if (!list.length) return head;
+    const items = list.map((i) => `<li>${i.where ? `<span class="where">${esc(i.where)}</span> ` : ''}<span class="problem">${esc(i.problem)}</span>${i.fix ? `<div class="fix">Fix: ${esc(i.fix)}</div>` : ''}</li>`).join('');
+    return `<details><summary>${head}</summary><ol class="issues">${items}</ol></details>`;
+  }
   function lineDelta(before, after) {
     const a = before ? before.split('\n') : [];
     const b = after.split('\n');
@@ -1848,6 +1856,11 @@
         if (state.view === 'checkpoints') vscode.postMessage({ type: 'checkpoints', action: 'list' });
         break;
       case 'diff_pending':
+        break;
+      case 'review':
+        // v1.8 F011: the independent reviewer (line computed by the host: reviewLine). Every string is escaped; the issues
+        // open with a native <details>, so the strict CSP needs no handler.
+        if (e.line) add(cid, `review ${e.line.cls}`, reviewHtml(e.line));
         break;
       case 'approval_auto':
         add(cid, 'notice auto', `${ic(e.decision === 'allow' ? 'shield' : 'circle-slash')}<span>${e.decision === 'allow' ? 'Allowed' : esc(e.decision)} ${esc(e.tool)} automatically (${esc(e.by)}${e.reason ? `: ${esc(e.reason)}` : ''})</span>`);
