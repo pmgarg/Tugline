@@ -124,6 +124,20 @@ jobs:
       - name: tug docs check
         run: npx tsx src/cli/main.ts docs check --format github --cli "npx tsx src/cli/main.ts"
 
+  review-ledger:
+    # The reviewer: every problem in review/LEDGER.txt must be fixed with a named test that exists (or carry a written
+    # reason) and be confirmed by an independent review. A new ledger line without both fails the build.
+    name: review ledger
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: npm run review -- --final
+        run: node review/check.mjs --final
+
   browser-desktop:
     name: browser + desktop serial group (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
