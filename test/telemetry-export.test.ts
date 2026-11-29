@@ -529,13 +529,16 @@ test('F031 https enforcement: http is refused from config and env (loopback only
   await e.shutdown(10);
 });
 
-test('F031 round 3: GCP\'s IPv6 metadata address fd20:ce::254 is never a collector, even with allowPrivateNetwork (any spelling), and web_fetch\'s guard refuses it; a neighbouring ULA address stays a private-network collector', async () => {
+test('F031 round 3: GCP\'s IPv6 metadata address fd20:ce::254 is never a collector, even with allowPrivateNetwork (any spelling), and web_fetch\'s guard refuses it; another ULA address stays a private-network collector', async () => {
   const { forbiddenCollectorAddress } = await import('../src/core/telemetry/exporter.js');
   const { isPrivateAddress } = await import('../src/core/tools/web.js');
   const gcp = ['fd20:ce::254', 'FD20:CE::254', 'fd20:00ce:0000:0000:0000:0000:0000:0254', '[fd20:ce::254]', 'fd20:ce:0:0:0:0:0:254'];
   assert.deepEqual(gcp.filter((a) => !forbiddenCollectorAddress(a)), []);
   assert.deepEqual(gcp.filter((a) => !isPrivateAddress(a)), []);
-  assert.equal(forbiddenCollectorAddress('fd20:ce::253'), false, 'another unique-local address is a private collector, allowed with allowPrivateNetwork');
+  // the shared metadata list (src/core/util/metadataHosts.ts) refuses GCP's whole fd20:ce::/32; other unique-local
+  // addresses stay private collectors, allowed with allowPrivateNetwork
+  assert.equal(forbiddenCollectorAddress('fd20:ce::253'), true, 'inside GCP\'s metadata /32');
+  assert.equal(forbiddenCollectorAddress('fd12:3456::1'), false, 'another unique-local address is a private collector, allowed with allowPrivateNetwork');
   const home = tmpHome();
   const ex = new TelemetryExporter({ settings: resolveTelemetry({ homeDir: home, telemetry: { enabled: true, endpoint: 'https://[fd20:ce::254]', allowPrivateNetwork: true } } as any, {}), homeDir: home });
   const rr = await ex.send('traces', '{}');

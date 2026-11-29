@@ -16,6 +16,7 @@ import https from 'node:https';
 import tls from 'node:tls';
 import { ToolError, type ToolContext, type ToolDef } from './types.js';
 import { capOutput } from '../util/text.js';
+import { isMetadataAddress, METADATA_HOST_NAMES } from '../util/metadataHosts.js';
 import { withScopeOverride } from '../llm/admission.js';
 
 export const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Tugline/0.1';
@@ -152,6 +153,8 @@ export function embeddedIPv4(ip: string): string[] {
 
 /** True for loopback, private, link-local, CGNAT, multicast and metadata addresses (v4 + v6, and the IPv4 an IPv6 address embeds). */
 export function isPrivateAddress(ip: string): boolean {
+  // T336 r3: every cloud metadata address (the shared list, also the public ones such as Azure's WireServer)
+  if (isMetadataAddress(ip)) return true;
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
     return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
@@ -185,7 +188,7 @@ export function hostMatches(host: string, patterns: readonly string[]): boolean 
 /** Names that are internal by themselves, whatever DNS says (same list as the browser extension's policy.js). */
 export function isInternalName(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local') || h === 'metadata.google.internal';
+  return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local') || METADATA_HOST_NAMES.has(h);
 }
 
 /**

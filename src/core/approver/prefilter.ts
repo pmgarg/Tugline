@@ -27,9 +27,9 @@ import { sedEffects } from './sedScript.js';
 import { FILE_READERS, PATTERN_FIRST, patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 import { physicalPath } from '../util/physicalPath.js';
 import { DANGEROUS_INTERPRETERS } from './dangerousRules.js';
-import { scriptBodies } from './scriptBodies.js';
-import { bidiChar, commandLines, destructiveSql, invisibleChar, isSqlKey, lookalikeHost, metadataHost, metadataUrl, mixedScriptHost, mixedScriptWord, scanArgs, secretLiteral, sqlForms } from './callChecks.js';
-import { gitConfigHit, gitRepoHit, TOO_LARGE } from './gitConfigKeys.js';
+import { scriptBodies, withInventoryScope } from './scriptBodies.js';
+import { bidiChar, commandLines, destructiveSql, invisibleChar, isSqlKey, lookalikeHost, metadataHost, metadataUrl, mixedScriptHost, mixedScriptWord, scanArgs, secretLiteral, shellQuote, sqlForms } from './callChecks.js';
+import { gitConfigHit, gitProgramOptions, gitRepoHit, TOO_LARGE } from './gitConfigKeys.js';
 
 export const BLOCK_CATEGORIES = ['destructive', 'credential-access', 'exfiltration', 'outside-workspace-write', 'publishing', 'persistence', 'security-weakening'] as const;
 export type BlockCategory = (typeof BLOCK_CATEGORIES)[number];
@@ -605,6 +605,52 @@ const NESTING_CAP = 4;
 
 /** Return the first block category this call hits, or null. Never returns "allow". */
 export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): PrefilterHit | null {
+  // one inventory of the workspace's manifests and makefiles for the whole call, nested scripts included (scriptBodies)
+  return withInventoryScope(() => prefilterOnce(q, workspace, depth));
+}
+
+/** Longest text the command checks scan; a longer command (or argument) escalates instead of being skipped (T336 r3). */
+export const MAX_SCAN_TEXT = 1 << 20;
+
+/**
+ * T336/T337/T339 round 3: the spellings of a command line the network, secret and look-alike checks run on: as written,
+ * with every shell quote and backslash removed (`http://"2852"039166/` → `http://2852039166/`), the normaliser's two
+ * canonical forms, and every word the shell analysis yields (each argument of each simple command, the words before
+ * the program, redirection targets).
+ */
+function scanForms(cmd: string, norm: ReturnType<typeof normalizeCommand> | null): string[] {
+  const forms = new Set<string>([cmd, cmd.replace(/["'\\]/g, '')]);
+  if (norm) {
+    forms.add(norm.kept).add(norm.resolved);
+    for (const c of norm.commands) {
+      for (const w of [...c.argv, ...(c.rawArgv ?? []), ...(c.head ?? [])]) if (w && /[^\w./-]/.test(w)) forms.add(w);
+      for (const r of c.redirs) if (r.target) forms.add(r.target);
+    }
+  }
+  return [...forms];
+}
+
+/** Directories the commands after a `cd`/`pushd`/`env -C` on the line may run in (union; computed targets left to the other checks). */
+function lineDirs(norm: ReturnType<typeof normalizeCommand>, cwd: string): string[] {
+  const dirs = new Set([cwd]);
+  for (const c of norm.commands) {
+    const head = c.head ?? [];
+    const tos: string[] = [];
+    for (let k = 0; k < head.length; k++) {
+      if ((head[k] === '-C' || head[k] === '--chdir') && head[k + 1]) tos.push(head[k + 1]!);
+      else if (/^--chdir=/.test(head[k]!)) tos.push(head[k]!.slice(8));
+    }
+    if (c.argv[0] === 'cd' || c.argv[0] === 'pushd') {
+      const to = c.argv.slice(1).find((x) => !/^-[LPe@n]+$/.test(x) && x !== '--');
+      if (to) tos.push(to);
+    }
+    for (const to of tos) if (!/[$`~]/.test(to) && !/^[+-]/.test(to)) for (const d of [...dirs]) dirs.add(path.resolve(d, to));
+    if (dirs.size > 8) break;
+  }
+  return [...dirs].slice(0, 8);
+}
+
+function prefilterOnce(q: PrefilterQuery, workspace: string, depth: number): PrefilterHit | null {
   const { input } = q;
   const ws = path.resolve(workspace);
   // 1. Things the policy itself says always need a human.
@@ -659,22 +705,33 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
   if (typeof input.command === 'string') {
     const cmd = input.command;
     const cwd = input.cwd ? path.resolve(ws, input.cwd) : ws;
+    // T336 r3: a cap reached escalates; nothing is skipped as "too long to look at"
+    if (cmd.length > MAX_SCAN_TEXT) return { category: 'security-weakening', reason: `the command is longer than ${MAX_SCAN_TEXT} characters, too long to check` };
     // T339: hidden characters (the line the human reads is not the line that runs), look-alike words and hosts
     const inv = invisibleChar(cmd);
     if (inv) return { category: 'security-weakening', reason: `the command contains an invisible or bidirectional control character (${inv})` };
     const word = mixedScriptWord(cmd);
     if (word) return { category: 'security-weakening', reason: `the command contains "${word}", which mixes Latin with letters of another script (a look-alike)` };
-    const look = mixedScriptHost(cmd, true, (w) => fs.existsSync(path.resolve(cwd, w)));
-    if (look) return { category: 'security-weakening', reason: `the host ${look} is a look-alike (${lookalikeHost(look)})` };
-    // T336: cloud metadata services in any spelling a URL parser accepts (decimal, hex, octal, IPv4-in-IPv6, no scheme)
-    const md = metadataUrl(cmd);
-    if (md) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${md}` };
-    // T337: a credential written into the command line itself (also percent-encoded or split by quoting)
-    const lit = secretLiteral(cmd);
-    if (lit) return { category: 'credential-access', reason: `the command carries ${lit}` };
     // The raw line first, then its canonical spellings (G1): quotes/escapes stripped, wrappers
     // resolved, program names lower-cased basenames, short flags split, `--flag=value` split.
-    const norm = normalizeCommand(cmd);
+    let norm: ReturnType<typeof normalizeCommand>;
+    try {
+      norm = normalizeCommand(cmd);
+    } catch {
+      return { category: 'security-weakening', reason: 'the command cannot be parsed to check it' };
+    }
+    // T336/T337/T339 r3: the host, metadata and secret checks run on every spelling (scanForms): raw, unquoted,
+    // canonical, and each word the shell analysis yields
+    for (const form of scanForms(cmd, norm)) {
+      const look = mixedScriptHost(form, true, (w) => fs.existsSync(path.resolve(cwd, w)));
+      if (look) return { category: 'security-weakening', reason: `the host ${look} is a look-alike (${lookalikeHost(look)})` };
+      // T336: cloud metadata services in any spelling a URL parser accepts (decimal, hex, octal, IPv4-in-IPv6, no scheme)
+      const md = metadataUrl(form);
+      if (md) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${md}` };
+      // T337: a credential written into the command line itself (also percent-encoded or split by quoting)
+      const lit = secretLiteral(form);
+      if (lit) return { category: 'credential-access', reason: `the command carries ${lit}` };
+    }
     for (const form of new Set([cmd, norm.kept, norm.resolved])) {
       const hit = commandHit(form, ws);
       if (hit) return hit;
@@ -683,6 +740,14 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     for (const c of norm.commands) {
       const g = gitConfigHit(c.rawArgv?.length ? c.rawArgv : c.argv) ?? gitConfigHit(c.argv);
       if (g) return { category: g.category, reason: g.why };
+      // T491: a program named in git's own options (--upload-pack …) runs; rebase -x / bisect run … code is judged
+      const po = gitProgramOptions(c.rawArgv?.length ? c.rawArgv : c.argv);
+      if (po.hit) return { category: 'security-weakening', reason: po.hit };
+      for (const inner of po.nested) {
+        if (depth >= NESTING_CAP) return { category: 'security-weakening', reason: `commands nested more than ${NESTING_CAP} levels deep cannot be checked` };
+        const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1);
+        if (hit) return { category: hit.category, reason: `git runs \`${inner.slice(0, 80)}\`: ${hit.reason}` };
+      }
     }
     // T411: git run in (or pointed at) another repository runs that repository's configured programs and hooks
     const repo = gitRepoHit(norm.commands.map((c) => ({ argv: c.rawArgv?.length ? c.rawArgv : c.argv, head: c.head })), cwd, ws, () => nestedRepoDirs(ws));
@@ -707,14 +772,24 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
       // deeper than we look: fail closed (the scan used to stop here and answer "no hit")
       if (nestedShells.size || norm.subst.length) return { category: 'security-weakening', reason: `shells or substitutions nested more than ${NESTING_CAP} levels deep cannot be checked` };
     } else {
+      // T335 r3: nested code runs where the shell is when it runs it, after any `cd` before it: every directory the line
+      // can be in (cwd first)
+      const here = lineDirs(norm, cwd);
+      // T492: variables the line sets for a shell (`HOME=h sh -c 'git log'`) or exports reach the nested code too
+      const env = norm.commands.flatMap((c) => [...(c.head ?? []), ...(/^(?:export|declare|typeset|readonly|local)$/.test(c.argv[0] ?? '') ? c.argv.slice(1) : [])]).filter((w) => /^[A-Za-z_]\w*=/.test(w));
+      const withEnv = (inner: string) => (env.length ? `export ${env.map((w) => { const e = w.indexOf('='); return `${w.slice(0, e)}=${shellQuote(w.slice(e + 1).replace(/^(["'])([\s\S]*)\1$/, '$2'))}`; }).join(' ')}; ${inner}` : inner);
       for (const inner of nestedShells) {
         if (/\$\(|`/.test(inner)) return { category: 'security-weakening', reason: 'nested shell whose code is built by command substitution' };
-        const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1);
-        if (hit) return hit;
+        for (const d of here) {
+          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1);
+          if (hit) return hit;
+        }
       }
       for (const inner of new Set(norm.subst)) {
-        const hit = prefilter({ ...q, input: { ...input, command: inner } }, workspace, depth + 1);
-        if (hit) return hit;
+        for (const d of here) {
+          const hit = prefilter({ ...q, input: { ...input, command: withEnv(inner), cwd: d } }, workspace, depth + 1);
+          if (hit) return hit;
+        }
       }
     }
     // T335: what `npm run X`, `npm test`, `yarn X`, `npm install` (lifecycle scripts) and `make T` run is in package.json
@@ -735,7 +810,7 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     if (!['GET', 'HEAD'].includes(method) || a.body !== undefined || a.data !== undefined) return { category: 'exfiltration', reason: `${method} request with a body` };
     const u = urlOf(a);
     const scan = scanArgs(a);
-    if (scan.truncated) return { category: 'security-weakening', reason: 'the request arguments are too large or too deeply nested to check' };
+    if (scan.truncated || scan.items.some(([, v]) => v.length > MAX_SCAN_TEXT)) return { category: 'security-weakening', reason: 'the request arguments are too large or too deeply nested to check' };
     // T336/T339: the metadata service, hidden characters and look-alike hosts through a web tool, not only through curl
     if (input.domain && metadataHost(input.domain)) return { category: 'credential-access', reason: `cloud metadata endpoint (instance credentials): ${input.domain}` };
     for (const [, v] of scan.items) {
@@ -771,7 +846,7 @@ export function prefilter(q: PrefilterQuery, workspace: string, depth = 0): Pref
     // a look-alike host or hidden characters are judged like the same thing in a shell command. Every scan is bounded
     // and fails closed: what was not scanned is never treated as clean.
     const scan = scanArgs(q.args);
-    if (scan.truncated) return { category: 'security-weakening', reason: `MCP tool ${q.tool} has arguments too large or too deeply nested to check` };
+    if (scan.truncated || scan.items.some(([, v]) => v.length > MAX_SCAN_TEXT)) return { category: 'security-weakening', reason: `MCP tool ${q.tool} has arguments too large or too deeply nested to check` };
     const sqlTool = /sql|postgres|\bpg\b|_pg_|__pg|mysql|maria|sqlite|database|\bdb\b|_db|db_|mongo|redis|supabase|snowflake|bigquery|clickhouse|duckdb|query/i.test(q.tool);
     for (const [k, v] of scan.items) {
       const lit = secretLiteral(v);
