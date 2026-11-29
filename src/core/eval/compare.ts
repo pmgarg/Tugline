@@ -28,14 +28,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { claimsSuccess, scoreRun, type RawRunRecord, type ScoredRun } from './scorer.js';
 
-/** Wilson score interval for k successes in n trials (z = 1.96 → 95%). */
-export function wilson(k: number, n: number, z = 1.96): [number, number] {
+/** The two-sided 95% normal quantile (Φ⁻¹(0.975)), used by every Wilson interval in reports. */
+export const WILSON_Z95 = 1.959964;
+
+/**
+ * Wilson score interval for k successes in n trials (default z = 1.959964 → 95%):
+ *   centre = (p + z²/2n) / (1 + z²/n),  half-width = z·√(p(1−p)/n + z²/4n²) / (1 + z²/n),  p = k/n.
+ * n = 0 says nothing: [0, 1]. k = 0 gives a lower bound of exactly 0 and k = n an upper bound of exactly 1 (the
+ * closed form gives them up to rounding). k and n must be whole numbers with 0 ≤ k ≤ n (anything else throws).
+ */
+export function wilson(k: number, n: number, z = WILSON_Z95): [number, number] {
+  if (!Number.isInteger(n) || n < 0 || !Number.isInteger(k) || k < 0 || k > n) throw new RangeError(`wilson: need whole numbers 0 ≤ k ≤ n (got k=${k}, n=${n})`);
+  if (!(Number.isFinite(z) && z > 0)) throw new RangeError(`wilson: z must be a positive number (got ${z})`);
   if (n === 0) return [0, 1];
   const p = k / n;
   const d = 1 + (z * z) / n;
   const c = p + (z * z) / (2 * n);
   const m = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
-  return [Math.max(0, (c - m) / d), Math.min(1, (c + m) / d)];
+  return [k === 0 ? 0 : Math.max(0, (c - m) / d), k === n ? 1 : Math.min(1, (c + m) / d)];
 }
 
 /** Nearest-rank percentile. */

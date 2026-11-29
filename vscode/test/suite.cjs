@@ -1146,14 +1146,29 @@ exports.run = async function () {
     X.approve = async () => ({ decision: 'allow' });
     const arena = X.arena();
     arena.posted.length = 0;
-    await arena.onMessage({ type: 'start', prompt: 'Fix add() in arena_math.py', models: 'good,other-model', agents: '', check: 'python3 -c "import arena_math; assert arena_math.add(2, 3) == 5"' });
+    const startMsg = { type: 'start', prompt: 'Fix add() in arena_math.py', models: 'good,other-model', agents: '', check: 'python3 -c "import arena_math; assert arena_math.add(2, 3) == 5"' };
+    // v1.8 F017/F028: while the arena is off, a start from the open panel is refused too (one line, nothing runs)
+    const userFile = path.join(home, '.tugline', 'config.json');
+    fs.mkdirSync(path.dirname(userFile), { recursive: true });
+    const priorUser = fs.existsSync(userFile) ? fs.readFileSync(userFile, 'utf8') : undefined;
+    const priorJson = priorUser ? JSON.parse(priorUser) : {};
+    fs.writeFileSync(userFile, JSON.stringify({ ...priorJson, experimental: { ...(priorJson.experimental || {}), arena: false } }, null, 2));
+    await arena.onMessage(startMsg);
+    assert((await arena.running) === undefined && arena.posted.some((m) => m.type === 'error' && /The arena is experimental and off/.test(m.message)), `refused while off: ${JSON.stringify(arena.posted)}`);
+    fs.writeFileSync(userFile, JSON.stringify({ ...priorJson, experimental: { ...(priorJson.experimental || {}), arena: true } }, null, 2));
+    arena.posted.length = 0;
+    await arena.onMessage(startMsg);
     const r = await arena.running;
+    if (priorUser === undefined) fs.rmSync(userFile, { force: true });
+    else fs.writeFileSync(userFile, priorUser);
     assert(r, `arena finished: ${JSON.stringify(arena.posted.filter((m) => m.type === 'error'))}`);
     const streams = arena.posted.filter((m) => m.type === 'stream');
     assert(streams.some((m) => m.label === 'A' && /Reading the file/.test(m.text)) && streams.some((m) => m.label === 'B' && /Writing a note/.test(m.text)), 'both contestants streamed');
     assert(arena.posted.some((m) => m.type === 'status' && m.label === 'A' && /running/.test(m.text)), 'live status');
     const res = arena.posted.find((m) => m.type === 'result');
     assert(res && res.entries.find((e) => e.label === 'A').outcome === 'pass' && res.entries.find((e) => e.label === 'B').outcome === 'fail', `results: ${JSON.stringify(res)}`);
+    // F028: pass rates with 95% Wilson intervals per arm, and the pairwise verdict (1 trial each: not significant)
+    assert(res.arms.find((a) => a.label === 'A').ci === '21%–100%' && res.arms.find((a) => a.label === 'B').ci === '0%–79%' && res.pairs.length === 1 && res.pairs[0].significant === false, `arms: ${JSON.stringify(res.arms)} ${JSON.stringify(res.pairs)}`);
     X.approve = async () => ({ decision: 'allow' });
     await arena.onMessage({ type: 'pick', label: 'A' });
     const picked = arena.posted.find((m) => m.type === 'picked');

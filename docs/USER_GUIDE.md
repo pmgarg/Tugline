@@ -181,6 +181,7 @@ Headless runs exit 0 when the run ends normally (`end_turn`) and 1 otherwise. In
 | `tug review [--base main] [--format markdown\|github\|json] [--out report.md] [--json-out f.json] [--fail-on high\|medium\|low\|none]` | read-only review of `git diff <base>...HEAD` |
 | `tug arena --models a,b[,c] "<prompt>" [--check "<cmd>"] [--judge profile] [--mode acceptEdits\|auto\|yolo] [--out report.md] [--discard]` | compare models on one task |
 | `tug arena --models a,b --suite <evalSuiteDir> [--repeats N] [--out dir]` | compare models on an eval suite |
+| `tug arena [--models a,b] [--agents cline] [--contestants arms.json] [--trials N] [--json] "<prompt>"` | models, Tugline agents and external agents as contestants, repeated trials, pass rates with 95% Wilson intervals |
 | `tug index status \| update \| rebuild \| eval [queries.json] [--out dir]` | the local code-search index ([§7](#7-agent-features)); `eval` measures file localisation, BM25 vs hybrid |
 | `tug index eval-repos [--dataset multilingual\|lite\|<hf id>] [--repos owner/a,owner/b] [--per-repo N] [--rows f.jsonl] [--cache dir] [--out dir]` | file localisation on real repositories (SWE-bench issues → gold-patch files): repo map vs navigation vs BM25 vs hybrid (with an embedder) vs fused; clones into `~/.tugline/eval-repos` |
 | `tug bench terminal-bench\|swe-bench\|swe-bench-pro [--subset N] [--repeats N] [--arm default\|bash-only\|all\|cline\|aider\|openhands\|codex\|mini-swe-agent,…] [--isolation docker\|host] [--image name] [--network bridge\|none] [--gpu-share x] [--data path] [--fetch] [--out dir]`; `tug bench terminal-bench --harbor …`; `tug bench --compare <dirs>` | public benchmark subsets, each task in its own container when Docker is reachable; other agents as arms; the paired report |
@@ -843,6 +844,36 @@ tug arena list · tug arena show <run> · tug arena pick <run> B · tug arena di
 ```
 
 Each contestant has its own session, budget, sandbox and protected paths, and is journaled. External agents (Cline, Aider, …, see `tug bench` presets), here, on board cards (`--agent`) and as team members, approve their own actions, so they always run in the OS sandbox: their version and setup commands too, package downloads only through the egress allowlist proxy, and the model reached through a local metering proxy. Where no OS sandbox is available (or `shell.sandbox` is `"none"`) they are refused unless you set `"external": {"allowUnsandboxed": true}` in `~/.tugline/config.json`; under a managed `disableAutoMode` or `disableYoloMode` they are refused. The harness check decides pass/fail; it is planned in your tree, and a contestant that changed the check's inputs is "altered" and ranks last. `--verify-goal` runs the goal verifier (N35) on each contestant after the check, and an unmet goal ranks lower; `--judge <profile>` adds an anonymised rubric judge. `--mode auto` is refused under a managed `disableAutoMode`. The pick is applied through the board's merge (above). Every run writes bench records: `tug bench --compare ~/.tugline/arena/<run>`.
+
+**Contestants: models, Tugline agents, external agents; trials and Wilson intervals (1.8).** A contestant can be a whole agent, not only a model. `--contestants <file.json>` (or inline JSON; in VS Code the *Tugline agent arms* box) takes a list of specs, next to `--models` and `--agents`:
+
+```json
+[
+  { "kind": "model", "model": "qwen3-coder-30b" },
+  { "kind": "agent", "name": "compact-reviewed", "profile": "qwen3.5-9b",
+    "config": { "agent": { "promptStyle": "compact", "review": "always" },
+                "skills": { "dirs": ["/opt/team-skills"], "disabled": ["web-research"] },
+                "routing": { "explore": "small" }, "permissionMode": "acceptEdits" } },
+  { "kind": "external", "preset": "cline" },
+  { "kind": "external", "preset": "cline-pinned", "pin": "3.0.74", "name": "cline-3.0.74" }
+]
+```
+
+```sh
+tug arena --contestants arms.json --trials 10 --check "npm test" "Fix the failing date test"
+tug arena --contestants arms.json --trials 10 --json "…" > result.json     # machine-readable (no diffs)
+tug arena show <run> --json
+```
+
+- **model**: our agent with the arena's config on that model (a profile name, or a model id on the active endpoint).
+- **agent**: a Tugline agent with its own profile (`profile`, an existing one, or `model`) and its own behaviour: `config.agent` (`promptStyle`, `autoValidate`, `requireVerification`, `compactAt`, `toolSearch`, `repoMapTokens`, `harnessCheck`, `review` (stricter only), `reviewRounds` and the other keys listed in `src/core/eval/arenaSpec.ts`), `config.skills` (`dirs` to add, `disabled` to switch off; a managed `allowSkills` list still applies), `config.routing` (roles pointed at existing profiles), `config.smallProfile`, and `config.permissionMode` (the arena's mode or stricter).
+- **external**: an external agent CLI by preset (the same gate and OS sandbox as `--agents`).
+
+Specs are checked strictly before anything runs, and a refusal names the key and the reason. An arm can change how the agent works, never what it may do or spend: unknown keys are refused, and so are permissions, protected paths, shell and sandbox settings, hooks, MCP servers, new profiles (endpoints, keys), `routing.approver`, a mode looser than the arena's (`yolo` only when the arena itself runs `--mode yolo`), budgets and limits (`maxTurns`, `maxTokens`, `maxCostUsd`, tool-call and wall-time limits, the thrash ceiling), safety settings (`taint*`, `backgroundJobs`, `containerImages`, `autoMemory`, `unsavedBuffers`), the check (`verifyCommands`), turning the reviewer down, and for external arms custom commands, environment, model names, timeouts or sandbox switches (`external.allowUnsandboxed` stays user scope). A model id that a managed `lockedProfile` forbids is refused.
+
+Every arm gets the same task, the same check, the same budget (`--budget-tokens`, `--budget-usd`, `--max-turns`; for an external agent `--max-turns` caps its model requests) and the same timeout. `--trials N` (1-50) repeats each contestant N times, each trial in a fresh worktree and session (labels `A1`, `A2`, …; `tug arena pick <run> A` takes arm A's best trial). Every model call is metered and priced the same way: our agents through their own sessions, an external agent through the metering proxy, which now admits each call like ours (its budget, the daily and session limits, a usage-ledger line with kind `arena`); a refused call is never sent and the contestant stops with `budget`. Streams are tagged by trial, `/arena stop` (or the VS Code Stop button, or Ctrl-C) stops every contestant including the ones still queued, and the run is journaled (`~/.tugline/sessions/<project>/arena-<run>.jsonl`: start, each trial, the summary).
+
+The report has a pass-rate table per contestant: passes / trials, pass rate, the 95% Wilson score interval, errors, cost, tokens and time (totals and per trial). Every trial counts; one that crashed or was refused counts as not passing; without a check the rate is "not measured". Below it, every pair of contestants is marked **significant** (the intervals do not overlap: the one with the higher rate passes more often) or **not significant** (they overlap). The rule is conservative: overlapping 95% intervals can still hide a real difference, so "not significant" means "not shown by this many trials"; more trials narrow the intervals (0/3 against 3/3 overlaps, 0/4 against 4/4 does not).
 
 ### Code intelligence (language servers)
 

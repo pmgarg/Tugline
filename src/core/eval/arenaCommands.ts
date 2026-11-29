@@ -15,27 +15,34 @@ import type { BoardUI } from '../context/worktreeBoard.js';
 import { splitArgs } from '../context/worktreeCommands.js';
 import type { PermissionMode } from '../types.js';
 import { parseFlags } from '../schedule/cli.js';
-import { applyArenaWinner, listArenaRuns, loadArenaRun, runArena, writeArenaReport, type ArenaControl, type ArenaResult, type ArenaStreamEvent } from './arena.js';
+import { applyArenaWinner, ARENA_MAX_TRIALS, arenaJson, listArenaRuns, loadArenaRun, runArena, writeArenaReport, type ArenaControl, type ArenaResult, type ArenaStreamEvent } from './arena.js';
+import { lockedModelRefusal, readContestants } from './arenaSpec.js';
 import { runEval } from './runner.js';
 import { summarizeScores } from './scorer.js';
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
-export const ARENA_USAGE = `tug arena --models a,b[,c] [--agents cline] "<prompt>"   one task, several contestants in parallel worktrees, live
+export const ARENA_USAGE = `tug arena --models a,b[,c] [--agents cline] [--contestants arms.json] "<prompt>"   one task, several contestants in parallel worktrees, live
+    [--contestants <file.json|json>]   contestant specs: models, Tugline agents (profile, behaviour, skills), external agents
+    [--trials N]              repeat every contestant N times (fresh worktree each); pass rates with 95% Wilson intervals
     [--check "<cmd>"]         the harness check that decides pass/fail (default: the project's detected check)
     [--judge <profile>]       second-stage judge (anonymised rubric) after the check
     [--parallel N]            contestants at once (default: all; 1 for a single-slot local server)
     [--budget-tokens N] [--budget-usd X] [--max-turns N]   per-contestant budget
-    [--mode acceptEdits|auto|yolo] [--pick A|<model>|auto|none] [--verify-goal] [--yes] [--discard] [--out report.md] [--quiet]
-tug arena list | show <run> | pick <run> <label> [--yes] [--force] | discard <run>
+    [--mode acceptEdits|auto|yolo] [--pick A|<model>|auto|none] [--verify-goal] [--yes] [--discard] [--out report.md] [--quiet] [--json]
+tug arena list | show <run> [--json] | pick <run> <label> [--yes] [--force] | discard <run>
 tug arena --models a,b --suite <evalSuiteDir> [--repeats N]   multi-task arena through the eval harness`;
 
 /** Line-buffered, labelled streams: contestants' output interleaves by whole lines, never mid-line. */
 export class StreamPrinter {
   private bufs = new Map<string, string>();
   constructor(private write: (line: string) => void, private names: Record<string, string>) {}
+  /** a trial's label (A2) is named after its arm (A) */
+  private nameOf(label: string): string {
+    return this.names[label] ?? this.names[label.replace(/\d+$/, '')] ?? '';
+  }
   event(label: string, e: ArenaStreamEvent): void {
-    const tag = `[${label} ${this.names[label] ?? ''}]`.replace(' ]', ']');
+    const tag = `[${label} ${this.nameOf(label)}]`.replace(' ]', ']');
     if (e.type === 'text_delta') {
       const b = (this.bufs.get(label) ?? '') + e.text;
       const lines = b.split('\n');
@@ -51,7 +58,7 @@ export class StreamPrinter {
   flush(label?: string): void {
     for (const [l, b] of this.bufs) {
       if (label && l !== label) continue;
-      if (b.trim()) this.write(`[${l} ${this.names[l] ?? ''}] ${b}`);
+      if (b.trim()) this.write(`[${l} ${this.nameOf(l)}] ${b}`);
       this.bufs.set(l, '');
     }
   }
@@ -101,15 +108,15 @@ export async function arenaCli(argv: string[], ctx: { config: HarnessConfig; wor
     return 0;
   }
   if (sub === 'show' || sub === 'pick' || sub === 'discard') {
-    const f = parseFlags(argv.slice(1), ['yes', 'force']);
+    const f = parseFlags(argv.slice(1), ['yes', 'force', 'json']);
     const r = loadArenaRun(ctx.config, String(f._[0] ?? ''));
     if (!r) {
       ctx.write(`no arena run "${f._[0] ?? ''}" (tug arena list)`);
       return 2;
     }
     if (sub === 'show') {
-      const { arenaReport } = await import('./arena.js');
-      ctx.write(arenaReport(r));
+      const { arenaReport, arenaJson } = await import('./arena.js');
+      ctx.write(f.json ? JSON.stringify(arenaJson(r), null, 2) : arenaReport(r));
       return 0;
     }
     if (sub === 'discard') {
@@ -120,14 +127,26 @@ export async function arenaCli(argv: string[], ctx: { config: HarnessConfig; wor
     }
     return pickAndApply(ctx.config, ctx.workspace, r, String(f._[1] ?? ''), io, f);
   }
-  const f = parseFlags(argv, ['discard', 'yes', 'quiet', 'force', 'verify-goal']);
+  const f = parseFlags(argv, ['discard', 'yes', 'quiet', 'force', 'verify-goal', 'json']);
   const models = typeof f.models === 'string' ? f.models.split(',').map((m) => m.trim()).filter(Boolean) : [];
   const agents = typeof f.agents === 'string' ? f.agents.split(',').map((m) => m.trim()).filter(Boolean) : [];
-  if (models.length + agents.length < 2) {
+  const mode = typeof f.mode === 'string' ? (isPermissionMode(f.mode) ? f.mode : (() => { throw new Error(invalidModeMessage(f.mode)); })()) : undefined;
+  if (f.contestants === true) throw new Error('--contestants needs a JSON file or inline JSON');
+  // F028: contestant specs, validated strictly before anything runs
+  const specs = typeof f.contestants === 'string' ? readContestants(f.contestants, { config: ctx.config, mode: mode ?? 'acceptEdits', workspace: ctx.workspace }) : [];
+  if (models.length + agents.length + specs.length < 2) {
     ctx.write(`usage: ${ARENA_USAGE}`);
     return 2;
   }
+  const trials = f.trials !== undefined ? Number(f.trials) : undefined;
+  if (trials !== undefined && !(Number.isInteger(trials) && trials >= 1 && trials <= ARENA_MAX_TRIALS)) throw new Error(`--trials must be a whole number from 1 to ${ARENA_MAX_TRIALS}`);
   if (typeof f.suite === 'string') {
+    if (specs.length) throw new Error('--contestants is not supported with --suite (use --models and --agents)');
+    // T390: a model id is refused when the managed lockedProfile locks another model
+    for (const m of models) {
+      const why = ctx.config.profiles[m] ? undefined : lockedModelRefusal(ctx.config, m);
+      if (why) throw new Error(why);
+    }
     // Multi-task comparison through the eval harness: one arm per model.
     const arms: Record<string, unknown> = {};
     for (const [i, m] of models.entries()) arms[m] = ctx.config.profiles[m] ? { profile: m } : { profiles: { [`arena-${i}`]: { ...ctx.config.profiles[ctx.config.profile], model: m } }, profile: `arena-${i}` };
@@ -153,29 +172,38 @@ export async function arenaCli(argv: string[], ctx: { config: HarnessConfig; wor
     return 2;
   }
   const names: Record<string, string> = {};
-  [...models, ...agents].forEach((m, i) => (names[String.fromCharCode(65 + i)] = m));
+  [...models, ...agents, ...specs.map((s) => s.name)].forEach((m, i) => (names[String.fromCharCode(65 + i)] = m));
   const printer = new StreamPrinter(ctx.write, names);
   const num = (k: string) => (f[k] !== undefined && f[k] !== true ? Number(f[k]) : undefined);
+  // --json: the result only (no live streams, no interactive pick)
+  const json = !!f.json;
   const r = await runArena({
     config: ctx.config,
     workspace: ctx.workspace,
     models,
     agents,
+    contestants: specs,
+    trials,
     prompt,
     judge: typeof f.judge === 'string' ? f.judge : undefined,
     check: typeof f.check === 'string' ? f.check : undefined,
-    mode: typeof f.mode === 'string' ? (isPermissionMode(f.mode) ? f.mode : (() => { throw new Error(invalidModeMessage(f.mode)); })()) : undefined,
+    mode,
     discard: !!f.discard,
     verifyGoal: !!f['verify-goal'],
     parallel: num('parallel'),
     budget: { maxTokens: num('budget-tokens'), maxCostUsd: num('budget-usd'), maxTurns: num('max-turns') },
-    onEvent: f.quiet ? undefined : (l, e) => printer.event(l, e),
-    requestPermission: approvalVia(io, false),
-    log: (s) => ctx.write(s),
+    onEvent: f.quiet || json ? undefined : (l, e) => printer.event(l, e),
+    requestPermission: approvalVia(json ? { write: ctx.write } : io, false),
+    log: json ? undefined : (s) => ctx.write(s),
   });
   printer.flush();
   const out = path.resolve(ctx.workspace, typeof f.out === 'string' ? f.out : path.join('.tugline', 'arena', `${stamp()}.md`));
   writeArenaReport(out, r);
+  if (json) {
+    ctx.write(JSON.stringify({ ...arenaJson(r), report: out }, null, 2));
+    if (f.discard || typeof f.pick !== 'string') return 0;
+    return pickAndApply(ctx.config, ctx.workspace, r, f.pick, { write: () => undefined }, f);
+  }
   ctx.write(`\n${r.report}\n\nReport: ${out}\nRun: ${r.run} · bench records: ${r.outDir} (tug bench --compare ${r.outDir})`);
   if (f.discard) return 0;
   return pickAndApply(ctx.config, ctx.workspace, r, typeof f.pick === 'string' ? f.pick : undefined, io, f);
@@ -215,7 +243,7 @@ const live = new Map<string, LiveArena>();
 registerSlashCommand({
   name: 'arena',
   description: 'several models or agents on one task, side by side in parallel worktrees; pick the winner',
-  usage: 'start --models a,b [--agents cline] "<prompt>" | status | steer <label> <text> | stop [label] | pick <label> | discard',
+  usage: 'start --models a,b [--agents cline] [--contestants arms.json] [--trials N] "<prompt>" | status | steer <label> <text> | stop [label] | pick <label> | discard',
   async run(args, ctx) {
     if (experimentalBlocked(ctx.config, 'arena', (t) => ctx.write(t))) return;
     const argv = splitArgs(args);
@@ -228,14 +256,21 @@ registerSlashCommand({
       const models = typeof f.models === 'string' ? f.models.split(',').filter(Boolean) : [];
       const agents = typeof f.agents === 'string' ? f.agents.split(',').filter(Boolean) : [];
       const prompt = f._.join(' ').trim();
-      if (models.length + agents.length < 2 || !prompt) return void ctx.write('usage: /arena start --models a,b [--agents cline] "<prompt>"');
+      let specs: ReturnType<typeof readContestants> = [];
+      try {
+        specs = typeof f.contestants === 'string' ? readContestants(f.contestants, { config: ctx.config, mode: 'acceptEdits', workspace: ctx.workspace }) : [];
+      } catch (e) {
+        return void ctx.write(`arena: ${(e as Error).message}`);
+      }
+      const trials = f.trials !== undefined ? Number(f.trials) : undefined;
+      if (models.length + agents.length + specs.length < 2 || !prompt) return void ctx.write('usage: /arena start --models a,b [--agents cline] [--contestants arms.json] [--trials N] "<prompt>"');
       const control: ArenaControl = {};
       const abort = new AbortController();
       const names: Record<string, string> = {};
-      [...models, ...agents].forEach((m, i) => (names[String.fromCharCode(65 + i)] = m));
+      [...models, ...agents, ...specs.map((s) => s.name)].forEach((m, i) => (names[String.fromCharCode(65 + i)] = m));
       const printer = new StreamPrinter(ctx.write, names);
       const entry: LiveArena = { control, abort, done: undefined as any };
-      entry.done = runArena({ config: ctx.config, workspace: ctx.workspace, models, agents, prompt, history: ctx.agent?.messages?.slice(), check: typeof f.check === 'string' ? f.check : undefined, judge: typeof f.judge === 'string' ? f.judge : undefined, mode: 'acceptEdits', control, signal: abort.signal, onEvent: (l, e) => (e.type === 'tool_start' || e.type === 'arena_status' ? printer.event(l, e) : undefined) }).then(
+      entry.done = runArena({ config: ctx.config, workspace: ctx.workspace, models, agents, contestants: specs, trials, prompt, history: ctx.agent?.messages?.slice(), check: typeof f.check === 'string' ? f.check : undefined, judge: typeof f.judge === 'string' ? f.judge : undefined, mode: 'acceptEdits', control, signal: abort.signal, onEvent: (l, e) => (e.type === 'tool_start' || e.type === 'arena_status' ? printer.event(l, e) : undefined) }).then(
         (r) => {
           entry.result = r;
           ctx.write(`${r.report}\n\nPick the winner with /arena pick <label> (or /arena discard).`);
