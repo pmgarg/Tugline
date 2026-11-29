@@ -680,6 +680,8 @@ If the final answer claims success ("all tests pass", "fixed", "verified", "work
 
 ### Task board and arena (parallel work in worktrees)
 
+> **Experimental (1.8).** The arena is off by default. Enable it with `"experimental": { "arena": true }` in `~/.tugline/config.json` (user or managed scope only; a project config cannot). While it is off, `tug arena` and `/arena` print one line saying so (the CLI exits 2) and the VS Code arena entries are hidden.
+
 **Task board** (`tug board`, `/board` in any chat, *Tugline: Open Task Board* in VS Code). Each card is an agent session in its own git worktree under `~/.tugline/worktrees/<repo>/`, so cards run in parallel without touching your working tree.
 
 ```sh
@@ -889,8 +891,11 @@ Turn it on with `"browser": { "enabled": true }` (or `tugline.browser.enabled`).
 
 ## 10. Desktop automation
 
+> **Experimental (1.8).** Desktop control is off by default and needs `"experimental": { "desktop": true }` in `~/.tugline/config.json` as well as `desktop.enabled`. While it is off, no `desktop_*` tool is offered to the model and `tug desktop-sandbox`, `tug desktop-replay` and `/desktop` print "Desktop control is experimental and off. Enable it with "experimental": { "desktop": true } in ~/.tugline/config.json." (the CLI exits 2). `tug emergency-stop` and `/desktop stop|resume` always work.
+
 Turn it on with:
 ```jsonc
+"experimental": { "desktop": true },
 "desktop": { "enabled": true, "autoApproveApps": ["Calculator"] }
 ```
 Desktop control is user or managed scope only: a project's `.tugline/config.json` can never switch it on, set `autoApproveApps` or choose the driver command. It may only tighten (`enabled: false`, more `denyApps`, `requireExpectForDestructive: true`); anything else is ignored and reported with the other ignored project settings.
@@ -1029,6 +1034,9 @@ ngrok http 7880
 Then use `https://<public host>/hooks/<id>` as the GitHub payload URL. Forward only `/hooks/*`. The HMAC signature still authenticates every delivery, and `/hooks/_liveness` is best kept internal.
 
 ### Channels
+
+> **Experimental (1.8).** The chat gateway (`tug channels`: Telegram, Slack and the signed webhook) is off by default. Enable it with `"experimental": { "gateway": true }` in `~/.tugline/config.json`. While it is off, `tug channels ...` prints one line saying so and exits 2, and no adapter or route starts.
+
 ```bash
 echo "$BOT_TOKEN" | tug channels token telegram-bot
 # config: "channels": { "telegram": { "enabled": true } }
@@ -1159,6 +1167,19 @@ tug ask "Where is the context window of an Ollama model detected?"
 
 ---
 
+## Experimental features (1.8)
+
+Three rarely used features are experimental and off by default: desktop control, the chat gateway and the arena.
+
+```jsonc
+// ~/.tugline/config.json (user scope) or the managed policy
+"experimental": { "desktop": true, "gateway": true, "arena": true }
+```
+
+- **Scope.** Only the user config, an explicit override or managed policy can set `experimental`. A project's `.tugline/config.json` cannot, even for a trusted workspace and even with `sandbox.trustProjectConfig`; the key is dropped and listed with the ignored project settings.
+- **When off.** The feature's tools are not offered to the model. Its commands (`tug desktop-sandbox`, `tug desktop-replay`, `/desktop`, `tug channels`, `tug arena`, `/arena`) print one line, `<feature> is experimental and off. Enable it with "experimental": { "<key>": true } in ~/.tugline/config.json.`, and the CLI exits 2. In VS Code the arena entries are hidden by the `tugline.experimental.arena` context key. The kill switch (`tug emergency-stop`, `/desktop stop`) is not gated.
+- **Upgrading from 1.7.** If your user config already used a feature the old way (`desktop.enabled: true`, an enabled `channels.*`, a channel pairing store, or earlier arena runs) and says nothing under `experimental` for it, it keeps working. Tugline prints a one-time notice (remembered in `~/.tugline/experimental-notice.json`) saying it is now experimental and which setting keeps it. Set `"experimental": { "<key>": false }` to switch it off for good.
+
 ## What is off by default, and why
 
 | Feature | Turn on with | Why it is off |
@@ -1171,7 +1192,7 @@ tug ask "Where is the context window of an Ollama model detected?"
 | Language servers | `lsp.servers` / `lsp.autoDetect` | a server loads project code (plugins, build scripts) |
 | Board auto-start, repository hooks in harness git | `worktree.autoStart` / `worktree.trustHooks` (user config only) | unattended runs; hooks are code the repository chose |
 | Editor context with prompts | `tugline.ideContext` | sends open file names and the selection to the model |
-| Desktop tools | `desktop.enabled` | controls real apps on your machine; untrusted project config can never turn it on |
+| Desktop tools | `experimental.desktop` and `desktop.enabled` | controls real apps on your machine; untrusted project config can never turn it on |
 | Auto-mode approver | `approver.enabled` | a model would be deciding approvals; you opt in |
 | Background jobs | `agent.backgroundJobs` | long-lived processes outlive a turn |
 | Auto-memory | `agent.autoMemory` | memory persists into future sessions (it still asks) |

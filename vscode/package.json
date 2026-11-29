@@ -458,7 +458,7 @@
         },
         {
           "command": "tugline.arena.open",
-          "when": "view == tugline.agents",
+          "when": "view == tugline.agents && tugline.experimental.arena",
           "group": "navigation@2"
         }
       ],
@@ -540,6 +540,10 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "tugline.arena.open",
+          "when": "tugline.experimental.arena"
+        },
         {
           "command": "tugline.review.keepHunk",
           "when": "false"

@@ -61,7 +61,7 @@ test('Gate3 R9: a bad webhook/Slack signature and an unpaired sender are recorde
   const { readAuditEvents, verifyHashChain } = await import('../src/core/permissions/audit.js');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-gate3-'));
   const ws = tmpWorkspace({});
-  const config = { ...loadConfig({ workspace: ws, noUserConfig: true }), homeDir: home } as any;
+  const config = { ...loadConfig({ workspace: ws, noUserConfig: true }), homeDir: home, experimental: { gateway: true } } as any;
   const gw: any = new ChannelGateway({ config, workspace: ws, adapters: {}, secrets: [] });
   gw.authFailure('webhook', '401 bad signature');
   gw.record({ channel: 'telegram', chatId: '1', userId: 'u9', text: '/run rm -rf /', trust: 'untrusted' }, 'refused', 'command /run from an unpaired sender');

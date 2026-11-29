@@ -302,7 +302,7 @@ test('V9 parity: Zed and JetBrains via ACP (Qwen packages/zed-extension, ACP v1)
 test('V10 parity: Telegram and Slack (Qwen packages/channels/telegram): pairing, signatures, untrusted envelopes, approvals only from the paired owner (N41 deferred: paused, Nov 2026)', async () => {
   const mock = await startMockServer((body) => (body.messages.some((m: any) => m.role === 'tool') ? { content: 'could not' } : { toolCalls: [{ name: 'bash', arguments: { command: 'touch pwned' } }] }));
   const ws = tmpWorkspace({});
-  const config = testConfig(mock.url, { permissionMode: 'ask', channels: { editIntervalMs: 0 } });
+  const config = testConfig(mock.url, { experimental: { gateway: true }, permissionMode: 'ask', channels: { editIntervalMs: 0 } });
   const posted: string[] = [];
   const slack = new SlackAdapter({ token: 'xoxb-parity', signingSecret: 'sig-secret', homeDir: config.homeDir, apiBase: 'http://127.0.0.1:9' });
   (slack as any).send = async (_to: any, text: string) => (posted.push(text), { chatId: 'D1', messageId: String(posted.length) });

@@ -14,6 +14,7 @@
 import { toolCallLimiter } from '../core/agent/toolCallLimit.js';
 import { attachmentBlock } from '../core/util/attachments.js';
 import { isPermissionMode, invalidModeMessage, PERMISSION_MODES, YOLO_WARNING } from '../core/approver/modes.js';
+import { takeExperimentalNotices } from '../core/experimental.js';
 import { cliCommands, getCliCommand, getSlashCommand, slashCommands } from '../core/commands.js';
 import '../core/tools/providers.js';
 import './batch.js';
@@ -255,6 +256,8 @@ function buildConfig(a: Args, workspace: string): HarnessConfig {
   const hooksDir = o.__hooksDir as { dir: string; hooks: Record<string, HookConfig[]> } | undefined;
   delete o.__hooksDir;
   const cfg = loadConfig({ workspace, overrides: o });
+  // v1.8 F019: a feature the user already used stays on; say once that it is experimental now and which setting keeps it
+  for (const n of takeExperimentalNotices(cfg)) process.stderr.write(`${n}\n`);
   if (hooksDir) {
     // RC3: added per event to the user's (and managed) hooks; RC5: from a directory inside the workspace, each hook
     // needs the approval project hooks need (`/hooks approve`), otherwise it does not run

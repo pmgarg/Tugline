@@ -11,6 +11,7 @@
 import http from 'node:http';
 import { registerCliCommand } from '../core/commands.js';
 import type { HarnessConfig } from '../core/config.js';
+import { experimentalBlocked } from '../core/experimental.js';
 import { SecretVault } from '../core/secrets/vault.js';
 import { parseFlags } from '../core/schedule/cli.js';
 import { redactSecrets } from '../core/util/text.js';
@@ -110,6 +111,8 @@ registerCliCommand({
   help: () => USAGE,
   needsModel: false,
   async run(argv, ctx) {
+    // v1.8 F017/F018: the chat gateway (Telegram, Slack, webhook) is experimental and off by default
+    if (experimentalBlocked(ctx.config, 'gateway', (t) => ctx.write(t))) return 2;
     const f = parseFlags(argv, ['owner']);
     const sub = f._[0];
     const cc = channelsConfig(ctx.config);

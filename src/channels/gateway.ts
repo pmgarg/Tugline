@@ -22,6 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Agent, bundledDirs } from '../core/agent/agent.js';
 import { deepMerge, resolveProfile, type HarnessConfig } from '../core/config.js';
+import { experimentalEnabled, experimentalOffLine } from '../core/experimental.js';
 import { costOf, LLMClient } from '../core/llm/client.js';
 import { recordUsage } from '../core/permissions/limits.js';
 import { redactSecrets } from '../core/util/text.js';
@@ -69,6 +70,8 @@ export class ChannelGateway {
   private actionsFile: string;
 
   constructor(private o: GatewayOptions) {
+    // v1.8 F017: no entry point (Telegram long-poll, Slack events, webhook route) starts a gateway while the feature is off
+    if (!experimentalEnabled(o.config, 'gateway')) throw new Error(experimentalOffLine('gateway'));
     this.pairing = new PairingStore(o.config.homeDir);
     this.cc = channelsConfig(o.config);
     this.actionsFile = path.join(o.config.homeDir, 'channels', 'actions.jsonl');

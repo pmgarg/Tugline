@@ -55,7 +55,7 @@ test('H6 AC1: mock models produce different results and the report ranks them (c
   const ws = repo();
   const mock = await startMockServer(script);
   servers.push(mock);
-  const config = testConfig(mock.url, { profiles: { judge: { baseUrl: mock.url, model: 'judge-model', apiKey: 'sk-test-1234567890abcdef' } } });
+  const config = testConfig(mock.url, { experimental: { arena: true }, profiles: { judge: { baseUrl: mock.url, model: 'judge-model', apiKey: 'sk-test-1234567890abcdef' } } });
   const r = await runArena({ config, workspace: ws, models: ['lazy', 'sloppy', 'good'], prompt: 'Fix add() in mathx.py so that add(2, 3) == 5.', check: CHECK, judge: 'judge', mode: 'yolo' });
   const by = Object.fromEntries(r.entries.map((e) => [e.model, e]));
   assert.equal(by.good.outcome, 'pass');
@@ -85,7 +85,7 @@ test('H6 AC2: worktrees are cleaned up (also when a candidate errors), and --dis
   const ws = repo();
   const mock = await startMockServer((body, i) => (body.model === 'broken' ? { status: 500 } : script(body, i)));
   servers.push(mock);
-  const config = testConfig(mock.url, { profiles: { default: { timeoutMs: 3000 } } });
+  const config = testConfig(mock.url, { experimental: { arena: true }, profiles: { default: { timeoutMs: 3000 } } });
   const out: string[] = [];
   const code = await getCliCommand('arena')!.run(['--models', 'good,broken', '--check', CHECK, '--mode', 'yolo', '--discard', '--out', path.join(ws, '..', `arena-${path.basename(ws)}.md`), 'Fix add() in mathx.py'], { config, workspace: ws, write: (t) => out.push(t) });
   assert.equal(code, 0);
@@ -116,7 +116,7 @@ test('H6: rubric scoring (S15) — weighted, floor per criterion, unparseable is
 test('H6: --suite runs an eval suite with one arm per model (multi-task arena through the eval harness)', async () => {
   const mock = await startMockServer(script);
   servers.push(mock);
-  const config = testConfig(mock.url);
+  const config = testConfig(mock.url, { experimental: { arena: true }, experimental: { arena: true } });
   const suite = tmpWorkspace({
     'suite.json': JSON.stringify({ repeats: 1, arms: { ignored: {} } }),
     'tasks/t1/task.json': JSON.stringify({ id: 't1', prompt: 'Fix add() in mathx.py', acceptance: [CHECK] }),

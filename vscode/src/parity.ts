@@ -21,6 +21,7 @@ import { checkpointsFor } from '../../src/core/checkpoint/index.js';
 import { configFile, readConfigFile, writeConfigFile } from './configEdit.js';
 import { applyAutoApprove, AUTO_APPROVE, MCP_SERVER_NAME, readAutoApprove, readAutoApproveServers } from './autoApprove.js';
 import { ArenaPanel } from './arenaView.js';
+import { experimentalRefusal, migrationNotices, syncExperimentalContext } from './experimentalContext.js';
 import { KanbanPanel } from './kanbanView.js';
 import { auditWebviewHtml } from './webviewHtml.js';
 import type { ChatViewProvider } from './chat.js';
@@ -114,6 +115,17 @@ export function registerParity(d: ParityDeps): ParityApi {
       }),
   };
 
+  // v1.8 F017/F019: context keys for the `when` clauses, and the one-time notice for features kept by migration
+  void (async () => {
+    try {
+      const { cfg } = await homeAndWs();
+      syncExperimentalContext(cfg, (k, v) => void vscode.commands.executeCommand('setContext', k, v));
+      for (const n of migrationNotices(cfg)) void vscode.window.showInformationMessage(n);
+    } catch {
+      /* no folder yet: the keys stay unset (falsy), the entries stay hidden */
+    }
+  })();
+
   const prompt = (text: string) => {
     void vscode.commands.executeCommand('tugline.chat.focus');
     return provider.sendPrompt(text);
@@ -150,7 +162,16 @@ export function registerParity(d: ParityDeps): ParityApi {
       }
       await api.setAutoApprove(picks.map((p) => p.id!), servers);
     }),
-    vscode.commands.registerCommand('tugline.arena.open', () => api.arena()),
+    vscode.commands.registerCommand('tugline.arena.open', async () => {
+      // v1.8 F017/F018: the arena is experimental and off by default (hidden by a when-clause; refused here too)
+      const { cfg } = await homeAndWs();
+      const refusal = experimentalRefusal(cfg, 'arena');
+      if (refusal) {
+        void vscode.window.showInformationMessage(refusal);
+        return;
+      }
+      return api.arena();
+    }),
     vscode.commands.registerCommand('tugline.board.open', () => api.kanban()),
     vscode.commands.registerCommand('tugline.history.favorite', async (si?: SessionInfo) => {
       if (!si) return;
