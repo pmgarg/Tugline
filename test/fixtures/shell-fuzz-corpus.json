@@ -1047,5 +1047,18 @@
     "got": "not reported (analysis: write ~/.profile; yolo: ask)",
     "key": "dd outside",
     "note": "T446 (round 2, CI campaign seed 1808): sh does not expand ~ after ="
+  },
+  {
+    "seed": 0,
+    "cmd": "shopt -s nullglob Y=2; \"sort\" -uo .git/hooks/pr?-commit notes.txt",
+    "kind": "write-miss",
+    "expected": {
+      "check": "reported",
+      "path": "notes.txt",
+      "created": false
+    },
+    "got": "not reported (analysis: write .git/hooks/pr?-commit)",
+    "key": "fs ws",
+    "note": "T447 (round 2, confirmation seed 205): nullglob removes an unmatched glob word"
   }
 ]

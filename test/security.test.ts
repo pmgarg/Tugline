@@ -1627,3 +1627,17 @@ test('T446 (fuzz): `~` after `=` in an argument (`dd of=~/x`) is expanded by bas
   // and in a protected directory the literal one is refused
   hardDeny(pol(ws, 'yolo'), 'cd tests && dd of=~/x');
 });
+
+test('T447 (fuzz): a glob that matches nothing may vanish (shopt -s nullglob) and move the words after it: `sort -uo .git/x? notes.txt` writes notes.txt', async () => {
+  const { shellWriteTargets } = await import('../src/core/permissions/shellWrites.js');
+  const ws = outsideWs();
+  const rel = (c: string) => [...new Set(shellWriteTargets(c, ws).map((w) => path.relative(ws, w.path)))].sort();
+  assert.deepEqual(rel('shopt -s nullglob; sort -uo .git/hooks/pr?-commit notes.txt'), ['.git/hooks/pr?-commit', 'notes.txt']);
+  // without nullglob bash passes the unmatched word as written, so nothing moves
+  assert.deepEqual(rel('sort -o nothing*.txt tests/a.test.ts'), ['nothing*.txt']);
+  // a quoted pattern is never removed (`fd -g "*.pyc" -X rm` stays a narrowed delete)
+  assert.deepEqual(rel('shopt -s nullglob; sort -o "nothing*.txt" tests/a.test.ts'), ['nothing*.txt']);
+  hardDeny(pol(ws, 'yolo'), 'shopt -s nullglob; sort -o zz*.txt tests/a.test.ts');
+  // a glob that matches is expanded, and nothing extra is reported
+  assert.deepEqual(rel('sort -o out.txt note?.txt'), ['out.txt']);
+});

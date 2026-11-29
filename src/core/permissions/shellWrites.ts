@@ -107,12 +107,19 @@ function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean):
   return [d];
 }
 
-function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] {
+function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = false): ShellWrite[] {
+  // T447 (fuzz): a glob that matches nothing is left as written, or with `shopt -s nullglob` on the line removed, which
+  // moves the words after it (`sort -uo .git/x? notes.txt` sorts into notes.txt): then the targets of both
+  if (!globbed && NULLGLOB) {
+    const unmatched = (w: string) => /[*?[]/.test(w) && !c.quotedGlob?.includes(w) && !/[\s{}$`]/.test(w) && globNames(cwd, w)[0] === w && !fs.existsSync(path.resolve(cwd, expandHome(w)));
+    const drop = (ws: string[] | undefined) => ws?.filter((w, k) => k === 0 || !unmatched(w));
+    if (c.argv.slice(1).some(unmatched)) return [...targetsOf(c, cwd, braced, true), ...targetsOf({ ...c, argv: drop(c.argv)!, ...(c.rawArgv ? { rawArgv: drop(c.rawArgv) } : {}) }, cwd, braced, true)];
+  }
   // T345: bash brace-expands the words before the program sees them (`mv x {a,b}` moves x and a into b): the targets
   // of the expanded words, and (for sh, which does not expand) of the words as written
   if (!braced && c.argv.slice(1).some((a) => braceExpand(a).length > 1)) {
     const expanded = [c.argv[0]!, ...c.argv.slice(1).flatMap((a) => braceExpand(a))];
-    return [...targetsOf({ ...c, argv: expanded }, cwd, true), ...targetsOf(c, cwd, true)];
+    return [...targetsOf({ ...c, argv: expanded }, cwd, true, globbed), ...targetsOf(c, cwd, true, globbed)];
   }
   const out: ShellWrite[] = [];
   const add = (p: string | undefined, op: ShellWrite['op'], by: string, shellWord = true): void => {
@@ -305,7 +312,7 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false): ShellWrite[] 
   // prefixes, in-place rewrites, archives, patches): one table (shellWriters.ts); a program no table knows that gets a
   // long output option (`--output F`) writes F too
   // (bash expands globs before the program sees them: `bzip2 tests/*.ts` compresses each match)
-  const raw = (c.rawArgv?.length ? c.rawArgv : c.argv).flatMap((w, k) => (k > 0 && /[*?[]/.test(w) && !/[\s{}$]/.test(w) ? globNames(cwd, w) : [w]));
+  const raw = (c.rawArgv?.length ? c.rawArgv : c.argv).flatMap((w, k) => (k > 0 && /[*?[]/.test(w) && !/[\s{}$]/.test(w) && !c.quotedGlob?.includes(w) ? globNames(cwd, w) : [w]));
   const stdin = c.redirs.find((r) => r.op === '<')?.target;
   const named = NAMED_WRITERS.has(prog) ? namedWrites(raw, cwd, stdin) : undefined;
   for (const x of named?.writes ?? []) add(x.path, x.op, x.by);
@@ -819,7 +826,20 @@ interface EndState {
   unknown: boolean;
 }
 
+/** T447: `shopt -s nullglob` is set on the line being analysed (or the line whose code this is). */
+let NULLGLOB = false;
+
 function walkLine(command: string, cwd: string, depth = 0): { writes: ShellWrite[]; end: EndState } {
+  const outer = NULLGLOB;
+  NULLGLOB = outer || /\bnullglob\b/.test(command);
+  try {
+    return walkLineIn(command, cwd, depth);
+  } finally {
+    NULLGLOB = outer;
+  }
+}
+
+function walkLineIn(command: string, cwd: string, depth: number): { writes: ShellWrite[]; end: EndState } {
   const n = normalizeCommand(command);
   const out: ShellWrite[] = [];
   let dir = cwd;

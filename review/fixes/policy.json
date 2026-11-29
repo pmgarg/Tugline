@@ -829,5 +829,17 @@
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
     ],
     "note": "A write target that begins with `~` and was written after `=` in an argument (`of=~/x`, `--output=~/x`) is reported both ways: the home path and the literal `./~/x` in the directory the command runs in. A word that starts with `~` stays the home directory only (every shell expands it). Found by the CI campaign (seed 1808, 300 cases) once the round-2 grammar ran it."
+  },
+  "T447": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWrites.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T447 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught"
+    ],
+    "note": "When the line (or the line whose code it is) sets nullglob, a command with an unquoted glob word that matches nothing is analysed twice: as written and with the word removed (both sets of targets). The lexer marks words whose glob characters are quoted (SimpleCommand.quotedGlob): they are neither removed nor expanded (also not by the named-writer table). Without nullglob nothing changes (bash passes the word as written), so `fd -g \"*.pyc\" -X rm` and unquoted find patterns keep their meaning. Found by the final confirmation run (seed 205)."
   }
 }

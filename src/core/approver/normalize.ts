@@ -22,7 +22,7 @@ import path from 'node:path';
  * lexer mistook for a here-document looks like, so such a body is analysed as commands as well (fail closed, T190).
  */
 /** `lit` (T362): every `$` of the word was quoted (`'$X'`, `\$X`), so no variable of the line is substituted in it. */
-type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean; qd?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
+type Tok = { k: 'word'; v: string; subs?: string[]; lit?: boolean; qd?: boolean; qg?: boolean } | { k: 'op'; v: string } | { k: 'redir'; v: string; body?: string; unterminated?: boolean };
 
 /** One simple command: the real program and its canonical arguments, and its redirections (targets unquoted). */
 export interface SimpleCommand {
@@ -67,6 +67,8 @@ export interface SimpleCommand {
    * literal, so as a file name it is the name as written, not an expansion.
    */
   literal?: string[];
+  /** T447: words with a quoted glob character (`"*.pyc"`): not patterns bash expands (or removes under nullglob). */
+  quotedGlob?: string[];
 }
 
 export interface Normalized {
@@ -274,6 +276,11 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     let quotedDollar = false;
     const live0 = () => (w.match(/\$/g) ?? []).length;
     let quotedCount = 0;
+    // T447: a glob character of the word is quoted (`"*.pyc"`): bash does not expand that word as a pattern
+    let quotedGlob = false;
+    const globIn = (t: string) => {
+      if (/[*?[]/.test(t)) quotedGlob = true;
+    };
     while (i < s.length) {
       const ch = s[i]!;
       if (ch === ' ' || ch === '\t' || CONTROL.some((o) => s.startsWith(o, i))) break;
@@ -284,10 +291,12 @@ export function lex(s: string, nested: string[] = []): Tok[] {
           quotedCount++;
         }
         if (s[i + 1] !== '\n' && i + 1 < s.length) w += s[i + 1];
+        globIn(s[i + 1] ?? '');
         i += 2;
       } else if (ch === "'") {
         const end = s.indexOf("'", i + 1);
         const part = s.slice(i + 1, end < 0 ? undefined : end);
+        globIn(part);
         const k = (part.match(/\$/g) ?? []).length;
         if (k) {
           quotedDollar = true;
@@ -300,6 +309,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         let body = '';
         for (; j < s.length && s[j] !== "'"; j++) body += s[j] === '\\' && j + 1 < s.length ? s[j] + s[++j] : s[j];
         const part = ansiC(body);
+        globIn(part);
         const k = (part.match(/\$/g) ?? []).length;
         if (k) {
           quotedDollar = true;
@@ -309,6 +319,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
         i = j + 1;
       } else if (ch === '"') {
         let j = i + 1;
+        const from = w.length;
         for (; j < s.length && s[j] !== '"'; j++) {
           const d = s[j]!;
           if (d === '\\' && j + 1 < s.length && '$`"\\\n'.includes(s[j + 1]!)) {
@@ -331,6 +342,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
             j = end;
           } else w += d;
         }
+        globIn(w.slice(from));
         i = j + 1;
       } else if (ch === '$' && s[i + 1] === '(') {
         const [text, body, end] = readSubst(s, i);
@@ -366,6 +378,7 @@ export function lex(s: string, nested: string[] = []): Tok[] {
     if (quotedDollar && live0() === quotedCount) tok.lit = true;
     // T443: some `$` of the word is literal text (quoted)
     if (quotedDollar) tok.qd = true;
+    if (quotedGlob) tok.qg = true;
     out.push(tok);
     if (awaiting) {
       pending.push({ ...awaiting, delim: w });
@@ -1021,6 +1034,7 @@ export function normalizeCommand(command: string): Normalized {
     const heredocs: string[] = [];
     const literalDollar = new Set<number>();
     const literalWords: string[] = [];
+    const quotedGlobs: string[] = [];
     for (let k = 0; k < cmd.length; k++) {
       const tk = cmd[k]!;
       if (tk.k === 'redir') {
@@ -1043,6 +1057,7 @@ export function normalizeCommand(command: string): Normalized {
         const e = tk.lit ? tk.v : expand(tk.v);
         if (tk.qd) literalDollar.add(words.length);
         if (tk.qd && /[$`]/.test(tk.v)) literalWords.push(tk.v);
+        if (tk.qg) quotedGlobs.push(tk.v);
         words.push(...(e !== tk.v && /\s/.test(e) ? e.split(/\s+/).filter(Boolean) : [e]));
       }
     }
@@ -1197,6 +1212,7 @@ export function normalizeCommand(command: string): Normalized {
       if (callBody?.trim()) self.call = callBody;
       if (pendingOps.length) self.pre = pendingOps;
       if (literalWords.length) self.literal = literalWords;
+      if (quotedGlobs.length) self.quotedGlob = quotedGlobs;
       pendingOps = [];
       commands.push(self);
       trackFunction(words, at, sep);
