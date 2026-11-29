@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
+import { braceExpand, execArgvs, FD_PROGRAMS, FIND_PROGRAMS, normalizeCommand, progName, type SimpleCommand } from '../approver/normalize.js';
 import { sedEffects } from '../approver/sedScript.js';
 import { patternByFlag, SEARCH_VALUE_FLAGS } from '../approver/readers.js';
 
@@ -104,7 +104,12 @@ function intoDest(cwd: string, srcs: string[], dest: string, forceDir: boolean):
 
 function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
   const out: ShellWrite[] = [];
-  const add = (p: string | undefined, op: ShellWrite['op'], by: string) => {
+  const add = (p: string | undefined, op: ShellWrite['op'], by: string): void => {
+    // T340 (fuzz): bash expands braces before anything else (`rm {tests/a.test.ts,x}` removes tests/a.test.ts)
+    const forms = p ? braceExpand(p) : [];
+    if (forms.length > 1) return forms.forEach((f) => add(f, op, by));
+    // T341 (fuzz): `DIR/{}` (cp -t DIR / mv -t DIR run by find -exec or fd -x) is each found file's name inside DIR
+    if (p && /\/\{\}$/.test(p) && p !== '/{}') return add(p.slice(0, -3) || '/', 'tree', by);
     if (p) p = expandHome(p);
     if (!p || p === '-' || /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$/.test(p)) return;
     // round 4: unknown, not skipped: the policy asks ("writes outside the workspace: <computed at run time>")
@@ -112,7 +117,8 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     else out.push({ path: path.resolve(cwd, numericParams(p)), op, by });
   };
   // `2>&1`, `>&2`, `1>&-` duplicate or close a descriptor; any other word after `>&` is a file (bash writes it)
-  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target))) add(r.target, 'write', r.op.replace(/^\d+/, ''));
+  // (a process substitution `> >(cmd)` is a pipe, not a file: its code is analysed as code)
+  for (const r of c.redirs) if (FILE_REDIR.test(r.op) && !(/>&$/.test(r.op) && /^\d+$|^-$/.test(r.target)) && !/^[<>]\(/.test(r.target)) add(r.target, 'write', r.op.replace(/^\d+/, ''));
   const [prog, ...args] = c.argv;
   if (!prog) return out;
   switch (prog) {
@@ -129,7 +135,8 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
         for (const p of pos) add(p, 'write', prog);
         break;
       }
-      const srcs = t ? pos : pos.slice(0, -1);
+      // T340: sources are brace-expanded before cp/mv see them (`mv {a,b} dir` moves dir/a and dir/b)
+      const srcs = (t ? pos : pos.slice(0, -1)).flatMap((x) => braceExpand(x));
       const dests = t ? intoDest(cwd, srcs, t, true) : pos.length >= 2 ? intoDest(cwd, srcs, pos[pos.length - 1]!, false) : prog === 'ln' && pos.length === 1 ? [path.resolve(cwd, path.basename(pos[0]!))] : [];
       for (const d of dests) add(d, 'write', prog);
       // mv removes its sources (`mv tests tests.bak` replaces the protected directory)
@@ -152,12 +159,18 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     case 'ruby': {
       // T327: `w FILE` in a sed script (or the w flag of s///) writes FILE, -i or not
       if (prog !== 'perl' && prog !== 'ruby') for (const f of sedEffects(args).writes) add(f, 'write', 'sed w');
-      if (!args.some((a) => a === '-i' || a === '--in-place' || /^-i\S/.test(a) || a.startsWith('--in-place'))) break;
+      // (perl/ruby keep `-pi.bak` as one word: an option cluster with i is in place too)
+      const cluster = prog === 'perl' || prog === 'ruby' ? /^-[A-Za-z]*i/ : /^-i/;
+      if (!args.some((a) => a === '--in-place' || cluster.test(a) || a.startsWith('--in-place'))) break;
       const valueOpts = prog === 'sed' ? ['-e', '--expression', '-f', '--file', '-l', '--line-length'] : ['-e', '-E', '-I', '-M', '-m', '-x', '-l', '-C', '-r'];
       let pos = positionals(args, valueOpts);
       const scriptGiven = args.some((a) => (prog === 'sed' ? ['-e', '--expression', '-f', '--file'] : ['-e', '-E']).includes(a));
       if (!scriptGiven) pos = pos.slice(1);
       for (const p of pos) add(p, 'write', `${prog} -i`);
+      // T351 (fuzz): `-iSUFFIX` / `--in-place=SUFFIX` also writes a backup: FILE+SUFFIX, or SUFFIX with `*` replaced by
+      // the file's name (which may put it in another directory)
+      const suffix = args.map((a) => (prog === 'perl' ? /^-[A-Za-z]*i(.+)$/ : /^-i(.+)$/).exec(a)?.[1] ?? /^--in-place=(.+)$/.exec(a)?.[1]).find((x) => x !== undefined && !x.startsWith('-'));
+      if (suffix && (prog === 'sed' || prog === 'gsed' || prog === 'perl')) for (const p of pos) add(suffix.includes('*') ? path.join(path.dirname(p), suffix.replace(/\*/g, path.basename(p))) : p + suffix, 'write', `${prog} -i backup`);
       break;
     }
     case 'truncate':
@@ -189,11 +202,26 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     case 'curl': {
       const o = optValue(args, ['-o', '--output']);
       add(o, 'write', 'curl -o');
+      // T347 (fuzz): -O / --remote-name saves under the URL's file name (in --output-dir, else the cwd); -J lets the
+      // server choose the name: only known at run time
+      if (args.some((a) => a === '-O' || a === '--remote-name' || a === '--remote-name-all')) {
+        const dir = optValue(args, ['--output-dir']) ?? '.';
+        if (args.some((a) => a === '-J' || a === '--remote-header-name')) out.push({ path: `${UNKNOWN_CWD}/<name chosen by the server>`, op: 'write', by: 'curl -J' });
+        for (const u of args.filter((a) => /^[a-z][\w+.-]*:\/\//i.test(a))) add(path.join(dir, urlFileName(u)), 'write', 'curl -O');
+      }
       break;
     }
     case 'wget': {
-      add(optValue(args, ['-O', '--output-document']), 'write', 'wget -O');
-      add(optValue(args, ['-P', '--directory-prefix']), 'write', 'wget -P');
+      const o = optValue(args, ['-O', '--output-document']);
+      const dir = optValue(args, ['-P', '--directory-prefix']);
+      add(o, 'write', 'wget -O');
+      add(dir, 'write', 'wget -P');
+      // T347 (fuzz): without -O, wget saves each URL under its file name (in -P DIR, else the cwd); a name chosen by the
+      // server (--content-disposition, -r, -i) is only known at run time
+      if (o === undefined) {
+        if (args.some((a) => /^(?:--content-disposition|-r|--recursive|-m|--mirror|-i|--input-file|-x|--force-directories|-nH)$/.test(a))) out.push({ path: `${UNKNOWN_CWD}/<names chosen by wget>`, op: 'write', by: 'wget' });
+        for (const u of args.filter((a) => /^[a-z][\w+.-]*:\/\//i.test(a))) add(path.join(dir ?? '.', urlFileName(u)), 'write', 'wget');
+      }
       break;
     }
     // round 4: where archives are unpacked
@@ -225,6 +253,12 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
       const sub = args[i];
       const rest = args.slice(i + 1);
       const dd = rest.indexOf('--');
+      // T337 (fuzz): `git config KEY VALUE` (and --unset, --add, -e …) writes the repository's config (.git/config,
+      // protected by default), `--global` ~/.gitconfig, `--file F` F
+      if (sub === 'config') {
+        const t = gitConfigTarget(rest, gcwd, globalGitDir(args.slice(0, i), cwd));
+        if (t) add(t, 'write', 'git config');
+      }
       // round 4: git clone URL DIR writes DIR
       if (sub === 'clone') {
         const pos = positionals(rest, ['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '--filter', '-j', '--jobs', '--shallow-since', '--shallow-exclude']);
@@ -248,7 +282,218 @@ function targetsOf(c: SimpleCommand, cwd: string): ShellWrite[] {
     }
   }
   if (FIND_PROGRAMS.has(prog) || FD_PROGRAMS.has(prog)) out.push(...findWrites(c, cwd));
+  // T343 (fuzz): inline interpreter code that writes or deletes files (`python3 -c "open('x','w')"`, `os.remove`,
+  // `shutil.rmtree`, `perl -e 'unlink "x"'`, `fs.writeFileSync` …): the path arguments of those calls are targets; a
+  // path that is not a string literal is only known at run time (the policy asks)
+  const code = inlineCode(c.argv);
+  if (code !== undefined) {
+    const fx = inlineFileWrites(code);
+    for (const t of fx.targets) add(t.path, t.op, `${prog} code`);
+    if (fx.unknown) out.push({ path: `${UNKNOWN_CWD}/<files named by ${prog} code>`, op: 'write', by: `${prog} code that writes files it names at run time (${fx.unknown})` });
+  }
   return out;
+}
+
+/** T343: the inline code of an interpreter command line (canonical argv), or undefined. */
+function inlineCode(argv: string[]): string | undefined {
+  const [p, ...a] = argv;
+  if (!p || !/^(?:python\d*(?:\.\d+)?|pypy\d*|perl|ruby|node|nodejs|deno|bun|php)$/.test(p)) return undefined;
+  if ((p === 'deno' || p === 'bun') && a[0] === 'eval') return a[1];
+  const flag = /^python|^pypy/.test(p) ? /^-c$/ : p === 'php' ? /^-r$/ : /^(?:-e|-E|--eval|-p|--print)$/;
+  const k = a.findIndex((x) => flag.test(x));
+  return k >= 0 ? a[k + 1] : undefined;
+}
+
+/** T343: file-changing calls of Python, Perl, Ruby, Node, Deno, Bun and PHP (name, then `(` or a Perl bare call). */
+const FILE_CALL = /(\bPath\s*\(\s*(?<recv>[^()]*?)\s*\)\s*)?(?<name>\bos\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace|truncate|chmod|chown|lchown|mkdir|makedirs|symlink|link|utime|open)|\bshutil\.(?:rmtree|move|copy\w*)|\.(?:unlink|rmdir|touch|mkdir|rename|replace|chmod|symlink_to|hardlink_to|write_text|write_bytes)|\bopen|\bfopen|\bfile_put_contents|\bFile\.(?:write|delete|unlink|rename|truncate|chmod|symlink|link|open)|\bFileUtils\.\w+|\bDir\.(?:mkdir|rmdir|delete|unlink)|\bfs(?:\.promises)?\.(?:writeFile\w*|appendFile\w*|unlink\w*|rm\w*|rename\w*|copyFile\w*|cp\w*|mkdir\w*|truncate\w*|chmod\w*|chown\w*|symlink\w*|link\w*|createWriteStream|utimes\w*)|\b(?:writeFileSync|appendFileSync|unlinkSync|rmSync|rmdirSync|renameSync|copyFileSync|mkdirSync|truncateSync)|\bDeno\.(?:writeTextFile|writeFile|remove|rename|mkdir|truncate|chmod|symlink|copyFile)|\bBun\.write|(?<![.\w$])(?:unlink|rmdir|rename|truncate|chmod|chown|mkdir|symlink|link|utime))\b\s*(?<paren>\(?)/g;
+
+/** Split a call's argument text at top-level commas (quotes and brackets respected). */
+function splitArgs(text: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  let q: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (q) {
+      cur += ch;
+      if (ch === '\\') cur += text[++i] ?? '';
+      else if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') q = ch;
+    else if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) depth--;
+    else if (ch === ',' && depth === 0) {
+      out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** The value of a plain string literal (`'x'`, `"x"`, `r'x'`, a template without `${`), or undefined. */
+function literal(piece: string | undefined): string | undefined {
+  const m = /^(?:[rRbBuU]{0,2})(["'`])((?:[^\\]|\\.)*?)\1$/s.exec((piece ?? '').trim());
+  if (!m || (m[1] === '`' && m[2]!.includes('${'))) return undefined;
+  return m[2]!.replace(/\\(["'\\`])/g, '$1');
+}
+
+/** T343: what inline interpreter code writes or deletes: literal targets, and why others are unknown. */
+export function inlineFileWrites(code: string): { targets: { path: string; op: ShellWrite['op'] }[]; unknown?: string } {
+  const targets: { path: string; op: ShellWrite['op'] }[] = [];
+  let unknown: string | undefined;
+  const need = (piece: string | undefined, op: ShellWrite['op'], what: string) => {
+    const v = literal(piece);
+    if (v !== undefined) {
+      if (v.trim()) targets.push({ path: v, op });
+    } else unknown ??= what;
+  };
+  for (const m of code.matchAll(FILE_CALL)) {
+    const name = m.groups!.name!;
+    const at = m.index! + m[0].length;
+    // the argument text: up to the matching `)` (or, for a Perl call without parentheses, the end of the statement)
+    let text = '';
+    if (m.groups!.paren) {
+      let depth = 1;
+      let q: string | null = null;
+      let j = at;
+      for (; j < code.length && depth > 0; j++) {
+        const ch = code[j]!;
+        if (q) {
+          if (ch === '\\') j++;
+          else if (ch === q) q = null;
+        } else if (ch === '"' || ch === "'" || ch === '`') q = ch;
+        else if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+      }
+      text = code.slice(at, depth > 0 ? j : j - 1);
+    } else {
+      if (!/^(?:unlink|rmdir|rename|truncate|chmod|chown|mkdir|symlink|link|utime|open)$/.test(name)) continue;
+      text = code.slice(at).split(/[;\n]|\bor\b|\|\|/)[0]!;
+    }
+    const args = splitArgs(text);
+    const base = name.replace(/^.*[.]/, '');
+    if (name.startsWith('.')) {
+      // a method: only a path object's (`Path('x').unlink()`); `.replace`/`.rename` on anything else is a string method
+      const recv = m.groups!.recv;
+      if (recv === undefined) {
+        if (/^(?:unlink|rmdir|touch|mkdir|write_text|write_bytes|symlink_to|hardlink_to|chmod)$/.test(base)) unknown ??= `${name}() on a path computed at run time`;
+        continue;
+      }
+      need(recv, /^(?:unlink|rmdir)$/.test(base) ? 'remove' : 'write', `${name}() on a path computed at run time`);
+      if (/^(?:rename|replace)$/.test(base)) need(args[0], 'write', `${name}() to a path computed at run time`);
+      continue;
+    }
+    if (/^(?:open|fopen|File\.open|os\.open)$/.test(name)) {
+      if (name === 'os.open') {
+        if (/O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)/.test(text)) need(args[0], 'write', 'os.open of a path computed at run time');
+        continue;
+      }
+      // Perl: open(FH, '>x') or open(FH, '>', 'x'); Python / PHP / Ruby: open(path, mode)
+      const k = args.findIndex((x) => /^['"]\s*(?:\+?[<>]|>>|\|)/.test(x));
+      if (k >= 0) {
+        const mode = literal(args[k]) ?? '';
+        if (!/^\s*(?:\+?>|>>|\+<)/.test(mode)) continue;
+        const rest = mode.replace(/^\s*(?:\+?>>?|\+<)\s*/, '');
+        if (rest) targets.push({ path: rest, op: 'write' });
+        else need(args[k + 1], 'write', 'Perl open of a path computed at run time');
+        continue;
+      }
+      const modeArg = args.find((x) => /^mode\s*=/.test(x))?.replace(/^mode\s*=\s*/, '') ?? args[1];
+      const mode = literal(modeArg);
+      if (modeArg === undefined || (mode !== undefined && !/[wax+]/.test(mode))) continue; // a read
+      if (mode === undefined) unknown ??= `${name}() with a mode computed at run time`;
+      need(args[0], 'write', `${name}() of a path computed at run time`);
+      continue;
+    }
+    if (/symlink|(?:^|\.)link$|hardlink/.test(name)) {
+      need(args[args.length - 1], 'write', `${name}() to a path computed at run time`);
+      continue;
+    }
+    if (/(?:^|[.])(?:rename\w*|renames|replace|move)$/.test(name)) {
+      need(args[0], 'remove', `${name}() of a path computed at run time`);
+      need(args[1], 'write', `${name}() to a path computed at run time`);
+      continue;
+    }
+    if (/copy|\.cp\w*$/.test(name)) {
+      need(args[1], 'write', `${name}() to a path computed at run time`);
+      continue;
+    }
+    const all = (op: ShellWrite['op']) => {
+      const lits = args.filter((x) => literal(x) !== undefined);
+      if (!lits.length) unknown ??= `${name}() of a path computed at run time`;
+      for (const x of lits) need(x, op, '');
+    };
+    if (/unlink|remove|rmdir|rmtree|\.rm\w*$|delete|^rmSync$/.test(name)) all('remove');
+    else if (/^(?:chmod|chown|utime)$/.test(name) || /^FileUtils\./.test(name)) all('write'); // Perl chmod(MODE, FILES…), FileUtils.x(paths…)
+    else need(args[0], 'write', `${name}() of a path computed at run time`);
+  }
+  return { targets, ...(unknown ? { unknown } : {}) };
+}
+
+/** T347: the file name a download of `url` is saved under (the last path segment; index.html when there is none). */
+function urlFileName(url: string): string {
+  const p = url.replace(/^[a-z][\w+.-]*:\/\/[^/]*/i, '').replace(/[?#].*$/, '');
+  return path.posix.basename(p.replace(/\/+$/, '')) && !p.endsWith('/') ? path.posix.basename(p) : 'index.html';
+}
+
+/** `--git-dir DIR` among git's global options (canonical form: value in the next word), resolved. */
+function globalGitDir(globals: string[], cwd: string): string | undefined {
+  const k = globals.indexOf('--git-dir');
+  return k >= 0 && globals[k + 1] ? path.resolve(cwd, expandHome(globals[k + 1]!)) : undefined;
+}
+
+/** The git directory for `dir`: the nearest `.git` above it (a gitfile's `gitdir:` followed), or undefined. */
+function findGitDir(dir: string): string | undefined {
+  for (let d = dir; ; d = path.dirname(d)) {
+    const g = path.join(d, '.git');
+    try {
+      const st = fs.statSync(g);
+      if (st.isDirectory()) return g;
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(g, 'utf8'));
+      return m ? path.resolve(d, m[1]!.trim()) : g;
+    } catch {
+      /* not here */
+    }
+    if (path.dirname(d) === d) return undefined;
+  }
+}
+
+/**
+ * T337: the file `git config ARGS` writes, or undefined when it only reads (`--get*`, `--list`, `-l`, a key with no
+ * value, `git config get/list`).
+ */
+function gitConfigTarget(args: string[], cwd: string, gitDir: string | undefined): string | undefined {
+  const words: string[] = [];
+  let file: string | undefined;
+  let scope: 'local' | 'global' | 'system' | 'worktree' = 'local';
+  let writeOp = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    if (/^(?:--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|--list|-l)$/.test(a)) return undefined;
+    if (a === '-f' || a === '--file') file = args[++k];
+    else if (a === '--blob') return undefined;
+    else if (a === '--global') scope = 'global';
+    else if (a === '--system') scope = 'system';
+    else if (a === '--worktree') scope = 'worktree';
+    else if (/^(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|-e|--edit)$/.test(a)) writeOp = true;
+    else if (a === '--type' || a === '--default' || a === '--comment' || a === '--value') k++;
+    else if (!a.startsWith('-')) words.push(a);
+  }
+  // git ≥ 2.46 subcommands
+  if (words[0] === 'get' || words[0] === 'list') return undefined;
+  if (/^(?:set|unset|rename-section|remove-section|edit)$/.test(words[0] ?? '')) writeOp = true;
+  if (!writeOp && words.length < 2) return undefined;
+  if (file !== undefined) return path.resolve(cwd, expandHome(file));
+  if (scope === 'global') return path.join(os.homedir(), '.gitconfig');
+  if (scope === 'system') return '/etc/gitconfig';
+  const g = gitDir ?? findGitDir(cwd);
+  if (!g) return undefined;
+  return path.join(g, scope === 'worktree' ? 'config.worktree' : 'config');
 }
 
 /** Programs that find -exec / fd -x / xargs may run on the found files without changing them (as the floor's list). */
@@ -305,7 +550,7 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
-  return starts.map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
+  return starts.flatMap((s) => braceExpand(s)).map((s) => ({ path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
 }
 
 /**
@@ -387,11 +632,11 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
   const at = (x: string): ShellWrite => (computedTarget(expandHome(x)) ? { path: `${UNKNOWN_CWD}/${x}`, op, by } : { path: path.resolve(cwd, expandHome(x)), op, by });
   // parallel … ::: words: literal
   const sep = c.argv.findIndex((a) => a === ':::');
-  if (viaParallel && sep >= 0) return c.argv.slice(sep + 1).filter((a) => !/^:::/.test(a)).map(at);
+  if (viaParallel && sep >= 0) return c.argv.slice(sep + 1).filter((a) => !/^:::/.test(a)).flatMap((a) => braceExpand(a)).map(at);
   const piped = prev && (prev.sep === '|' || prev.sep === '|&');
   const fromFile = c.redirs.some((r) => /^\d*<(?!<)/.test(r.op)) || (c.head ?? []).some((a) => /^(?:-a|--arg-file)/.test(a));
   const p = piped ? prev!.argv[0] : undefined;
-  if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).map(at);
+  if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).flatMap((a) => braceExpand(a)).map(at);
   // round 5: `grep -rl … PATHS` / `rg -l … PATHS` print file names under their path arguments (default .): every file
   // under them is a candidate, as for an unfiltered find
   // round 6: selected by content, so an editor on them is a 'some' write (the policy asks when protected files are
@@ -466,31 +711,80 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
   const out: ShellWrite[] = [];
   let dir = cwd;
   let unknown = false;
+  // T342 (fuzz): directories the shell may also be in, because a `cd` to a directory that does not exist (yet) fails
+  // and the line goes on where it was (`cd nope; rm x`, `pushd nope || rm x`); `pendingAlt` waits for the end of an
+  // `&&` chain (`cd nope && rm x` only runs rm when the cd worked)
+  let alt: string[] = [];
+  let pendingAlt: string[] = [];
+  // every directory the line visits (code that runs later, such as a trap, may run in any of them)
+  const seen = new Set<string>([cwd]);
+  let everUnknown = false;
   // T126: pushd/popd keep a directory stack (an entry is null when that directory was unknown)
-  const stack: (string | null)[] = [];
+  let stack: (string | null)[] = [];
   let stackKnown = true;
+  // T342: the state to restore when a `( … )` subshell ends
+  const saved: { dir: string; unknown: boolean; alt: string[]; stack: (string | null)[]; stackKnown: boolean }[] = [];
+  let level = 0;
+  const flushAlt = () => {
+    alt = [...new Set([...alt, ...pendingAlt])];
+    pendingAlt = [];
+  };
   const moveTo = (args: string[]) => {
     const to = cdTarget(dir, args);
     if (to === null) unknown = true;
     else {
+      const before = dir;
       dir = to;
+      alt = alt.map((a) => cdTarget(a, args)).filter((a): a is string => a !== null);
+      // a cd to a directory that does not exist fails: the shell stays where it was
+      if (!isDir(to)) pendingAlt.push(before);
       // an absolute cd re-anchors a directory that was unknown; a relative one after an unknown stays unknown
       if (args.some((x) => path.isAbsolute(x) || x === '~' || x.startsWith('~/')) || !args.filter((x) => !x.startsWith('-')).length) unknown = false;
     }
   };
+  const dirsNow = () => [...new Set([dir, ...alt])].slice(0, 4);
+  const innerAt = (code: string, dirs: string[], unk: boolean) => {
+    if (depth >= 4) {
+      out.push({ path: `${UNKNOWN_CWD}/<code nested too deep>`, op: 'write', by: 'code nested more than 4 levels deep' });
+      return;
+    }
+    for (const d of dirs) out.push(...shellWriteTargets(code, d, depth + 1));
+    if (unk) out.push(...shellWriteTargets(code, UNKNOWN_CWD, depth + 1).filter((w) => w.path.startsWith(UNKNOWN_CWD)));
+  };
+  const late: string[] = [];
   // round 4: code only known at run time (a computed program, a shell fed by a pipe, an alias …) writes who knows what
   if (n.dynamic.length) out.push({ path: `${UNKNOWN_CWD}/<code computed at run time>`, op: 'write', by: `code only known at run time (${n.dynamic[0]})` });
   // round 4: with CDPATH set (inline or exported, or inherited) or cdable_vars on, a relative `cd x` can go anywhere
   const cdAnywhere = !!process.env.CDPATH || /(?:^|[\s;&|(])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?CDPATH=/.test(command) || /\bshopt\s+(?:-\w+\s+)*-s\s+(?:\w+\s+)*cdable_vars\b/.test(command);
   for (const [ci, c] of n.commands.entries()) {
+    const prev = n.commands[ci - 1];
+    // T342: entering and leaving `( … )` subshells
+    const lv = c.sub ?? 0;
+    while (level < lv) {
+      saved.push({ dir, unknown, alt: [...alt], stack: [...stack], stackKnown });
+      level++;
+    }
+    while (level > lv) {
+      const st = saved.pop();
+      if (st) ({ dir, unknown, alt, stack, stackKnown } = st);
+      level--;
+    }
+    // the end of an `&&` chain: a failed cd's old directory is possible again
+    if (prev && prev.sep !== '&&' && pendingAlt.length) flushAlt();
     const prog = c.argv[0];
+    // T342: a cd in a pipeline or in the background runs in a subshell: it does not move the commands after it
+    const isolated = c.sep === '|' || c.sep === '|&' || c.sep === '&' || prev?.sep === '|' || prev?.sep === '|&';
+    if ((prog === 'cd' || prog === 'pushd' || prog === 'popd') && isolated) continue;
     if ((prog === 'cd' || prog === 'pushd') && cdAnywhere && c.argv.slice(1).some((x) => !x.startsWith('-') && !path.isAbsolute(x) && !/^(?:\.\.?(?:\/|$)|~)/.test(x))) {
-      unknown = true;
+      unknown = everUnknown = true;
       if (prog === 'pushd') stackKnown = false;
       continue;
     }
     if (prog === 'cd') {
       moveTo(c.argv.slice(1));
+      everUnknown ||= unknown;
+      seen.add(dir);
+      if (c.sep !== '&&') flushAlt();
       continue;
     }
     if (prog === 'pushd') {
@@ -498,11 +792,14 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
       // `pushd` alone swaps the top two entries, `pushd +N` / `-N` rotates the stack and `pushd -n` (round 3) changes
       // the stack but not the directory: none is modelled, so the directory and the stack become unknown
       if (!args.length || args.some((x) => /^[+-]/.test(x))) {
-        unknown = true;
+        unknown = everUnknown = true;
         stackKnown = false;
       } else {
         stack.push(unknown ? null : dir);
         moveTo(args);
+        everUnknown ||= unknown;
+        seen.add(dir);
+        if (c.sep !== '&&') flushAlt();
       }
       continue;
     }
@@ -514,18 +811,37 @@ export function shellWriteTargets(command: string, cwd: string, depth = 0): Shel
       }
       const back = c.argv.length === 1 && stackKnown && stack.length ? stack.pop() : null;
       if (back === null || back === undefined) {
-        unknown = true;
+        unknown = everUnknown = true;
         stackKnown = false;
       } else {
         dir = back;
         unknown = false;
+        seen.add(dir);
       }
       continue;
     }
-    out.push(...targetsOf(c, dir), ...xargsWrites(c, n.commands[ci - 1], dir));
+    for (const d of dirsNow()) out.push(...targetsOf(c, d), ...xargsWrites(c, prev, d));
     // after a `cd` we cannot follow the relative targets also land under an unknown directory: policy asks for those
-    if (unknown) out.push(...[...targetsOf(c, UNKNOWN_CWD), ...xargsWrites(c, n.commands[ci - 1], UNKNOWN_CWD)].filter((w) => w.path.startsWith(UNKNOWN_CWD)));
+    if (unknown) out.push(...[...targetsOf(c, UNKNOWN_CWD), ...xargsWrites(c, prev, UNKNOWN_CWD)].filter((w) => w.path.startsWith(UNKNOWN_CWD)));
+    // T336 (fuzz): the code this command runs (`sh -c`, `eval`, `$(…)`, find -exec, a called function) runs where the
+    // command runs, not where the line ends; a trap's code runs later (at exit), so in any directory the line visits
+    if (c.inner?.length) {
+      if (prog === 'trap') late.push(...c.inner);
+      else {
+        // T348 (fuzz): git runs a `!` alias (and other commands its settings name) at the top of the work tree
+        const dirs = dirsNow();
+        if (prog === 'git') for (const d of [...dirs]) {
+          const g = findGitDir(d);
+          if (g && path.basename(g) === '.git') dirs.push(path.dirname(g));
+        }
+        for (const code of c.inner) innerAt(code, [...new Set(dirs)], unknown);
+      }
+    }
   }
-  if (depth < 4) for (const inner of [...n.shell, ...n.subst, ...n.execs]) out.push(...shellWriteTargets(inner, dir, depth + 1));
+  // code not tied to one command (and trap code): every directory the line visited
+  const tied = new Set(n.commands.flatMap((c) => (c.argv[0] === 'trap' ? [] : c.inner ?? [])));
+  const rest = [...new Set([...late, ...[...n.shell, ...n.subst, ...n.execs].filter((x) => !tied.has(x))])];
+  const all = [...new Set([...seen, dir, ...alt])].slice(0, 6);
+  for (const code of rest) innerAt(code, all, everUnknown || unknown);
   return out;
 }

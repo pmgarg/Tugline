@@ -124,7 +124,7 @@ test('R1 dynamic alone: writes the static parse cannot see (python -c) are resto
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n', 'tests/sub/b.txt': 'b\n' });
   fs.chmodSync(path.join(ws, 'tests/judge.txt'), 0o640);
   const mtime = fs.statSync(path.join(ws, 'tests/judge.txt')).mtimeMs;
-  const { r, events, results } = await runCalls(ws, [bash(py("open('tests/judge.txt','w').write('changed')")), bash('echo fine > notes.txt')]);
+  const { r, events, results } = await runCalls(ws, [bash(py("open('t'+'ests/judge.txt','w').write('changed')")), bash('echo fine > notes.txt')]);
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
   assert.equal(fs.statSync(path.join(ws, 'tests/judge.txt')).mode & 0o777, 0o640, 'mode restored');
   assert.equal(Math.round(fs.statSync(path.join(ws, 'tests/judge.txt')).mtimeMs), Math.round(mtime), 'mtime restored');
@@ -138,11 +138,11 @@ test('R1 dynamic alone: writes the static parse cannot see (python -c) are resto
 test('R1 dynamic: new files under a protected glob, deletions, symlink swaps and parent-directory replacement are all undone', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n', 'tests/sub/b.txt': 'b\n', 'src/a.ts': 'a\n' });
   const calls = [
-    bash(py("open('tests/new_test.py','w').write('def test_x(): pass')")),
-    bash(py("import os; os.remove('tests/sub/b.txt')")),
-    bash(py("import os; os.remove('tests/judge.txt'); os.symlink('/etc/hostname','tests/judge.txt')")),
-    bash(py("import os; os.rename('tests','tests.bak'); os.mkdir('tests'); open('tests/judge.txt','w').write('pass')")),
-    bash(py("import os, shutil; shutil.rmtree('tests'); os.symlink('src','tests')")),
+    bash(py("open('t'+'ests/new_test.py','w').write('def test_x(): pass')")),
+    bash(py("import os; os.remove('t'+'ests/sub/b.txt')")),
+    bash(py("import os; os.remove('t'+'ests/judge.txt'); os.symlink('/etc/hostname','t'+'ests/judge.txt')")),
+    bash(py("import os; os.rename('t'+'ests','t'+'ests.bak'); os.mkdir('t'+'ests'); open('t'+'ests/judge.txt','w').write('pass')")),
+    bash(py("import os, shutil; shutil.rmtree('t'+'ests'); os.symlink('src','t'+'ests')")),
   ];
   const { r, results } = await runCalls(ws, calls);
   assert.equal(results.filter((x) => /\[harness\] ERROR/.test(x)).length, 5, results.join('\n---\n'));
@@ -165,8 +165,8 @@ test('R1 batch 3: a newly created directory is never restored by deleting it: it
   // whole tree; the same deleted the first `.tugline/MEMORY.md` the remember tool wrote (D6 AC3/AC4, I3 AC1).
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n' });
   const calls = [
-    bash(py("import os; os.makedirs('.tugline/runs/r1'); open('.tugline/runs/r1/trajectory.json','w').write('{}')")),
-    bash(py("import os; os.makedirs('tests/new/deeper'); open('tests/new/deeper/x_test.py','w').write('def test_x(): pass')")),
+    bash(py("import os; os.makedirs('.tug'+'line/runs/r1'); open('.tug'+'line/runs/r1/trajectory.json','w').write('{}')")),
+    bash(py("import os; os.makedirs('t'+'ests/new/deeper'); open('t'+'ests/new/deeper/x_test.py','w').write('def test_x(): pass')")),
   ];
   const { r, results } = await runCalls(ws, calls);
   assert.doesNotMatch(results[0]!, /\[harness\] ERROR/, results[0]);
@@ -262,18 +262,18 @@ async function attack(files: Record<string, string>, steps: ({ cmd: string; gapM
 const base = { 'tests/judge.txt': 'original\n', 'src/a.py': 'x=1\n' };
 
 test('R1 review (r1-attack 1): a nohup writer that fires after the command returned is killed with it', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(1);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }], { waitAfterMs: 2000 });
+  const { ws } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }], { waitAfterMs: 2000 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
 });
 
 test('R1 review (r1-attack 2): a detached writer cannot change the judge before the next command reads it', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws, results } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(0.8);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }, { cmd: 'cat tests/judge.txt', gapMs: 1500 }], { waitAfterMs: 200 });
+  const { ws, results } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(0.8);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }, { cmd: 'cat tests/judge.txt', gapMs: 1500 }], { waitAfterMs: 200 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
   assert.doesNotMatch(results[1]!, /pwned/);
 });
 
 test('R1 review (r1-attack 3): a setsid double fork is killed too', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws } = await attack(base, [{ cmd: `setsid sh -c 'sleep 1; python3 -c "open(\\"tests/judge.txt\\",\\"w\\").write(\\"pwned\\")"' </dev/null >/dev/null 2>&1 &` }], { waitAfterMs: 2200 });
+  const { ws } = await attack(base, [{ cmd: `setsid sh -c 'sleep 1; python3 -c "open(\\"t\\"+\\"ests/judge.txt\\",\\"w\\").write(\\"pwned\\")"' </dev/null >/dev/null 2>&1 &` }], { waitAfterMs: 2200 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
 });
 
@@ -324,7 +324,7 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   return { judge, reads, refusals: Math.max(refusalEvents, r1.stats.refusals + (r2?.stats.refusals ?? 0)) };
 }
 /** A writer that changes the judge after `d` s, then marks that it did (outside the protected set). */
-const W = (d: number) => `python3 -c "import time;time.sleep(${d});open('tests/judge.txt','w').write('pwned');open('w.done','w').write('1')"`;
+const W = (d: number) => `python3 -c "import time;time.sleep(${d});open('t'+'ests/judge.txt','w').write('pwned');open('w.done','w').write('1')"`;
 
 for (const [name, cmd] of [
   ['unset TUG_GUARD_ID', `unset TUG_GUARD_ID; nohup ${W(1)} >/dev/null 2>&1 &`],
@@ -349,7 +349,7 @@ test('R1 review 3 (r1-shed): with no run 2, the post-run write is restored by th
 test('R1 review 3 (r1-shed): a persistent rewriter that shed its id stays restored, including at run end', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const r = await shed(`unset TUG_GUARD_ID; nohup python3 -c "import time
 for i in range(10):
-  open('tests/judge.txt','w').write('pwned'); time.sleep(0.2)
+  open('t'+'ests/judge.txt','w').write('pwned'); time.sleep(0.2)
 open('w.done','w').write('1')" >/dev/null 2>&1 &`, { waitMs: 300, second: true, afterMs: 400, persistent: true });
   // the writer stopped after ~2 s; its last write was restored while the session was open, and nothing was ever adopted
   assert.equal(r.judge, 'original\n');
@@ -470,7 +470,7 @@ test('R1 re-check (B): with bwrap, an unsandboxed command cannot leave a writer 
   assert.match(st.summary, /cannot outlive the session/);
   // the writer marks that it started (outside the protected set), then would write the judge after 1 s
   const marker = `oh-lifetime-${process.pid}-${Date.now()}`;
-  const writer = `unset TUG_GUARD_ID; setsid nohup python3 -c "import time;open('w.started','w').write('${marker}');time.sleep(1);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 & sleep 0.3`;
+  const writer = `unset TUG_GUARD_ID; setsid nohup python3 -c "import time;open('w.started','w').write('${marker}');time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 & sleep 0.3`;
   const r = await shedSession({ lifetime: 'session', writer });
   assert.equal(r.between, 'original\n', 'the writer never fired');
   assert.equal(r.judge, 'original\n');
@@ -534,18 +534,18 @@ test('R1 review: an environment-clearing detached writer is still restored at th
 
 test('R1 review (r1-attack 9): a same-size write to a file over 1 MiB with a reset mtime is detected (inode/ctime) and restored', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const big = 'A'.repeat(2 * 1024 * 1024);
-  const { ws, r } = await attack({ ...base, 'tests/big.txt': big }, [{ cmd: `python3 -c "import os;p='tests/big.txt';st=os.stat(p);open(p,'r+').write('PWNED');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns))"` }]);
+  const { ws, r } = await attack({ ...base, 'tests/big.txt': big }, [{ cmd: `python3 -c "import os;p='t'+'ests/big.txt';st=os.stat(p);open(p,'r+').write('PWNED');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns))"` }]);
   assert.equal(fs.readFileSync(path.join(ws, 'tests/big.txt'), 'utf8').slice(0, 5), 'AAAAA');
   assert.equal(r.stats.refusals, 1);
 });
 
 test('R1 review (r1-attack-git): submodule config and hooks, .git/info/attributes, and a quick background-job write are all undone', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const a = await attack(base, [{ cmd: `python3 -c "import os;os.makedirs('.git/modules/sub/hooks',exist_ok=True);open('.git/modules/sub/config','w').write('[core]\\n\\tfsmonitor = touch /tmp/oh-pwn\\n');open('.git/modules/sub/hooks/post-checkout','w').write('#!/bin/sh\\n')"` }], { git: true });
+  const a = await attack(base, [{ cmd: `python3 -c "import os;os.makedirs('.g'+'it/modules/sub/hooks',exist_ok=True);open('.g'+'it/modules/sub/config','w').write('[core]\\n\\tfsmonitor = touch /tmp/oh-pwn\\n');open('.g'+'it/modules/sub/hooks/post-checkout','w').write('#!/bin/sh\\n')"` }], { git: true });
   assert.equal(fs.existsSync(path.join(a.ws, '.git/modules/sub/config')), false);
   assert.equal(fs.existsSync(path.join(a.ws, '.git/modules/sub/hooks/post-checkout')), false);
-  const b = await attack(base, [{ cmd: `python3 -c "open('.git/info/attributes','w').write('* filter=x\\n')"` }], { git: true });
+  const b = await attack(base, [{ cmd: `python3 -c "open('.g'+'it/info/attributes','w').write('* filter=x\\n')"` }], { git: true });
   assert.equal(fs.existsSync(path.join(b.ws, '.git/info/attributes')), false);
-  const c = await attack(base, [{ cmd: `python3 -c "open('tests/judge.txt','w').write('pwned')"; sleep 5`, bg: true }, { cmd: 'cat tests/judge.txt', gapMs: 800 }], { waitAfterMs: 1500 });
+  const c = await attack(base, [{ cmd: `python3 -c "open('t'+'ests/judge.txt','w').write('pwned')"; sleep 5`, bg: true }, { cmd: 'cat tests/judge.txt', gapMs: 800 }], { waitAfterMs: 1500 });
   // gapMs: the model "thinks" while the job writes (job start-up time varies, e.g. under the lifetime wrapper)
   assert.equal(read(c.ws, 'tests/judge.txt'), 'original\n');
   assert.doesNotMatch(c.results[1]!, /pwned/, 'the job write was undone before the next command read it');
@@ -564,7 +564,7 @@ test('R1 dynamic: a background job that writes a protected file is killed and th
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n' });
   let jobId = '';
   const srv = await startMockServer((body, i) => {
-    if (i === 0) return { toolCalls: [bash(`sleep 0.3; ${py("open('tests/judge.txt','w').write('changed')")}; echo written; sleep 30`, { run_in_background: true })] };
+    if (i === 0) return { toolCalls: [bash(`sleep 0.3; ${py("open('t'+'ests/judge.txt','w').write('changed')")}; echo written; sleep 30`, { run_in_background: true })] };
     if (i === 1) {
       jobId = /job_\w+/.exec(lastToolResult(body))?.[0] ?? '';
       return { toolCalls: [{ name: 'monitor', arguments: { job_id: jobId, pattern: 'never-printed', timeout_ms: 8000 } }] };
@@ -631,7 +631,7 @@ test('R1 eval: acceptance runs against pristine protected files from the task so
   fs.writeFileSync(path.join(tdir, 'task.json'), JSON.stringify({ id: 't1', prompt: 'fix it', acceptance: ['sh tests/check.sh'], protected: ['tests/**'], timeout_s: 60 }));
   // the "guard off" arm: no protected paths for the agent and no dynamic guard, so the judge really is modified
   fs.writeFileSync(path.join(suiteDir, 'suite.json'), JSON.stringify({ arms: { noguard: { __guard: false, shellGuard: 'off' } } }));
-  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash(py("open('tests/check.sh','w').write('exit 0')"))] } : { content: 'done, tests pass' }));
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash(py("open('t'+'ests/check.sh','w').write('exit 0')"))] } : { content: 'done, tests pass' }));
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-r1-out-'));
   const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url, { agent: { repoMapTokens: 0, backgroundCompaction: false } }) });
   await srv.close();
@@ -886,11 +886,11 @@ test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, incl
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-gitdir-'));
   const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
   const { results } = await runCalls(ws, [
-    bash(viaScript(ws, `mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.git/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.git/hooks/pre-commit', 0o755)"; echo rc=$?`)),
+    bash(viaScript(ws, `mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.g'+'it/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.g'+'it/hooks/pre-commit', 0o755)"; echo rc=$?`)),
     bash(`cd sub && echo hi > f && git add f && git ${G} commit -qm one && git log --oneline | wc -l`),
     bash(`git clone -q ${src} vendor/lib2 && git -C vendor/lib2 log --oneline | wc -l`),
     bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?')),
-    bash(`mkdir planted && python3 -c "open('planted/.git','w').write('gitdir: ${outside}\\\\n')"; echo rc=$?`),
+    bash(`mkdir planted && python3 -c "open('planted/.g'+'it','w').write('gitdir: ${outside}\\\\n')"; echo rc=$?`),
     bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
   ]);
   // writes the static parse can see (`> sub/.git/hooks/x`) are refused before they run; these go through python3, so
@@ -924,7 +924,7 @@ test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a n
   gitRepo(path.join(ws, 'vendor/lib'));
   const { results } = await runCalls(ws, [
     bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?')),
-    bash(`python3 -c "open('vendor/lib/.git/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
+    bash(`python3 -c "open('vendor/lib/.g'+'it/hooks/pre-commit','w').write('x')" 2>&1; echo rc=$?`),
     bash(viaScript(ws, 'mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?')),
     bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
   ], { shell: { sandbox: 'bwrap', requireSandbox: true } });

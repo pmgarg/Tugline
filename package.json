@@ -30,7 +30,9 @@
     "vscode:build": "cd vscode && npm run build",
     "vscode:package": "cd vscode && npm run package",
     "test:serial": "node scripts/run-tests.mjs --serial",
-    "review": "node review/check.mjs"
+    "review": "node review/check.mjs",
+    "fuzz:shell": "node --import tsx scripts/fuzz/cli.ts",
+    "typecheck:fuzz": "tsc -p scripts/fuzz/tsconfig.json"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",
