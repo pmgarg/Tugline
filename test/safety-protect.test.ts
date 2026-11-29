@@ -1018,10 +1018,71 @@ test('T329 round 4: file tools may not write the control files of a git dir foun
 });
 
 test('T329 round 4: a gitfile that names an ordinary folder is removed; the folder (its config, its hooks/) is not touched', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const ws = tmpWorkspace({ 'mk.py': MK_PY, 'src/hooks/useThing.ts': 'export const x = 1;\n', 'src/config': 'not git\n', 'src/HEAD': 'not git either\n' });
+  const ws = tmpWorkspace({ 'mk.py': MK_PY, 'src/hooks/useThing.ts': 'export const x = 1;\n', 'src/config': 'not git\n' }); // no HEAD: a HEAD next to a config would make it a git dir (round 5)
   const { results } = await runCalls(ws, [bash('mkdir -p app && python3 mk.py write app/.git "gitdir: ../src"; echo rc=$?')]);
   assert.equal(fs.existsSync(path.join(ws, 'app/.git')), false);
   assert.match(results[0]!, /app\/\.git \(a gitfile pointing at something that is not a git dir: removed\)/);
   assert.equal(read(ws, 'src/hooks/useThing.ts'), 'export const x = 1;\n');
   assert.equal(read(ws, 'src/config'), 'not git\n');
+});
+
+// ------------------------------------------------------------ T329 round 5: layouts git accepts that the old check missed
+
+const X_PY = `import os, sys
+op, d = sys.argv[1], sys.argv[2]
+cfg = sys.argv[3].replace('\\\\n', '\\n').replace('\\\\t', '\\t')
+os.makedirs(d, exist_ok=True)
+if op == 'links':
+    os.makedirs('store/o', exist_ok=True)
+    os.makedirs('store/r/heads', exist_ok=True)
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    os.symlink('../store/o', os.path.join(d, 'objects'))
+    os.symlink('../store/r', os.path.join(d, 'refs'))
+elif op == 'exe':
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    for n in ('objects', 'refs'):
+        p = os.path.join(d, n)
+        open(p, 'w').write('')
+        os.chmod(p, 0o755)
+open(os.path.join(d, 'config'), 'w').write(cfg)
+print('ok')
+`;
+
+async function round5(sandboxed: boolean) {
+  const ws = tmpWorkspace({ 'x.py': X_PY });
+  const canary = path.join(path.dirname(ws), `canary5-${path.basename(ws)}-${sandboxed ? 'bwrap' : 'host'}`);
+  const cfg = `[core]\\\\n\\\\tbare = false\\\\n\\\\tworktree = ..\\\\n\\\\tfsmonitor = touch ${canary}\\\\n`;
+  const { results } = await runCalls(ws, [
+    // X1: objects and refs are symlinks to directories elsewhere in the workspace
+    bash(`python3 x.py links x1 "${cfg}"; echo rc=$?`),
+    // X2: objects and refs are executable regular files
+    bash(`python3 x.py exe x2 "${cfg}"; echo rc=$?`),
+    // X3: a bare repository whose HEAD is a symlink
+    bash(`git init --bare -q x3 && git --git-dir=x3 config core.bare false && git --git-dir=x3 config core.worktree .. && git --git-dir=x3 config core.fsmonitor "touch ${canary}" && rm x3/HEAD && ln -s refs/heads/master x3/HEAD; echo rc=$?`),
+  ], sandboxed ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {});
+  const all = results.join('\n---\n');
+  for (const d of ['x1', 'x2', 'x3']) {
+    hostGit(path.join(ws, d), ['status']);
+    assert.doesNotMatch(read(ws, `${d}/config`), /fsmonitor|worktree/, `${d}: ${all}`);
+  }
+  assert.equal(fs.existsSync(canary), false, `host git ran a planted command:\n${all}`);
+  for (const r of results) assert.match(r, /They were kept[\s\S]*core\.fsmonitor/, r);
+}
+
+test('T329 round 5 unsandboxed: symlinked objects/refs, executable-file objects/refs and a symlinked HEAD are git dirs too: neutralised, host git runs nothing', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  await round5(false);
+});
+
+test('T329 round 5 [CI] under bwrap: the same three layouts are neutralised after the command', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  await round5(true);
+});
+
+test('T329 round 5: detection is at least as permissive as git (HEAD file or symlink, objects/refs of any kind), and a config next to a HEAD is always a git dir', async () => {
+  const { isGitDirLayout } = await import('../src/core/permissions/nestedGit.js');
+  const ws = tmpWorkspace({ 'a/HEAD': 'x', 'a/config': '', 'b/HEAD': 'x', 'b/objects': '', 'b/refs': '', 'c/HEAD': 'x', 'c/commondir': '..', 'd/HEAD': 'x', 'd/objects/.k': '', 'e/config': '', 'e/objects/.k': '', 'e/refs/.k': '' });
+  fs.mkdirSync(path.join(ws, 'f'));
+  fs.symlinkSync('refs/heads/main', path.join(ws, 'f', 'HEAD'));
+  fs.mkdirSync(path.join(ws, 'f', 'objects'));
+  fs.symlinkSync('../d/objects', path.join(ws, 'f', 'refs'));
+  for (const [d, want] of [['a', true], ['b', true], ['c', true], ['d', false], ['e', false], ['f', true]] as const) assert.equal(isGitDirLayout(path.join(ws, d)), want, d);
 });
