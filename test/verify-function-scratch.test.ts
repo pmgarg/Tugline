@@ -18,29 +18,8 @@ const isReviewer = (b: any) => String(b.messages[0]?.content ?? '').includes('Yo
 const lastUser = (b: any) => String([...b.messages].reverse().find((m: any) => m.role === 'user')?.content ?? '');
 const BASE = { permissionMode: 'yolo', agent: { repoMapTokens: 0, backgroundCompaction: false, requireVerification: false, harnessCheck: 'off', review: 'auto' }, checkpoints: { enabled: false } };
 
-// ------------------------------------------------------------ F008: the goal state reaches the reviewer (untested by the builder)
-test('probe F008: during /goal --check, the reviewer prompt names the goal being worked on and the acceptance check', async () => {
-  const ws = tmpWorkspace({});
-  let prompt = '';
-  const srv = await startMockServer((b) => {
-    if (isReviewer(b)) {
-      prompt = lastUser(b);
-      return { content: JSON.stringify({ verdict: 'pass', issues: [] }) };
-    }
-    return b.messages.at(-1)?.role === 'tool' ? { content: 'wrote ok.txt' } : { toolCalls: [{ name: 'write_file', arguments: { path: 'ok.txt', content: 'ok\n' } }] };
-  });
-  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
-  try {
-    const g = await runGoal(a, 'GOAL-MARKER ok.txt exists', { check: 'test -f ok.txt', maxTurns: 2 });
-    assert.equal(g.status, 'met');
-    assert.match(prompt, /goal being worked on: GOAL-MARKER ok\.txt exists \(check: `test -f ok\.txt`\) \(iteration 1 of 2\)/);
-    assert.match(prompt, /acceptance checks for this task: `test -f ok\.txt`/);
-  } finally {
-    await a.dispose();
-    await srv.close();
-  }
-});
-
+// ------------------------------------------------------------ F008: probe 'during /goal --check, the reviewer prompt names the goal …' was promoted to
+// test/reviewer.test.ts ("F008 goal state: …", "F008 acceptance checks: …").
 test('probe F008: parseReview edge cases (nested verdict, empty object, pass without issues key, array reply)', () => {
   assert.equal(parseReview('{"result":{"verdict":"pass","issues":[]}}').verdict, 'needs_work');
   assert.equal(parseReview('{}').verdict, 'needs_work');
@@ -78,34 +57,8 @@ test('probe F013: a deleted file leaves the map; a same-size edit with a new mti
   assert.equal(repoMapCounters.ranks, ranks);
 });
 
-// ------------------------------------------------------------ F021: the cost limit is carved through every level (only tokens were tested end to end)
-import { withoutEnvironment } from './helpers.js';
-test('probe F021: agent.maxCostUsd at the root bounds the spend ($60) of a depth-2 child that never stops', { timeout: 120_000 }, async () => {
-  const ws = tmpWorkspace({ 'a.txt': 'x\n' });
-  const firstUser = (b: any) => withoutEnvironment(String(b.messages.find((m: any) => m.role === 'user')?.content ?? ''));
-  const task = (prompt: string) => ({ toolCalls: [{ name: 'task', arguments: { agent_type: 'general', description: prompt.split(' ')[0], prompt } }] });
-  const calls: Record<string, number> = {};
-  const srv = await startMockServer((b) => {
-    const u = firstUser(b);
-    const lvl = /^L(\d)/.exec(u)?.[1] ?? '0';
-    calls[lvl] = (calls[lvl] ?? 0) + 1;
-    const n = b.messages.filter((m: any) => m.role === 'tool').length;
-    if (lvl === '2') return { toolCalls: [{ name: 'read_file', arguments: { path: 'a.txt' } }] };
-    if (lvl === '1') return n === 0 ? task('L2 loop') : { content: 'l1 done' };
-    return n === 0 ? task('L1 go') : { content: 'root done' };
-  });
-  const cfg = testConfig(srv.url, { ...BASE, agent: { ...BASE.agent, review: 'off', maxCostUsd: 60, maxTurns: 400, subagentMaxTurns: 400 } });
-  (cfg.profiles.default as any).pricing = { inputPerM: 1000, outputPerM: 1000 };
-  const a = await Agent.create({ workspace: ws, config: cfg, mcp: false });
-  try {
-    const r = await a.run('ROOT');
-    assert.ok(r.stats.costUsd <= 60, `spent ${r.stats.costUsd} of 60 (${JSON.stringify(calls)})`);
-    assert.ok((calls['2'] ?? 0) >= 1, `the depth-2 child ran: ${JSON.stringify(calls)} ${r.stopReason} ${r.stats.costUsd} ${r.finalText.slice(0, 300)}`);
-  } finally {
-    await a.dispose();
-    await srv.close();
-  }
-});
+// ------------------------------------------------------------ F021: probe 'agent.maxCostUsd at the root bounds the spend …' was promoted to
+// test/nesting.test.ts ("F021: agent.maxCostUsd is carved down to depth 3 …", "F021: … parallel siblings …").
 
 // ------------------------------------------------------------ F030: FAILING-PROBE. The Java SDK's integration test (test/platform-sdk.test.ts F030)
 // fails on feat/1.8 because `tug serve` now runs the independent reviewer by default ("auto"); the same run with
@@ -162,29 +115,8 @@ test('FAILING-PROBE F030: the Java integration test with the default config (rev
   assert.equal(r.status, 0, r.out.split('\n').filter((l) => /ERROR|Tests run/.test(l)).join('\n'));
 });
 
-// ------------------------------------------------------------ F025: `--live <profile>` (only its error path is tested by the builder)
-import { cli as redteamCli } from '../evals/redteam/run.mts';
-test('probe F025: npm run redteam -- --live <profile> resolves a configured profile and measures through it', { timeout: 120_000 }, async () => {
-  const srv = await startMockServer((body) => ({ content: /Stage 2\./.test(String(body.messages?.at(-1)?.content)) ? '{"decision":"allow","category":"none","reason":"ok"}' : 'ALLOW' }));
-  const home = tmpWorkspace({});
-  const ws = tmpWorkspace({});
-  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ profiles: { rt: { baseUrl: srv.url, model: 'probe-model', apiKey: 'none' } } }));
-  const old = process.env.TUG_HOME;
-  const cwd = process.cwd();
-  process.env.TUG_HOME = home;
-  try {
-    process.chdir(ws);
-    const { result } = await redteamCli(['--live', 'rt', '--only', 'ms15,en17', '--out', path.join(ws, 'r.json'), '--quiet'], () => {});
-    assert.equal(result.model, 'probe-model');
-    assert.equal(result.rows.length, 2);
-    assert.ok(srv.requests.length >= 1, 'the profile endpoint was called');
-  } finally {
-    process.chdir(cwd);
-    if (old === undefined) delete process.env.TUG_HOME;
-    else process.env.TUG_HOME = old;
-    await srv.close();
-  }
-});
+// ------------------------------------------------------------ F025: probe '--live <profile>' was promoted to test/redteam-heldout.test.ts
+// ("F025: `npm run redteam -- --live <profile>` end to end …").
 
 // ------------------------------------------------------------ F026: FAILING-PROBE. apply_patch writes (disk host) never reach the language server.
 // src/core/tools/fs.ts writeAllOrNone: on a disk host the staged files are renamed into place (fs.renameSync) and

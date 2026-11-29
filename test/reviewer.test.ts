@@ -10,6 +10,7 @@ import { Agent } from '../src/core/agent/agent.js';
 import { REVIEWER_POLICY, REVIEWER_TOOLS, parseReview, reviewFeedback, reviewSettings, reviewSummary, reviewerPrompt, withoutReviewRelay } from '../src/core/agent/review.js';
 import { clampProjectLayer, defaultConfig, loadConfig } from '../src/core/config.js';
 import { builtinTools } from '../src/core/tools/index.js';
+import { runGoal } from '../src/core/context/goal.js';
 import { reviewLines } from '../src/cli/output.js';
 import { startMockServer, testConfig, tmpWorkspace, trackTmp, type MockReply } from './helpers.js';
 import type { AgentEvent, ReviewEvent } from '../src/core/types.js';
@@ -89,6 +90,97 @@ test('F008/F011 pass: the reviewer gets the request, the diff with the new file,
     const j = fs.readFileSync(a.journalFile!, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     assert.deepEqual(j.filter((x) => x.type === 'review').map((x) => x.phase), ['start', 'verdict', 'end']);
     assert.equal(j.find((x) => x.type === 'review' && x.phase === 'end').status, 'passed');
+  } finally {
+    await a.dispose();
+    await srv.close();
+  }
+});
+
+// ------------------------------------------------------------ F008: the goal/verification state and the acceptance checks reach the reviewer
+
+/** The reviewer's input: the body of its one untrusted envelope, and each "## " section of it by heading. */
+function reviewerInput(prompt: string): { body: string; outside: string; section: (h: string) => string } {
+  const env = prompt.match(/<untrusted_review_input source="the run under review">\n([\s\S]*)\n<\/untrusted_review_input>/);
+  assert.ok(env, `every input is inside the untrusted envelope: ${prompt.slice(0, 300)}`);
+  const body = env[1]!;
+  return {
+    body,
+    outside: prompt.replace(env[0], ''),
+    section: (h) => {
+      const m = body.split(/^## /m).find((s) => s.startsWith(h));
+      assert.ok(m, `section "## ${h}" in the reviewer input`);
+      return m!;
+    },
+  };
+}
+
+test('F008 goal state: during /goal --check the reviewer\'s input holds the goal (condition, check, iteration of max), the acceptance check and the completion state, alongside the request, the diff with the new file and the commands with exit codes and output tails', async () => {
+  const ws = tmpWorkspace({});
+  const prompts: string[] = [];
+  const srv = await startMockServer((b) => {
+    if (isReviewer(b)) {
+      prompts.push(lastUser(b));
+      return PASS;
+    }
+    const n = toolMsgs(b).length;
+    if (b.messages.at(-1)?.role !== 'tool' && n === 0) return { toolCalls: [{ name: 'write_file', arguments: { path: 'ok.txt', content: 'GOAL-FILE-BODY\n' } }] };
+    if (n === 1) return { toolCalls: [{ name: 'bash', arguments: { command: 'echo GOAL-TAIL-77 && exit 5' } }] };
+    return { content: 'wrote ok.txt' };
+  });
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
+  try {
+    const g = await runGoal(a, 'GOAL-MARKER ok.txt exists', { check: 'test -f ok.txt', maxTurns: 2 });
+    assert.equal(g.status, 'met');
+    assert.equal(prompts.length, 1, 'the run was reviewed once');
+    const { body, outside, section } = reviewerInput(prompts[0]!);
+    // the goal and verification state, in its own section
+    const state = section('Goal and verification state');
+    assert.match(state, /^- completion: \w+ \(.+\)$/m, state);
+    assert.match(state, /^- goal being worked on: GOAL-MARKER ok\.txt exists \(check: `test -f ok\.txt`\) \(iteration 1 of 2\)$/m, state);
+    assert.match(state, /^- acceptance checks for this task: `test -f ok\.txt`$/m, state);
+    // alongside the rest of F008's inputs
+    assert.match(section("The user's request(s) for this run"), /GOAL-MARKER ok\.txt exists/);
+    assert.match(section('Diff of the run'), /new file\n--- \/dev\/null\n\+\+\+ b\/ok\.txt[\s\S]*\+GOAL-FILE-BODY/, 'the diff shows the new file');
+    assert.match(section('Commands run'), /\$ echo GOAL-TAIL-77 && exit 5 +→ exit 5 \(run by the author\)\n[\s\S]*GOAL-TAIL-77/, 'command, exit code and output tail');
+    assert.match(section("The author's final answer"), /wrote ok\.txt/);
+    assert.ok(!outside.includes('GOAL-MARKER') && !outside.includes('GOAL-TAIL-77'), 'nothing of the run outside the envelope');
+    assert.ok(body.indexOf('## Goal and verification state') < body.indexOf('## Commands run'));
+    // the goal state is the run's, not left over: after the goal ends it is cleared
+    assert.equal(a.activeGoal, undefined);
+  } finally {
+    await a.dispose();
+    await srv.close();
+  }
+});
+
+test('F008 acceptance checks: the task\'s acceptance checks and the check that decided completion (with its exit code) reach the reviewer in a plain run, next to the command that ran them', async () => {
+  const ws = tmpWorkspace({});
+  let prompt = '';
+  const srv = await startMockServer((b) => {
+    if (isReviewer(b)) {
+      prompt = lastUser(b);
+      return PASS;
+    }
+    const n = toolMsgs(b).length;
+    if (n === 0) return { toolCalls: [{ name: 'write_file', arguments: { path: 'calc.py', content: CALC } }] };
+    if (n === 1) return { toolCalls: [{ name: 'bash', arguments: { command: 'test -f calc.py && echo ACCEPT-TAIL-9' } }] };
+    return { content: 'Done.' };
+  });
+  // the harness runs the acceptance checks itself (agent.harnessCheck "auto"): that check decides completion
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...BASE, agent: { ...BASE.agent, harnessCheck: 'auto' } }), mcp: false, acceptanceChecks: ['test -f calc.py && echo ACCEPT-TAIL-9', 'grep -q ACCEPT-SECOND calc.py || true'] });
+  try {
+    const r = await a.run('Write calc.py.');
+    assert.equal(r.review?.status, 'passed');
+    const { section } = reviewerInput(prompt);
+    const state = section('Goal and verification state');
+    assert.match(state, /^- acceptance checks for this task: `test -f calc\.py && echo ACCEPT-TAIL-9`, `grep -q ACCEPT-SECOND calc\.py \|\| true`$/m, state);
+    assert.match(state, /^- completion: verified \(`test -f calc\.py && echo ACCEPT-TAIL-9`, `grep -q ACCEPT-SECOND calc\.py \|\| true` passed after the last edit \(run by the harness/m, state);
+    assert.match(state, /^- deciding check: `grep -q ACCEPT-SECOND calc\.py \|\| true` → exit 0$/m, state);
+    assert.doesNotMatch(state, /goal being worked on/, 'no goal outside /goal');
+    const cmds = section('Commands run');
+    assert.match(cmds, /\$ test -f calc\.py && echo ACCEPT-TAIL-9 +→ exit 0 \(run by the author\)\n[\s\S]*ACCEPT-TAIL-9/, cmds);
+    assert.match(cmds, /→ exit 0 \(run by the harness\)/, cmds);
+    assert.match(section('Diff of the run'), /\+\+\+ b\/calc\.py[\s\S]*\+def add/);
   } finally {
     await a.dispose();
     await srv.close();

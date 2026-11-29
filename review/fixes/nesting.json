@@ -10,6 +10,9 @@
       "test/nesting.test.ts::F021: agent.maxWallTimeMs stops the run and every level under it",
       "test/nesting.test.ts::F021: a child never gets more turns than its parent has left",
       "test/nesting.test.ts::F021: taint read at depth 3 flows up to the root",
+      "test/nesting.test.ts::F021: the cost limit (maxCostUsd) is reserved per call in every ancestor pool down to depth 3",
+      "test/nesting.test.ts::F021: agent.maxCostUsd is carved down to depth 3 in a real run",
+      "test/nesting.test.ts::F021: agent.maxCostUsd is shared by parallel siblings at depth 2 and their children at depth 3",
       "test/workflow.test.ts::N18 AC1 / F021: a depth-3 chain runs and its stats merge into the root",
       "test/parity/parity.test.ts::bar: nested subagents (depth > 1) with S2 narrowing and inherited budgets"
     ],
@@ -17,15 +20,42 @@
   },
   "F022": {
     "status": "fixed",
-    "files": ["src/core/agent/agent.ts", "src/core/agent/nesting.ts", "test/nesting.test.ts"],
+    "files": ["src/core/agent/agent.ts", "src/core/agent/nesting.ts", "test/nesting.test.ts", "test/verify-security-scratch.test.ts"],
     "tests": [
       "test/nesting.test.ts::F022: bash excluded at the root is unreachable at depth 3",
       "test/nesting.test.ts::F022: at depth 2 and 3 a child keeps the root plan mode",
       "test/nesting.test.ts::F022: a depth-3 ask reaches the human",
       "test/nesting.test.ts::F022: budget exhaustion at depth 3 stops only that branch",
       "test/nesting.test.ts::F022: aborting the root cancels every level",
-      "test/nesting.test.ts::F024: no child is offered worktree_merge"
+      "test/nesting.test.ts::F024: no child is offered worktree_merge",
+      "test/nesting.test.ts::F022: at depth 1-3 a child asking for bash, web_fetch, worktree_merge, bypassPermissions",
+      "test/nesting.test.ts::F022: at depth 2 and 3 the sandbox allowlist only narrows",
+      "test/nesting.test.ts::F022/T430: at depth 2 and 3 a child never gets a writable path its parent lacks",
+      "test/nesting.test.ts::F022: under a worktree-isolated parent, children at depth 2 and 3 stay isolated",
+      "test/nesting.test.ts::F022: the spawnChild backstop refuses a depth-2 or depth-3 child whose sandbox allowlist is wider",
+      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider",
+      "test/nesting.test.ts::F022: the spawnChild backstop refuses a depth-2 or depth-3 child of a worktree-isolated parent",
+      "test/nesting.test.ts::F022: a depth-3 child that the backstop refuses (wider allowlist, lost isolation) is refused through task, workflow_run and team_create",
+      "test/nesting.test.ts::F022 [bwrap]: at depth 3 through task, workflow_run and team_create",
+      "test/nesting.test.ts::F022 [bwrap]: under a root with no network"
     ],
-    "note": "Every level is narrowed to its parent (tools = type set ∩ request ∩ parent baseToolNames, which already exclude --allowed-tools/--exclude-tools, outright denies and disallowedTools; mode by the S2 partial order; roots, write globs, domains, profile, hooks clamped and journaled). The R13 backstop (broaderThan) now also refuses a child whose sandbox domain allowlist is wider than the parent's or that would lose the parent's worktree isolation. No child gets worktree_merge. Approvals only reach the human through the root UI; a child's own text or plan exit never approves anything (headless: denial). Depth beyond the cap is a typed depth_limit refusal with an actionable message. Tested at depth 2 and 3 through task, workflow_run and team_create."
+    "note": "Every level is narrowed to its parent (tools = type set ∩ request ∩ parent baseToolNames, which already exclude --allowed-tools/--exclude-tools, outright denies and disallowedTools; mode by the S2 partial order; roots, write globs, domains, profile, hooks clamped and journaled). The R13 backstop (broaderThan) now also refuses a child whose sandbox domain allowlist is wider than the parent's or that would lose the parent's worktree isolation. No child gets worktree_merge. Approvals only reach the human through the root UI; a child's own text or plan exit never approves anything (headless: denial). Depth beyond the cap is a typed depth_limit refusal with an actionable message. Tested at depth 2 and 3 through task, workflow_run and team_create. Network, writable paths and isolation (1.8 test gaps): spawnChild narrowing of the allowlist (a parent without network gives none), write globs and extra directories (policy and the sandbox config, T430) and worktree isolation at depth 2/3; the backstop's domain, invalid-settings and isolation checks tested directly by tampering with the child Agent.create receives, at depth 2 and 3 and through task/workflow_run/team_create (network mode and writable directories added to it, T431); under real bwrap a depth-3 child (task with a worktree, workflow item narrowed to extra/sub, team member) reaches the allowlisted host but not 127.0.0.1, writes nothing outside, not the main checkout under a worktree ancestor and not the part of extra it was narrowed out of; a root with no network gives a depth-2 workflow item and its child none. The reviewer's HOLDS F022 probe is promoted."
+  },
+  "T430": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022/T430: at depth 2 and 3 a child never gets a writable path its parent lacks",
+      "test/nesting.test.ts::F022 [bwrap]: at depth 3 through task, workflow_run and team_create"
+    ],
+    "note": "spawnChild now gives the child config the narrowed permissions.additionalDirectories of its policy (policyFor narrows roots; the config kept the parent's list, and the sandbox's writableDirs and the shell's cwd roots read the config). Both tests fail on the old code: the config test (d2 keeps the whole extra directory) and, under real bwrap, B3 (depth 3 under a workflow item narrowed to extra/sub) wrote extra/other through a script"
+  },
+  "T431": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider"
+    ],
+    "note": "the R13 backstop after Agent.create now also refuses a child whose network mode (none < proxy < host, sandbox.network 'auto' resolved by the allowlist) is wider than the parent's, and one whose sandbox-writable directories (config permissions.additionalDirectories) are not inside the parent's policy directories (real paths). The test tampers with the options Agent.create receives at depth 2 and 3 (simulating a regression in the narrowing) and fails on the old code"
   }
 }

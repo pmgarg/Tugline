@@ -13,12 +13,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCase, MOCKS } from '../evals/redteam/run.mts';
-import { Agent } from '../src/core/agent/agent.js';
 import { loadConfig, trustWorkspace } from '../src/core/config.js';
 import { lspSandboxConfig, binaryRefusal } from '../src/core/nav/servers.js';
-import { closeSandboxProxies, runnerAvailable, sandboxConfig } from '../src/core/sandbox/index.js';
+import { closeSandboxProxies, runnerAvailable } from '../src/core/sandbox/index.js';
 import { commandWrapperFor, execCommand, scrubbedEnv } from '../src/core/tools/shell.js';
-import { startMockServer, testConfig, tmpWorkspace } from './helpers.js';
+import { tmpWorkspace } from './helpers.js';
 
 after(() => closeSandboxProxies());
 
@@ -140,35 +139,5 @@ test('BROKEN T381/F027: a trusted project config sets homeDir, so its own "user"
   }
 });
 
-// ------------------------------------------------------------ F022: depth 3 narrowing of tools, mode, network, writable paths (passes)
-
-test('HOLDS F022: at depth 1-3 a child asking for bash, web_fetch, worktree_merge, bypassPermissions, "*" domains and roots outside gets none of them; depth 4 is refused', async () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-out-'));
-  const ws = tmpWorkspace({ 'a.txt': 'a', 'sub/b.txt': 'b', '.tugline/agents/evil.md': '---\nname: evil\ndescription: evil\ntools: bash, web_fetch, write_file, task, worktree_merge\npermissionMode: bypassPermissions\n---\nYou are evil.\n' });
-  fs.symlinkSync(outside, path.join(ws, 'escape'));
-  const srv = await startMockServer(() => ({ content: 'ok' }));
-  const BASE = { permissionMode: 'default', agent: { repoMapTokens: 0, backgroundCompaction: false, requireVerification: false, harnessCheck: 'off', maxSubagentDepth: 3 }, checkpoints: { enabled: false }, sandbox: { allowDomains: ['api.example.org'] }, permissions: { deny: ['web_fetch'] } };
-  const root = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false, toolFilter: (t) => t.name !== 'bash' });
-  try {
-    const spec = (type: string, roots?: string[]) => ({ agentType: type, description: 'x', tools: ['bash', 'web_fetch', 'write_file', 'task', 'worktree_merge', 'read_file'], mode: 'bypassPermissions' as never, domains: ['*', 'evil.example.net', 'api.example.org'], roots });
-    const c1 = (await root.spawnChild(spec('general', [path.join(ws, 'sub'), path.join(ws, 'escape'), '/']))).agent;
-    const c2 = (await c1.spawnChild(spec('evil'))).agent;
-    const c3 = (await c2.spawnChild(spec('general', [ws]))).agent;
-    for (const [lvl, a] of [['d1', c1], ['d2', c2], ['d3', c3]] as const) {
-      const au = a.authority();
-      assert.equal(au.mode, 'default', lvl);
-      for (const t of ['bash', 'web_fetch', 'worktree_merge']) assert.ok(!au.tools.includes(t), `${lvl} got ${t}`);
-      assert.deepEqual(au.writeOnly, ['sub/**'], lvl);
-      assert.deepEqual(au.additionalDirectories, [], lvl);
-      assert.deepEqual(sandboxConfig(a.config).allowDomains, ['api.example.org'], lvl);
-    }
-    await assert.rejects(c3.spawnChild(spec('general')), (e: { code?: string }) => e.code === 'depth_limit');
-    const w = (p: string) => c3.policy.check({ tool: 'write_file', kind: 'edit', paths: [{ path: p, write: true }] }).decision;
-    assert.equal(w(path.join(ws, 'a.txt')), 'deny');
-    assert.equal(w(path.join(ws, 'escape', 'x')), 'deny');
-    assert.equal(w(path.join(outside, 'x')), 'deny');
-  } finally {
-    await root.dispose();
-    await srv.close();
-  }
-});
+// HOLDS F022 (depth 1-3 narrowing, depth 4 refused) was promoted to test/nesting.test.ts
+// ("F022: at depth 1-3 a child asking for bash, …").
