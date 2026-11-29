@@ -56,6 +56,7 @@ import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workf
 import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
 import { sandboxConfig } from '../sandbox/index.js';
+import { matchDomain } from '../sandbox/proxy.js';
 import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
 import { addToBrief, briefFromMessages, briefToolText, renderBrief, type TaskBrief } from '../context/brief.js';
 import { agentsMdVerifyCommands, classifyCheck, completionStatus, definitionChanges, fileVersion, onlyNewTests, snapshotCheckDefinitions, verificationNudge, zeroTestsReported } from '../context/verification.js';
@@ -71,6 +72,9 @@ import { askSafely } from './approval.js';
 import { promptCacheSettings } from '../cache/settings.js'; // WS10 N10
 import { REVIEWER_POLICY, REVIEWER_ROLE, REVIEWER_TOOLS, editsDiff, filterPatch, parseReview, reviewFeedback, reviewSettings, reviewSummary, reviewerPrompt, withoutReviewRelay, wrapReviewRead, type ReviewCommand, type ReviewDiff, type ReviewSettings, type ReviewVerdict } from './review.js'; // v1.8 F007-F011
 import { verifyCommandTool } from '../context/goalVerifier.js';
+import { chargeToolCall, deadlinePassed, depthRefusalText, newWorkPool, workRemaining, type WorkPool } from './nesting.js'; // v1.8 F021/F022
+import { isolationOf, makeIsolation, withIsolation, type WorktreeIsolation } from '../sandbox/isolation.js'; // v1.8 F023/F024
+import { mergeQueueFor } from '../context/mergeQueue.js'; // v1.8 F023
 
 export interface AgentUI {
   onEvent?: (e: AgentEvent) => void;
@@ -136,6 +140,8 @@ export interface AgentOptions {
   untrustedProject?: string;
   /** v1.2 N18/N34: shared budgets every model call of this agent also draws from (inherited downward). */
   budgetPools?: BudgetPool[];
+  /** v1.8 F021: shared tool-call and wall-time limits of the ancestors' runs (inherited downward). */
+  workPools?: WorkPool[];
   /** Internal: a subagent has no journal of its own; its extension records (prerequisite stops …) go to the parent's (S8). */
   journalSink?: (rec: Record<string, unknown>) => void;
   /**
@@ -452,7 +458,7 @@ export class Agent {
   /** v1.2 N34: a git worktree for a child that is not an Agent (an external agent CLI); removed on dispose unless collected. */
   async createChildWorktree(label: string): Promise<Worktree> {
     const limit = maxDepth(this.config);
-    if (this.depth + 1 > limit) throw new ChildRefusal('depth_limit', `agent.maxDepth is ${limit} and this agent is already at depth ${this.depth}, so it cannot start ${label}`);
+    if (this.depth + 1 > limit) throw new ChildRefusal('depth_limit', depthRefusalText(limit, this.depth, label));
     const wt = await createWorktree(this.workspace, `${this.sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}-${++this.subSeq}-${shortId()}`);
     this.worktrees.add(wt);
     return wt;
@@ -501,6 +507,8 @@ export class Agent {
         // N36: the same credential list the sandbox hides (sandbox.denyRead), plus the harness home
         credentialPaths: denyReadPaths({ homeDir: cfg.homeDir, sandbox: cfg.sandbox as { denyRead?: unknown; allowRead?: unknown } | undefined }),
         credentialAllowRead: (cfg.sandbox as { allowRead?: string[] } | undefined)?.allowRead,
+        // v1.8 F024: an agent started in its own worktree (a task-board card) never writes the main checkout or a sibling
+        ...(isolationOf(cfg) ? { isolation: isolationOf(cfg) } : {}),
       });
       let mcp: McpManager | undefined;
       if (this.opts.mcp !== false && Object.keys(cfg.mcpServers).length) {
@@ -1329,6 +1337,16 @@ export class Agent {
 
   /** v1.2 N18: this run's budget as a pool, so children (any depth) draw from what this run has left. */
   private runPool?: BudgetPool;
+  /** v1.8 F021: this run's tool-call / wall-time limits as a pool its children draw from too */
+  private runWork?: WorkPool;
+  /** v1.8 F021: why a tool-call or wall-time limit stopped this run */
+  private workStop?: string;
+  private workTimer?: ReturnType<typeof setTimeout>;
+
+  /** v1.8 F021: every tool-call / wall-time limit this agent's work counts against: the ancestors' runs, then this run's. */
+  workPools(): WorkPool[] {
+    return [...(this.opts.workPools ?? []), ...(this.runWork ? [this.runWork] : [])];
+  }
 
   /** v1.2 N18/N34: every budget a model call of this agent draws from: the inherited ones, then this run's. */
   budgetPools(): BudgetPool[] {
@@ -1364,6 +1382,24 @@ export class Agent {
     // v1.2 N18: a pool for this run's own limits, inherited by every child it starts (budgets flow downward)
     const lim = this.config.agent;
     this.runPool = limitState(lim.maxTokens) !== 'unlimited' || limitState(lim.maxCostUsd) !== 'unlimited' ? newBudgetPool(`${this.depth ? 'subagent ' : ''}run (agent.maxTokens / agent.maxCostUsd)`, { maxTokens: lim.maxTokens, maxCostUsd: lim.maxCostUsd }) : undefined;
+    // v1.8 F021: tool calls and wall time of this run and every child it starts (children carve from what is left)
+    this.runWork = lim.maxToolCalls !== undefined || lim.maxWallTimeMs !== undefined ? newWorkPool(`${this.depth ? 'subagent ' : ''}run (agent.maxToolCalls / agent.maxWallTimeMs)`, { maxToolCalls: lim.maxToolCalls, deadline: lim.maxWallTimeMs !== undefined ? Date.now() + (Number.isFinite(lim.maxWallTimeMs) ? Math.max(0, lim.maxWallTimeMs) : 0) : undefined }) : undefined;
+    this.workStop = undefined;
+    if (this.workTimer) clearTimeout(this.workTimer);
+    this.workTimer = undefined;
+    {
+      // the earliest deadline of this run or an ancestor's stops this agent (and the children it started), not its siblings
+      const left = workRemaining(this.workPools()).msLeft;
+      if (left !== undefined) {
+        const ctl = this.abortCtl;
+        this.workTimer = setTimeout(() => {
+          if (this.abortCtl !== ctl || ctl.signal.aborted) return;
+          this.workStop = deadlinePassed(this.workPools()) ?? 'the wall-time limit has passed';
+          this.abort();
+        }, Math.min(left, 2 ** 31 - 1));
+        this.workTimer.unref?.();
+      }
+    }
     this.failStreak.clear();
     this.thrashReason = '';
     this.toolErrorStreak = 0;
@@ -1434,6 +1470,15 @@ export class Agent {
         if (this.stats.turns >= this.config.agent.maxTurns) {
           stopReason = 'max_turns';
           finalText = `Stopped after ${this.stats.turns} turns (agent.maxTurns). The work may be incomplete.`;
+          break;
+        }
+        // v1.8 F021: a tool call was refused because a tool-call budget is used up, or a wall-time limit passed
+        const workLate = this.workStop ?? deadlinePassed(this.workPools());
+        if (workLate) {
+          this.workStop = workLate;
+          stopReason = 'budget';
+          finalText = `Stopped: ${workLate}. The work may be incomplete.`;
+          this.emit({ type: 'notice', level: 'warn', message: finalText });
           break;
         }
         this.stats.turns++;
@@ -1722,6 +1767,13 @@ export class Agent {
   }
 
   private async finish(runId: string, stopReason: StopReason, finalText: string, started: number): Promise<RunResult> {
+    if (this.workTimer) clearTimeout(this.workTimer);
+    this.workTimer = undefined;
+    // v1.8 F021: a run stopped by its (or an ancestor's) wall-time or tool-call limit ends as a budget stop, not a cancel
+    if (this.workStop && (stopReason === 'aborted' || stopReason === 'budget')) {
+      stopReason = 'budget';
+      if (!finalText.includes(this.workStop)) finalText = `Stopped: ${this.workStop}.${finalText ? `\n${finalText}` : ''}`;
+    }
     // v1.8 F009: a run that stopped after a needs_work round (turn limit, budget, cancel …) still reports the open issues
     const rr = this.reviewRun;
     if (rr && !rr.outcome && rr.last) {
@@ -2143,6 +2195,14 @@ export class Agent {
 
     // ---- run
     if (this.abortCtl?.signal.aborted) return fail('Cancelled by the user.', tool.name);
+    // v1.8 F021: an allowed call counts against every tool-call budget of this agent's subtree (refused when one is out)
+    const outOfWork = chargeToolCall(this.workPools());
+    if (outOfWork) {
+      this.workStop ??= outOfWork;
+      this.stats.refusals++;
+      this.emit({ type: 'refusal', tool: tool.name, reason: outOfWork, args });
+      return fail(`Not run: ${outOfWork}. This run stops here; what was done so far is reported.`, tool.name);
+    }
     let flush: ReturnType<Agent['flushNote']> = { unsaved: [] };
     if (typeof input.command === 'string' && tool.kind === 'execute') {
       // R8: a failed or partial save is reported, never swallowed: the shell sees the disk, not the editor.
@@ -2844,9 +2904,17 @@ export class Agent {
   async collectWorktree(wt: Worktree, message: string): Promise<string> {
     try {
       const w = await finishWorktree(wt, message);
-      return w.committed
-        ? `\n\n[worktree] The subagent's changes are committed on branch ${w.branch} (your working tree is unchanged):\n${w.diffStat}\nMerge them with worktree_merge {"branch":"${w.branch}"}.`
-        : `\n\n[worktree] The subagent made no file changes (branch ${w.branch} removed).`;
+      if (!w.committed) return `\n\n[worktree] The subagent made no file changes (branch ${w.branch} removed).`;
+      // v1.8 F023: the work joins the repository's merge queue, its commit pinned now (what lands is what was collected)
+      let queued = '';
+      try {
+        const it = await mergeQueueFor(wt.repoRoot).submit({ branch: w.branch, base: wt.base, label: message.slice(0, 120), owner: this.sessionId, cfg: this.config });
+        this.journal?.write({ type: 'merge_queue', phase: 'submitted', seq: it.seq, branch: it.branch, commit: it.commit, label: it.label });
+        queued = ` It is #${it.seq} in the merge queue (commit ${it.commit.slice(0, 10)}).`;
+      } catch (e) {
+        queued = ` (it could not join the merge queue: ${(e as Error).message})`;
+      }
+      return `\n\n[worktree] The subagent's changes are committed on branch ${w.branch} (your working tree is unchanged):\n${w.diffStat}\n${queued.trim()} Land them with worktree_merge {"branch":"${w.branch}"} (conflicts are detected first and the result is verified before it lands).`;
     } catch (e) {
       return `\n\n[worktree] could not collect the subagent's changes: ${(e as Error).message}`;
     } finally {
@@ -2865,7 +2933,7 @@ export class Agent {
   async spawnChild(spec: ChildSpec): Promise<SpawnedChild> {
     const limit = maxDepth(this.config);
     if (this.depth + 1 > limit) {
-      const err = new ChildRefusal('depth_limit', `agent.maxDepth is ${limit} and this agent is already at depth ${this.depth}, so it cannot start another agent (${spec.agentType}: ${spec.description}). Do this part of the work yourself.`);
+      const err = new ChildRefusal('depth_limit', depthRefusalText(limit, this.depth, `another agent (${spec.agentType}: ${spec.description})`));
       this.journal?.write({ type: 'refusal', tool: 'spawn', code: err.code, reason: err.message, agentType: spec.agentType });
       this.emit({ type: 'refusal', tool: 'spawn', reason: err.message, args: { agentType: spec.agentType, description: spec.description } });
       throw err;
@@ -2880,6 +2948,9 @@ export class Agent {
       const task = this.shared.allTools.find((t) => t.name === 'task');
       if (task && !base.includes(task)) base = [...base, task];
     }
+    // v1.8 F024: landing work in the main checkout is the main agent's (and the human's) decision: no child gets the
+    // merge tool, so a member can never land its own or a sibling's work, or skip the merge queue
+    base = base.filter((t) => t.name !== 'worktree_merge');
     // N34: a child running in plan mode can hand its plan to the human (exit_plan_mode; never to another agent)
     const planMode = (spec.mode ?? def?.meta?.permissionMode) === 'plan' || this.policy.mode === 'plan';
     // T037: the plan goes to the human through the parent's UI (approvePlan, forwarded below for every child, not only teammates);
@@ -2923,8 +2994,18 @@ export class Agent {
       }
     })();
     const defMode = typeof def?.meta?.permissionMode === 'string' ? def.meta.permissionMode : undefined;
+    // v1.8 F021: an agent definition may cap its own budget (maxTokens / maxCostUsd in the frontmatter): only ever lower
+    const defNum = (k: string): number | undefined => {
+      const v = def?.meta?.[k];
+      if (v === undefined || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : 0; // an unreadable cap fails closed (exhausted)
+    };
+    const lower = (a?: number, b?: number) => (a === undefined ? b : b === undefined ? a : Math.min(a, b));
+    const defBudget = { maxTokens: defNum('maxTokens'), maxCostUsd: defNum('maxCostUsd') };
+    const reqBudget = defBudget.maxTokens !== undefined || defBudget.maxCostUsd !== undefined ? { maxTokens: lower(spec.budget?.maxTokens, defBudget.maxTokens), maxCostUsd: lower(spec.budget?.maxCostUsd, defBudget.maxCostUsd) } : spec.budget;
     const granted = clampChild(
-      { tools: spec.tools ?? base.map((t) => t.name), mode: spec.mode ?? defMode, roots: spec.roots, domains: spec.domains, profile: spec.profile ?? def?.profile, budget: spec.budget },
+      { tools: spec.tools ?? base.map((t) => t.name), mode: spec.mode ?? defMode, roots: spec.roots, domains: spec.domains, profile: spec.profile ?? def?.profile, budget: reqBudget },
       { tools: this.baseToolNames, mode: this.policy.mode, roots: [this.workspace, ...this.policy.opts.additionalDirectories], domains: parentDomains, profiles: Object.keys(this.config.profiles), remaining: this.remainingBudget() },
     );
     // a requested tool name the type's set does not have is not added either: the child gets (type set) ∩ (request) ∩ (parent)
@@ -2939,9 +3020,13 @@ export class Agent {
     const role = spec.role ?? def?.systemPrompt ?? (type === 'explore' ? EXPLORE_ROLE : type === 'validator' ? VALIDATOR_ROLE : GENERAL_ROLE);
     const n = ++this.subSeq;
     let wt: Worktree | undefined;
+    let iso: ReturnType<typeof makeIsolation> | undefined;
     if (spec.isolation === 'worktree') {
       wt = await createWorktree(this.workspace, `${this.sessionId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}-${n}-${shortId()}`, spec.fromBranch);
       this.worktrees.add(wt);
+      // v1.8 F024: the child's commands and writes are pinned to its own worktree (+ its own temp directory); the main
+      // checkout and every other worktree are read-only or invisible to it (sandbox) and hard-denied (policy)
+      iso = makeIsolation({ worktreeRoot: wt.root, workspace: wt.path, repoRoot: wt.repoRoot, branch: wt.branch, parent: isolationOf(this.config) ?? this.policy.opts.isolation });
     }
     const workspace = wt?.path ?? this.workspace;
     // own policy when it must differ (worktree root, a stricter mode, fewer roots, write restrictions)
@@ -2961,11 +3046,14 @@ export class Agent {
     // T323: a child that can leave plan mode (exit_plan_mode) always gets its own policy: approving ITS plan switches
     // the child to acceptEdits, never the parent (with a shared policy the parent session left plan mode too)
     const narrow = !!wt || planExit || (granted.mode !== undefined && granted.mode !== this.policy.mode) || granted.roots !== undefined || writeOnly !== undefined;
-    const policy = narrow ? this.policyFor(workspace, { mode: granted.mode, roots: rootDirs ?? (granted.roots ? [] : undefined), writeOnly, planExit }) : this.shared.policy;
+    const policy = narrow ? this.policyFor(workspace, { mode: granted.mode, roots: rootDirs ?? (granted.roots ? [] : undefined), writeOnly, planExit, isolation: iso }) : this.shared.policy;
     // config: a child never runs longer, or reaches more domains, than its parent
     const defTurns = Number(def?.meta?.maxTurns);
-    const turns = Math.min(this.config.agent.maxTurns, spec.maxTurns ?? Infinity, Number.isFinite(defTurns) && defTurns > 0 ? defTurns : Infinity);
+    // v1.8 F021: never more turns than this agent has left in its run (at least one, so the child can answer)
+    const turnsLeft = this.running ? Math.max(1, this.config.agent.maxTurns - this.stats.turns) : this.config.agent.maxTurns;
+    const turns = Math.min(this.config.agent.maxTurns, turnsLeft, spec.maxTurns ?? Infinity, Number.isFinite(defTurns) && defTurns > 0 ? defTurns : Infinity);
     let config = this.config;
+    if (iso) config = withIsolation(config, iso);
     // N18: per-agent hooks: a subset of the parent's (user, managed or approved project hooks), plus hooks
     // an agent definition defines inline only when the user wrote it (user scope) or the project hook is trusted
     const defHooks = metaValue(def?.meta?.hooks);
@@ -3015,6 +3103,11 @@ export class Agent {
       this.emit({ type: 'notice', level: 'warn', message: `${label}: ${c.reason} (S2: a child never gets more than its parent)` });
     }
     if (turns !== this.config.agent.maxTurns) config = { ...config, agent: { ...config.agent, maxTurns: turns } };
+    // v1.8 F021: a one-shot child's own tool-call limit is at most what this agent's subtree has left (it also draws
+    // from every ancestor pool). A teammate outlives the lead's run, so it keeps only the configured limit.
+    const work = spec.member ? [] : this.workPools();
+    const callsLeft = workRemaining(work).toolCalls;
+    if (callsLeft !== undefined && (config.agent.maxToolCalls === undefined || callsLeft < config.agent.maxToolCalls)) config = { ...config, agent: { ...config.agent, maxToolCalls: callsLeft } };
     if (granted.domains) config = { ...config, sandbox: { ...(config.sandbox ?? {}), allowDomains: granted.domains, allowDomainsPreset: [] } };
     // N18: per-agent container backend: the child's commands run in the C2 docker runner with no network. The image
     // is the user's shell.dockerImage, or one listed in agent.containerImages (a project definition cannot pick any image).
@@ -3052,6 +3145,7 @@ export class Agent {
       extensions: [...(this.opts.extensions ?? []), ...(spec.extensions ?? [])],
       role: type === 'custom' || !builtin ? spec.agentType : type,
       budgetPools: [...this.budgetPools(), ...(spec.pools ?? []), ...(pool ? [pool] : [])],
+      workPools: work,
       llm: granted.profile && this.config.profiles[granted.profile] ? new LLMClient(this.tuneProfile(granted.profile), this.log) : type === 'explore' ? this.llmFor('explore') : this.llm,
       // v1.8 F008: a child whose workspace instruction files are data, not instructions (the reviewer: the agent under review may have written them)
       untrustedProject: spec.untrustedProject ?? this.opts.untrustedProject,
@@ -3074,6 +3168,23 @@ export class Agent {
     if (!spec.member) this.activeChildren.add(child);
     // R13: fail closed if the child would have broader authority than this agent
     const broader = broaderThan(child.authority(), this.authority());
+    // v1.8 F022: and never more network (the sandbox allowlist) or a lost worktree isolation
+    const domainsOf = (c: HarnessConfig): string[] | undefined => {
+      try {
+        return sandboxConfig(c).allowDomains;
+      } catch {
+        return undefined;
+      }
+    };
+    const mine = domainsOf(this.config);
+    const theirs = domainsOf(child.config);
+    if (theirs === undefined && mine !== undefined) broader.push('the child sandbox settings are invalid');
+    else if (mine !== undefined && theirs !== undefined) {
+      const extraDomains = theirs.filter((d) => !mine.includes(d) && !mine.includes('*') && (d.includes('*') || !matchDomain(d, mine)));
+      if (extraDomains.length) broader.push(`network domains the parent may not reach: ${extraDomains.join(', ')}`);
+    }
+    const myIso = this.policy.opts.isolation;
+    if (myIso && !child.policy.opts.isolation) broader.push(`the parent works in its own ${myIso.label}; the child would not be isolated`);
     if (broader.length) {
       this.activeChildren.delete(child);
       if (wt) {
@@ -3152,11 +3263,11 @@ export class Agent {
   }
 
   /** A permission policy like this agent's but rooted at another workspace (worktree children). */
-  private policyFor(workspace: string, narrow: { mode?: PermissionMode; roots?: string[]; writeOnly?: string[]; planExit?: boolean } = {}): PermissionPolicy {
+  private policyFor(workspace: string, narrow: { mode?: PermissionMode; roots?: string[]; writeOnly?: string[]; planExit?: boolean; isolation?: WorktreeIsolation } = {}): PermissionPolicy {
     const o = this.policy.opts;
     // N18: roots and write globs only ever narrow (clampChild already removed anything outside the parent's)
     const writeOnly = narrow.writeOnly ? (o.writeOnly ? narrow.writeOnly.filter((g) => o.writeOnly!.includes(g)) : [...narrow.writeOnly]) : o.writeOnly ? [...o.writeOnly] : undefined;
-    const p = new PermissionPolicy({ ...o, workspace, allow: [...o.allow], deny: [...o.deny], ask: [...(o.ask ?? [])], protectedPaths: [...o.protectedPaths], additionalDirectories: narrow.roots ? [...narrow.roots] : [...o.additionalDirectories], writeOnly });
+    const p = new PermissionPolicy({ ...o, workspace, allow: [...o.allow], deny: [...o.deny], ask: [...(o.ask ?? [])], protectedPaths: [...o.protectedPaths], additionalDirectories: narrow.roots ? [...narrow.roots] : [...o.additionalDirectories], writeOnly, ...(narrow.isolation ?? o.isolation ? { isolation: narrow.isolation ?? o.isolation } : {}) });
     // R13: the child follows the parent's mode (a parent switched to plan mid-run narrows its running children too)
     const parent = this.policy;
     // and can narrow itself, never widen past the parent.

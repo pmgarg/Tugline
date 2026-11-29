@@ -1,0 +1,26 @@
+{
+  "F023": {
+    "status": "fixed",
+    "files": ["src/core/context/mergeQueue.ts", "src/core/context/worktree.ts", "src/core/context/worktreeBoard.ts", "src/core/sandbox/isolation.ts", "src/core/sandbox/index.ts", "src/core/agent/agent.ts", "test/worktree-isolation.test.ts", "test/parity/parity.test.ts", "docs/USER_GUIDE.md", "docs/DESIGN.md"],
+    "tests": [
+      "test/worktree-isolation.test.ts::F023/F024: the merge queue lands one item at a time in submission order",
+      "test/worktree-isolation.test.ts::F023: the merge lock serialises landings across queues and the task board",
+      "test/worktree-isolation.test.ts::F023/F024 [bwrap]: two parallel worktree subagents cannot write the main checkout",
+      "test/worktree-isolation.test.ts::F024 [bwrap]: board card isolation",
+      "test/parity/parity.test.ts::bar: worktree isolation per agent/teammate with a merge queue and per-worktree sandbox roots"
+    ],
+    "note": "Every worktree child (task / workflow item with isolation worktree, teammate, nested subagent) and every board card gets its own sandbox root: sandbox/isolation.ts pins its commands to its worktree plus its own temp dir (TMPDIR, removed with the worktree) through a module-private symbol on a config copy, so another agent sharing a config object can no longer redirect the writable root (workspaceOf race). collectWorktree commits the work (a commit failure now KEEPS the worktree and reports its path instead of deleting it) and submits the branch to the per-repository merge queue (context/mergeQueue.ts) with its commit pinned; worktree_merge lands through the queue: serialised (pump in submission order + cross-process lock shared with Board.merge), conflicts via merge-tree (item and branch kept), dirty-overlap refused (dirty work never touched), verifyBeforeMerge in a scratch worktree per item, compare-and-swap landing, cleanup of scratch worktrees and landed branches; drop:true takes an item out."
+  },
+  "F024": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/index.ts", "src/core/sandbox/isolation.ts", "src/core/permissions/policy.ts", "src/core/context/mergeQueue.ts", "src/core/agent/agent.ts", "test/worktree-isolation.test.ts"],
+    "tests": [
+      "test/worktree-isolation.test.ts::F024 [bwrap]: a member writes only its own worktree and temp",
+      "test/worktree-isolation.test.ts::F024: the permission policy hard-denies an isolated agent",
+      "test/worktree-isolation.test.ts::F024: Seatbelt profile for an isolated member",
+      "test/worktree-isolation.test.ts::F023/F024: the merge queue lands one item at a time in submission order",
+      "test/nesting.test.ts::F024: no child is offered worktree_merge"
+    ],
+    "note": "Under bwrap a member can write only its own worktree and temp: the main checkout (with its .git refs/HEAD) is re-bound read-only after every writable bind, writable extra directories that contain the temp dir or the main checkout are dropped, siblings in the temp dir are invisible behind the tmpfs and board siblings behind the hidden harness home (tested with real bwrap, including the temp dir as an extra directory). Seatbelt gets deny rules for the main checkout and foreign worktree prefixes after the temp-dir allow. The policy hard-denies file-tool and detected shell writes into the main checkout or another worktree in every mode. The queue cannot be skipped or reordered by a member: no child has worktree_merge, the queue has no reorder API (list() returns copies), landing order is the submission sequence, and the pinned commit lands even if the branch is moved afterwards. A failed verification (or an item that changed the check's inputs) blocks only that item; the next lands."
+  }
+}

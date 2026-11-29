@@ -1,0 +1,31 @@
+{
+  "F021": {
+    "status": "fixed",
+    "files": ["src/core/agent/nesting.ts", "src/core/agent/agent.ts", "src/core/agent/workflow/clamp.ts", "src/core/agent/workflow/settings.ts", "src/core/config.ts", "test/workflow.test.ts", "test/teams.test.ts", "test/parity/parity.test.ts", "docs/USER_GUIDE.md", "docs/DESIGN.md"],
+    "tests": [
+      "test/nesting.test.ts::F021: agent.maxSubagentDepth defaults to 3",
+      "test/nesting.test.ts::F021: token budgets are reserved per call in every ancestor pool",
+      "test/nesting.test.ts::F021: tool calls and wall time are pools too",
+      "test/nesting.test.ts::F021: agent.maxToolCalls is carved for the whole subtree",
+      "test/nesting.test.ts::F021: agent.maxWallTimeMs stops the run and every level under it",
+      "test/nesting.test.ts::F021: a child never gets more turns than its parent has left",
+      "test/nesting.test.ts::F021: taint read at depth 3 flows up to the root",
+      "test/workflow.test.ts::N18 AC1 / F021: a depth-3 chain runs and its stats merge into the root",
+      "test/parity/parity.test.ts::bar: nested subagents (depth > 1) with S2 narrowing and inherited budgets"
+    ],
+    "note": "agent.maxSubagentDepth (default 3, clamped 1..5; the legacy agent.maxDepth still counts, the lower wins) bounds nesting in Agent.spawnChild; config.ts clampAgentLimitsLayer (in clampProjectLayer and noProjectLoosening) lets a project only lower it and agent.maxToolCalls / agent.maxWallTimeMs. Budgets are carved from what the parent has left: tokens/cost through the existing BudgetPools (worst case reserved in every ancestor pool per call; agent definitions may cap maxTokens/maxCostUsd), tool calls and wall time through new WorkPools (nesting.ts: charged to every level synchronously, refused when out; the earliest deadline aborts that agent's subtree only and ends as a budget stop), turns = min(config, definition, parent's turns left). Taint flows down at spawn and to running children, and up; abort cascades through activeChildren; results flow up as before. The in-product reviewer stays root-only. The depth refusal text is actionable (do it yourself; the user can raise the limit up to 5)."
+  },
+  "F022": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "src/core/agent/nesting.ts", "test/nesting.test.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022: bash excluded at the root is unreachable at depth 3",
+      "test/nesting.test.ts::F022: at depth 2 and 3 a child keeps the root plan mode",
+      "test/nesting.test.ts::F022: a depth-3 ask reaches the human",
+      "test/nesting.test.ts::F022: budget exhaustion at depth 3 stops only that branch",
+      "test/nesting.test.ts::F022: aborting the root cancels every level",
+      "test/nesting.test.ts::F024: no child is offered worktree_merge"
+    ],
+    "note": "Every level is narrowed to its parent (tools = type set ∩ request ∩ parent baseToolNames, which already exclude --allowed-tools/--exclude-tools, outright denies and disallowedTools; mode by the S2 partial order; roots, write globs, domains, profile, hooks clamped and journaled). The R13 backstop (broaderThan) now also refuses a child whose sandbox domain allowlist is wider than the parent's or that would lose the parent's worktree isolation. No child gets worktree_merge. Approvals only reach the human through the root UI; a child's own text or plan exit never approves anything (headless: denial). Depth beyond the cap is a typed depth_limit refusal with an actionable message. Tested at depth 2 and 3 through task, workflow_run and team_create."
+  }
+}

@@ -44,6 +44,8 @@ import { recordSecurityEvent } from '../permissions/audit.js';
 import { commandWrapperFor } from '../tools/shell.js';
 import { wrapUntrusted } from '../util/untrusted.js';
 import { runTreeCheck, type TreeCheckResult } from './worktreeCheck.js';
+import { withMergeLock } from './mergeQueue.js';
+import { makeIsolation, withIsolation } from '../sandbox/isolation.js';
 import {
   assertContained,
   assertNoLocalProgramConfig,
@@ -476,6 +478,9 @@ export class Board extends EventEmitter {
     const { Journal } = await import('../agent/journal.js');
     let cfg: HarnessConfig = c.profile && this.config.profiles[c.profile] ? { ...this.config, profile: c.profile } : this.config;
     if (o.maxTurns) cfg = { ...cfg, agent: { ...cfg.agent, maxTurns: o.maxTurns } };
+    // v1.8 F024: the card's agent writes only its own worktree and temp directory: the main checkout and the other
+    // cards' worktrees are read-only or hidden in its sandbox, and its policy hard-denies writes there
+    cfg = withIsolation(cfg, makeIsolation({ worktreeRoot: c.worktree!, workspace: ws, repoRoot: this.repo, branch: c.branch, extraReadOnly: [this.root] }));
     let lastActivity = 0;
     let unanswered = 0;
     const agent = await Agent.create({
@@ -693,6 +698,11 @@ export class Board extends EventEmitter {
    * verify in a scratch worktree at HEAD (harness check) → merge into the user's branch → cleanup.
    */
   async merge(id: string, o: { ui?: BoardUI; force?: boolean; message?: string; signal?: AbortSignal } = {}): Promise<MergeOutcome> {
+    // v1.8 F023: one landing at a time per repository: board merges and the agents' merge queue share one lock
+    return withMergeLock(this.config, this.repo, () => this.mergeLocked(id, o));
+  }
+
+  private async mergeLocked(id: string, o: { ui?: BoardUI; force?: boolean; message?: string; signal?: AbortSignal }): Promise<MergeOutcome> {
     let c = this.get(id);
     if (this.running.has(c.id)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is still running` };
     if (!['review', 'conflict', 'failed', 'interrupted'].includes(c.state)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is ${c.state}` };
@@ -844,6 +854,7 @@ export class Board extends EventEmitter {
       const real = assertContained(this.root, c.worktree); // never delete outside the root, whatever the board file says
       await this.git(this.repo, ['worktree', 'remove', '--force', real]).catch(() => undefined);
       if (fs.existsSync(real)) fs.rmSync(real, { recursive: true, force: true });
+      if (fs.existsSync(`${real}.tmp`)) fs.rmSync(assertContained(this.root, `${real}.tmp`), { recursive: true, force: true });
     }
     await this.git(this.repo, ['worktree', 'prune']).catch(() => undefined);
     if (!o.keepBranch) await this.git(this.repo, ['branch', '-D', c.branch]).catch(() => undefined);

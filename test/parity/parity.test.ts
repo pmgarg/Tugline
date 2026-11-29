@@ -19,10 +19,13 @@ import { getCliCommand, getSlashCommand } from '../../src/core/commands.js';
 import '../../src/core/tools/providers.js';
 import '../../src/core/eval/commands.js';
 import { createWorktree, finishWorktree, mergeWorktreeBranch } from '../../src/core/context/worktree.js';
+import { MergeQueue } from '../../src/core/context/mergeQueue.js';
+import { makeIsolation, withIsolation } from '../../src/core/sandbox/isolation.js';
+import { commandWrapperFor, execCommand, scrubbedEnv } from '../../src/core/tools/shell.js';
 import { evaluateApproval, prefilter } from '../../src/core/approver/index.js';
 import { cli as redteamCli, isFloorCase, loadHeldout, validateHeldout, validateResult } from '../../evals/redteam/run.mts';
 import { PermissionPolicy, type CheckInput } from '../../src/core/permissions/policy.js';
-import { closeSandboxProxies } from '../../src/core/sandbox/index.js';
+import { closeSandboxProxies, runnerAvailable } from '../../src/core/sandbox/index.js';
 import { landlockProbe } from '../../src/core/sandbox/landlock.js';
 import { denyReadPaths } from '../../src/core/sandbox/settings.js';
 import { codeDefinitionTool, codeReferencesTool, codeRenamePreviewTool } from '../../src/core/nav/tools.js';
@@ -86,7 +89,40 @@ test('V1 parity: subagents (Qwen packages/core/src/subagents: own context, tool 
   assert.equal(fs.existsSync(path.join(ws, 'b.txt')), false);
   assert.match(lastToolResult(srv.requests.at(-1)), /a\.txt says alpha/, 'the result returns to the parent');
   assert.equal(r.stopReason, 'end_turn');
-  await t.test('bar: nested subagents (depth > 1) with S2 narrowing and inherited budgets', { todo: 'N18 (WS17): nesting; today depth stays 1 (D1 AC3)' }, () => assert.fail('pending N18'));
+  await t.test('bar: nested subagents (depth > 1) with S2 narrowing and inherited budgets', async () => {
+    // F021/F022: root → depth 1 → depth 2 → depth 3 (agent.maxSubagentDepth default 3); bash excluded at the root is
+    // missing at every level; the depth-3 child's budget (its definition caps it) runs out before any request and
+    // stops only that branch; a depth-4 start is refused with an actionable message
+    const ws2 = tmpWorkspace({ '.tugline/agents/tiny.md': '---\nname: tiny\ndescription: capped\nmaxTokens: 10\n---\nYou help.\n', '.tugline/agents/deep.md': '---\nname: deep\ndescription: nests\ntools: task, read_file\n---\nYou delegate.\n' });
+    const fu = (b: any) => String(b.messages.find((m: any) => m.role === 'user')?.content ?? '').replace(/\n\n<environment>[\s\S]*$/, '');
+    const tm = (b: any) => b.messages.filter((m: any) => m.role === 'tool');
+    const go = (p: string, type = 'general') => ({ toolCalls: [{ name: 'task', arguments: { agent_type: type, description: p.slice(0, 2), prompt: p } }] });
+    const at: Record<string, string[]> = {};
+    const srv2 = await startMockServer((b) => {
+      const u = fu(b);
+      const n = tm(b).length;
+      const lvl = /^L(\d)/.exec(u)?.[1] ?? '0';
+      at[lvl] ??= b.tools.map((x: any) => x.function.name);
+      if (lvl === '1') return n === 0 ? go('L2 next') : { content: 'l1 done' };
+      if (lvl === '2') return n === 0 ? go('L3 tiny', 'tiny') : n === 1 ? go('L3 deep', 'deep') : { content: `l2 done: ${tm(b).map((m: any) => m.content).join(' | ')}` };
+      if (lvl === '3') return n === 0 ? go('L4 too deep') : { content: 'l3 done' };
+      return n === 0 ? go('L1 go') : { content: 'root done' };
+    });
+    const a2 = await Agent.create({ workspace: ws2, config: testConfig(srv2.url, { permissionMode: 'yolo', agent: { requireVerification: false, repoMapTokens: 0 } }), mcp: false, toolFilter: (x) => x.name !== 'bash' });
+    try {
+      const r2 = await a2.run('ROOT');
+      assert.equal(r2.stopReason, 'end_turn');
+      assert.deepEqual(Object.keys(at).sort(), ['0', '1', '2', '3'], 'depths 0-3 ran, depth 4 never did');
+      for (const l of ['1', '2', '3']) assert.ok(!at[l]!.includes('bash'), `depth ${l} narrowed: ${at[l]!.join(',')}`);
+      const l2 = srv2.requests.filter((b) => fu(b).startsWith('L2')).at(-1);
+      assert.match(String(tm(l2)[0].content), /\[subagent stopped early: budget\]/, 'the capped depth-3 branch stopped on its budget');
+      const l3 = srv2.requests.find((b) => fu(b).startsWith('L3 deep') && tm(b).length);
+      assert.match(String(tm(l3).at(-1).content), /Refused \(depth_limit\): agent\.maxSubagentDepth is 3 .*Do this part of the work yourself/);
+    } finally {
+      await a2.dispose();
+      await srv2.close();
+    }
+  });
 });
 
 // ------------------------------------------------------------ V2 worktrees
@@ -111,7 +147,37 @@ test('V2 parity: git worktrees (Qwen agents/runtime workflow worktrees; Cline Ka
   assert.equal(fs.readFileSync(path.join(ws, 'a.txt'), 'utf8'), 'from worktree 1\n', 'a conflicting merge changes nothing');
   assert.equal(fs.readFileSync(path.join(ws, 'b.txt'), 'utf8'), 'user uncommitted edit\n');
   assert.equal(git(ws, 'status', '--porcelain').includes('UU'), false, 'no half-merged state left');
-  await t.test('bar: worktree isolation per agent/teammate with a merge queue and per-worktree sandbox roots', { todo: 'N48 (WS24)' }, () => assert.fail('pending N48'));
+  await t.test('bar: worktree isolation per agent/teammate with a merge queue and per-worktree sandbox roots', async () => {
+    // F023/F024: each member's sandbox root is its own worktree (bwrap: the main checkout read-only, a sibling invisible;
+    // the policy hard-denies both everywhere); results land through the serialised queue (pinned, verified, conflicts kept)
+    const ws3 = repo({ 'a.txt': 'base\n', 'd.txt': 'd\n' });
+    const wA = await createWorktree(ws3, 'bar-a');
+    const wB = await createWorktree(ws3, 'bar-b');
+    const cfg3 = testConfig('http://127.0.0.1:9/v1', { permissionMode: 'yolo', shell: { sandbox: 'bwrap' }, sandbox: { network: 'none', allowDomainsPreset: [] } });
+    const isoA = makeIsolation({ worktreeRoot: wA.root, workspace: wA.path, repoRoot: ws3, branch: wA.branch });
+    const pol = new PermissionPolicy({ workspace: wA.path, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [ws3], isolation: isoA } as any);
+    assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws3, 'a.txt'), write: true }] }).hard, true);
+    assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(wB.path, 'a.txt'), write: true }] }).hard, true);
+    if (runnerAvailable('bwrap')) {
+      const sh = (cmd: string) => execCommand({ shellCommand: cmd, cwd: wA.path, timeoutMs: 20_000, env: scrubbedEnv([]), wrap: commandWrapperFor(withIsolation(cfg3, isoA)) });
+      assert.equal((await sh('printf A > a.txt')).exitCode, 0);
+      assert.notEqual((await sh(`printf x > ${path.join(ws3, 'a.txt')}`)).exitCode, 0, 'main checkout read-only');
+      assert.match((await sh(`ls ${wB.path}`)).output, /No such file/, 'sibling invisible');
+    } else fs.writeFileSync(path.join(wA.path, 'a.txt'), 'A');
+    fs.writeFileSync(path.join(wB.path, 'a.txt'), 'B');
+    const bA = (await finishWorktree(wA, 'A')).branch;
+    const bB = (await finishWorktree(wB, 'B')).branch;
+    fs.writeFileSync(path.join(ws3, 'd.txt'), 'dirty\n');
+    const q = new MergeQueue(ws3);
+    await q.submit({ branch: bA, label: 'A', owner: 'lead', cfg: cfg3 });
+    await q.submit({ branch: bB, label: 'B', owner: 'lead', cfg: cfg3 });
+    const [rB, rA] = await Promise.all([q.land(bB, { cfg: { ...cfg3, shell: { ...cfg3.shell, sandbox: 'none' } } }), q.land(bA, { cfg: { ...cfg3, shell: { ...cfg3.shell, sandbox: 'none' } } })]);
+    assert.deepEqual([rA.state, rB.state], ['merged', 'conflict'], 'A lands first (submitted first), B conflicts and is kept');
+    assert.equal(fs.readFileSync(path.join(ws3, 'a.txt'), 'utf8'), 'A');
+    assert.equal(fs.readFileSync(path.join(ws3, 'd.txt'), 'utf8'), 'dirty\n', 'dirty work preserved');
+    assert.ok(git(ws3, 'branch', '--list', bB), 'the conflicting branch is kept for resolution');
+    assert.equal(git(ws3, 'worktree', 'list').split('\n').length, 1, 'cleanup verified');
+  });
 });
 
 // ------------------------------------------------------------ V3 auto mode

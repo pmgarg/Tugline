@@ -20,6 +20,7 @@ import { ToolError, type ToolDef } from '../tools/types.js';
 import { commandWrapperFor, type CommandWrap } from '../tools/shell.js';
 import { safeGit } from './worktreeGit.js';
 import { noteHarnessWrite } from '../permissions/harnessWrites.js';
+import { describeQueue, mergeQueueFor } from './mergeQueue.js';
 
 /** F18 (v1.2): git metadata the harness itself changes when it collects or removes a worktree; the R1 guard adopts it. */
 function noteGitMetadata(repoRoot: string): void {
@@ -134,9 +135,11 @@ export async function finishWorktree(wt: Worktree, message: string): Promise<Wor
       await git(wt.root, [...pin, ...IDENT, 'commit', '--no-verify', '-q', '-m', message.slice(0, 200) || 'Tugline subagent work']);
       committed = true;
     }
-  } finally {
-    await removeWorktree(wt);
+  } catch (e) {
+    // v1.8 F023: the work could not be committed: never delete it. The worktree stays where it is, for the user.
+    throw new ToolError(`the child's changes could not be committed on ${wt.branch}, so its worktree was KEPT at ${wt.root} (nothing was lost; commit or copy the work from there, then remove it with \`git worktree remove\`): ${(e as Error).message}`);
   }
+  await removeWorktree(wt);
   const diffStat = committed ? (await git(wt.repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--stat', `${wt.base}..${wt.branch}`])).trim() : '(no changes)';
   if (!committed) await git(wt.repoRoot, ['branch', '-D', wt.branch]).catch(() => undefined);
   noteGitMetadata(wt.repoRoot);
@@ -147,6 +150,8 @@ export async function removeWorktree(wt: Pick<Worktree, 'root' | 'repoRoot'> & {
   // F1: with tampered metadata git must not look inside: delete the directory and prune
   if (worktreeMetadataIntact(wt)) await git(wt.repoRoot, ['worktree', 'remove', '--force', wt.root]).catch(() => undefined);
   if (fs.existsSync(wt.root)) fs.rmSync(wt.root, { recursive: true, force: true });
+  // v1.8 F024: the member's own temp directory (sandbox/isolation.ts) goes with its worktree
+  fs.rmSync(`${wt.root}.tmp`, { recursive: true, force: true });
   await git(wt.repoRoot, ['worktree', 'prune']).catch(() => undefined);
   noteGitMetadata(wt.repoRoot);
 }
@@ -175,27 +180,43 @@ export async function mergeWorktreeBranch(workspace: string, branch: string, opt
   }
 }
 
-export const worktreeMergeTool: ToolDef<{ branch: string; delete_branch?: boolean }> = {
+export const worktreeMergeTool: ToolDef<{ branch: string; delete_branch?: boolean; drop?: boolean }> = {
   name: 'worktree_merge',
   kind: 'execute',
-  description: 'Merge the branch produced by a task that ran with isolation "worktree" (oh/<id>) into the current branch. Review the diff stat first. Conflicts abort the merge and leave the working tree unchanged.',
+  description:
+    'Land the branch produced by a task, workflow item or teammate that ran with isolation "worktree" (oh/<id>) through the merge queue: conflicts and overlaps with uncommitted changes are detected without touching your tree (the branch is kept for resolution), and the merged result is verified with the project check before it lands. Several calls land one at a time, in the order the work was submitted. Review the diff stat first. drop: take the branch out of the queue (the branch is kept).',
   parameters: {
     type: 'object',
     properties: {
       branch: { type: 'string', description: 'oh/<id> branch from the task result' },
-      delete_branch: { type: 'boolean', description: 'Delete the branch after a successful merge (default true)' },
+      delete_branch: { type: 'boolean', description: 'Delete the branch after it landed (default true)' },
+      drop: { type: 'boolean', description: 'Take the branch out of the merge queue instead of landing it' },
     },
     required: ['branch'],
   },
-  title: (a) => `Merge ${a.branch}`,
+  title: (a) => `${a.drop ? 'Drop' : 'Merge'} ${a.branch}`,
   // Described to the policy as the command it is, so it asks like any git command.
   permissionInput: (a) => ({ command: `git merge --no-ff ${String(a.branch ?? '')}` }),
   validate(a) {
     if (!validBranch(String(a.branch ?? ''))) throw new ToolError(`only harness branches (oh/<id>) can be merged with this tool; got "${a.branch}"`);
   },
   async run(a, ctx) {
-    const r = await mergeWorktreeBranch(ctx.workspace, String(a.branch), { deleteBranch: a.delete_branch, wrap: commandWrapperFor(ctx.config), scrub: ctx.config.shell.scrubEnv });
-    return { output: r.output || `Merged ${a.branch}.`, isError: !r.merged };
+    const branch = String(a.branch);
+    const repoRoot = await repoRootOf(ctx.workspace);
+    const q = mergeQueueFor(repoRoot);
+    if (a.drop === true) {
+      const d = q.drop(branch);
+      return { output: d ? `${d.message}\n${describeQueue(q.list())}` : `${branch} is not waiting in the merge queue`, isError: !d };
+    }
+    try {
+      await git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+    } catch {
+      if (!q.find(branch)) throw new ToolError(`no branch ${branch}`);
+    }
+    // a branch made outside a collected child (by hand) joins the queue now, at its end
+    if (!q.find(branch)) await q.submit({ branch, label: 'branch', owner: ctx.sessionId, cfg: ctx.config });
+    const it = await q.land(branch, { cfg: ctx.config, wrap: commandWrapperFor(ctx.config), signal: ctx.signal, keepBranch: a.delete_branch === false });
+    return { output: `${it.message ?? it.state}\n${describeQueue(q.list())}`, isError: it.state !== 'merged' };
   },
 };
 
