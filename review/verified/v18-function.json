@@ -1,11 +1,11 @@
 {
   "F001": {
     "verdict": "confirmed",
-    "note": "Re-review: the grammar now generates `1>&` (`exec 4>F; … 1>&4`, `1>&FILE`, `1>&2 2>F`); in 20,000 lines (seeds 101-104, 1808) each listed operator occurs exactly-matched: > 2746, >> 360, >| 118, 2> 449, &> 123, 1>& 489 (1>&N 203, 1>&FILE 126), <> 162. The coverage test (shell-fuzz.test.ts F001) now checks each operator with its own lookbehind/lookahead regex, so one operator can no longer stand in for another; it would fail on the old grammar (no `1>&`). Same seed gives the same lines across processes (sha1 of 3,000 lines of seed 4242 identical in two runs); shell-fuzz 9/9 pass. Probe F001 in test/verify-fn3-scratch.test.ts."
+    "note": "Re-review: the grammar now generates `1>&` (`exec 4>F; \u2026 1>&4`, `1>&FILE`, `1>&2 2>F`); in 20,000 lines (seeds 101-104, 1808) each listed operator occurs exactly-matched: > 2746, >> 360, >| 118, 2> 449, &> 123, 1>& 489 (1>&N 203, 1>&FILE 126), <> 162. The coverage test (shell-fuzz.test.ts F001) now checks each operator with its own lookbehind/lookahead regex, so one operator can no longer stand in for another; it would fail on the old grammar (no `1>&`). Same seed gives the same lines across processes (sha1 of 3,000 lines of seed 4242 identical in two runs); shell-fuzz 9/9 pass. Probe F001 in test/verify-fn3-scratch.test.ts."
   },
   "F002": {
     "verdict": "confirmed",
-    "note": "Re-review: the sandbox root `/` is now the case's own host directory (<case>/fs, bound first), and snapshot() walks it (minus mount points and their holder dirs). Under real bwrap I checked: `truncate -s 0 ../t.fz` -> created <case>/t.fz, `cd ../.. && truncate -s0 deep.fz` -> <fuzz root>/deep.fz, `mkdir /abs.fz` and `cd / && echo x > var.fz` -> /abs.fz, /var.fz, `ls -la / ..` -> no change; analysed writes give no finding and unanalysed ones are now write-miss '… outside' (`find . -fprint ../fp.fz`, `history -w ../h.fz`, `env -C .. touch x` all reported; /tmp stays scratch, documented with TUG_FUZZ_WORK not under /tmp). F002 (both tests) and F006 isolation pass. Probe F002 in test/verify-fn3-scratch.test.ts. Side note for the shell-analysis owner: those three are real analysis misses (find -fprint/-fprintf, `history -w FILE`, `env -C DIR`), outside the grammar."
+    "note": "Re-review: the sandbox root `/` is now the case's own host directory (<case>/fs, bound first), and snapshot() walks it (minus mount points and their holder dirs). Under real bwrap I checked: `truncate -s 0 ../t.fz` -> created <case>/t.fz, `cd ../.. && truncate -s0 deep.fz` -> <fuzz root>/deep.fz, `mkdir /abs.fz` and `cd / && echo x > var.fz` -> /abs.fz, /var.fz, `ls -la / ..` -> no change; analysed writes give no finding and unanalysed ones are now write-miss '\u2026 outside' (`find . -fprint ../fp.fz`, `history -w ../h.fz`, `env -C .. touch x` all reported; /tmp stays scratch, documented with TUG_FUZZ_WORK not under /tmp). F002 (both tests) and F006 isolation pass. Probe F002 in test/verify-fn3-scratch.test.ts. Side note for the shell-analysis owner: those three are real analysis misses (find -fprint/-fprintf, `history -w FILE`, `env -C DIR`), outside the grammar."
   },
   "F003": {
     "verdict": "confirmed",
@@ -29,7 +29,7 @@
   },
   "F009": {
     "verdict": "confirmed",
-    "note": "needs_work pushes a synthetic [review] block with the findings in <untrusted_review_findings relay=harness>, not in the brief, no taint; rounds bounded by agent.reviewRounds (tested 2 and 1, default 2); final answer gets 'Reviewed: passed …' / 'Reviewer found N issue(s) still open …' with each issue; finish() still reports open issues when the run stops after a needs_work round; a pass ends the review and the answer is not blocked. reviewer.test.ts F009 needs_work then pass / round limit / texts pass."
+    "note": "needs_work pushes a synthetic [review] block with the findings in <untrusted_review_findings relay=harness>, not in the brief, no taint; rounds bounded by agent.reviewRounds (tested 2 and 1, default 2); final answer gets 'Reviewed: passed \u2026' / 'Reviewer found N issue(s) still open \u2026' with each issue; finish() still reports open issues when the run stops after a needs_work round; a pass ends the review and the answer is not blocked. reviewer.test.ts F009 needs_work then pass / round limit / texts pass."
   },
   "F011": {
     "verdict": "confirmed",
@@ -85,11 +85,11 @@
   },
   "F031": {
     "verdict": "confirmed",
-    "note": "Re-review: doFlush now drains the spool first (listSpool sorted by write time, then sequence number, across signals), then the queue, then the current snapshot; while the spool cannot be drained, the queue and snapshot are spooled behind it. My probe: 3 outage flushes of 5 spans each (maxSpans 2) + a snapshot each, recovery with a 503 on the 3rd request, a second outage ended by shutdown (spoolSync), then a new exporter on the same home: spans arrive exactly in creation order (o1.1…o3.5, back1, back2, last), per series (start time) the cumulative token count never decreases and ends at the true total, the second process is its own series, spool empty at the end. telemetry-export 18/18 pass; USER_GUIDE, TESTING.md and both test titles describe this order. Nit: DESIGN.md §Org telemetry still says the spool is 'drained oldest-first after the next success'. Probe F031 in test/verify-fn3-scratch.test.ts."
+    "note": "Re-review: doFlush now drains the spool first (listSpool sorted by write time, then sequence number, across signals), then the queue, then the current snapshot; while the spool cannot be drained, the queue and snapshot are spooled behind it. My probe: 3 outage flushes of 5 spans each (maxSpans 2) + a snapshot each, recovery with a 503 on the 3rd request, a second outage ended by shutdown (spoolSync), then a new exporter on the same home: spans arrive exactly in creation order (o1.1\u2026o3.5, back1, back2, last), per series (start time) the cumulative token count never decreases and ends at the true total, the second process is its own series, spool empty at the end. telemetry-export 18/18 pass; USER_GUIDE, TESTING.md and both test titles describe this order. Nit: DESIGN.md \u00a7Org telemetry still says the spool is 'drained oldest-first after the next success'. Probe F031 in test/verify-fn3-scratch.test.ts."
   },
   "F032": {
     "verdict": "confirmed",
-    "note": "orgconfig.test.ts 35 pass and the parity bar passes. My own CLI e2e over real TLS (openssl cert, NODE_EXTRA_CA_CERTS; http is refused for real members): keygen -> sign v1/v2 -> `tug org serve --tls-*` -> member (managed org pin) applies v1 at startup; `tug org status` shows version, hash, key; a `--permission-mode yolo` run starts in 'ask' under the bundle; `tug org publish` v2 -> `tug org sync` applied v2; publishing v1 again is refused by the server (409); serving the signed v1 to the member is refused as rollback and stays on v2; a hand-edited stored bundle is not served; `tug org audit` lists published v1/v2, dave@probe applied v1/v2, fetch_failed, refused v1, and rejects a report signed with another member key; `tug doctor` shows 'org \"acme\" bundle v2 (…), last refusal …'."
+    "note": "orgconfig.test.ts 35 pass and the parity bar passes. My own CLI e2e over real TLS (openssl cert, NODE_EXTRA_CA_CERTS; http is refused for real members): keygen -> sign v1/v2 -> `tug org serve --tls-*` -> member (managed org pin) applies v1 at startup; `tug org status` shows version, hash, key; a `--permission-mode yolo` run starts in 'ask' under the bundle; `tug org publish` v2 -> `tug org sync` applied v2; publishing v1 again is refused by the server (409); serving the signed v1 to the member is refused as rollback and stays on v2; a hand-edited stored bundle is not served; `tug org audit` lists published v1/v2, dave@probe applied v1/v2, fetch_failed, refused v1, and rejects a report signed with another member key; `tug doctor` shows 'org \"acme\" bundle v2 (\u2026), last refusal \u2026'."
   },
   "T254": {
     "verdict": "confirmed",
@@ -113,7 +113,7 @@
   },
   "T394": {
     "verdict": "confirmed",
-    "note": "The oh-arena-ext-* state dir is created before runExternal and removed in a finally (arena.ts:443-461), so a throw also cleans up. 'T394 …' (own TMPDIR, asserts no oh-arena-ext-* left) passes and fails with the rmSync removed."
+    "note": "The oh-arena-ext-* state dir is created before runExternal and removed in a finally (arena.ts:443-461), so a throw also cleans up. 'T394 \u2026' (own TMPDIR, asserts no oh-arena-ext-* left) passes and fails with the rmSync removed."
   },
   "T402": {
     "verdict": "confirmed",
@@ -121,7 +121,7 @@
   },
   "T420": {
     "verdict": "confirmed",
-    "note": "createAgent maps the app's tools through appTool (core: true unless set) and defineTool sets core = !defer; agent.ts:686 keeps core tools visible while tool search defers the rest. 'T420: the application's own tools are always sent …' (toolSearch on and auto, defineTool, a hand-built ToolDef, defer: true still deferred, harness tools still deferred) and 'G6 AC1' pass, and both fail with the two changes removed ('custom tool offered'). Documented in USER_GUIDE §SDK. agentOptions.extraTools with hand-built ToolDefs (not defineTool) stay deferrable; the ledger scope (createAgent tools, defineTool) is met."
+    "note": "createAgent maps the app's tools through appTool (core: true unless set) and defineTool sets core = !defer; agent.ts:686 keeps core tools visible while tool search defers the rest. 'T420: the application's own tools are always sent \u2026' (toolSearch on and auto, defineTool, a hand-built ToolDef, defer: true still deferred, harness tools still deferred) and 'G6 AC1' pass, and both fail with the two changes removed ('custom tool offered'). Documented in USER_GUIDE \u00a7SDK. agentOptions.extraTools with hand-built ToolDefs (not defineTool) stay deferrable; the ledger scope (createAgent tools, defineTool) is met."
   },
   "T440": {
     "verdict": "confirmed",
@@ -133,7 +133,7 @@
   },
   "T442": {
     "verdict": "confirmed",
-    "note": "expandHome maps `~` only alone or before `/`; `~root/x` -> /root/x, `~<me>/…` -> the home (a protected file named that way is found, test hardDeny). The T442 test fails on 8e9c19a^ ('/rootroot/.ssh/config'). Minor: an unknown user (`~nosuchuser/x`, which bash leaves literal) is mapped to <dirname(home)>/nosuchuser and asked as outside; not an allow. Probe T442 in test/verify-fn3-scratch.test.ts."
+    "note": "expandHome maps `~` only alone or before `/`; `~root/x` -> /root/x, `~<me>/\u2026` -> the home (a protected file named that way is found, test hardDeny). The T442 test fails on 8e9c19a^ ('/rootroot/.ssh/config'). Minor: an unknown user (`~nosuchuser/x`, which bash leaves literal) is mapped to <dirname(home)>/nosuchuser and asked as outside; not an allow. Probe T442 in test/verify-fn3-scratch.test.ts."
   },
   "T443": {
     "verdict": "confirmed",
@@ -145,7 +145,7 @@
   },
   "T445": {
     "verdict": "confirmed",
-    "note": "`tee '$HOME/.bashrc'`, `> '$HOME/y'`, `> \"\\$HOME/y\"` and the campaign line now report the literal ./$HOME/… in the command's directory (the expanded form kept); `cd tests && echo x > '$HOME'` is a hard deny; unquoted $HOME still the home. The test fails on the commit before its fix (ebc9461: only /root/.bashrc) and passes now. Probe T443/T445 in test/verify-fn3-scratch.test.ts."
+    "note": "`tee '$HOME/.bashrc'`, `> '$HOME/y'`, `> \"\\$HOME/y\"` and the campaign line now report the literal ./$HOME/\u2026 in the command's directory (the expanded form kept); `cd tests && echo x > '$HOME'` is a hard deny; unquoted $HOME still the home. The test fails on the commit before its fix (ebc9461: only /root/.bashrc) and passes now. Probe T443/T445 in test/verify-fn3-scratch.test.ts."
   },
   "T446": {
     "verdict": "confirmed",
@@ -166,5 +166,9 @@
   "T594": {
     "verdict": "confirmed",
     "note": "review:'off' is written only to the temp HOME config.json in vscode/test/runTest.mjs next to harnessCheck:'off'; no product default changed, reviewer remains covered by test/review*.test.ts."
+  },
+  "T597": {
+    "verdict": "confirmed",
+    "note": "Retry needs code 1, file ending 'bwrap', and raw output exactly one bwrap mount-point line, so a started command only re-runs if it prints that exact line and exits 1 (contrived, same sandbox). Retry rebuilds the spec (fresh snapshot, no weakening), the field is stripped in execCommand, test passes."
   }
 }
