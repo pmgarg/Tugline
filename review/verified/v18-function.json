@@ -162,5 +162,9 @@
   "F034": {
     "verdict": "confirmed",
     "note": "Independent run at 53dc3f6: parity.test.ts has no todo subtests (line 5 is a comment); parity subtests pass within the full run (3222 pass, 0 fail, 0 todo); USER_GUIDE, DESIGN, TESTING and release notes describe the features (spot-checked by keyword)."
+  },
+  "T594": {
+    "verdict": "confirmed",
+    "note": "review:'off' is written only to the temp HOME config.json in vscode/test/runTest.mjs next to harnessCheck:'off'; no product default changed, reviewer remains covered by test/review*.test.ts."
   }
 }

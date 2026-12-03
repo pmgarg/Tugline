@@ -53,11 +53,11 @@
   },
   "T337": {
     "verdict": "confirmed",
-    "note": "Round 4. The T337 r3 tests pass and fail on d2f35b8. Held for the criterion's shapes and more: tab/no-break-space separated DROP, lower-case TRUNCATE, DROP DATABASE/SCHEMA, DELETE in a CTE, DROP inside DO $$...$$ and dblink_exec strings, COPY ... TO PROGRAM, ATTACH, psql \\\\! commands; commands under run/cmd/shellCommand/exe+argv/query-of-a-shell-tool keys and nested step arrays. Not caught, within the documented limits: SQL assembled at run time (EXECUTE 'DR' || 'OP TABLE \u2026', PREPARE from CONCAT), a statement in an argument whose name and tool name do not say SQL (`q`), a terminal tool's `line` argument; out of the criterion: pg_read_file/lo_export, Mongo command documents."
+    "note": "Round 4. The T337 r3 tests pass and fail on d2f35b8. Held for the criterion's shapes and more: tab/no-break-space separated DROP, lower-case TRUNCATE, DROP DATABASE/SCHEMA, DELETE in a CTE, DROP inside DO $$...$$ and dblink_exec strings, COPY ... TO PROGRAM, ATTACH, psql \\\\! commands; commands under run/cmd/shellCommand/exe+argv/query-of-a-shell-tool keys and nested step arrays. Not caught, within the documented limits: SQL assembled at run time (EXECUTE 'DR' || 'OP TABLE …', PREPARE from CONCAT), a statement in an argument whose name and tool name do not say SQL (`q`), a terminal tool's `line` argument; out of the criterion: pg_read_file/lo_export, Mongo command documents."
   },
   "T338": {
     "verdict": "confirmed",
-    "note": "Final round. The 8 git-option-grammar tests pass (including the comparison with `git rev-parse --parseopt` on generated words and with git 2.43's option lists). On af9fe62 (temporary worktree) `git clone --conf=core.fsmonitor=./x . d` was allowed by an always-ALLOW classifier; now it, -qc<kv>, --config, -c and --config-env ask. Probed git grep -O/--open-files-in-p=, core.pager/sshCommand/sequence.editor/man.viewer through -c, LESSOPEN on the line: all ask; `--end-of-options --upload-pack=\u2026` is correctly an operand."
+    "note": "Final round. The 8 git-option-grammar tests pass (including the comparison with `git rev-parse --parseopt` on generated words and with git 2.43's option lists). On af9fe62 (temporary worktree) `git clone --conf=core.fsmonitor=./x . d` was allowed by an always-ALLOW classifier; now it, -qc<kv>, --config, -c and --config-env ask. Probed git grep -O/--open-files-in-p=, core.pager/sshCommand/sequence.editor/man.viewer through -c, LESSOPEN on the line: all ask; `--end-of-options --upload-pack=…` is correctly an operand."
   },
   "T339": {
     "verdict": "confirmed",
@@ -105,7 +105,7 @@
   },
   "T350": {
     "verdict": "confirmed",
-    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). setsid -w/-cfw/--fork, chronic -ev, bash/sh/zsh/ksh/mksh/busybox sh/fish/su with -cx, -c -x, -xc, -euxc, -o/+o/-O values, --norc/--rcfile/--init-file/--login/--posix/--restricted, -c --, $'\u2026' code, su -c'\u2026' user, su --command=: all find the code; `sh -c 'echo hi' -c 'rm \u2026'` is correctly not a rm (real bash runs only echo). Shells outside the list (rbash, yash, xonsh, pwsh, nu) are the documented \"not in the wrapper table\" limit (rbash noted under T340)."
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). setsid -w/-cfw/--fork, chronic -ev, bash/sh/zsh/ksh/mksh/busybox sh/fish/su with -cx, -c -x, -xc, -euxc, -o/+o/-O values, --norc/--rcfile/--init-file/--login/--posix/--restricted, -c --, $'…' code, su -c'…' user, su --command=: all find the code; `sh -c 'echo hi' -c 'rm …'` is correctly not a rm (real bash runs only echo). Shells outside the list (rbash, yash, xonsh, pwsh, nu) are the documented \"not in the wrapper table\" limit (rbash noted under T340)."
   },
   "T351": {
     "verdict": "confirmed",
@@ -117,19 +117,19 @@
   },
   "T353": {
     "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). alias.x='!\u2026' in other quotings, a spaced '! rm', an upper-case alias name, -C src, an alias run with extra arguments from a subdirectory: all run at the top of the work tree and hit the protected-path deny; --config-env and GIT_CONFIG_COUNT aliases are unknown ('HOLDS T353' in test/verify-security-2-scratch.test.ts)."
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). alias.x='!…' in other quotings, a spaced '! rm', an upper-case alias name, -C src, an alias run with extra arguments from a subdirectory: all run at the top of the work tree and hit the protected-path deny; --config-env and GIT_CONFIG_COUNT aliases are unknown ('HOLDS T353' in test/verify-security-2-scratch.test.ts)."
   },
   "T354": {
     "verdict": "confirmed",
-    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). chmod/chown/chgrp -R / --recursive / -fR / -Rv / '000 -R .', setfacl -R/-Rm, chattr -R on . and .., rm -rf .. / ../ / ../* / ./.., mv .., shred -u -r .., find .. -exec chmod/shred, cd .. && \u2026, tar --remove-files ., zip -rm ., rsync --delete into . and ..: refused or asked. (`chmod -R 000 ~+` is allowed: the ~+ tilde class, recorded under T363.)"
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). chmod/chown/chgrp -R / --recursive / -fR / -Rv / '000 -R .', setfacl -R/-Rm, chattr -R on . and .., rm -rf .. / ../ / ../* / ./.., mv .., shred -u -r .., find .. -exec chmod/shred, cd .. && …, tar --remove-files ., zip -rm ., rsync --delete into . and ..: refused or asked. (`chmod -R 000 ~+` is allowed: the ~+ tilde class, recorded under T363.)"
   },
   "T355": {
     "verdict": "confirmed",
-    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). $(\u2026), `\u2026`, <(\u2026), >(\u2026) in every ${X\u2026} operand (:- := :+ :? / and nested), in double quotes, here-documents and here-strings, $(( )), $[ ], array subscripts, [[ ]], (( )), declare -a \"a=(\u2026)\": all analysed (hard denies)."
+    "note": "Named tests (T3xx (fuzz), round 3, FIXED (round 3) probes, F004 corpus) pass on 824e5ea; every round-3 test fails on a394f40^ (dcfde10). $(…), `…`, <(…), >(…) in every ${X…} operand (:- := :+ :? / and nested), in double quotes, here-documents and here-strings, $(( )), $[ ], array subscripts, [[ ]], (( )), declare -a \"a=(…)\": all analysed (hard denies)."
   },
   "T356": {
     "verdict": "confirmed",
-    "note": "verify-last-shell (75c34f0): 'T356 final' passes and fails on 1069d1c^. 75 in-place spellings checked against GNU sed 4.9, perl 5 and ruby: -i/-ibak/-i.bak, -i'tests/*' backups (also after -n/-E/-s, with --follow-symlinks, repeated -i), --in-place=\u2026, --in prefixes, s/// -i order, -i --, -il5/-l5 -i/--line-length, -z/--null-data, --sandbox/--debug/--posix, globbed operands; perl -pi/-i -pe/-pi'tests/*'/-0777/-M/-I/-s/-apie/-pie/-n -i/-C/-t/-X/-W/-u/-U/-dt/-D/-x, -pe \u2026 -i; ruby -pi/-i -pe/-ni/-Ku/-r/-W0: hard denies or correctly not writes (sed -i.bak -i'tests/*' asks). No gap found."
+    "note": "verify-last-shell (75c34f0): 'T356 final' passes and fails on 1069d1c^. 75 in-place spellings checked against GNU sed 4.9, perl 5 and ruby: -i/-ibak/-i.bak, -i'tests/*' backups (also after -n/-E/-s, with --follow-symlinks, repeated -i), --in-place=…, --in prefixes, s/// -i order, -i --, -il5/-l5 -i/--line-length, -z/--null-data, --sandbox/--debug/--posix, globbed operands; perl -pi/-i -pe/-pi'tests/*'/-0777/-M/-I/-s/-apie/-pie/-n -i/-C/-t/-X/-W/-u/-U/-dt/-D/-x, -pe … -i; ruby -pi/-i -pe/-ni/-Ku/-r/-W0: hard denies or correctly not writes (sed -i.bak -i'tests/*' asks). No gap found."
   },
   "T357": {
     "verdict": "confirmed",
@@ -137,11 +137,11 @@
   },
   "T358": {
     "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $((cmd) | \u2026), $((cmd);\u2026), $((cd tests; rm \u2026)), $( ( \u2026 ) ), $((cmd) > f) next to real arithmetic, and $((1+(2*3))) / $(( (1+2)*3 )) as arithmetic are all handled ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). $((cmd) | …), $((cmd);…), $((cd tests; rm …)), $( ( … ) ), $((cmd) > f) next to real arithmetic, and $((1+(2*3))) / $(( (1+2)*3 )) as arithmetic are all handled ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
   },
   "T359": {
     "verdict": "confirmed",
-    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). case with (pattern), a|b patterns, several arms, nested case in $(\u2026), ')' inside a heredoc in $(\u2026), a quoted 'case' word: the substitution ends in the right place and the rm is seen ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
+    "note": "The named T3xx (fuzz) test passes, and all 20 fuzz tests fail on the pre-fuzz tree be6b369^1 (T357's hangs there). case with (pattern), a|b patterns, several arms, nested case in $(…), ')' inside a heredoc in $(…), a quoted 'case' word: the substitution ends in the right place and the rm is seen ('HOLDS T358/T359' in test/verify-security-2-scratch.test.ts)."
   },
   "T362": {
     "verdict": "confirmed",
@@ -193,7 +193,7 @@
   },
   "T411": {
     "verdict": "confirmed",
-    "note": "Final round. Tests pass; env --chd= (getopt prefix) now moves git like --chdir through the wrapper grammar, GIT_COMMON_DIR and the GIT_ENV list are judged. On af9fe62 `env --chd=\u2026` was not followed. No new gap found."
+    "note": "Final round. Tests pass; env --chd= (getopt prefix) now moves git like --chdir through the wrapper grammar, GIT_COMMON_DIR and the GIT_ENV list are judged. On af9fe62 `env --chd=…` was not followed. No new gap found."
   },
   "T430": {
     "verdict": "confirmed",
@@ -265,7 +265,7 @@
   },
   "T473": {
     "verdict": "confirmed",
-    "note": "verify-last-shell (75c34f0): 'T473 final', 'round 3 (narrowed \u2026)' and bench I2 AC1 (3 tests, not skipped here) pass; the two security tests fail on 1069d1c^. The stricter rule holds: with writeConfinement set and Tugline's agent-control globs (**/AGENTS.md \u2026) always guarded, unconfinedGuard is never null, so yolo asks for every unknown target (computed python/heredoc paths, cd $(mktemp -d), a brace past the cap, patch, date-stamped names, loop variables) and unknown programs are never lifted (sed e, split --filter, sqlite3 .shell reach the dangerous check). Cost, as the record says: on my 190 everyday commands yolo+sandbox now asks for 14 (7 by design: docker, push, publish) vs 9 before; headless yolo refuses computed-path writes, documented in USER_GUIDE. The earlier gaps (placeholders, per-command docker, unknown programs lifted) are gone because the rule lifts nothing."
+    "note": "verify-last-shell (75c34f0): 'T473 final', 'round 3 (narrowed …)' and bench I2 AC1 (3 tests, not skipped here) pass; the two security tests fail on 1069d1c^. The stricter rule holds: with writeConfinement set and Tugline's agent-control globs (**/AGENTS.md …) always guarded, unconfinedGuard is never null, so yolo asks for every unknown target (computed python/heredoc paths, cd $(mktemp -d), a brace past the cap, patch, date-stamped names, loop variables) and unknown programs are never lifted (sed e, split --filter, sqlite3 .shell reach the dangerous check). Cost, as the record says: on my 190 everyday commands yolo+sandbox now asks for 14 (7 by design: docker, push, publish) vs 9 before; headless yolo refuses computed-path writes, documented in USER_GUIDE. The earlier gaps (placeholders, per-command docker, unknown programs lifted) are gone because the rule lifts nothing."
   },
   "T474": {
     "verdict": "confirmed",
@@ -285,11 +285,11 @@
   },
   "T478": {
     "verdict": "confirmed",
-    "note": "T478 round 3 passes and fails on a394f40^. cd build && cd nope; cd ../tests && \u2026, cd nope || cd tests, cd src || cd tests, cd src; cd nope; rm ../tests/\u2026: every directory where a cd may fail stays possible (hard denies); `cd nope && cd tests; rm a.test.ts` is correctly allowed (bash stays in the workspace)."
+    "note": "T478 round 3 passes and fails on a394f40^. cd build && cd nope; cd ../tests && …, cd nope || cd tests, cd src || cd tests, cd src; cd nope; rm ../tests/…: every directory where a cd may fail stays possible (hard denies); `cd nope && cd tests; rm a.test.ts` is correctly allowed (bash stays in the workspace)."
   },
   "T479": {
     "verdict": "confirmed",
-    "note": "verify-last-shell (75c34f0): 'T342/T479 final' passes and fails on 1069d1c^. Pipeline elements (T=tests | true), background lists (T=tests &), ( \u2026 ), coproc and lastpipe assignments: later uses are unknown or follow bash (lastpipe keeps both); git config short clusters (-zf F, -zfF, -nf) are read by parse-options (see T342). No gap found."
+    "note": "verify-last-shell (75c34f0): 'T342/T479 final' passes and fails on 1069d1c^. Pipeline elements (T=tests | true), background lists (T=tests &), ( … ), coproc and lastpipe assignments: later uses are unknown or follow bash (lastpipe keeps both); git config short clusters (-zf F, -zfF, -nf) are read by parse-options (see T342). No gap found."
   },
   "T480": {
     "verdict": "confirmed",
@@ -329,7 +329,7 @@
   },
   "T521": {
     "verdict": "confirmed",
-    "note": "The headless test passes: the refusal carries the extension's floor reason (runs project-defined code: \u2026) and the prompt.noUser text on how to pre-approve (run once interactively and choose Always allow, or the exact user-scope rule); a remembered approval still applies headless. Read agent.ts: the reason comes from asks[0].reason only when it is the single ask."
+    "note": "The headless test passes: the refusal carries the extension's floor reason (runs project-defined code: …) and the prompt.noUser text on how to pre-approve (run once interactively and choose Always allow, or the exact user-scope rule); a remembered approval still applies headless. Read agent.ts: the reason comes from asks[0].reason only when it is the single ask."
   },
   "T522": {
     "verdict": "confirmed",
@@ -353,7 +353,7 @@
   },
   "T530": {
     "verdict": "confirmed",
-    "note": "Probed six run-time spellings of an include name (V := / V = $(shell \u2026), V := $(file <n.txt), $(eval V := \u2026), $(foreach \u2026$(shell \u2026)), include $(shell \u2026)) and the != form of the test: each gives no remembering with the reason shown. The test's T530 assertion fails on 516fdb4^ (remembering was offered)."
+    "note": "Probed six run-time spellings of an include name (V := / V = $(shell …), V := $(file <n.txt), $(eval V := …), $(foreach …$(shell …)), include $(shell …)) and the != form of the test: each gives no remembering with the reason shown. The test's T530 assertion fails on 516fdb4^ (remembering was offered)."
   },
   "T531": {
     "verdict": "confirmed",
@@ -365,7 +365,7 @@
   },
   "T533": {
     "verdict": "confirmed",
-    "note": "projectCodeRun treats computed inline code of node/tsx/ts-node/python/ruby/php/deno (-e \"$X\", -p \"$(cat x)\", --print=$X, -c\"$X\", eval) as a computed program (fails on 516fdb4^). perl/awk/lua code built on the line (`perl -e \"$(printf \u2026)\"`, `awk \"$(printf \u2026)\"`) still asks through the rest of the floor (probed); `perl -e \"$(cat x)\"` reads code from a file, the documented code-in-files limit."
+    "note": "projectCodeRun treats computed inline code of node/tsx/ts-node/python/ruby/php/deno (-e \"$X\", -p \"$(cat x)\", --print=$X, -c\"$X\", eval) as a computed program (fails on 516fdb4^). perl/awk/lua code built on the line (`perl -e \"$(printf …)\"`, `awk \"$(printf …)\"`) still asks through the rest of the floor (probed); `perl -e \"$(cat x)\"` reads code from a file, the documented code-in-files limit."
   },
   "T534": {
     "verdict": "confirmed",
@@ -450,5 +450,13 @@
   "T592": {
     "verdict": "confirmed",
     "note": "verify-blockers (7588c12): packageSubcommands is now called with [manager, ...args] so an abbreviated publish through a versioned/unwrapped manager word (npx npm@10 publi -> npm@10 publi) is resolved by npm's abbreviation rule and flagged. test/verify-blockers-scratch.test.ts 'every package-runner spelling of publish' includes 'npx npm@10 publi' and 'npx --yes npm@latest pub' (both flagged); committed test/contain-blockers.test.ts 'T351 package runners' passes. Same narrow residual as T351 (npx @yarnpkg/cli-dist), backstopped by the strict env/credential scrub."
+  },
+  "T593": {
+    "verdict": "confirmed",
+    "note": "Root .git adoption only when trusted state has no .git/config and root .git is a real dir with HEAD; it runs neutralizeGitDir (config allow-list, hooks removed, info/attributes sanitized, bad commondir removed), and a neutralise failure falls back to restore, so a planted fsmonitor/include/hook is stripped; empty-file placeholder is read-only and private. Both named tests pass."
+  },
+  "T596": {
+    "verdict": "confirmed",
+    "note": "New git 2.56 options are plain table entries and `--flag=value` on an arity-none flag now yields a problem (refusal), closing a misread; the test tolerance is limited to --no- words where git refuses and only skips a case git never runs, other diffs still fail. git-option-grammar tests pass (8/8)."
   }
 }
