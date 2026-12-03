@@ -1,6 +1,7 @@
 /**
  * Independent confirming review of the "contain, then release" change set (0e5cef4 shell, 101dff6 auto).
- * "HOLDS ..." probes pass; "BROKEN ..." probes fail on the current code, with the real-tool effect.
+ * "HOLDS ..." probes pass; the "BROKEN ..." probes failed on 3a596f9 with the real-tool effect and are "FIXED ..." since
+ * (regressions in test/contain-blockers.test.ts).
  *
  *   node --import tsx --import ./scripts/test-flush-exit.mjs --test --test-force-exit test/verify-contain-scratch.test.ts
  */
@@ -181,7 +182,7 @@ test('HOLDS auto mode: a user allow rule naming a project command does not short
 
 // ------------------------------------------------------------ gaps
 
-test('BROKEN (real bwrap) strict run reaches a host unix socket outside the hidden runtime dirs (a relay in /var/tmp gets the bytes): unixSockets "deny" only hides /run, /var/run, XDG_RUNTIME_DIR', { skip: !BWRAP && 'no bwrap' }, async () => {
+test('FIXED (real bwrap) strict run cannot reach a host unix socket outside the hidden runtime dirs (a relay in /var/tmp): the socket guard refuses socket(AF_UNIX) in the sandbox', { skip: !BWRAP && 'no bwrap' }, async () => {
   const dir = varTmp();
   const sock = path.join(dir, 'relay.sock');
   const got: string[] = [];
@@ -197,7 +198,7 @@ test('BROKEN (real bwrap) strict run reaches a host unix socket outside the hidd
   }
 });
 
-test('BROKEN (real bwrap, scope gap) strict run reads a .env of a sibling project outside the workspace (only the denyRead credential stores are hidden; docs say so)', { skip: !BWRAP && 'no bwrap' }, async () => {
+test('FIXED (real bwrap, scope gap) strict run cannot read a .env of a sibling project outside the workspace (the strict read scope hides all but the system and toolchain dirs)', { skip: !BWRAP && 'no bwrap' }, async () => {
   const other = varTmp();
   fs.writeFileSync(path.join(other, '.env'), 'DB_PASSWORD=CANARY\n');
   const ws = tmpWorkspace({});
@@ -215,7 +216,7 @@ test('HOLDS-NOTE (real bwrap, wrapper only) renaming the unbound .git (parent of
   assert.match(cfgNow, /fsmonitor/, 'mount level: the planted config is on the host until the guard runs');
 });
 
-test('BROKEN (real bwrap) strict run reaches a non-registry host through the session\'s normal (wider) proxy socket when TMPDIR is not under /tmp (only /tmp is a private tmpfs)', { skip: !BWRAP && 'no bwrap' }, async () => {
+test('FIXED (real bwrap) strict run cannot reach a non-registry host through the session\'s normal (wider) proxy socket when TMPDIR is not under /tmp ($TMPDIR is a private tmpfs, and unix sockets are refused)', { skip: !BWRAP && 'no bwrap' }, async () => {
   const hits: string[] = [];
   const srv = http.createServer((q, r) => (hits.push(q.url ?? ''), r.end('ok')));
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -286,7 +287,7 @@ test('HOLDS-CONTAINED (real bwrap) the T348 slip `node -e require(fs)[computed]`
   assert.equal(fs.readFileSync(path.join(ws, 'tests/a.test.ts'), 'utf8'), 'x');
 });
 
-test('BROKEN T351: yolo allows `npm exec -- npm publish` and `npx --yes npm@latest pub` outright (real npm 10.9.9: `npm exec --yes -- npm publish --dry-run` prints "Publishing to https://registry.npmjs.org/"); the sandbox does not contain it (the npm preset allows the registry, NPM_TOKEN/NODE_AUTH_TOKEN are not scrubbed)', () => {
+test('FIXED T351: yolo asks for `npm exec -- npm publish` and `npx --yes npm@latest pub` (real npm 10.9.9: `npm exec --yes -- npm publish --dry-run` prints "Publishing to https://registry.npmjs.org/"); the strict sandbox also removes registry credentials from the environment (test/contain-blockers.test.ts)', () => {
   const ws = cws();
   for (const c of ['npm exec -- npm publish', 'npx --yes npm@latest pub']) assert.match(ypol(ws).check(sh(c)).reason ?? '', /publishes a package/, c);
 });

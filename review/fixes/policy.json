@@ -720,7 +720,10 @@
       "src/core/approver/optionGrammar.ts",
       "docs/USER_GUIDE.md",
       "docs/DESIGN.md",
-      "docs/RELEASE_NOTES_v1.8.0.md"
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "src/core/sandbox/strictScope.ts",
+      "src/core/sandbox/index.ts",
+      "src/core/tools/shell.ts"
     ],
     "tests": [
       "test/security.test.ts::T351 (fuzz): npm/pnpm publish after global options",
@@ -732,9 +735,12 @@
       "test/security.test.ts::T351 contain:",
       "test/verify-last-shell-scratch.test.ts::FIXED T351:",
       "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
-      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)",
+      "test/contain-blockers.test.ts::T351 package runners",
+      "test/contain-blockers.test.ts::T351 strict environment",
+      "test/verify-contain-scratch.test.ts::FIXED T351:"
     ],
-    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish. round 3 (v18-security-2): packageSubcommands follows each tool's global-option grammar (PM_GRAMMAR: npm, pnpm, yarn, bun options that take a value and flags; pnpm -w is a flag, npm -w a value), reads an unknown option both ways (nopt takes the next word as its value), and finds yarn 2+ `yarn [workspace X] npm publish`. final review: npmCommand() is npm 10.9's cmd-list deref (camelCase, exact command, alias, the abbrev rule over commands and alias names), applied to every subcommand reading of packageSubcommands: `npm pub`, `npm publ`, `npm pu` are publish. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). packageSubcommands reads the word after `--` as the command (nopt), and a package manager run by npx with a version (npm@10) is that manager in the dangerous check."
+    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish. round 3 (v18-security-2): packageSubcommands follows each tool's global-option grammar (PM_GRAMMAR: npm, pnpm, yarn, bun options that take a value and flags; pnpm -w is a flag, npm -w a value), reads an unknown option both ways (nopt takes the next word as its value), and finds yarn 2+ `yarn [workspace X] npm publish`. final review: npmCommand() is npm 10.9's cmd-list deref (camelCase, exact command, alias, the abbrev rule over commands and alias names), applied to every subcommand reading of packageSubcommands: `npm pub`, `npm publ`, `npm pu` are publish. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). packageSubcommands reads the word after `--` as the command (nopt), and a package manager run by npx with a version (npm@10) is that manager in the dangerous check. Confirming review (contain): a package runner is checked like the command it runs (runnerReason in policy.ts): `npx`/`pnpx`/`bunx`, `npm exec` and its abbreviations (`npm x`, `npm exe`), `pnpm dlx|exec`, `yarn dlx|exec`, `bun x|exec`; every word that may start the inner command (after `--`, and each non-option word, since an unknown option may take a value) is checked with the manager word normalised (`npm@latest`, `@yarnpkg/cli-dist`), and the shell line of `-c`/`--call` (and a single word with spaces, `yarn exec 'npm publish'`) is checked as a command line; the publish check reads the subcommand as the manager the word names, so `npm@10 publi` resolves npm's abbreviation (T592). The prefilter's publishing pattern also matches `npm@x … pub|publ|publi`. In the strict sandbox scrubStrictEnv (strictScope.ts, applied by the sandbox wrapper in every runner) removes registry credentials by name (the shell's secret-name pattern), by prefix (TWINE_, PYPI, YARN_NPM_, CARGO_REGISTRY/REGISTRIES_, GEM_HOST_, NUGET_, ORG_GRADLE_PROJECT_, VSCE_ …, npm_config_*/NPM_CONFIG_* beyond the harmless ones, bundler host credentials) and by value (user:password@ URLs, self-identifying token shapes). Per-command containers get no host environment at all. Fake tokens in the tests are built at runtime."
   },
   "T352": {
     "status": "fixed",
@@ -1296,5 +1302,15 @@
       "test/security.test.ts::T473 contain:"
     ],
     "note": "readOnlyRoots ignored the walk's truncation and had no bound on mounts: past 20,000 entries the sandbox silently bound only part of the protected set (and a huge set made an argv bwrap could not take). readOnlyRootsInfo reports completeness, caps the mounts at MAX_RO_BINDS (4096, the mounts up to it still made), and the policy lifts nothing when incomplete, saying why; the O(n^2) ancestor scan is a set lookup."
+  },
+  "T592": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts"
+    ],
+    "tests": [
+      "test/contain-blockers.test.ts::T351 package runners"
+    ],
+    "note": "Found while fixing T351 (confirming review): the shell tokenizer unwraps `npx`, so `npx npm@10 publi` reached the publish check as `npm@10 publi`, and packageSubcommands applied npm's abbreviation rule only when the word was exactly `npm`: an abbreviated publish through a versioned manager word was allowed in yolo. The check now reads the subcommands of [manager, ...args]."
   }
 }

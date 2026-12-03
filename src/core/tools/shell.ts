@@ -166,7 +166,7 @@ export const SECRET_ENV_NAME = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CRE
  * proxy passwords. Only these harmless ones are kept (T104); everything else npm_config_* is dropped.
  */
 const NPM_CONFIG_ALLOW = new Set(['cache', 'prefix', 'loglevel', 'user_agent', 'registry', 'node_gyp', 'local_prefix', 'globalconfig', 'userconfig', 'progress', 'fund', 'audit', 'update_notifier', 'color', 'init_module', 'engine_strict', 'legacy_peer_deps']);
-function keepNpmConfig(name: string, value: string | undefined): boolean {
+export function keepNpmConfig(name: string, value: string | undefined): boolean {
   const m = /^npm_config_(.+)$/i.exec(name);
   if (!m) return true;
   if (!NPM_CONFIG_ALLOW.has(m[1].toLowerCase())) return false;
