@@ -587,13 +587,22 @@
       "src/core/sandbox/index.ts",
       "src/core/approver/automode.ts",
       "src/core/agent/agent.ts",
-      "src/core/agent/extensions.ts"
+      "src/core/agent/extensions.ts",
+      "src/core/sandbox/socketGuard.ts",
+      "src/core/sandbox/strictScope.ts",
+      "src/core/sandbox/cli.ts"
     ],
     "tests": [
       "test/automode-contain.test.ts::T560 strict profile",
-      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED"
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED",
+      "test/contain-blockers.test.ts::T560 socket guard",
+      "test/contain-blockers.test.ts::T560 private $TMPDIR",
+      "test/contain-blockers.test.ts::T569 strict read scope",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap) strict run cannot reach a host unix socket",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap) strict run cannot reach a non-registry host",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap, scope gap)"
     ],
-    "note": "strictSandboxFor (a new profile function in sandbox/index.ts): registries-only proxy, allowWrite and additionalDirectories empty, DEFAULT_READ_ONLY_PATHS restored, allowRead dropped, unix sockets denied, required; only bwrap/Seatbelt/docker/podman qualify (none is raised to auto, Landlock refused). A remembered allow carries contain: strict and agent.ts runs it with that config (after the taint containment when tainted). Verified under real bwrap: network egress, a write outside, a credential read and a protected write all fail while a fresh approval of the same config passes the first three."
+    "note": "strictSandboxFor (a new profile function in sandbox/index.ts): registries-only proxy, allowWrite and additionalDirectories empty, DEFAULT_READ_ONLY_PATHS restored, allowRead dropped, unix sockets denied, required; only bwrap/Seatbelt/docker/podman qualify (none is raised to auto, Landlock refused). A remembered allow carries contain: strict and agent.ts runs it with that config (after the taint containment when tainted). Verified under real bwrap: network egress, a write outside, a credential read and a protected write all fail while a fresh approval of the same config passes the first three. Confirming review (blockers 1, 2, 4): checked with real tools that a read-only bind does NOT stop connect(2) on a socket (the kernel checks the inode, not the mount), so hiding directories can only be a list. Mechanism now (socketGuard.ts): a seccomp filter refusing socket(AF_UNIX) (and io_uring, foreign-arch and x32 syscalls; with an isolated network every family but inet/inet6/netlink, so AF_VSOCK too), installed by a nested `bwrap --dev-bind / / --seccomp 9` that runs after the network bridge: the bridge alone keeps its unix socket to its own (registry-only) proxy, every process of the command is filtered; socketpair and pipes keep working. Complete because no unix socket can be created at all, wherever its path is (pathname or abstract). Probed once (socketGuardAvailable); the strict sandbox refuses to run without it, the normal one falls back to the directory hiding and `tug sandbox status` says so. Applied to the normal `unixSockets: \"deny\"` and to child sandboxes too (T590). Blocker 2: a $TMPDIR outside /tmp is an empty private tmpfs in every bwrap sandbox (the own proxy dir, workspace and writable dirs are bound after it), so other proxies' socket dirs are not even visible. Blocker 4: the strict read scope (strictScope.ts, sandbox.profile \"strict\"): empty tmpfs over home, /home, /root, the non-system parts of /var, $TMPDIR and unknown top-level dirs; toolchain dirs, env-named toolchain roots and PATH dirs with their bin prefix bound back read-only; hidden roots remounted read-only after the workspace binds; STRICT_DENY_READ adds credential files inside toolchain dirs. Seatbelt is not narrowed (T591)."
   },
   "T561": {
     "status": "fixed",
@@ -675,11 +684,39 @@
     "files": [
       "docs/USER_GUIDE.md",
       "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "src/core/sandbox/strictScope.ts",
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T560 strict profile",
+      "test/contain-blockers.test.ts::T569 strict read scope (real bwrap)",
+      "test/contain-blockers.test.ts::T569 strict read scope (planning)",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap, scope gap)"
+    ],
+    "note": "USER_GUIDE \"Project scripts ask once\" gains \"Contained, then released\" (best effort fingerprint, strict sandbox as the guarantee, what it blocks, no sandbox means no remembering), the telemetry redaction paragraph says the detector is best effort and content off by default is the guarantee, DESIGN gains the contain-then-release entry, RELEASE_NOTES a Behaviour changes line. Confirming review: \"credential files unreadable\" now means (bwrap) that outside the workspace only the system directories and the toolchain and package-cache directories are readable (see T560); the strict summary says so. USER_GUIDE/DESIGN/RELEASE_NOTES rewritten to claim exactly that: no \"cannot send data out\" (registry hosts incl. github.com accept uploads; a credential inside the workspace stays readable), the read scope and its Seatbelt limit, unix sockets refused, registry credentials scrubbed, ~/.gitconfig hidden; and that a renamed unmounted parent directory (.git, src/) can displace a read-only-mounted protected file, which the dynamic guard restores after the command. The unix-socket paragraph of the sandbox section describes the seccomp socket guard and its fallback."
+  },
+  "T590": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/socketGuard.ts",
+      "src/core/sandbox/index.ts",
+      "docs/USER_GUIDE.md",
       "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
-      "test/automode-contain.test.ts::T560 strict profile"
+      "test/contain-blockers.test.ts::T560 socket guard (real bwrap): the NORMAL sandbox",
+      "test/contain-blockers.test.ts::T560 socket guard: unixSockets \"allow\""
     ],
-    "note": "USER_GUIDE \"Project scripts ask once\" gains \"Contained, then released\" (best effort fingerprint, strict sandbox as the guarantee, what it blocks, no sandbox means no remembering), the telemetry redaction paragraph says the detector is best effort and content off by default is the guarantee, DESIGN gains the contain-then-release entry, RELEASE_NOTES a Behaviour changes line."
+    "note": "Found while fixing T560: the NORMAL bwrap sandbox had the same gap (unixSockets \"deny\" documented host daemon sockets as unreachable, but only /run, /var/run, XDG_RUNTIME_DIR, LXD were hidden: Docker Desktop's ~/.docker/desktop/docker.sock, colima/lima sockets, anything in /var/tmp stayed connectable), and with an isolated network AF_VSOCK still reached the hypervisor/WSL2 host. The socket guard now applies to every bwrap command and child sandbox with unixSockets \"deny\" (and non-IP families with an isolated network); \"allow\" keeps the opt-out. Behaviour change in the release notes: test suites that open unix sockets need \"allow\"."
+  },
+  "T591": {
+    "status": "deferred",
+    "files": [
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
+    ],
+    "tests": [],
+    "note": "Found while fixing T569: the strict read scope is implemented for bwrap only. Under Seatbelt (macOS) a strict run still reads everything outside the credential stores (an SBPL deny on the home directory with toolchain re-allows is possible but cannot be tested here); documented as such in USER_GUIDE, DESIGN and the release notes. Per-command containers mount only the workspace."
   }
 }

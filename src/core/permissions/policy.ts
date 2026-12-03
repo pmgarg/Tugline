@@ -261,6 +261,62 @@ function packageSubcommands(t: string[]): Set<string> {
   return out;
 }
 
+/** The package runners' verbs per package manager (npm's own abbreviations are resolved by npmCommand). */
+const RUNNER_VERBS: Readonly<Record<string, readonly string[]>> = { npm: ['exec'], pnpm: ['dlx', 'exec'], yarn: ['dlx', 'exec'], bun: ['x', 'exec'] };
+
+/** The package manager a runner's command word names (`npm@10`, `pnpm@latest`, `@yarnpkg/cli-dist@4`), else the word. */
+function managerWord(w: string): string {
+  if (/^@yarnpkg\/cli(?:-dist)?(?:@.*)?$/s.test(w)) return 'yarn';
+  return w.replace(/^(npm|pnpm|yarn|bun)@.*$/s, '$1');
+}
+
+function shellWord(w: string): string {
+  return /^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * T351 (confirming review): the reason the command a package runner would run needs a human, or null. Every
+ * position where that command may start is checked (after `--`, and each word that is not an option: an unknown
+ * option may take a value), so a runner can only be over-asked, never under-asked.
+ */
+function runnerReason(t: string[], prog: string, depth: number): string | null {
+  let rest: string[] | undefined;
+  if (/^(?:npx|pnpx|bunx)$/.test(prog)) rest = t.slice(1);
+  else if (RUNNER_VERBS[prog]) {
+    const subs = packageSubcommands([prog, ...t.slice(1)]);
+    const at = t.findIndex((w, k) => k > 0 && subs.has(w) && RUNNER_VERBS[prog]!.includes(prog === 'npm' ? (npmCommand(w) ?? w) : w));
+    if (at > 0) rest = t.slice(at + 1);
+  }
+  if (!rest) return null;
+  const argvs: string[][] = [];
+  const lines: string[] = [];
+  for (let j = 0; j < rest.length; j++) {
+    const w = rest[j]!;
+    if (w === '--') {
+      argvs.push(rest.slice(j + 1));
+      break;
+    }
+    const call = /^(?:--call|-c)=(.*)$/s.exec(w);
+    if (call) lines.push(call[1]!);
+    else if (w === '--call' || /^-[A-Za-z]*c$/.test(w)) {
+      if (rest[j + 1] !== undefined) lines.push(rest[++j]!);
+    } else if (!w.startsWith('-')) {
+      argvs.push(rest.slice(j));
+      if (/\s/.test(w)) lines.push(w); // `yarn exec 'npm publish'`, `bun exec "npm publish"`: a shell line
+    }
+  }
+  for (const a of argvs) {
+    if (!a.length) continue;
+    const r = dangerousReason([managerWord(a[0]!), ...a.slice(1)].map(shellWord).join(' '), depth + 1);
+    if (r) return r;
+  }
+  for (const l of lines) {
+    const r = dangerousReason(l, depth + 1);
+    if (r) return r;
+  }
+  return null;
+}
+
 /** Why this command needs a human even in auto mode, or null. Tokenized, not a single regex. */
 export function dangerousReason(command: string, depth = 0): string | null {
   const c = command.trim();
@@ -335,8 +391,16 @@ export function dangerousReason(command: string, depth = 0): string | null {
         if (sub === 'branch' && (rest.some((x) => x === '-D') || has('-D') || (has('delete') && has('force')) || ambiguous('delete'))) return 'force-deletes a branch';
       }
     }
+    // T351 (confirming review): a package runner runs another command, which is checked as if run directly:
+    // `npm exec -- npm publish`, `npm x …`, `npx --yes npm@latest pub`, `pnpm dlx|exec`, `yarn dlx|exec`, `bunx`,
+    // `bun x|exec`, and the shell line of `-c` / `--call` (`npm exec -c 'npm publish'`)
+    if (depth < 6) {
+      const r = runnerReason(t, prog, depth);
+      if (r) return r;
+    }
     // T351 (fuzz): after the package manager's global options (`npm --prefix . publish`, `pnpm -C pkg publish`)
-    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommands(t).has('publish')) return 'publishes a package';
+    // (T351 confirming review: as the manager the word names, so `npx npm@latest pub` resolves npm's abbreviation too)
+    if ((prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') && packageSubcommands([prog, ...t.slice(1)]).has('publish')) return 'publishes a package';
     // (yarn 2+: `yarn npm publish`, `yarn workspace NAME npm publish`, `yarn workspaces foreach … npm publish`)
     if (prog === 'yarn' && t.some((x, k) => x === 'npm' && t.slice(k + 1).find((y) => !y.startsWith('-')) === 'publish')) return 'publishes a package';
     if ((prog === 'twine' && t[1] === 'upload') || (prog === 'cargo' && t[1] === 'publish') || (prog === 'docker' && t[1] === 'push') || (prog === 'gh' && ['release', 'pr', 'repo'].includes(t[1]) && ['create', 'merge', 'delete'].includes(t[2]))) return 'publishes or changes a remote';

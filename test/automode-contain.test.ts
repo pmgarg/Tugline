@@ -71,7 +71,9 @@ test('T560 strict profile: registries only (no user allowDomains, no host networ
   for (const p of DEFAULT_READ_ONLY_PATHS) assert.ok(sb.readOnlyPaths.includes(p), p);
   assert.deepEqual(sb.allowRead, []);
   assert.equal(sb.required, true);
-  assert.match(s.summary, /network only to the package registries.*writes only to the workspace and temp.*protected paths read-only.*credential files unreadable/);
+  assert.match(s.summary, /network only to the package registries.*writes only to the workspace and temp.*protected paths read-only.*outside the workspace only system and toolchain directories readable, unix sockets refused.*registry credentials removed from the environment/);
+  assert.equal(sb.profile, 'strict');
+  for (const p of ['~/.gradle/gradle.properties', '~/.m2/settings.xml']) assert.ok(sb.denyRead.includes(p), p);
   // no presets (or network none): no network at all
   const none = strictSandboxFor(testConfig('http://127.0.0.1:9/v1', { shell: { sandbox: 'bwrap' }, sandbox: { allowDomainsPreset: [] } }), '/w', () => true, 'linux');
   assert.ok('config' in none && sandboxConfig(none.config).network === 'none' && /network off/.test(none.summary));

@@ -33,7 +33,14 @@
  *
  * Honesty note: outside the credential stores the root stays readable (as in
  * Codex, Claude Code and Qwen Code); secrets elsewhere stay protected by env
- * scrubbing and the permission policy.
+ * scrubbing and the permission policy. The strict profile (strictSandboxFor,
+ * remembered project commands) narrows reads under bwrap to the system and
+ * toolchain directories (strictScope.ts).
+ *
+ * Unix sockets (T560): with unixSockets "deny", or with an isolated network, bwrap
+ * runs the command behind the socket guard (socketGuard.ts): a seccomp filter
+ * refuses socket(AF_UNIX) (any socket path, anywhere) and the other non-IP
+ * families; only the bridge, outside the filter, reaches its own proxy socket.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -50,6 +57,10 @@ import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, req
 import { isolationOf, type WorktreeIsolation } from './isolation.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
 import { writeScopeOf, resolveWriteScope, type ResolvedWriteScope } from './writeScope.js';
+import { bwrapPath, socketGuardArgv, socketGuardAvailable, type SocketGuardOptions } from './socketGuard.js';
+import { STRICT_DENY_READ, scrubStrictEnv, strictScopePlan, type StrictScopeInput } from './strictScope.js';
+export { socketGuardAvailable, socketGuardFilter, resetSocketGuardCache } from './socketGuard.js';
+export { scrubStrictEnv, strictHiddenRoots, strictToolchainBinds, STRICT_DENY_READ, STRICT_HOME_TOOLCHAIN } from './strictScope.js';
 export { DEFAULT_DENY_READ, requestedRunner, runtimeSocketDirs, sandboxRequired } from './settings.js';
 export { withWriteScope, writeScopeOf, resolveWriteScope, scopeTargets, expandBraces } from './writeScope.js';
 
@@ -107,6 +118,13 @@ export interface SandboxConfig {
   seatbelt?: 'permissive' | 'restrictive';
   /** N36 SAC1: workspaces (absolute paths) whose project config may loosen sandbox and network settings. User scope only. */
   trustProjectConfig?: string[];
+  /**
+   * v1.8 (confirming review T560/T351/T569): set by strictSandboxFor for a command allowed on a remembered approval.
+   * bwrap: outside the workspace only system and toolchain directories are readable (strictScope.ts), and unix
+   * sockets are refused by the socket guard or the command is not run. Every runner: registry credentials are removed
+   * from the environment (scrubStrictEnv). Only ever stricter, so a config that sets it gets the same.
+   */
+  profile?: 'strict';
 }
 
 /** N30: package registries (and GitHub release downloads, which many installers fetch binaries from). */
@@ -415,6 +433,20 @@ export interface HardenedBaseOptions {
    * the isolation binds (so isolation root ∩ write scope). Ignored with filesystem "read-only".
    */
   writeScope?: WriteScopePaths;
+  /** v1.8 strict profile: the read-scope arguments (strictScopePlan(…).args: hide all but system and toolchain dirs) */
+  strictArgs?: string[];
+}
+
+/**
+ * T560 (confirming review): $TMPDIR when it is not under /tmp (which is a private tmpfs already): the other
+ * sessions' and the normal sandbox's proxy sockets (oh-sbx-*), and other users of the temp directory, live there.
+ * Not when it would hide the system or the home directory (a $TMPDIR of "/" or "$HOME").
+ */
+function privateTmpdir(): string | undefined {
+  const t = realOr(os.tmpdir());
+  if (within(t, realOr('/tmp')) || t === path.parse(t).root) return undefined;
+  if (['/usr', '/etc', '/bin', '/lib', os.homedir()].some((e) => within(realOr(e), t))) return undefined;
+  return fs.existsSync(t) ? t : undefined;
 }
 
 /** Files under /run that must stay readable when /run is hidden (the resolver configuration /etc/resolv.conf points at). */
@@ -442,6 +474,8 @@ function resolverFiles(): string[] {
  */
 export function hardenedBwrapBase(o: HardenedBaseOptions): string[] {
   const a = ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp'];
+  const tmp = privateTmpdir();
+  if (tmp) a.push('--tmpfs', tmp); // (the workspace, writable dirs and the own proxy dir inside it are bound after)
   if (o.hideSockets !== false) {
     const hidden: string[] = [];
     for (const d of runtimeSocketDirs()) {
@@ -467,6 +501,7 @@ export function hardenedBwrapBase(o: HardenedBaseOptions): string[] {
     if (o.keepResolver) for (const f of o.resolverFiles ?? resolverFiles()) a.push('--ro-bind', f, f);
     for (const d of hidden) a.push('--remount-ro', d);
   }
+  if (o.strictArgs) a.push(...o.strictArgs);
   for (const d of o.writable ?? []) a.push('--bind-try', d, d);
   const scope = o.filesystem === 'read-only' ? undefined : o.writeScope;
   const wsRo = o.filesystem === 'read-only' || !!scope;
@@ -506,7 +541,10 @@ export function childSandboxArgs(cfg: HarnessConfig, o: { workspace: string; arg
   const ws = realOr(o.workspace);
   const writable = (o.writable ?? []).filter((w) => fs.existsSync(w));
   const base = hardenedBwrapBase({ workspace: ws, writable, filesystem: o.filesystem ?? 'read-only', denyRead: maskedPaths(cfg, sb, [ws, ...writable]), hideSockets: sb.unixSockets !== 'allow', keepResolver: o.network === 'host' });
-  return [...base, ...(o.network === 'host' ? [] : ['--unshare-net']), '--unshare-pid', '--die-with-parent', '--chdir', o.cwd ?? ws, '--', ...o.argv];
+  // T560: the socket guard where it works here (else the socket directories stay hidden, as before)
+  const want = { unix: sb.unixSockets !== 'allow', otherFamilies: o.network !== 'host' };
+  const argv = (want.unix || want.otherFamilies) && socketGuardAvailable() ? (socketGuardArgv(o.argv, want) ?? o.argv) : o.argv;
+  return [...base, ...(o.network === 'host' ? [] : ['--unshare-net']), '--unshare-pid', '--die-with-parent', '--chdir', o.cwd ?? ws, '--', ...argv];
 }
 
 /** Files among the read-only paths (an extension, or .envrc / config); everything else is a directory. */
@@ -646,10 +684,11 @@ function holdPlaceholders(ws: string, held: string[]): () => void {
 
 const GIT_INIT_HINT = /\.git\b[^\n]*(Read-only file system|Permission denied)|cannot mkdir[^\n]*\.git/;
 
-export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation; writeScope?: WriteScopePaths }): string[] {
+export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: string[]; readOnly: string[]; network: 'none' | 'proxy' | 'host'; proxySocket?: string; nodePath?: string; denyRead?: string[]; filesystem?: 'workspace-write' | 'read-only'; unixSockets?: UnixSocketPolicy; isolation?: WorktreeIsolation; writeScope?: WriteScopePaths; socketGuard?: SocketGuardOptions; strictScope?: StrictScopeInput }): string[] {
   const iso = opts.isolation;
   const scope = opts.filesystem === 'read-only' ? undefined : opts.writeScope;
-  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host', writeScope: scope, ...(iso ? { readOnlyOver: iso.readOnly, rebind: [iso.root, iso.tmp] } : {}) });
+  const strictPlan = opts.strictScope ? strictScopePlan(opts.strictScope) : undefined;
+  const a = hardenedBwrapBase({ workspace: opts.workspace, writable: opts.writable, filesystem: opts.filesystem, denyRead: opts.denyRead, hideSockets: opts.unixSockets !== 'allow', keepResolver: opts.network === 'host', writeScope: scope, strictArgs: strictPlan?.args, ...(iso ? { readOnlyOver: iso.readOnly, rebind: [iso.root, iso.tmp] } : {}) });
   // T171: --ro-bind-try SKIPS a path that does not exist at spawn, and the command could then create it (a new
   // .envrc, .vscode/, .git/ inside the writable workspace). Bind a read-only placeholder instead: /dev/null for a
   // file, an empty read-only tmpfs for a directory (and a missing .git, see placeholderTargets). bwrap leaves the
@@ -689,10 +728,15 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     a.push(fs.existsSync(abs) ? '--ro-bind' : '--ro-bind-try', abs, abs);
   }
   if (opts.network === 'proxy' && opts.proxySocket) a.push('--bind', path.dirname(opts.proxySocket), path.dirname(opts.proxySocket));
+  // the strict read scope's hidden roots become read-only once everything inside them is mounted (non-recursive)
+  for (const h of strictPlan?.remount ?? []) a.push('--remount-ro', h);
   if (opts.network !== 'host') a.push('--unshare-net');
   a.push('--unshare-pid', '--die-with-parent', '--chdir', spec.cwd, '--');
-  if (opts.network === 'proxy' && opts.proxySocket) a.push(opts.nodePath ?? process.execPath, '-e', BRIDGE_JS, opts.proxySocket, String(BRIDGE_PORT), spec.file, ...spec.args);
-  else a.push(spec.file, ...spec.args);
+  // T560: the socket guard goes between the bridge (which must reach its proxy socket) and the command
+  const cmd = opts.socketGuard ? socketGuardArgv([spec.file, ...spec.args], opts.socketGuard) : [spec.file, ...spec.args];
+  if (!cmd) throw new Error('the socket guard cannot be built on this machine (see socketGuardAvailable)');
+  if (opts.network === 'proxy' && opts.proxySocket) a.push(opts.nodePath ?? process.execPath, '-e', BRIDGE_JS, opts.proxySocket, String(BRIDGE_PORT), ...cmd);
+  else a.push(...cmd);
   return a;
 }
 
@@ -913,7 +957,10 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     return !within(tmpReal, r) && !iso.readOnly.some((ro) => within(ro, r) || within(r, ro));
   };
   const unscopedWritable = [...writableDirs(cfg, sb).filter(keepWritable), ...(iso ? [iso.tmp] : [])];
-  return (spec0) => {
+  // v1.8 strict profile (strictSandboxFor): registry credentials leave the environment in every runner (T351)
+  const strict = sb.profile === 'strict';
+  return (spec1) => {
+    const spec0 = strict ? { ...spec1, env: scrubStrictEnv(spec1.env) } : spec1;
     const spec = iso ? { ...spec0, env: { ...spec0.env, TMPDIR: iso.tmp, TMP: iso.tmp, TEMP: iso.tmp } } : spec0;
     const ws = iso ? realOr(iso.root) : realOr(workspace ?? workspaceOf.get(cfg) ?? spec.cwd);
     // v1.8 T432: the agent's write scope (permissions.writeOnly), resolved now (it is a live view of the agent's policy,
@@ -924,13 +971,19 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     const readOnly = [...new Set([...sb.readOnlyPaths, ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))])];
     const denyRead = maskedPaths(cfg, sb, [ws, spec.cwd, ...writable.filter((w) => fs.existsSync(w))]);
     if (sel.kind === 'bwrap') {
+      // T560: the socket guard (no unix socket anywhere, no non-IP families with an isolated network). Where it cannot
+      // work here the normal sandbox keeps hiding the socket directories (as before); the strict one does not run.
+      const want = { unix: sb.unixSockets !== 'allow', otherFamilies: net !== 'host' };
+      const guard = want.unix || want.otherFamilies ? socketGuardAvailable() : false;
+      if (strict && want.unix && !guard) return refusingSpec(spec, 'the strict sandbox cannot refuse unix sockets here (a nested bwrap with a seccomp filter does not work on this machine)');
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
+      const strictScope = strict ? { env: spec.env, keep: [path.dirname(path.dirname(realOr(process.execPath))), ...[bwrapPath()].filter((b): b is string => !!b)] } : undefined;
       // T171 (round 2): the placeholders bwrap creates for missing read-only paths are removed when the command ends
       // (T380/T432: with a read-only or scoped workspace only those inside a writable part are created)
       const inside = sb.filesystem === 'read-only' ? [iso?.tmp, iso && iso.root !== ws ? iso.root : undefined] : writeScope ? [...writeScope.dirs, iso?.tmp] : undefined;
       const targets = new Map([...placeholderTargets(ws, readOnly)].filter(([abs]) => !inside || inside.some((w) => !!w && within(abs, w))));
-      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets, isolation: iso, writeScope });
+      const args = bwrapArgs(spec, { workspace: ws, writable, readOnly, network: net, proxySocket: socket, denyRead, filesystem: sb.filesystem, unixSockets: sb.unixSockets, isolation: iso, writeScope, socketGuard: guard ? want : undefined, strictScope });
       // the placeholders this spawn creates, and those an earlier one left that it now binds as existing paths
       const held = [...new Set([...targets.keys(), ...sandboxPlaceholderPaths().filter((p) => within(p, ws))])];
       const release = holdPlaceholders(ws, held);
@@ -1031,9 +1084,12 @@ export function strictSandboxFor(cfg: HarnessConfig, workspace: string, avail: (
     allowWrite: [],
     readOnlyPaths,
     allowRead: [],
+    // confirming review T569: credential files inside the toolchain directories the strict read scope keeps
+    denyRead: [...new Set([...(sb.denyRead ?? []), ...STRICT_DENY_READ])],
     unixSockets: 'deny',
     required: true,
     require: true,
+    profile: 'strict',
   };
   const container = runner === 'docker' || runner === 'podman';
   const c: HarnessConfig = {
@@ -1049,7 +1105,7 @@ export function strictSandboxFor(cfg: HarnessConfig, workspace: string, avail: (
   }
   workspaceOf.set(c, workspace);
   const net = container ? 'network off' : network === 'proxy' ? `network only to the package registries (${presets.join(', ')})` : 'network off';
-  return { config: c, runner: sel.kind, summary: `${sel.kind} strict sandbox: ${net}, writes only to the workspace and temp, protected paths read-only, credential files unreadable` };
+  return { config: c, runner: sel.kind, summary: `${sel.kind} strict sandbox: ${net}, writes only to the workspace and temp, protected paths read-only, ${sel.kind === 'bwrap' ? 'outside the workspace only system and toolchain directories readable, unix sockets refused' : 'credential stores unreadable'}, registry credentials removed from the environment` };
 }
 
 registerCommandWrapper('ws3-sandbox', (cfg) => sandboxWrapper(cfg));

@@ -18,7 +18,7 @@ import path from 'node:path';
 import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import type { HarnessConfig } from '../config.js';
 import { commandWrapperFor, containerSandboxFor, execCommand, scrubbedEnv } from '../tools/shell.js';
-import { closeSandboxProxies, sandboxConfig, sandboxStatus } from './index.js';
+import { closeSandboxProxies, sandboxConfig, sandboxStatus, socketGuardAvailable } from './index.js';
 import { containerSessionPlan } from './container.js';
 import { parseJsonc } from '../util/jsonc.js';
 import { denyReadPaths, LANDLOCK_LIMITS } from './settings.js';
@@ -35,7 +35,7 @@ export function statusReport(cfg: HarnessConfig, workspace: string): { text: str
   lines.push(`network: ${st.network}${st.network === 'proxy' ? ` (${st.allowDomains.length} hosts through the allowlist proxy: ${st.allowDomains.slice(0, 8).join(', ')}${st.allowDomains.length > 8 ? ', …' : ''})` : st.network === 'none' ? ' (no network for commands)' : ' (unrestricted: sandbox.network is "host")'}`);
   lines.push(`workspace: ${st.filesystem === 'read-only' ? 'read-only' : 'writable'}; protected paths and agent-control files read-only (${st.runner === 'landlock' ? 'static check + restore guard; Landlock cannot express read-only beneath a writable directory' : st.runner === 'none' ? 'static check + restore guard' : 'kernel-enforced'})`);
   lines.push(`credential stores hidden from commands: ${st.denyRead.length ? st.denyRead.map((p) => p.replace(os.homedir(), '~')).join(', ') : st.runner === 'docker' || st.runner === 'podman' ? '(the host home is not mounted)' : st.runner === 'none' ? 'NONE (no sandbox)' : '(none of sandbox.denyRead exists on this machine)'}`);
-  lines.push(`host daemon sockets (Docker, containerd, Podman …): ${st.runner === 'none' ? 'NOT hidden (no sandbox; the permission engine asks before a command names one)' : sb.unixSockets === 'allow' ? 'REACHABLE (sandbox.unixSockets: "allow")' : st.runner === 'landlock' ? 'unreachable (unix-socket creation refused by seccomp)' : st.runner === 'docker' || st.runner === 'podman' ? 'not mounted' : 'unreachable (runtime socket directories hidden)'}`);
+  lines.push(`host daemon sockets (Docker, containerd, Podman …): ${st.runner === 'none' ? 'NOT hidden (no sandbox; the permission engine asks before a command names one)' : sb.unixSockets === 'allow' ? 'REACHABLE (sandbox.unixSockets: "allow")' : st.runner === 'landlock' ? 'unreachable (unix-socket creation refused by seccomp)' : st.runner === 'docker' || st.runner === 'podman' ? 'not mounted' : socketGuardAvailable() ? 'unreachable (unix-socket creation refused by seccomp, runtime socket directories hidden)' : 'runtime socket directories hidden, but sockets elsewhere are reachable (the seccomp socket guard does not work here; remembered project commands are not run)'}`);
   if (st.runner === 'landlock') {
     // re-check RC-3: what Landlock cannot give commands, said where the user looks
     lines.push(`landlock limits: ${LANDLOCK_LIMITS}`);
