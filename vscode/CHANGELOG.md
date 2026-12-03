@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.8.0: a reviewer before every answer, and a safer auto mode
+- **An independent reviewer checks the work.** When a run changed files, a separate read-only reviewer reads your request, the full diff and the commands run, and sends the agent back with any issues before you get the answer. Set **Tugline: Review** to `always` or `off` to change it.
+- **Faster first reply.** The first message no longer waits for the repository map; it arrives with the next turn.
+- **Auto mode asks once for project scripts, then remembers.** `npm test`, `make` and other commands that run your project's own code ask the first time. Remembered runs go through a strict sandbox: no network except package registries, protected files read-only, credential files unreadable. On Ubuntu 23.10 and later, AppArmor stops that sandbox, so Tugline asks each time instead (see the user guide).
+- **Nested subagents and worktrees.** Subagents can start their own helpers (three levels by default), each in its own git worktree when asked; the Agents and Kanban views merge their branches.
+- **Python: pyright.** Go to definition, references, rename preview and diagnostics for Python come from pyright when it is installed.
+- **Experimental features are off by default.** Desktop control, the chat gateway and the arena need `experimental` in your user settings; if you already used them, they stay on.
+- **Safer by default.**
+  - Language servers can no longer write to the workspace.
+  - More shell commands are understood as writes, package runners (`npx`, `pnpm dlx`, `bunx` …) are checked like the command they run, and anything Tugline cannot fully read asks first.
+  - Secret redaction catches more: tokens, `Authorization` headers, URL and connection-string passwords, INI config files and any secret Tugline already knows.
+- **Fixes.**
+  - Running `git init` while Tugline was open no longer loses the new repository's settings.
+  - Merging an agent's worktree, the arena pick and Kanban merges no longer fail on a fresh repository.
+  - `git status` keeps running without asking while a sandboxed language server is open.
+  - Everything the Tugline Academy study found (1.7) is fixed.
+
 ## 1.6.1
 - The Marketplace page shows its screenshots again (their addresses pointed at the wrong folder of the repository).
 
