@@ -80,3 +80,6 @@ Tugline 1.8 adds an independent reviewer before every answer that changed files,
 - **Behaviour change: the span tree has a `session` root** above the runs (a run was the root before), and `@opentelemetry/*` packages are no longer needed for export (they are still used when an embedding app passes its own provider with `setTelemetryProvider`).
 - Fixed: with `includeContent: true`, content on spans of an injected provider was not redacted (secrets in tool output reached the spans, T401); the end of a run waited for the provider's flush, so an unreachable collector held every run up (T402).
 
+## Known limits
+
+- Ubuntu 23.10+ (24.04 included): AppArmor's `bwrap-userns-restrict` profile prevents the strict sandbox's nested bwrap, so a remembered project command is asked about again each time instead of running unattended. Unloading that profile enables strict runs (USER_GUIDE, auto mode).
