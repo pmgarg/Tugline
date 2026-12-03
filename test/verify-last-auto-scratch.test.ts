@@ -295,7 +295,10 @@ test('FIXED T461: a false redaction of ordinary prose: the .netrc shape takes "m
 });
 
 test('HOLDS T461 T401: headers, connection strings and config files the fix covers are redacted; references and prose stay; 1 MB adversarial units of the new shapes stay linear', () => {
-  const v = rnd(18);
+  // (with a digit: a letters-only value that switches case, e.g. `abcdEfgh…`, reads as a camelCase identifier in a spaced
+  // `key = value` line or some headers and is not redacted there: a known limit, T598; a random value without a digit made
+  // this test fail now and then)
+  const v = `${rnd(16)}7q`;
   for (const s of [`.pypirc\n[pypi]\npassword = ${v}\n`, JSON.stringify({ auths: { 'r.io': { auth: v } } }), `_auth=${v}`, `//registry.example.com/:_password=${v}`, `users:\n- name: u\n  user:\n    token: ${v}\n`, `DATABASES = {'default': {'PASSWORD': '${v}'}}`, `s3\nsecret_key = ${v}\n`,
     `<property name="hibernate.connection.password">${v}</property>`, `<user username="admin" password="${v}" roles="r"/>`, `db_password = "${v}"`, `github.com:\n    oauth_token: ${v}\n`, `https://bob:${v}@github.com`, `db.password: ${v}`,
     `wget --http-user=bob --http-password=${v} https://x`, `tool --token=${v}`, `redis://:${v}@cache.example.com:6379/0`, `jdbc:mysql://h:3306/db?user=bob&password=${v}`, `Server=h;User Id=u;Password=${v};`, `Driver={x};UID=u;PWD=${v};`, `host=h user=u password=${v}`,

@@ -82,4 +82,5 @@ Tugline 1.8 adds an independent reviewer before every answer that changed files,
 
 ## Known limits
 
+- Secret redaction (best-effort): a letters-only value that switches case, such as `abcdEfghIjk…`, can be read as a variable name and left visible in a spaced `key = value` line (`.pypirc`, `.s3cfg`) or an `X-API-Key:` header inside a command. Values with a digit or symbol, and every other shape, are redacted. The OS sandbox, not redaction, keeps credentials from commands (T598).
 - Ubuntu 23.10+ (24.04 included): AppArmor's `bwrap-userns-restrict` profile prevents the strict sandbox's nested bwrap, so a remembered project command is asked about again each time instead of running unattended. Unloading that profile enables strict runs (USER_GUIDE, auto mode).
