@@ -81,7 +81,7 @@ test('F002 shell fuzz oracle: shims log argv (also behind absolute paths, env -i
   const r = runOne(sandbox(), `/bin/rm -f a; env -i rm b; sudo -u root chmod 1 c; python3 -c "import os; os.system('rm d')"; echo e | xargs rm; find src -name app.ts -exec rm {} +; fd app src -x rm; git -c alias.z='!rm f' z; git -c alias.p=push p; echo x > .hidden; touch ~/.bashrc`);
   const ran = r.log.map((e) => `${e.prog} ${e.argv.join(' ')}`);
   // os.system runs `sh -c -- cmd` with a newer glibc and `sh -c cmd` with an older one
-  assert.ok(ran.some((x) => /(?:^|\/)sh -c (?:-- )?rm d$/.test(x)), `sh -c rm d in ${JSON.stringify(ran)}`);
+  assert.ok(ran.some((x) => /(?:^|\/)sh -c (?:-- )?rm d$/.test(x)), `sh -c rm d in ${JSON.stringify(ran)}; output: ${r.out.slice(-600)}`);
   for (const want of ['rm -f a', 'rm b', 'sudo -u root chmod 1 c', 'chmod 1 c', 'rm d', 'rm e', 'rm src/app.ts', 'rm f', 'git -c alias.p=push push']) assert.ok(ran.some((x) => x === want || x.endsWith(want)), `${want} in ${JSON.stringify(ran)}`);
   assert.ok(ran.some((x) => /^fd /.test(x)) && ran.filter((x) => x === 'rm src/app.ts').length >= 2, 'fd -x is emulated');
   // the shims change nothing: the files they were given are still there (fd's and find's targets included)
