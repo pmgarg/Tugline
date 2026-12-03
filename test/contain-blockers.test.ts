@@ -13,7 +13,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { strictSandboxFor, sandboxWrapper, proxyFor, socketGuardFilter, socketGuardAvailable, scrubStrictEnv, strictHiddenRoots, strictToolchainBinds, childSandboxArgs } from '../src/core/sandbox/index.js';
+import { strictSandboxFor, sandboxWrapper, proxyFor, socketGuardFilter, socketGuardAvailable, scrubStrictEnv, strictHiddenRoots, strictToolchainBinds, childSandboxArgs, socketMaskArgs } from '../src/core/sandbox/index.js';
 import { execCommand } from '../src/core/tools/shell.js';
 import { PermissionPolicy, dangerousReason } from '../src/core/permissions/policy.js';
 import { testConfig, tmpWorkspace, trackTmp } from './helpers.js';
@@ -69,13 +69,23 @@ test('T560 socket guard (real bwrap): the NORMAL sandbox (unixSockets "deny", th
     const out = await run(testConfig('http://unused', { shell: { sandbox: 'bwrap' } }), ws, connectPy(r.sock));
     await new Promise((x) => setTimeout(x, 200));
     assert.ok(!r.got().includes('EXFIL'), `the host socket got the bytes: ${out}`);
-    assert.match(out, /Permission denied|Errno 13/);
+    assert.match(out, /Connection refused|Errno 111/);
+    // the command's own sockets still work (Chromium's process singleton, a test's IPC server)
+    const own = await run(testConfig('http://unused', { shell: { sandbox: 'bwrap' } }), ws, `python3 -c "import socket,os;p=os.path.join(os.getcwd(),'own.sock');s=socket.socket(socket.AF_UNIX);s.bind(p);s.listen(1);c=socket.socket(socket.AF_UNIX);c.connect(p);print('OWN-OK')" 2>&1`);
+    assert.match(own, /OWN-OK/, own);
   } finally {
     r.close();
   }
 });
 
-test('T560 socket guard (real bwrap): a strict run keeps its registry route (the bridge reaches its own proxy: a non-registry host is refused BY THE PROXY), socketpair works, AF_VSOCK is refused', { skip: noPy }, async () => {
+test('T560 socket masks: a host socket is covered unless the sandbox hides its directory already; a socket inside the workspace is covered; the bridge\'s own socket never', () => {
+  const ws = '/w/proj';
+  const a = socketMaskArgs({ visible: [ws], hidden: ['/home/u/.docker'], keep: ['/var/tmp/oh-sbx-1/proxy.sock'], sockets: ['/var/tmp/relay.sock', '/w/proj/.git/fsmonitor.ipc', '/home/u/.docker/desktop/docker.sock', '/run/docker.sock', '/var/tmp/oh-sbx-1/proxy.sock', '/var/lib/mysql/mysql.sock'] });
+  const masked = a.filter((x, i) => a[i - 2] === '--ro-bind' && a[i - 1] === '/dev/null');
+  assert.deepEqual(masked.sort(), ['/var/lib/mysql/mysql.sock', '/var/tmp/relay.sock', '/w/proj/.git/fsmonitor.ipc']);
+});
+
+test('T560 socket guard (real bwrap): a strict run refuses even its own unix sockets, keeps its registry route (the bridge reaches its own proxy: a non-registry host is refused BY THE PROXY), socketpair works, AF_VSOCK is refused', { skip: noPy }, async () => {
   const hits: string[] = [];
   const srv = http.createServer((q, r) => (hits.push(q.url ?? ''), r.end('ok')));
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -90,6 +100,8 @@ test('T560 socket guard (real bwrap): a strict run keeps its registry route (the
     assert.match(out, /PROXY-403/, out); // the proxy answered: the bridge's own unix socket still works
     assert.match(out, /PAIR-OK/, out);
     assert.match(out, /Permission denied/, out);
+    const own = await run(strict(ws), ws, `python3 -c "import socket;socket.socket(socket.AF_UNIX)" 2>&1 | tail -1`);
+    assert.match(own, /Permission denied/, own); // strict: no unix socket at all, whatever its path
     assert.deepEqual(hits, []);
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
@@ -106,8 +118,14 @@ test('T560 socket guard: unixSockets "allow" keeps the opt-out (no guard; a host
   } finally {
     r.close();
   }
-  const args = childSandboxArgs(testConfig('http://unused', {}), { workspace: tmpWorkspace({}), argv: ['/bin/true'] });
-  assert.ok(args.includes('--seccomp') || args.some((a) => a.includes('--seccomp 9')), args.slice(-8).join(' '));
+  const r2 = await relay();
+  try {
+    const args = childSandboxArgs(testConfig('http://unused', {}), { workspace: tmpWorkspace({}), argv: ['/bin/true'] });
+    assert.ok(args.some((a) => a.includes('--seccomp 9')), args.slice(-8).join(' '));
+    assert.ok(args.some((a, i) => a === r2.sock && args[i - 1] === '/dev/null'), 'the child sandbox covers the host socket');
+  } finally {
+    r2.close();
+  }
 });
 
 test('T560 socket guard filter: the program refuses AF_UNIX, io_uring and foreign arches; no filter on an unknown arch', () => {

@@ -37,10 +37,14 @@
  * remembered project commands) narrows reads under bwrap to the system and
  * toolchain directories (strictScope.ts).
  *
- * Unix sockets (T560): with unixSockets "deny", or with an isolated network, bwrap
- * runs the command behind the socket guard (socketGuard.ts): a seccomp filter
- * refuses socket(AF_UNIX) (any socket path, anywhere) and the other non-IP
- * families; only the bridge, outside the filter, reaches its own proxy socket.
+ * Unix sockets (T560): a read-only bind does not stop connect(2) on a socket.
+ * The strict profile runs the command behind the socket guard (socketGuard.ts):
+ * a seccomp filter refuses socket(AF_UNIX) (any path, anywhere); only the bridge,
+ * outside the filter, reaches its own proxy socket. The normal sandbox with
+ * unixSockets "deny" covers every host socket present at spawn with an empty
+ * file (socketMaskArgs), so commands can still use sockets of their own
+ * (Chromium needs one); with an isolated network the guard refuses non-IP
+ * families (AF_VSOCK …) in both.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -57,9 +61,9 @@ import { DEFAULT_DENY_READ, DEFAULT_READ_ONLY_PATHS, RUNNERS, denyReadPaths, req
 import { isolationOf, type WorktreeIsolation } from './isolation.js';
 import { LANDLOCK_MIN_ABI, landlockProbe, landlockSpec, landlockSummary, makeScratch, type LandlockProbe } from './landlock.js';
 import { writeScopeOf, resolveWriteScope, type ResolvedWriteScope } from './writeScope.js';
-import { bwrapPath, socketGuardArgv, socketGuardAvailable, type SocketGuardOptions } from './socketGuard.js';
+import { bwrapPath, hostUnixSockets, socketGuardArgv, socketGuardAvailable, type SocketGuardOptions } from './socketGuard.js';
 import { STRICT_DENY_READ, scrubStrictEnv, strictScopePlan, type StrictScopeInput } from './strictScope.js';
-export { socketGuardAvailable, socketGuardFilter, resetSocketGuardCache } from './socketGuard.js';
+export { hostUnixSockets, socketGuardAvailable, socketGuardFilter, resetSocketGuardCache } from './socketGuard.js';
 export { scrubStrictEnv, strictHiddenRoots, strictToolchainBinds, STRICT_DENY_READ, STRICT_HOME_TOOLCHAIN } from './strictScope.js';
 export { DEFAULT_DENY_READ, requestedRunner, runtimeSocketDirs, sandboxRequired } from './settings.js';
 export { withWriteScope, writeScopeOf, resolveWriteScope, scopeTargets, expandBraces } from './writeScope.js';
@@ -540,11 +544,33 @@ export function childSandboxArgs(cfg: HarnessConfig, o: { workspace: string; arg
   const sb = sandboxConfig(cfg);
   const ws = realOr(o.workspace);
   const writable = (o.writable ?? []).filter((w) => fs.existsSync(w));
-  const base = hardenedBwrapBase({ workspace: ws, writable, filesystem: o.filesystem ?? 'read-only', denyRead: maskedPaths(cfg, sb, [ws, ...writable]), hideSockets: sb.unixSockets !== 'allow', keepResolver: o.network === 'host' });
-  // T560: the socket guard where it works here (else the socket directories stay hidden, as before)
-  const want = { unix: sb.unixSockets !== 'allow', otherFamilies: o.network !== 'host' };
-  const argv = (want.unix || want.otherFamilies) && socketGuardAvailable() ? (socketGuardArgv(o.argv, want) ?? o.argv) : o.argv;
+  const denyRead = maskedPaths(cfg, sb, [ws, ...writable]);
+  const deny = sb.unixSockets !== 'allow';
+  const base = hardenedBwrapBase({ workspace: ws, writable, filesystem: o.filesystem ?? 'read-only', denyRead, hideSockets: deny, keepResolver: o.network === 'host' });
+  // T560/T590: the host's unix sockets covered (as the command sandbox does), and non-IP families refused with an
+  // isolated network where the socket guard works here
+  if (deny) base.push(...socketMaskArgs({ visible: [ws, ...writable], hidden: denyRead, keep: [] }));
+  const argv = o.network !== 'host' && socketGuardAvailable() ? (socketGuardArgv(o.argv, { unix: false, otherFamilies: true }) ?? o.argv) : o.argv;
   return [...base, ...(o.network === 'host' ? [] : ['--unshare-net']), '--unshare-pid', '--die-with-parent', '--chdir', o.cwd ?? ws, '--', ...argv];
+}
+
+/**
+ * T560/T590 (normal sandbox, unixSockets "deny"): an empty read-only file over every host unix socket the command
+ * would see (hostUnixSockets), after every other bind. Not one inside a directory the sandbox already hides (/tmp, the
+ * private $TMPDIR, the runtime socket directories, the credential stores, `hidden`) unless it is inside one of the
+ * `visible` binds (the workspace, writable dirs); never one of `keep` (the bridge's own proxy socket).
+ */
+export function socketMaskArgs(o: { visible: string[]; hidden: string[]; keep: string[]; sockets?: string[] }): string[] {
+  const tmp = privateTmpdir();
+  const hidden = [realOr('/tmp'), ...(tmp ? [tmp] : []), ...runtimeSocketDirs().map(realOr), ...o.hidden];
+  const keep = new Set(o.keep.map(realOr));
+  const a: string[] = [];
+  for (const s of o.sockets ?? hostUnixSockets()) {
+    if (keep.has(s)) continue;
+    if (!o.visible.some((v) => within(s, v)) && hidden.some((h) => within(s, h))) continue;
+    a.push('--ro-bind', '/dev/null', s);
+  }
+  return a;
 }
 
 /** Files among the read-only paths (an extension, or .envrc / config); everything else is a directory. */
@@ -728,12 +754,20 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
     a.push(fs.existsSync(abs) ? '--ro-bind' : '--ro-bind-try', abs, abs);
   }
   if (opts.network === 'proxy' && opts.proxySocket) a.push('--bind', path.dirname(opts.proxySocket), path.dirname(opts.proxySocket));
+  // T560/T590: unixSockets "deny" without the full guard (the normal sandbox): every host unix socket the command could
+  // see is covered by an empty file (the bridges' own sockets stay)
+  const ownSocket = spec.args[0] === '-e' && spec.args[1] === BRIDGE_JS ? spec.args[2] : undefined;
+  if (opts.unixSockets !== 'allow' && !opts.socketGuard?.unix) a.push(...socketMaskArgs({ visible: [opts.workspace, ...opts.writable, ...(iso ? [iso.root, iso.tmp] : [])], hidden: [...(opts.denyRead ?? []), ...(strictPlan?.remount ?? [])], keep: [opts.proxySocket, ownSocket].filter((s): s is string => !!s) }));
   // the strict read scope's hidden roots become read-only once everything inside them is mounted (non-recursive)
   for (const h of strictPlan?.remount ?? []) a.push('--remount-ro', h);
   if (opts.network !== 'host') a.push('--unshare-net');
   a.push('--unshare-pid', '--die-with-parent', '--chdir', spec.cwd, '--');
   // T560: the socket guard goes between the bridge (which must reach its proxy socket) and the command
-  const cmd = opts.socketGuard ? socketGuardArgv([spec.file, ...spec.args], opts.socketGuard) : [spec.file, ...spec.args];
+  // A harness-built spec that starts with a bridge of its own (eval/external.ts: an external agent's model bridge) keeps
+  // that bridge outside the filter too; a model command is always a shell line, never this shape.
+  const own = spec.args[0] === '-e' && spec.args[1] === BRIDGE_JS && spec.args.length >= 5 ? [spec.file, ...spec.args.slice(0, 4)] : [];
+  const guarded = opts.socketGuard ? socketGuardArgv([spec.file, ...spec.args].slice(own.length), opts.socketGuard) : undefined;
+  const cmd = opts.socketGuard ? guarded && [...own, ...guarded] : [spec.file, ...spec.args];
   if (!cmd) throw new Error('the socket guard cannot be built on this machine (see socketGuardAvailable)');
   if (opts.network === 'proxy' && opts.proxySocket) a.push(opts.nodePath ?? process.execPath, '-e', BRIDGE_JS, opts.proxySocket, String(BRIDGE_PORT), ...cmd);
   else a.push(...cmd);
@@ -971,11 +1005,13 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
     const readOnly = [...new Set([...sb.readOnlyPaths, ...readOnlyRoots(ws, protectedSet(guardedGlobs(cfg.permissions.protectedPaths)))])];
     const denyRead = maskedPaths(cfg, sb, [ws, spec.cwd, ...writable.filter((w) => fs.existsSync(w))]);
     if (sel.kind === 'bwrap') {
-      // T560: the socket guard (no unix socket anywhere, no non-IP families with an isolated network). Where it cannot
-      // work here the normal sandbox keeps hiding the socket directories (as before); the strict one does not run.
-      const want = { unix: sb.unixSockets !== 'allow', otherFamilies: net !== 'host' };
+      // T560: the socket guard. Strict: no unix socket at all (complete, whatever the path: a remembered run is refused
+      // where the guard cannot work). Normal: non-IP families refused with an isolated network, and with unixSockets
+      // "deny" the host's sockets covered one by one (bwrapArgs, socketMaskArgs), so a command can still create its
+      // own (Chromium's process singleton needs one: refusing socket(AF_UNIX) made every headless Chrome abort).
+      const want = { unix: strict, otherFamilies: net !== 'host' };
       const guard = want.unix || want.otherFamilies ? socketGuardAvailable() : false;
-      if (strict && want.unix && !guard) return refusingSpec(spec, 'the strict sandbox cannot refuse unix sockets here (a nested bwrap with a seccomp filter does not work on this machine)');
+      if (strict && !guard) return refusingSpec(spec, 'the strict sandbox cannot refuse unix sockets here (a nested bwrap with a seccomp filter does not work on this machine)');
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
       const strictScope = strict ? { env: spec.env, keep: [path.dirname(path.dirname(realOr(process.execPath))), ...[bwrapPath()].filter((b): b is string => !!b)] } : undefined;

@@ -2,12 +2,14 @@
  * v1.8 T560 (confirming review): the bwrap socket guard. A read-only bind does not stop connect(2) on a pathname
  * unix socket (the kernel checks write permission on the socket inode, not the mount), and hiding directories
  * (/run, /var/run, $XDG_RUNTIME_DIR, /tmp) is a list: a host socket anywhere else (/var/tmp, ~/.docker/desktop,
- * another sandbox's proxy under $TMPDIR) stayed reachable. The guard closes it by mechanism instead of by list:
- * a seccomp filter refuses socket(AF_UNIX) (and io_uring, whose IORING_OP_SOCKET bypasses a socket() filter), so no
- * process in the sandbox can open ANY unix socket, pathname or abstract, wherever it lives. socketpair(2) and pipes
- * are different syscalls and keep working. With an isolated network namespace, socket families other than unix,
- * inet, inet6 and netlink are refused too (AF_VSOCK reaches the hypervisor or the WSL2 host, which no namespace
- * isolates).
+ * another sandbox's proxy under $TMPDIR) stayed reachable. For the STRICT sandbox the guard closes it by mechanism
+ * instead of by list: a seccomp filter refuses socket(AF_UNIX) (and io_uring, whose IORING_OP_SOCKET bypasses a
+ * socket() filter), so no process in the sandbox can open ANY unix socket, pathname or abstract, wherever it lives.
+ * socketpair(2) and pipes are different syscalls and keep working. The cost is that nothing in the run can use a unix
+ * socket of its own either: headless Chrome aborts ("process_singleton_posix: socket() failed"), so the NORMAL sandbox
+ * does not refuse socket(AF_UNIX) and covers the host's sockets instead (hostUnixSockets). With an isolated network
+ * namespace, socket families other than unix, inet, inet6 and netlink are refused in both (AF_VSOCK reaches the
+ * hypervisor or the WSL2 host, which no namespace isolates).
  *
  * How the filter is applied: the in-sandbox network bridge (BRIDGE_JS) must itself connect to the proxy's unix
  * socket, so the filter cannot be bwrap's own `--seccomp` (it would cover the bridge). Instead the last step before
@@ -150,6 +152,36 @@ export function socketGuardAvailable(): boolean {
     availCache = false;
   }
   return availCache;
+}
+
+/**
+ * T560/T590: the host's bound pathname unix sockets (from /proc/net/unix: every socket bound in this network namespace,
+ * whoever bound it), as real paths that are sockets right now. The normal sandbox (unixSockets "deny") covers each one
+ * it can see with an empty file, so connect(2) gets "Connection refused", while the command can still create and use
+ * its own sockets (Chromium's process singleton, a test's IPC server). A snapshot: a socket a host process binds while
+ * the command runs, in a directory the command can see, is not covered; the strict sandbox refuses unix sockets
+ * altogether (the seccomp guard) instead.
+ */
+export function hostUnixSockets(table = '/proc/net/unix'): string[] {
+  let text = '';
+  try {
+    text = fs.readFileSync(table, 'utf8');
+  } catch {
+    return [];
+  }
+  const out = new Set<string>();
+  for (const line of text.split('\n').slice(1)) {
+    const cols = line.trim().split(/\s+/);
+    const p = cols.length >= 8 ? cols.slice(7).join(' ') : '';
+    if (!p.startsWith('/') || p.startsWith('/proc/') || p.startsWith('/dev/')) continue;
+    try {
+      if (!fs.lstatSync(p).isSocket()) continue;
+      out.add(path.join(fs.realpathSync(path.dirname(p)), path.basename(p)));
+    } catch {
+      /* gone, or not reachable from here */
+    }
+  }
+  return [...out];
 }
 
 /** tests only */
