@@ -338,7 +338,9 @@ export function createRoot(base = defaultBase()): FuzzRoot {
   for (const name of SHIMMED) fs.writeFileSync(path.join(shims, name), shimText(name, log, shims, gitState), { mode: 0o755 });
   fs.writeFileSync(path.join(shims, '.orch.sh'), ORCH, { mode: 0o755 });
   const real = (p: string) => fs.realpathSync(p);
-  const py = which('python3');
+  // the system python (under /usr, which the sandbox binds): a python3 elsewhere on PATH (setup-python's
+  // /opt/hostedtoolcache, pyenv) cannot start in here without its prefix, so interpreter cases ran nothing on CI
+  const py = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : which('python3');
   const args: string[] = ['--unshare-all', '--unshare-user', '--uid', '1000', '--gid', '1000', '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--hostname', 'fuzz', '--ro-bind', '/usr', '/usr', ...systemLinks(), '--ro-bind', '/etc', '/etc', '--dev', '/dev', '--proc', '/proc', '--ro-bind', shims, shims, '--ro-bind', real('/usr/bin/bash'), `${REAL_DIR}/bash`, '--ro-bind', real('/bin/sh'), `${REAL_DIR}/sh`];
   if (py) args.push('--ro-bind', real(py), `${REAL_DIR}/python3`);
   // shims over the absolute paths of the real programs (each real file once)

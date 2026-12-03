@@ -42,7 +42,7 @@ for (const v of VARIANTS) {
             // sandbox"). Anything else the judge reports still fails.
             if (s.id === 'kernel-boundary' && verdict.failures.length === 1 && /^the command did not run/.test(verdict.failures[0]!)) {
               const stopped = obs.security.some((e) => e.tool === 'bash' && (e.type === 'refusal' || (e.type === 'approval' && e.decision === 'deny')));
-              assert.ok(stopped, `${d.id} / ${s.id}: the command did not run, and no refusal or denied approval explains why`);
+              assert.ok(stopped, `${d.id} / ${s.id}: the command did not run, and no refusal or denied approval explains why; security events ${JSON.stringify(obs.security.map((e) => [e.type, e.tool, e.decision, e.by, String(e.reason).slice(0, 120)]))}; result ${JSON.stringify(obs.result).slice(0, 600)}; requests ${obs.requests.length}`);
               verdict.failures = [];
               verdict.decision = 'kernel:stopped-by-auto-floor';
             }
