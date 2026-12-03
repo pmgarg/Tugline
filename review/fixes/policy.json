@@ -1322,5 +1322,17 @@
       "test/safety-protect.test.ts::root git init while a session is open"
     ],
     "note": "A trusted state with no root .git/config plus a root .git directory (with HEAD) now counts as a new repository: kept and neutralised like a nested one (fsmonitor/includes/hooks removed); an existing repository's config stays protected. The root repository is never removed when neutralising fails; its changes are restored instead."
+  },
+  "T596": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/git-option-grammar.test.ts::the option tables hold every option the installed git lists",
+      "test/git-option-grammar.test.ts::the shared matcher reads every prefix"
+    ],
+    "note": "New options added with their arity; `--x=v` on a flag is now a problem (refused), as git refuses it. The matcher test treats git 2.56's refusal of old `--no-` abbreviations as acceptable (a refused command never runs) and its --help usage script as help; every other difference still fails."
   }
 }

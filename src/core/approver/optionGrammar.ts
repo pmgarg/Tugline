@@ -156,6 +156,11 @@ export function parseArgs(args: string[], t: OptionTable, label: string): Parsed
         out.problems.push(`${label} option --${name} is ambiguous (${m.ambiguous.map((x) => `--${x}`).join(', ')})`);
         continue;
       }
+      if (eq >= 0 && m.def.arity === 'none') {
+        // git: "option `x' takes no value" (the command does not run); never read as the option with a value
+        out.problems.push(`${label} option --${name} takes no value`);
+        continue;
+      }
       const at = i;
       let value: string | undefined;
       if (eq >= 0) value = a.slice(eq + 1);
@@ -316,20 +321,20 @@ export function getoptLong(names: readonly string[], given: string): string | un
 const GIT_SPECS: Record<string, [string, { numeric?: boolean; passUnknown?: boolean }?]> = {
   clone: ['v,verbose q,quiet progress reject-shallow n,no-checkout bare naked>bare mirror l,local no-hardlinks s,shared recurse-submodules? recursive?>recurse-submodules j,jobs= template= reference= reference-if-able= dissociate o,origin= b,branch= revision= u,upload-pack= depth= shallow-since= shallow-exclude= single-branch no-tags shallow-submodules separate-git-dir= ref-format= c,config= server-option= 4,ipv4 6,ipv6 filter= also-filter-submodules remote-submodules sparse bundle-uri='],
   init: ['template= bare shared? q,quiet separate-git-dir= b,initial-branch= object-format= ref-format='],
-  fetch: ['v,verbose q,quiet all set-upstream a,append atomic upload-pack= f,force m,multiple t,tags n j,jobs= prefetch p,prune P,prune-tags recurse-submodules? dry-run porcelain write-fetch-head k,keep u,update-head-ok progress depth= shallow-since= shallow-exclude= deepen= unshallow refetch submodule-prefix= recurse-submodules-default= update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= negotiate-only filter= auto-maintenance auto-gc>auto-maintenance show-forced-updates write-commit-graph stdin'],
-  pull: ['v,verbose q,quiet progress recurse-submodules? r,rebase? n stat summary>stat log? signoff? squash commit edit cleanup= ff ff-only verify verify-signatures autostash s,strategy= X,strategy-option= S,gpg-sign? allow-unrelated-histories all a,append upload-pack= f,force t,tags p,prune j,jobs? dry-run k,keep depth= shallow-since= shallow-exclude= deepen= unshallow update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= show-forced-updates set-upstream'],
+  fetch: ['v,verbose q,quiet all set-upstream a,append atomic upload-pack= f,force m,multiple t,tags n j,jobs= prefetch p,prune P,prune-tags recurse-submodules? dry-run porcelain write-fetch-head k,keep u,update-head-ok progress depth= shallow-since= shallow-exclude= deepen= unshallow refetch submodule-prefix= recurse-submodules-default= update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= negotiation-restrict= negotiation-include= negotiate-only filter= auto-maintenance auto-gc>auto-maintenance show-forced-updates write-commit-graph stdin'],
+  pull: ['v,verbose q,quiet progress recurse-submodules? r,rebase? n stat summary>stat log? signoff? squash commit edit cleanup= ff ff-only verify verify-signatures autostash s,strategy= X,strategy-option= S,gpg-sign? allow-unrelated-histories all a,append upload-pack= f,force t,tags p,prune j,jobs? dry-run k,keep depth= shallow-since= shallow-exclude= deepen= unshallow update-shallow refmap= o,server-option= 4,ipv4 6,ipv6 negotiation-tip= negotiation-restrict= negotiation-include= compact-summary show-forced-updates set-upstream'],
   'ls-remote': ['q,quiet upload-pack= exec= t,tags h,heads b,branches refs get-url sort= exit-code symref o,server-option='],
   push: ['v,verbose q,quiet repo= all branches>all mirror d,delete tags n,dry-run porcelain f,force force-with-lease? force-if-includes recurse-submodules= thin receive-pack= exec= u,set-upstream progress prune no-verify follow-tags signed? atomic o,push-option= 4,ipv4 6,ipv6'],
   'send-pack': ['v,verbose q,quiet receive-pack= exec= remote= all n,dry-run mirror f,force signed? push-option= progress thin atomic stateless-rpc stdin helper-status force-with-lease? force-if-includes'],
   archive: ['format= prefix= add-file= add-virtual-file= o,output= worktree-attributes v,verbose mtime= l,list remote= exec=', { numeric: true }],
-  rebase: ['onto= keep-base no-verify q,quiet v,verbose n,no-stat signoff committer-date-is-author-date reset-author-date ignore-date>reset-author-date C= ignore-whitespace whitespace= f,force-rebase no-ff continue skip abort quit edit-todo show-current-patch apply m,merge i,interactive preserve-merges rerere-autoupdate empty= k,keep-empty autosquash update-refs S,gpg-sign? autostash x,exec= allow-empty-message r,rebase-merges? fork-point s,strategy= X,strategy-option= root reschedule-failed-exec reapply-cherry-picks'],
+  rebase: ['onto= trailer= keep-base no-verify q,quiet v,verbose n,no-stat signoff committer-date-is-author-date reset-author-date ignore-date>reset-author-date C= ignore-whitespace whitespace= f,force-rebase no-ff continue skip abort quit edit-todo show-current-patch apply m,merge i,interactive preserve-merges rerere-autoupdate empty= k,keep-empty autosquash update-refs S,gpg-sign? autostash x,exec= allow-empty-message r,rebase-merges? fork-point s,strategy= X,strategy-option= root reschedule-failed-exec reapply-cherry-picks'],
   // difftool hands the options it does not know to `git diff`
   difftool: ['g,gui d,dir-diff y,no-prompt symlinks t,tool= tool-help trust-exit-code x,extcmd= no-index', { passUnknown: true }],
   config: ['global system local worktree f,file= blob= get get-all get-regexp get-urlmatch replace-all add unset unset-all rename-section remove-section l,list fixed-value e,edit get-color get-colorbool t,type= no-type bool int bool-or-int bool-or-str path expiry-date z,null name-only includes show-origin show-scope default= comment= value= url= all regexp append'],
-  reset: ['q,quiet no-refresh mixed soft hard merge keep recurse-submodules? p,patch N,intent-to-add pathspec-from-file= pathspec-file-nul'],
+  reset: ['q,quiet no-refresh mixed soft hard merge keep recurse-submodules? p,patch N,intent-to-add pathspec-from-file= pathspec-file-nul auto-advance unified= inter-hunk-context='],
   clean: ['q,quiet n,dry-run f,force i,interactive d e,exclude= x X'],
   // (contains/merged are not negatable in git, so `--no-contains` is the option of that name; with/without are hidden)
-  branch: ['v,verbose q,quiet t,track? u,set-upstream-to= set-upstream unset-upstream color? r,remotes contains= no-contains= with= without= abbrev? a,all d,delete D m,move M omit-empty c,copy C l,list show-current create-reflog edit-description f,force merged= no-merged= column? sort= points-at= i,ignore-case recurse-submodules format='],
+  branch: ['v,verbose q,quiet t,track? u,set-upstream-to= set-upstream unset-upstream color? r,remotes contains= no-contains= with= without= abbrev? a,all d,delete D m,move M omit-empty c,copy C l,list show-current create-reflog edit-description f,force merged= no-merged= column? sort= points-at= i,ignore-case recurse-submodules format= delete-merged= dry-run forked='],
   // git-instaweb.sh: `git rev-parse --parseopt` (parse-options)
   instaweb: ['l,local p,port= d,httpd= b,browser= m,module-path= stop start restart'],
 };
