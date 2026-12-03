@@ -67,6 +67,80 @@ const NON_EXEC: ReadonlySet<string> = new Set([
   'gawk', 'mawk', 'nawk', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'seq', 'yes', 'expr', 'let', 'read', 'wait', 'jobs', 'exit', 'return', 'shift',
 ]);
 
+/**
+ * T335 final review (audit of NON_EXEC): options and environment through which a program of that list DOES run a
+ * command (`rg --pre CMD`, `sort --compress-program=CMD`, `man -P CMD`, `bat --pager CMD`, `ack --pager=CMD`, `tar -I
+ * CMD`, `zip -TT CMD`, `wget --use-askpass=CMD` …), or reads a configuration file or option string that can name one
+ * (`RIPGREP_CONFIG_PATH`, `man -C F`, `TAR_OPTIONS`, `LESS` …: `config`). Checked against each program's manual. A
+ * long option also matches by a unique prefix (GNU getopt_long accepts `--compress-prog`); a value is taken attached
+ * (`--pre=X`, `-PX`) or as the next word. `tar --checkpoint-action=exec=CMD` runs CMD.
+ */
+const NON_EXEC_COMMANDS: Record<string, { long?: string[]; short?: string[]; env?: string[]; config?: string[]; configEnv?: string[] }> = {
+  rg: { long: ['--pre', '--hostname-bin'], configEnv: ['RIPGREP_CONFIG_PATH'] },
+  sort: { long: ['--compress-program'] },
+  man: { long: ['--pager', '--html'], short: ['-P', '-H'], env: ['MANPAGER', 'PAGER', 'BROWSER', 'MANROFFOPT'], config: ['-C', '--config-file'], configEnv: ['MANOPT'] },
+  bat: { long: ['--pager'], env: ['BAT_PAGER', 'PAGER'], configEnv: ['BAT_CONFIG_PATH', 'BAT_OPTS'] },
+  ack: { long: ['--pager'], env: ['ACK_PAGER', 'ACK_PAGER_COLOR', 'PAGER'], config: ['--ackrc'], configEnv: ['ACKRC', 'ACK_OPTIONS'] },
+  ag: { long: ['--pager'], env: ['PAGER'] },
+  less: { env: ['LESSOPEN', 'LESSCLOSE', 'VISUAL', 'EDITOR'], configEnv: ['LESS', 'LESSKEY', 'LESSKEYIN', 'LESSKEY_CONTENT'] },
+  more: { env: ['VISUAL', 'EDITOR'], configEnv: ['MORE'] },
+  most: { env: ['MOST_EDITOR', 'EDITOR'], configEnv: ['MOST_INITFILE'] },
+  tar: { long: ['--use-compress-program', '--to-command', '--info-script', '--new-volume-script', '--rsh-command', '--rmt-command', '--checkpoint-action'], short: ['-I', '-F'], configEnv: ['TAR_OPTIONS'] },
+  zip: { long: ['--unzip-command'], short: ['-TT'], configEnv: ['ZIPOPT'] },
+  wget: { long: ['--use-askpass'], config: ['--config', '-e', '--execute'], configEnv: ['WGETRC'] },
+};
+NON_EXEC_COMMANDS.batcat = NON_EXEC_COMMANDS.bat!;
+
+/**
+ * The commands a NON_EXEC program is told to run by its options or environment, or the option that may name one in a
+ * configuration (`config`). `env`: the assignments on the command (`BAT_PAGER=make bat x`, `env PAGER=x man ls`).
+ */
+function nonExecCommands(prog: string, raw: string[], env: Record<string, string> = {}): { commands: string[]; config?: string } {
+  const spec = NON_EXEC_COMMANDS[prog];
+  if (!spec) return { commands: [] };
+  const commands: string[] = [];
+  for (const k of spec.env ?? []) if (env[k] !== undefined && env[k] !== '') commands.push(env[k]!);
+  const cfgEnv = (spec.configEnv ?? []).find((k) => env[k] !== undefined);
+  if (cfgEnv) return { commands, config: `${cfgEnv}=${env[cfgEnv]}` };
+  const longs = [...(spec.long ?? []), ...(spec.config ?? []).filter((o) => o.startsWith('--'))];
+  const isConfig = (o: string) => (spec.config ?? []).includes(o);
+  for (let i = 1; i < raw.length; i++) {
+    const a = raw[i]!;
+    if (a === '--') break;
+    let opt: string | undefined;
+    let value: string | undefined;
+    if (a.startsWith('--')) {
+      const name = a.split('=')[0]!;
+      // exact, or a unique-prefix abbreviation of at least two letters
+      opt = longs.find((o) => o === name) ?? (name.length >= 4 ? longs.find((o) => o.startsWith(name)) : undefined);
+      if (opt) value = a.includes('=') ? a.slice(a.indexOf('=') + 1) : raw[++i];
+    } else if (a.startsWith('-') && a.length > 1) {
+      for (const o of [...(spec.short ?? []), ...(spec.config ?? []).filter((x) => !x.startsWith('--'))].sort((x, y) => y.length - x.length)) {
+        if (a === o) {
+          opt = o;
+          value = raw[++i];
+          break;
+        }
+        // attached (`-Pmake`), or the last letter of a cluster (`-czI make`: tar)
+        if (o.length === 2 && a.startsWith(o) && a.length > 2) {
+          opt = o;
+          value = a.slice(2);
+          break;
+        }
+        if (o.length === 2 && /^-[A-Za-z]+$/.test(a) && a.length > 2 && a.endsWith(o[1]!) && prog === 'tar') {
+          opt = o;
+          value = raw[++i];
+          break;
+        }
+      }
+    }
+    if (!opt || value === undefined) continue;
+    if (isConfig(opt)) return { commands, config: `${opt} ${value}` };
+    commands.push(opt === '--checkpoint-action' ? (value.match(/^exec=([\s\S]*)$/)?.[1] ?? '') : value);
+  }
+  return { commands: commands.filter((c) => c.trim()) };
+}
+
 /** npm commands that never run a package.json script or project code (npm 7+ command reference; `audit fix` installs). */
 const NPM_NO_PROJECT_CODE: ReadonlySet<string> = new Set(['view', 'info', 'show', 'v', 'ls', 'list', 'outdated', 'audit', 'why', 'explain']);
 
@@ -197,17 +271,19 @@ const GRAMMAR: Record<Family, { long: RegExp; flag: RegExp; inline: RegExp; shor
 const computedWord = (w: string) => /[$`]/.test(w);
 
 /** The words that may be the script an interpreter runs (or its module), or the computed word that decides it. */
-function interpreterScript(f: Family, raw: string[]): { computed?: string; candidates: string[] } {
+function interpreterScript(f: Family, raw: string[]): { computed?: string; candidates: string[]; code?: string; libs: string[] } {
   const g = GRAMMAR[f];
   const args = raw.slice(1);
   const cands: string[] = [];
+  /** T335 final review: libraries loaded before the program (`ruby -rrake`, `node -r X`/`--import X`, `php -d auto_prepend_file=X`) */
+  const libs: string[] = [];
   let ambiguous = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (computedWord(a)) return { computed: a, candidates: cands };
+    if (computedWord(a)) return { computed: a, candidates: cands, libs };
     if (a === '--') {
       const n = args[i + 1];
-      if (n !== undefined && computedWord(n)) return { computed: n, candidates: cands };
+      if (n !== undefined && computedWord(n)) return { computed: n, candidates: cands, libs };
       if (n !== undefined) cands.push(n);
       break;
     }
@@ -216,13 +292,18 @@ function interpreterScript(f: Family, raw: string[]): { computed?: string; candi
       // inline code: the shell analysis judges it (code that starts processes asks); computed code is a computed program
       if (g.inline.test(name)) {
         const code = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[i + 1];
-        return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+        return code !== undefined && computedWord(code) ? { computed: code, candidates: cands, libs } : { candidates: cands, code, libs };
       }
       if (a.startsWith('--') || !g.shortValue && !g.shortFlags && !g.shortInline) {
-        if (a.includes('=')) continue;
+        const lib = f === 'node' && /^(?:-r|--require|--import|--loader|--experimental-loader)$/.test(name);
+        if (a.includes('=')) {
+          if (lib) libs.push(a.slice(a.indexOf('=') + 1));
+          continue;
+        }
         if (g.long.test(name)) {
           const v = args[++i];
-          if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands };
+          if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands, libs };
+          if (v !== undefined && lib) libs.push(v);
         } else if (!g.flag.test(name)) ambiguous = true;
         continue;
       }
@@ -232,19 +313,18 @@ function interpreterScript(f: Family, raw: string[]): { computed?: string; candi
         const rest = () => (k + 1 < a.length ? a.slice(k + 1) : args[++i]);
         if (g.shortInline.includes(ch)) {
           const code = rest();
-          return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+          return code !== undefined && computedWord(code) ? { computed: code, candidates: cands, libs } : { candidates: cands, code, libs };
         }
         if (g.shortModule?.includes(ch) || g.shortScript?.includes(ch)) {
           const v = rest();
-          if (v === undefined) return { candidates: cands };
-          if (computedWord(v)) return { computed: v, candidates: cands };
-          return { candidates: [...cands, v] };
+          if (v === undefined) return { candidates: cands, libs };
+          if (computedWord(v)) return { computed: v, candidates: cands, libs };
+          return { candidates: [...cands, v], libs };
         }
         if (g.shortValue.includes(ch)) {
-          if (k + 1 >= a.length) {
-            const v = args[++i];
-            if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands };
-          }
+          const v = rest();
+          if (v !== undefined && computedWord(v)) return { computed: v, candidates: cands, libs };
+          if (v !== undefined && ((f === 'ruby' && ch === 'r') || (f === 'php' && ch === 'd' && /^auto_(?:prepend|append)_file=/.test(v)))) libs.push(v.replace(/^auto_(?:prepend|append)_file=/, ''));
           break;
         }
         if (!g.shortFlags.includes(ch)) {
@@ -256,7 +336,7 @@ function interpreterScript(f: Family, raw: string[]): { computed?: string; candi
     }
     if (f === 'deno' && a === 'eval' && !cands.length) {
       const code = args.slice(i + 1).find((x) => !x.startsWith('-'));
-      return code !== undefined && computedWord(code) ? { computed: code, candidates: cands } : { candidates: cands };
+      return code !== undefined && computedWord(code) ? { computed: code, candidates: cands, libs } : { candidates: cands, code, libs };
     }
     if (g.subcommands?.has(a) && !cands.length && !ambiguous) continue;
     cands.push(a);
@@ -267,7 +347,7 @@ function interpreterScript(f: Family, raw: string[]): { computed?: string; candi
     }
     break;
   }
-  return { candidates: cands };
+  return { candidates: cands, libs };
 }
 
 const PY_RUNNERS = new Set(['pdm', 'pipenv', 'poetry', 'hatch', 'tox', 'nox']);
@@ -286,6 +366,57 @@ function interpreterRunner(f: Family, w: string): string | null {
   }
   if (f === 'ruby') return base.replace(/\.rb$/, '') === 'rake' ? 'rake' : null;
   return base.replace(/\.(?:phar|php)$/, '').replace(/[-_.]?\d[\w.-]*$/, '') === 'composer' ? 'composer' : null;
+}
+
+/** The runner a preloaded library is (`-rrake`, `node -r npm/lib/cli.js`, `--import @yarnpkg/cli`), or null. */
+function libraryRunner(f: Family, lib: string): string | null {
+  const p = lib.replace(/\\/g, '/').replace(/^node:/, '');
+  const segs = p.toLowerCase().split(/[/.]+/).filter(Boolean);
+  if (f === 'ruby') return segs.includes('rake') ? 'rake' : null;
+  if (f === 'php') return segs.some((x) => /^composer/.test(x)) ? 'composer' : null;
+  if (f === 'node' || f === 'deno') {
+    if (runnerScript(p)) return path.posix.basename(p);
+    const pkg = p.match(/^(?:npm:)?(@[^/]+\/[^/]+|[^/]+)/)?.[1]?.toLowerCase() ?? '';
+    return RUNNER_PACKAGES.test(pkg) ? pkg : null;
+  }
+  return segs.some((x) => PY_RUNNERS.has(x)) ? segs.find((x) => PY_RUNNERS.has(x))! : null;
+}
+
+/** Package names of the node runners (a require/import of one runs the project's scripts in-process). */
+const RUNNER_PACKAGES = /^(?:npm|npx|pnpm|yarn|yarnpkg|@yarnpkg\/(?:cli|cli-dist|core)|corepack|turbo|lerna|nx|@nx\/[\w-]+|npm-run-all2?|concurrently|@microsoft\/rush|@rushstack\/[\w-]+|bun|gulp|gulp-cli|grunt|grunt-cli)$/;
+
+/**
+ * Does inline interpreter code load a script runner in-process? Any string literal or imported module naming one (a
+ * path segment: `'pdm'`, `"rake"`, `'tox.__main__'`, `require('npm')`), the runner's own entry points (`Rake.`,
+ * `Composer\`), or a module loaded by a computed name (`require(x)`, `runpy.run_module(m)`, `__import__(n)`,
+ * `importlib.import_module(n)`, `load(x)`): what that loads is only known when the code runs. Returns why, or null.
+ */
+function codeLoadsRunner(f: Family, code: string): string | null {
+  const names = f === 'ruby' ? new Set(['rake']) : f === 'php' ? new Set(['composer']) : f === 'python' ? PY_RUNNERS : null;
+  // the module names in literals and import statements
+  const literals = [...code.matchAll(/"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`([^`]*)`/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? '');
+  const imported = f === 'python' ? [...code.matchAll(/\b(?:import|from)\s+([\w.]+(?:\s*,\s*[\w.]+)*)/g)].flatMap((m) => m[1]!.split(/\s*,\s*/)) : f === 'node' || f === 'deno' ? [...code.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => m[1]!) : [];
+  for (const v of [...literals, ...imported]) {
+    if (f === 'node' || f === 'deno') {
+      if (libraryRunner(f, v.trim())) return `loads ${v.trim()}`;
+      continue;
+    }
+    const segs = v.toLowerCase().split(/[/.\\\s:]+/).filter(Boolean);
+    const hit = segs.find((x) => names!.has(x) || (f === 'php' && /^composer/.test(x)));
+    if (hit) return `names ${hit} (${v.length > 40 ? v.slice(0, 40) + '…' : v})`;
+  }
+  if (f === 'ruby' && /\bRake\s*(?:\.|::)/.test(code)) return 'uses Rake';
+  if (f === 'php' && /\bComposer\s*\\/i.test(code)) return 'uses Composer';
+  // a module loaded by a name the code computes
+  const dynamic: Record<Family, RegExp> = {
+    node: /\b(?:require|import)\s*\(\s*(?!["'`][^"'`$]*["'`]\s*\))/,
+    deno: /\bimport\s*\(\s*(?!["'`][^"'`$]*["'`]\s*\))/,
+    python: /(?:\b(?:__import__|import_module|run_module|run_path|load_module|spec_from_file_location)|(?<![.\w])(?:exec|eval|compile))\s*\(\s*(?!["'][^"']*["']\s*[,)])/,
+    ruby: /(?<![.\w])(?:require|require_relative|load|eval|instance_eval|class_eval|module_eval|const_get)\b\s*\(?\s*(?!["'][^"'#]*["'])[^\s)]/,
+    php: /\b(?:require|require_once|include|include_once|eval)\b\s*\(?\s*(?!["'][^"'$]*["'])[^\s)]/,
+  };
+  if (dynamic[f].test(code)) return 'loads a module whose name it computes';
+  return null;
 }
 
 function classifyOne(c: SimpleCommand, depth: number): ProjectCodeRun | null {
@@ -309,6 +440,17 @@ function classifyOne(c: SimpleCommand, depth: number): ProjectCodeRun | null {
     // `python -m $(…)`) or is a runner (`python -m pdm run x`, `php composer.phar test`, `ruby -S rake`, `deno run npm:npm`)
     const s = interpreterScript(family, raw);
     if (s.computed) return { shown: show(raw), why: `the program ${prog} runs (${s.computed}) is only known when the command runs, so it may be a script runner` };
+    // T335 final review: a runner loaded in-process (`ruby -rrake -e 'Rake.application.run'`, `require "rake"`, python
+    // `runpy.run_module('pdm')`, node `require('npm')`), by a preload option or by the inline code
+    for (const lib of s.libs) {
+      if (computedWord(lib)) return { shown: show(raw), why: `${prog} loads ${lib}, only known when the command runs, so it may be a script runner` };
+      const r = libraryRunner(family, lib);
+      if (r) return { shown: show(raw), why: `${prog} loads ${lib}: ${runnerWhy(r)}` };
+    }
+    if (s.code !== undefined) {
+      const r = codeLoadsRunner(family, s.code);
+      if (r) return { shown: show(raw), why: `the ${prog} code ${r}, so it may run the project's scripts or tasks` };
+    }
     for (const c of s.candidates) {
       const r = interpreterRunner(family, c);
       if (r) return { shown: show(raw), why: `${prog} runs ${c}: ${runnerWhy(r)}` };
@@ -323,7 +465,17 @@ function classifyOne(c: SimpleCommand, depth: number): ProjectCodeRun | null {
     }
     return null;
   }
-  if (NON_EXEC.has(prog)) return null;
+  if (NON_EXEC.has(prog)) {
+    // T335 final review: the options and environment through which these programs DO run a command
+    const r = nonExecCommands(prog, raw, c.env);
+    if (r.config) return { shown: show(raw), why: `${prog} reads ${r.config}, which can make it run any command (a pager, a preprocessor), so it may run a script runner` };
+    for (const cmd of r.commands) {
+      if (computedWord(cmd)) return { shown: show(raw), why: `${prog} runs the command ${cmd}, only known when it runs, so it may be a script runner` };
+      const h = classify(cmd, depth + 1);
+      if (h) return { shown: show(raw), why: `${prog} runs \`${cmd.length > 60 ? cmd.slice(0, 60) + '…' : cmd}\`: ${h.why}` };
+    }
+    return null;
+  }
   // shells, eval, watch and the find family: the code they run was extracted by the shell analysis (classified as nested code)
   if (c.inner?.length && /^(?:find|gfind|bfs|fd|fdfind|sh|bash|zsh|dash|ksh|mksh|ash|fish|eval|watch)$/.test(prog)) return null;
   // a program this check does not know: an argument naming a runner, or holding a command line, may be run by it
@@ -387,6 +539,9 @@ const BUILD_CONFIG_NAMES: ReadonlySet<string> = new Set([
   // T335 final review: the other ecosystems' runners
   'composer.json', 'pyproject.toml', 'pdm.toml', '.pdm.toml', '.pdm-python', 'pipfile', 'hatch.toml', 'poetry.toml', 'tox.ini', 'tox.toml', 'setup.cfg', 'noxfile.py',
   'rakefile', 'rakefile.rb', '.tool-versions',
+  // T534 final review: yarn Plug'n'Play's runtime, which yarn injects into every script it runs (NODE_OPTIONS=--require
+  // .pnp.cjs, --experimental-loader .pnp.loader.mjs): generated by `yarn install`, so an install asks again
+  '.pnp.cjs', '.pnp.js', '.pnp.loader.mjs', '.pnp.data.json',
 ]);
 
 /**
@@ -398,7 +553,7 @@ const BUILD_CONFIG_NAMES: ReadonlySet<string> = new Set([
  * commands …) and `rush-project.json`, and the code a yarn project runs on every yarn command (`.yarn/releases/**`,
  * `.yarn/plugins/**`). Not included, on purpose: lockfiles (they change on every install and name dependency
  * versions, whose code is not project-defined), `.env` files in general (values, not code; secrets: one a makefile
- * includes or a tool is told to load is fingerprinted as a named file) and generated files such as `.pnp.cjs`.
+ * includes or a tool is told to load is fingerprinted as a named file). yarn PnP's generated `.pnp.cjs` / `.pnp.loader.mjs` ARE included (T534: yarn injects them into every script).
  */
 export function isBuildConfig(rel: string): boolean {
   const p = rel.split(path.sep).join('/');
@@ -427,8 +582,14 @@ export interface Fingerprint {
 }
 
 /** Which kind of file `namedConfig` reads for the files it names, or null. */
-function configKind(abs: string, taskfile: boolean): 'task' | 'just' | 'make' | 'mise' | 'pyproject' | null {
+type ConfigKind = 'task' | 'just' | 'make' | 'mise' | 'pyproject' | 'nx' | 'nxproject' | 'env';
+function configKind(abs: string, taskfile: boolean): ConfigKind | null {
   const base = path.basename(abs).toLowerCase();
+  // T534 final review: Nx (nx.json plugins, and the .env files Nx loads into every task of a project)
+  if (base === 'nx.json') return 'nx';
+  if (base === 'project.json') return 'nxproject';
+  // T410 final review: an environment file a build file or runner loads (its code-loading variables name more files)
+  if (/^\.env(?:\.[\w.-]+)?$/.test(base) || /^[^/]*\.env$/.test(base)) return 'env';
   if (taskfile || /^taskfile[^/]*\.ya?ml$/.test(base)) return 'task';
   if (/^\.?justfile$/.test(base) || /\.just$/.test(base)) return 'just';
   if (/\.mk$/.test(base) || /^(?:gnu)?makefile/.test(base)) return 'make';
@@ -455,14 +616,50 @@ const tomlStrings = (v: string) => [...v.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'
  * includes, pdm `env_file`). `root`: the workspace (a relative make include is also looked up in every directory from
  * the makefile's up to it: make resolves it where make runs).
  */
-function namedConfig(file: string, text: string, kind: NonNullable<ReturnType<typeof configKind>>, root: string): Named {
+function namedConfig(file: string, text: string, kind: ConfigKind, root: string): Named {
   const dir = path.dirname(file);
   const out: string[] = [];
   const dirs: Named['dirs'] = [];
   const globs: string[] = [];
   let computed: string | undefined;
   const templated = (v: string) => /\{\{|\$[({A-Za-z_]|`/.test(v);
-  if (kind === 'just') {
+  /** the file's directory and each one above it up to the workspace (make and the runners resolve where they run) */
+  const where: string[] = [];
+  for (let x = dir; ; x = path.dirname(x)) {
+    where.push(x);
+    if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
+  }
+  // T410 final review: code-loading and program-locating environment a build file sets or exports (every kind)
+  const env = codeEnvRefs(text, where, root);
+  out.push(...env.files);
+  dirs.push(...env.dirs);
+  if (env.computed) computed ??= `${file}: ${env.computed}`;
+  if (kind === 'env') {
+    /* the variables above are all an environment file can name */
+  } else if (kind === 'nx') {
+    // local plugins named in nx.json (`"plugins": ["./tools/plugin.js", { "plugin": "./tools/p" }]`): Nx requires them
+    // on every command; a bare package name is a dependency (node_modules), not a project file
+    let j: { plugins?: unknown[] } = {};
+    try {
+      j = JSON.parse(text) as typeof j;
+    } catch {
+      computed ??= `${file} cannot be parsed to find the plugins Nx loads`;
+    }
+    for (const pl of Array.isArray(j?.plugins) ? j.plugins : []) {
+      const v = typeof pl === 'string' ? pl : typeof (pl as { plugin?: unknown })?.plugin === 'string' ? (pl as { plugin: string }).plugin : undefined;
+      if (v === undefined) continue;
+      if (templated(v)) computed ??= `${file} names the plugin ${v}, only known when Nx runs`;
+      if (!/^(?:\.{1,2}[\\/]|[\\/])/.test(v) && !/^(?:tools|libs|packages|apps)\//.test(v)) continue;
+      const abs = path.resolve(dir, v);
+      for (const c of [abs, `${abs}.js`, `${abs}.ts`, `${abs}.cjs`, `${abs}.mjs`]) out.push(c);
+      dirs.push({ dir: abs, recursive: true });
+    }
+    // the .env files Nx loads into every task (workspace and project roots: .env, .local.env, .env.local, .env.<target>,
+    // .<target>.env …), listed again on every check: a new one changes the fingerprint
+    globs.push(path.join(dir, '.env*'), path.join(dir, '.*.env'));
+  } else if (kind === 'nxproject') {
+    globs.push(path.join(dir, '.env*'), path.join(dir, '.*.env'));
+  } else if (kind === 'just') {
     for (const m of text.matchAll(/^\s*import\??\s+(?:'([^']*)'|"([^"]*)")/gm)) out.push(path.resolve(dir, m[1] ?? m[2]!));
     for (const m of text.matchAll(/^\s*mod\??\s+([\w-]+)(?:\s+(?:'([^']*)'|"([^"]*)"))?/gm)) {
       const p = m[2] ?? m[3];
@@ -473,6 +670,13 @@ function namedConfig(file: string, text: string, kind: NonNullable<ReturnType<ty
     const fname = text.match(/^\s*set\s+dotenv-filename\s*:=\s*(?:'([^']*)'|"([^"]*)")/m);
     const fpath = text.match(/^\s*set\s+dotenv-path\s*:=\s*(?:'([^']*)'|"([^"]*)")/m);
     if (fpath) out.push(path.resolve(dir, fpath[1] ?? fpath[2]!));
+    // T493 final review: a recipe's `[script("./P")]` interpreter (like `set script-interpreter`)
+    for (const m of text.matchAll(/^\s*\[[^\]\n]*\bscript\s*\(\s*([^)\n]*)\)/gm)) {
+      const prog = tomlStrings(m[1]!)[0];
+      if (prog === undefined) continue;
+      if (templated(prog)) computed ??= `${file} names the script interpreter ${prog}, only known when just runs`;
+      if (/[\\/]/.test(prog)) out.push(path.resolve(dir, prog));
+    }
     if (fname || /^\s*set\s+dotenv-(?:load|required)\b/m.test(text)) {
       const n = fname ? (fname[1] ?? fname[2]!) : '.env';
       for (let x = dir; ; x = path.dirname(x)) {
@@ -543,10 +747,26 @@ function namedConfig(file: string, text: string, kind: NonNullable<ReturnType<ty
     // T335/T492 final review: every makefile's includes (literal names, `.env` too, and `$(wildcard …)` of literal
     // patterns), looked up in the makefile's directory and each directory above it up to the workspace (make looks
     // where it runs). A name built from variables is evaluated by the analysis for the makefiles the command reads.
-    const where: string[] = [];
-    for (let x = dir; ; x = path.dirname(x)) {
-      where.push(x);
-      if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
+    // T492 final review: makefile text that `$(eval …)` reads. `$(file <F)` anywhere reads F (as makefile text when it
+    // is eval'd, or into a recipe), and an `include` written anywhere in a makefile that evals (inside `$(eval include
+    // F)`, or in a variable a later `$(eval $(V))` expands) includes F: each literal F is fingerprinted where make runs;
+    // a name only known at run time, and an eval of what a `$(shell …)` prints, give no remembering
+    for (const m of text.matchAll(/\$[({]file[ \t]+<[ \t]*([^)}\n]*)[)}]/g)) {
+      const w = m[1]!.trim();
+      if (!w || /[$`]/.test(w)) computed ??= `${file} reads a file named ${w || '(nothing)'}, only known when make runs`;
+      else for (const d of where) out.push(path.resolve(d, w));
+    }
+    for (const body of makeEvalBodies(text)) {
+      if (/\$[({]shell[ \t]|`|!=/.test(body)) computed ??= `${file} evaluates \`$(eval ${body.length > 40 ? body.slice(0, 40) + '…' : body})\`, makefile text a command prints when make runs`;
+      for (const m of body.matchAll(/(?:^|[\s;(])(?:-|s)?include[ \t]+([^\n#)]+)/g)) {
+        for (const w of m[1]!.trim().split(/\s+/).filter(Boolean)) {
+          if (/[$`]/.test(w)) computed ??= `${file} evaluates an include of ${w}, only known when make runs`;
+          else for (const d of where) (/[*?[]/.test(w) ? globs : out).push(path.resolve(d, w));
+        }
+      }
+    }
+    if (/\$[({]eval[ \t]/.test(text)) {
+      for (const m of text.matchAll(/(?:^|[=\s;(])(?:-|s)?include[ \t]+([^\n#)$]+)/gm)) for (const w of m[1]!.trim().split(/\s+/).filter(Boolean)) for (const d of where) (/[*?[]/.test(w) ? globs : out).push(path.resolve(d, w));
     }
     for (const m of text.matchAll(/^[ \t]*(?:-|s)?include[ \t]+([^\n#]+)/gm)) {
       const line = m[1]!.trim();
@@ -562,6 +782,104 @@ function namedConfig(file: string, text: string, kind: NonNullable<ReturnType<ty
     }
   }
   return { files: out, dirs, globs, ...(computed ? { computed } : {}) };
+}
+
+/** The argument text of every `$(eval …)` / `${eval …}` in a makefile (balanced parentheses; linear). */
+function makeEvalBodies(text: string): string[] {
+  const out: string[] = [];
+  const re = /\$([({])eval[ \t]/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const open = m[1]!;
+    const close = open === '(' ? ')' : '}';
+    let depth = 1;
+    let i = m.index + m[0].length;
+    const start = i;
+    for (; i < text.length && depth > 0; i++) {
+      const ch = text[i];
+      if (ch === open) depth++;
+      else if (ch === close) depth--;
+    }
+    out.push(text.slice(start, depth === 0 ? i - 1 : i));
+    re.lastIndex = Math.max(re.lastIndex, start);
+    if (out.length > 1000) break;
+  }
+  return out;
+}
+
+/**
+ * T410 final review: environment variables that load code or locate programs, which a build file can set for every
+ * command it runs (makefile `export NODE_OPTIONS := --require ./x.cjs`, `export BASH_ENV := ./x.sh`, `export PATH :=
+ * $(CURDIR)/bin:$(PATH)`, a Taskfile or mise `env:` entry, a justfile `export` or `[env(…)]`, a .env file). Matched on
+ * any assignment of the name, exported or not (make exports on `export X`, `.EXPORT_ALL_VARIABLES` or the inherited
+ * environment): a superset. Files are fingerprinted wherever they are; program and module directories inside the
+ * workspace are fingerprinted with every file in them (outside ones are not the project's: the strict sandbox keeps
+ * them read-only for a remembered run); a value only known at run time gives no remembering.
+ */
+const CODE_ENV_FILES = /^(?:BASH_ENV|ENV|PYTHONSTARTUP|LD_PRELOAD|DYLD_INSERT_LIBRARIES|BUNDLE_GEMFILE|GIT_CONFIG_GLOBAL|NPM_CONFIG_USERCONFIG|NPM_CONFIG_GLOBALCONFIG|NODE_REPL_EXTERNAL_MODULE)$/i;
+const CODE_ENV_DIRS = /^(?:PATH|NODE_PATH|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5LIB|PERLLIB|RUBYLIB|LD_LIBRARY_PATH|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH|CLASSPATH|GEM_PATH|GEM_HOME|ZDOTDIR)$/;
+const CODE_ENV_OPTIONS = /^(?:NODE_OPTIONS|PERL5OPT|RUBYOPT|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS)$/;
+/** where a build file runs: make's $(CURDIR), just's justfile_directory(), task's {{.ROOT_DIR}} / {{.TASKFILE_DIR}} */
+const HERE_PREFIX = /^(?:\$[({](?:CURDIR|PWD|shell pwd)[)}]|\$\{?PWD\}?|\{\{\s*(?:justfile_directory\(\)|invocation_directory\(\)|\.ROOT_DIR|\.TASKFILE_DIR|\.USER_WORKING_DIR|config_root)\s*\}\})/;
+
+export function codeEnvRefs(text: string, bases: string[], root: string): { files: string[]; dirs: Named['dirs']; computed?: string } {
+  const files: string[] = [];
+  const dirs: Named['dirs'] = [];
+  let computed: string | undefined;
+  const inside = (p: string) => {
+    const rel = path.relative(root, p);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
+  // `NAME := v`, `export NAME = v`, `NAME: v` (YAML), `NAME = "v"` (TOML), `NAME=v` (.env), just `[env("NAME", "v")]`
+  const assigns: { name: string; value: string }[] = [];
+  for (const m of text.matchAll(/^[ \t]*(?:(?:export|override|set)[ \t]+|-[ \t]+)*["']?([A-Za-z_][A-Za-z0-9_]*)["']?[ \t]*(?::::=|::=|:=|\?=|\+=|!=|=|:(?=[ \t]|$))[ \t]*(.*)$/gm)) assigns.push({ name: m[1]!, value: m[2]! });
+  for (const m of text.matchAll(/\benv\s*\(\s*["']([A-Za-z_]\w*)["']\s*,\s*("[^"\n]*"|'[^'\n]*')/g)) assigns.push({ name: m[1]!, value: m[2]! });
+  for (const { name, value: raw } of assigns) {
+    const isFile = CODE_ENV_FILES.test(name);
+    const isDir = CODE_ENV_DIRS.test(name);
+    const isOpts = CODE_ENV_OPTIONS.test(name);
+    if (!isFile && !isDir && !isOpts) continue;
+    const v = raw.replace(/[ \t]+#.*$/, '').trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+    if (!v) continue;
+    // the value inherited from the environment (`$(PATH)`, `${PATH}`, `$PATH`, `$$PATH`, `{{.PATH}}`) names nothing new
+    const inherited = (w: string) => w === `$(${name})` || w === `\${${name}}` || w === `$${name}` || w === `$$${name}` || w === `$\${${name}}` || w === `$$(${name})` || /^\{\{\s*\.?(?:env\.)?\w+\s*\}\}$/.test(w) && w.includes(name);
+    const resolve = (w: string): string[] | null => {
+      if (inherited(w)) return [];
+      // the home directory (`$(HOME)/go/bin`) is known
+      let rest = w.replace(/^(?:\$\$?\(HOME\)|\$\$?\{HOME\}|\$\$?HOME\b|\{\{\s*\.?(?:env\.)?HOME\s*\}\})/, process.env.HOME ?? '~');
+      const h = rest.match(HERE_PREFIX);
+      if (h) rest = rest.slice(h[0].length).replace(/^[\\/]/, '') || '.';
+      if (/[$`]|\{\{/.test(rest)) return null;
+      if (rest.startsWith('~')) return [path.join(process.env.HOME ?? '~', rest.slice(1))];
+      return path.isAbsolute(rest) ? [rest] : bases.map((b) => path.resolve(b, rest));
+    };
+    const words = isDir ? v.split(/[:;]/) : isFile ? v.split(/[:\s]+/) : v.split(/\s+/);
+    for (let i = 0; i < words.length; i++) {
+      let w = words[i]!.trim();
+      if (!w) continue;
+      if (isOpts) {
+        // options naming a file: `--require ./x.cjs`, `-r./x`, `--import=./x`, `-I lib`, `-javaagent:x.jar`
+        const m = w.match(/^(-r|--require|--import|--loader|--experimental-loader|--env-file|--env-file-if-exists|-I|-javaagent:|-agentpath:|-cp|-classpath)=?(.*)$/);
+        if (!m) {
+          if (/[$`]|\{\{/.test(w) && !inherited(w)) computed ??= `${name} is set to ${v}, only known when it runs`;
+          continue;
+        }
+        w = m[2] || words[++i] || '';
+        if (!w) continue;
+        // a bare module name (`--require dotenv/config`) is a dependency in node_modules, not a project file
+        if (/^(?:-r|--require|--import|--loader|--experimental-loader)$/.test(m[1]!) && !/^(?:\.{1,2}[\\/]|[\\/]|~|\$|\{\{)/.test(w)) continue;
+      }
+      const r = resolve(w);
+      if (r === null) {
+        computed ??= `${name} is set to ${v}, which names ${w}, only known when it runs`;
+        continue;
+      }
+      for (const p of r) {
+        if (!isDir) files.push(p);
+        else if (inside(p)) dirs.push({ dir: p, recursive: false });
+      }
+    }
+  }
+  return { files, dirs, ...(computed ? { computed } : {}) };
 }
 
 /** sha256 of a file's bytes, or a marker for a file that does not exist; throws past the size bound. */
@@ -588,7 +906,7 @@ function fileDigest(p: string, budget: { bytes: number }): string {
  * links count by target (a linked directory: its target and the build files directly in it). Every file is hashed in
  * full on every call (no cache: an mtime can be put back). Reaching a bound gives no fingerprint.
  */
-export function buildConfigFingerprint(workspace: string, extra: string[] = [], more: { globs?: string[] } = {}): Fingerprint {
+export function buildConfigFingerprint(workspace: string, extra: string[] = [], more: { globs?: string[]; dirs?: string[] } = {}): Fingerprint {
   const root = physicalPath(workspace);
   const entries = new Map<string, string>();
   const budget = { bytes: 0 };
@@ -686,6 +1004,7 @@ export function buildConfigFingerprint(workspace: string, extra: string[] = [], 
     walk(root, 0);
     for (const f of extra) add(path.resolve(f));
     for (const g of more.globs ?? []) addGlob(g);
+    for (const d of more.dirs ?? []) addDir(path.resolve(d), false);
     // the files build files name that the analysis does not follow (transitively, bounded by the file count)
     while (todo.length) {
       const { abs: f, taskfile } = todo.pop()!;
@@ -833,7 +1152,12 @@ export function describeRuns(a: ProjectCodeAnalysis, judge: (body: string, cwd: 
 const REF_OPTS: { progs: RegExp; file: string[]; dir: string[] }[] = [
   { progs: /^(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|bun|bunx|corepack)$/, file: ['--userconfig', '--globalconfig', '--pnpmfile', '--global-pnpmfile', '--use-yarnrc', '--config.userconfig', '--config.globalconfig', '--config.pnpmfile'], dir: ['--prefix', '-C', '--dir', '--cwd', '--lockfile-dir'] },
   { progs: /^(?:g|b|p)?make$/, file: ['-f', '--file', '--makefile'], dir: ['-C', '--directory', '-I', '--include-dir'] },
-  { progs: /^just$/, file: ['-f', '--justfile', '--dotenv-path'], dir: ['-d', '--working-directory'] },
+  // T493 final review: `--shell P` (the program every recipe runs under; a bare name is found on PATH and names no
+  // project file) and `--dotenv-filename F` (searched upwards: see commandLineRefs)
+  { progs: /^just$/, file: ['-f', '--justfile', '--dotenv-path', '--shell'], dir: ['-d', '--working-directory'] },
+  // T410 final review: `bun --config F` (bunfig: preload scripts …) and `deno … --config F` (deno.json: tasks, imports)
+  { progs: /^(?:bun|bunx)$/, file: ['-c', '--config'], dir: [] },
+  { progs: /^deno$/, file: ['-c', '--config', '--import-map', '--env-file', '--lock'], dir: ['--cwd'] },
   { progs: /^(?:task|go-task)$/, file: ['-t', '--taskfile'], dir: ['-d', '--dir'] },
   { progs: /^composer$/, file: [], dir: ['-d', '--working-dir'] },
   { progs: /^pdm$/, file: [], dir: ['-p', '--project'] },
@@ -856,6 +1180,11 @@ export interface CommandRefs {
   dirs: string[];
   /** Why a named file or directory cannot be fingerprinted (computed). */
   unresolved?: string;
+  /**
+   * T410 final review: program and module directories the line puts in front (`PATH=./bin:$PATH make`), inside the
+   * workspace: fingerprinted with every file in them.
+   */
+  codeDirs?: string[];
 }
 
 /**
@@ -887,6 +1216,15 @@ export function commandLineRefs(command: string, cwd: string, root: string, dept
       for (const p of resolveAll(raw[1])) dirs.add(p);
       continue;
     }
+    // T410 final review: code-loading and program-locating environment on the line (`PATH=./bin:$PATH make`,
+    // `NODE_OPTIONS='-r ./x.cjs' npm test`, `BASH_ENV=./x.sh make`): the files and directories it names
+    const envText = Object.entries(c.env ?? {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).concat((/^(?:export|declare|typeset)$/.test(prog) ? raw.slice(1) : []).filter((w) => /^[A-Za-z_]\w*=/.test(w)).map((w) => w.replace(/=([\s\S]*)$/, (_m, v: string) => `=${JSON.stringify(v)}`))).join('\n');
+    if (envText) {
+      const e = codeEnvRefs(envText, [...dirs], root);
+      out.files.push(...e.files);
+      (out.codeDirs ??= []).push(...e.dirs.map((d) => d.dir));
+      if (e.computed) out.unresolved ??= e.computed;
+    }
     for (const w of [...(c.head ?? []), ...(/^(?:export|declare|typeset)$/.test(prog) ? raw.slice(1) : [])]) {
       const m = w.match(/^([A-Za-z_]\w*)=([\s\S]*)$/);
       if (m && REF_ENV.test(m[1]!)) for (const v of m[2]!.replace(/^(["'])([\s\S]*)\1$/, '$2').split(/\s+/).filter(Boolean)) note(v, 'file');
@@ -898,14 +1236,13 @@ export function commandLineRefs(command: string, cwd: string, root: string, dept
     const argvs = pm >= 0 ? [(c.head ?? []).slice(pm), raw] : [raw];
     for (const argv of argvs) {
       const p = progName(argv[0] ?? '');
-      const spec = REF_OPTS.find((s) => s.progs.test(p));
+      const specs = REF_OPTS.filter((s) => s.progs.test(p));
       // pipenv loads the .env next to the Pipfile it finds (searched upwards): every candidate up to the workspace
       if (p === 'pipenv') for (const d0 of dirs) for (let x = d0, k = 0; k < 64; x = path.dirname(x), k++) {
         out.files.push(path.join(x, '.env'));
         if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
       }
-      if (!spec) continue;
-      for (let i = 1; i < argv.length; i++) {
+      for (const spec of specs) for (let i = 1; i < argv.length; i++) {
         const a = argv[i]!;
         if (a === '--') break;
         for (const [kind, opts] of [['file', spec.file], ['dir', spec.dir]] as const) {
@@ -914,8 +1251,23 @@ export function commandLineRefs(command: string, cwd: string, root: string, dept
             if (a === o) v = argv[i + 1];
             else if (o.startsWith('--') && a.startsWith(`${o}=`)) v = a.slice(o.length + 1);
             else if (!o.startsWith('--') && a.startsWith(o) && a.length > o.length && !a.startsWith('--')) v = a.slice(o.length);
-            if (v !== undefined) note(v, kind);
+            if (v === undefined) continue;
+            // a program found on PATH (`just --shell bash`) is not a project file
+            if (o === '--shell' && !/[\\/]/.test(v)) continue;
+            note(v, kind);
           }
+        }
+      }
+      // T493 final review: `just --dotenv-filename F` is searched upwards from where just runs, like the setting
+      if (p === 'just') for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]!;
+        if (a === '--') break;
+        const v = a === '--dotenv-filename' ? argv[i + 1] : a.startsWith('--dotenv-filename=') ? a.slice('--dotenv-filename='.length) : undefined;
+        if (v === undefined) continue;
+        if (computedWord(v)) out.unresolved ??= `${v} is only known when the command runs`;
+        else for (const d0 of dirs) for (let x = d0, k = 0; k < 64; x = path.dirname(x), k++) {
+          out.files.push(path.resolve(x, v));
+          if (x === root || path.dirname(x) === x || !x.startsWith(root + path.sep)) break;
         }
       }
     }
@@ -924,9 +1276,10 @@ export function commandLineRefs(command: string, cwd: string, root: string, dept
     const r = commandLineRefs(inner, cwd, root, depth + 1);
     out.files.push(...r.files);
     out.dirs.push(...r.dirs);
+    if (r.codeDirs?.length) (out.codeDirs ??= []).push(...r.codeDirs);
     out.unresolved ??= r.unresolved;
   }
-  return { files: [...new Set(out.files)], dirs: [...new Set(out.dirs)], ...(out.unresolved ? { unresolved: out.unresolved } : {}) };
+  return { files: [...new Set(out.files)], dirs: [...new Set(out.dirs)], ...(out.unresolved ? { unresolved: out.unresolved } : {}), ...(out.codeDirs?.length ? { codeDirs: [...new Set(out.codeDirs)] } : {}) };
 }
 
 /**

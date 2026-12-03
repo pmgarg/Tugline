@@ -55,7 +55,7 @@ import { limitState, newBudgetPool, withAdmissionScope, withScopeOverride, type 
 import { ChildRefusal, clampChild, type ChildRequest, type Clamp } from './workflow/clamp.js'; // WS17 N18
 import { maxDepth } from './workflow/settings.js'; // WS17 N18
 import { MEMBER_TOOLS, TEAM_TOOLS_AFTER_CREATE } from './team/names.js'; // WS17 N34: shown once a team exists
-import { sandboxConfig } from '../sandbox/index.js';
+import { sandboxConfig, strictSandboxFor } from '../sandbox/index.js';
 import { confinementOf } from '../permissions/fromConfig.js'; // round 3: the yolo sandbox rule
 import { sandboxWidenings } from '../sandbox/narrows.js'; // v1.8 T464
 import { carrySessionSpend, emptyState, loadStateForJournal, sessionSpend, stateFileFor, writeState, type RunCompletion, type SessionState } from '../context/sessionState.js';
@@ -401,6 +401,8 @@ export class Agent {
   historyEpoch = 0;
   private taint?: { source: string; index: number };
   private containment?: TaintContainment;
+  /** v1.8: check commands harnessMayRun allowed on a remembered approval (they run in the strict sandbox). */
+  private checkStrict = new Set<string>();
   /** Every file change made by the agent this session (for /undo). `before` is null for files it created. */
   readonly editHistory: { path: string; before: string | null; after: string; ts: number }[] = [];
   /** Session-wide totals across runs */
@@ -930,6 +932,15 @@ export class Agent {
     for (const j of running) await killJob(j).catch(() => false);
     this.emit({ type: 'notice', level: 'warn', message: `stopped background job(s) started before untrusted content was read, since they could reach the network: ${names.join(', ')}. Restart one to run it contained.` });
     return running.map((j) => j.id);
+  }
+
+  /**
+   * v1.8 "contain, then release": the config a remembered project command runs with (sandbox/index.ts
+   * strictSandboxFor, derived from `base`: the taint containment when tainted), or why it cannot be contained.
+   */
+  private strictConfig(base: HarnessConfig): HarnessConfig | string {
+    const s = strictSandboxFor(base, this.workspace);
+    return 'config' in s ? s.config : `it was allowed on a remembered approval, which only runs inside the strict sandbox, and ${s.unavailable}`;
   }
 
   /** G2: how shell commands are contained while tainted (computed once per agent). */
@@ -2137,6 +2148,8 @@ export class Agent {
       this.journal?.write({ type: 'refusal', tool: tool.name, reason: decision.reason, args });
       return fail(`Refused: ${decision.reason}`, tool.name);
     }
+    // v1.8 "contain, then release": allowed on a remembered approval (no human looked now): the strict sandbox
+    let containStrict = false;
     if (decision.decision === 'ask') {
       const request: PermissionRequest = {
         id: call.id,
@@ -2193,6 +2206,7 @@ export class Agent {
       let answer: PermissionAnswer;
       if (extDecision?.decision === 'allow') {
         answer = { decision: 'allow' };
+        containStrict = extDecision.contain === 'strict';
         this.emit({ type: 'permission', request: { ...request, reason: `${decision.reason}; auto-approved by ${extDecision.by ?? 'extension'}${extDecision.reason ? `: ${extDecision.reason}` : ''}` }, answer, auto: true });
       } else if (extDecision?.decision === 'deny') {
         answer = { decision: 'deny', feedback: `blocked by ${extDecision.by ?? 'extension'}${extDecision.reason ? `: ${extDecision.reason}` : ''}` };
@@ -2249,7 +2263,16 @@ export class Agent {
     }
     // G2: while tainted, shell commands run contained (sandbox, network off): enforcement, not pattern matching
     const contained = this.taint && coreSettings(this.config).taint !== 'off' && typeof input.command === 'string' && tool.kind === 'execute' ? this.taintContainment().config : undefined;
-    const runCtx = contained ? { ...ctx, config: contained } : ctx;
+    let runCtx = contained ? { ...ctx, config: contained } : ctx;
+    if (containStrict) {
+      const strict = this.strictConfig(runCtx.config);
+      if (typeof strict === 'string') {
+        this.stats.refusals++;
+        this.emit({ type: 'refusal', tool: tool.name, reason: strict, args, id: call.id });
+        return fail(`Not run: ${strict}. Ask the user to approve this command (a fresh approval runs it in the normal sandbox).`, tool.name);
+      }
+      runCtx = { ...runCtx, config: strict };
+    }
     let out: ToolOutput;
     try {
       out = await tool.run(args as any, runCtx);
@@ -2382,6 +2405,8 @@ export class Agent {
       if (denied) return `blocked by ${denied.by ?? 'extension'}${denied.reason ? `: ${denied.reason}` : ''}`;
       const allowed = approvals.find((x) => x.decision === 'allow');
       if (allowed && !approvals.some((x) => x.decision === 'ask')) {
+        // v1.8 "contain, then release": allowed on a remembered approval: the check runs in the strict sandbox
+        if (allowed.contain === 'strict') this.checkStrict.add(command);
         this.emit({ type: 'permission', request: { id: shortId('chk_'), tool: 'bash', kind: 'execute', title: `Verify the work: ${command}`, detail: command, reason: `${d.reason}; auto-approved by ${allowed.by ?? 'extension'}${allowed.reason ? `: ${allowed.reason}` : ''}` }, answer: { decision: 'allow' }, auto: true });
         return true;
       }
@@ -2448,7 +2473,16 @@ export class Agent {
         }
         // G2: while tainted, commands run contained, the harness's included
         const tainted = this.taint && coreSettings(this.config).taint !== 'off';
-        const cfg = (tainted ? this.taintContainment().config : undefined) ?? this.config;
+        let cfg = (tainted ? this.taintContainment().config : undefined) ?? this.config;
+        if (this.checkStrict.has(c.command)) {
+          this.checkStrict.delete(c.command);
+          const strict = this.strictConfig(cfg);
+          if (typeof strict === 'string') {
+            record(c.command, c.source, null, false, `not run: ${strict}`, flush.unsaved, flush.decision);
+            break;
+          }
+          cfg = strict;
+        }
         if (tainted && !this.taintContainment().config) {
           record(c.command, c.source, null, false, `not run: untrusted content was read in this session and no sandbox can contain the check (${this.taintContainment().ask ?? 'no sandbox'})`, flush.unsaved, flush.decision);
           break;
