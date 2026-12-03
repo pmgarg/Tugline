@@ -16,9 +16,9 @@
 import os from 'node:os';
 import path from 'node:path';
 import { skipWrapper, WRAPPERS, type WrapperEffects } from './wrappers.js';
-import { gitConfigWrites, parseGitGlobal } from './gitConfigKeys.js';
+import { gitConfigWrites, gitProgramOptions, parseGitGlobal } from './gitConfigKeys.js';
 import { sedEffects } from './sedScript.js';
-import { canonLongOptions } from './optionGrammar.js';
+import { canonLongOptions, sqliteEffects } from './optionGrammar.js';
 
 /**
  * A `redir` token for a here-document (`<<`, `<<-`) also carries the body, which is data for the command, not commands.
@@ -871,7 +871,7 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
   if (p === 'source' || p === '.') {
     const f = argv[1] ?? '';
     if (/^[<>]\(/.test(f)) return `${p} runs the output of a command`;
-    if (/^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+|-)$/.test(f) && (prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op)))) return `${p} runs its input`;
+    if ((f === '-' || descriptorOf(f) !== undefined) && (prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op)))) return `${p} runs its input`;
     return undefined;
   }
   // (git -c alias.* is analysed by gitCommandSettings, round 6)
@@ -880,9 +880,8 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
   if (code !== undefined) return undefined;
   const args = argv.slice(1);
   if (!shell && args.some((a) => /^(?:-[A-Za-z]*[ce]|-r|--eval|--print|-p|-Command)$/.test(a))) return undefined; // inline code (spawnedStrings looks at it)
-  const operand = args.find((a) => !a.startsWith('-') || a === '-');
-  const stdinScript = operand === undefined || operand === '-' || (shell && args.includes('-s'));
-  if (!stdinScript) return undefined;
+  // (T349 contain round: the operand by the program's own grammar, `python3 -X dev -` included)
+  if (!readsProgramFromStdin(argv)) return undefined;
   const fed = prevSep === '|' || prevSep === '|&' || redirs.some((r) => /^\d*<(?!<)/.test(r.op));
   return fed ? `${p} reads its program from its input` : undefined;
 }
@@ -891,43 +890,68 @@ function dynamicInput(argv: string[], redirs: { op: string; target: string }[], 
  * T349 final review: the script operand of a shell, an interpreter or `source` / `.` (the file it reads its program
  * from), or undefined when it runs inline code (`-c`, `-e`, `-r`, python `-m`) or has none.
  */
-function scriptOperand(argv: string[]): string | undefined {
+function scriptOperand(argv: string[], scan?: { inline?: boolean }): string | undefined {
   const p = argv[0];
   if (!p) return undefined;
   if (p === 'source' || p === '.') return argv[1];
   const shell = SHELLS.test(p);
   if (!shell && !INTERPRETER.test(p)) return undefined;
-  if (shell && shellCode(argv) !== undefined) return undefined;
+  if (shell && shellCode(argv) !== undefined) {
+    if (scan) scan.inline = true;
+    return undefined;
+  }
   const values = shell ? /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/ : /^python|^pypy/i.test(p) ? /^(?:-[WX]|--check-hash-based-pycs)$/ : /^(?:node|nodejs|bun|deno|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--input-type|--env-file|--title)$/ : /^(?:-[IMmx]|-C)$/;
   const inline = shell ? /^-[A-Za-z]*s$/ : /^python|^pypy/i.test(p) ? /^-[A-Za-z]*[cm]$/ : /^(?:node|nodejs|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? /^(?:-[pe]+|--eval|--print)$/ : /^(?:-[A-Za-z]*[eE]|-r)$/;
   for (let k = 1; k < argv.length; k++) {
     const a = argv[k]!;
     if (a === '--' || a === '-') return argv[k + 1] ?? (a === '-' ? '-' : undefined);
     if (!a.startsWith('-')) return a;
-    if (inline.test(a)) return undefined;
+    if (inline.test(a)) {
+      // (a shell's -s reads its program from stdin: not inline code)
+      if (scan && !shell) scan.inline = true;
+      return undefined;
+    }
     if (values.test(a)) k++;
   }
   return undefined;
+}
+
+/**
+ * T349 (contain round): the descriptor a path reads, however it is spelled (`/dev/fd//3`, `/dev//fd/3`, `/dev/./stdin`,
+ * `/dev/fd/../fd/0`, `/proc/thread-self/fd/3`, `/proc/PID/task/TID/fd/3`): its number; `'?'` for another path under
+ * /dev or /proc this check does not model; undefined for an ordinary file.
+ */
+export function descriptorOf(file: string): string | undefined {
+  if (!/^\/+(?:dev|proc)(?:\/|$)/.test(file)) return undefined;
+  const n = path.posix.normalize(file);
+  if (n === '/dev/stdin') return '0';
+  const m = /^\/dev\/fd\/0*(\d+)$/.exec(n) ?? /^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?fd\/0*(\d+)$/.exec(n);
+  if (m) return m[1] || '0';
+  if (/^\/dev\/(?:null|zero|tty|urandom|random)$/.test(n)) return undefined;
+  return '?';
 }
 
 /** A shell with no -c and no script operand, an interpreter given `-` or nothing, or `source /dev/stdin`: reads its program from stdin. */
 function readsProgramFromStdin(argv: string[]): boolean {
   const p = argv[0];
   if (!p) return false;
-  if (p === 'source' || p === '.') return /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|-)$/.test(argv[1] ?? '');
+  if (p === 'source' || p === '.') return argv[1] === '-' || descriptorOf(argv[1] ?? '') === '0';
   const shell = SHELLS.test(p);
   if (!shell && !INTERPRETER.test(p)) return false;
   const args = argv.slice(1);
-  const operand = args.find((a) => !a.startsWith('-') || a === '-');
-  // T349 round 3: an interpreter's script operand /dev/stdin (/dev/fd/0, /proc/self/fd/0) is its input too
-  return operand === undefined || operand === '-' || (shell && args.includes('-s')) || /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(operand);
+  // T349 (contain round): the operand read by the program's own grammar (options with values before `-`: python3 -X dev
+  // -, -W ignore, node --input-type …), any spelling of descriptor 0 included
+  const scan: { inline?: boolean } = {};
+  const operand = scriptOperand(argv, scan);
+  if (scan.inline) return false;
+  return operand === undefined || operand === '-' || (shell && args.includes('-s')) || descriptorOf(operand) === '0';
 }
 
 /** Round 5: environment variables whose value is a program some tool runs (set inline, exported, or via env). */
 const CMD_ENV = /^(GIT_PAGER|GIT_SSH|GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_ASKPASS|SSH_ASKPASS|GIT_PROXY_COMMAND|GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)|PAGER|MANPAGER|EDITOR|VISUAL|LESSOPEN|LESSCLOSE|BROWSER|SYSTEMD_PAGER|BASH_ENV|ENV|PROMPT_COMMAND)=([\s\S]*)$/;
 
 /** git config keys whose value is a command (or decides which program runs). */
-const GIT_CMD_KEY = /^(?:core\.(?:pager|sshcommand|fsmonitor|editor|hookspath|askpass|gitproxy)|sequence\.editor|diff\.external|diff\.[^=]+\.(?:command|textconv)|filter\.[^=]+|merge\.[^=]+\.driver|credential\.(?:[^=]+\.)?helper|alias\.[^=]+|pager\.[^=]+|gpg\.(?:[^=]+\.)?program|gpg\.ssh\.defaultkeycommand|trailer\.[^=]+\.(?:command|cmd)|sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd)|remote\.[^=]+\.(?:uploadpack|receivepack|vcs)|core\.(?:alternaterefscommand|gitproxy)|uploadpack\.packobjectshook|interactive\.difffilter|ssh\.variant|web\.browser|browser\.[^=]+\.(?:cmd|path)|man\.[^=]+\.(?:cmd|path)|include\.path|includeif\..+)$/i;
+const GIT_CMD_KEY = /^(?:(?:diff|merge)tool\.[^=]+\.cmd|core\.(?:pager|sshcommand|fsmonitor|editor|hookspath|askpass|gitproxy)|sequence\.editor|diff\.external|diff\.[^=]+\.(?:command|textconv)|filter\.[^=]+|merge\.[^=]+\.driver|credential\.(?:[^=]+\.)?helper|alias\.[^=]+|pager\.[^=]+|gpg\.(?:[^=]+\.)?program|gpg\.ssh\.defaultkeycommand|trailer\.[^=]+\.(?:command|cmd)|sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd)|remote\.[^=]+\.(?:uploadpack|receivepack|vcs)|core\.(?:alternaterefscommand|gitproxy)|uploadpack\.packobjectshook|interactive\.difffilter|ssh\.variant|web\.browser|browser\.[^=]+\.(?:cmd|path)|man\.[^=]+\.(?:cmd|path)|include\.path|includeif\..+)$/i;
 
 /** Round 6: a setting's value is static (no expansion left after quoting): then it is analysed as the command it names. */
 const isStatic = (v: string) => !/[$`]/.test(v) && !/^[<>]\(/.test(v);
@@ -1039,7 +1063,23 @@ function optionRunsCommand(argv: string[], raw: string[] = argv.slice(1)): Setti
       else out.code.push(v);
     }
   } else if (p === 'sqlite3') {
-    for (const a of args) for (const m of a.matchAll(/(?:^|\n|;)\s*\.(?:shell|system)\s+([^\n;]*)/g)) if (m[1]!.trim()) out.code.push(m[1]!);
+    // T541 (contain round): dot-commands by any prefix (`.she`, `.sys`, `.sh`), the pipe forms (`.once |CMD`,
+    // `.output |CMD`, `.import "|CMD"`) and programs it starts: the command line is checked, and the line is unknown
+    const fx = sqliteEffects(args);
+    out.code.push(...fx.commands);
+    if (fx.commands.length || fx.program) out.why ??= fx.program ?? 'sqlite3 runs a shell command (.shell / .system, a piped .output)';
+  } else if (p === 'pandoc') {
+    // T541 (contain round): --filter PROGRAM runs PROGRAM on the document (with the output format as its argument);
+    // a Lua filter is code too
+    const words = canonLongOptions('pandoc', args).words;
+    for (let k = 0; k < words.length; k++) {
+      const m = /^(?:--filter|-F)(?:=([\s\S]*))?$/.exec(words[k]!) ?? (/^-F./.test(words[k]!) ? [words[k]!, words[k]!.slice(2)] : null);
+      if (m) {
+        const v = m[1] ?? words[++k];
+        if (v !== undefined && isStatic(v)) out.code.push(`${v} ${INPUT_WORD}`);
+        out.why ??= 'pandoc --filter runs a program';
+      } else if (/^--lua-filter(?:=|$)/.test(words[k]!)) out.why ??= 'pandoc --lua-filter runs Lua code';
+    }
   }
   else if (p === 'zip') value(/^(?:-TT|--unzip-command)$/, '-TT');
   else if (/^g?make$/.test(p)) {
@@ -1071,7 +1111,7 @@ function optionRunsCommand(argv: string[], raw: string[] = argv.slice(1)): Setti
   return out.why || out.code.length ? out : undefined;
 }
 
-const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\s*\(|\bsubprocess\s*\.\s*\w+\s*\(|\bfrom\s+subprocess\s+import\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\s*\(|\bimportlib\s*\.\s*\w+\s*\(|\bprocess\.(?:binding|_linkedBinding|dlopen)\s*\(|(?<![\w.$])(?:system2|shell)\s*\(|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|(?<![\w.])compile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
+const SPAWN_API = /\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b|(?<![\w.$])system\s*[(q"'\[]|\bpopen\s*\(|\bsubprocess\s*\.\s*\w+\s*\(|\bfrom\s+subprocess\s+import\b|\bcommands\.getoutput|\bpty\.spawn|\b__import__\s*\(|\bimportlib\s*\.\s*\w+\s*\(|\bprocess\.(?:binding|_linkedBinding|dlopen)\s*\(|(?<![\w.$])(?:system2|shell)\s*\(|(?<![\w.$])(?:eval|exec)\s*[(q"'\[]|(?<![\w.])compile\s*\(|\bchild_process\b|\bexec(?:Sync|File\w*|[lv]p?e?)?\s*\(|\bspawn(?:Sync)?\s*\(|\bshell_exec\b|\bpassthru\b|\bproc_open\b|\bpcntl_exec\b|\bIO\.popen\b|\bKernel\.(?:system|exec|spawn)\b|\bProcess\.spawn\b|\bOpen3\b|\bqx\b|%x[({\[<|]|`|\bopen\b[^;]*["']\s*\||\bopen\b[^;]*\|\s*["']|\bcreate_subprocess_(?:exec|shell)\b|\bopen\b[^;]*["']-?\|-?["']|\bos\.execute\b|\bio\.popen\b|\bDeno\.(?:run|Command)\b|\bBun\.(?:spawn\w*|\$)|\bdo shell script\b|\brequire\s*\(\s*["'](?:node:)?(?:child_process|worker_threads|vm)["']|\bvm\.run|\bnew\s+Function\b/;
 /** awk also runs commands through `print | "cmd"`, `|&` and `"cmd" | getline` (final review: `c | getline`, `print | c`). */
 const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline|\|\s*getline\b|\bprint[f]?\b[^;{}\n]*\|/;
 
@@ -1083,9 +1123,9 @@ const AWK_SPAWN = /\|\s*["']|\|&|["']\s*\|\s*getline|\|\s*getline\b|\bprint[f]?\
  * `fs[name]`, a computed `require`, `send`, `&$f`, `call_user_func`, `_G[…]`), and evaluated code.
  */
 const SPAWN_MASKED: Record<string, RegExp> = {
-  python: /\bfrom\s+(?:subprocess|pty|commands)\s+import\b|\bfrom\s+(?:os|posix|nt)\s+import\b[^;\n]*(?:\*|\b(?:system|popen|spawn\w*|exec\w*|fork\w*|posix_spawn\w*|startfile)\b)|\bimport\s+(?:posix|nt|ctypes|cffi|pty|commands)\b|(?<![\w.])(?:getattr|globals|locals|vars|methodcaller|attrgetter|eval|exec|compile|breakpoint)\s*\(|__dict__|__builtins__|\bimportlib\b|\b__import__\b|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b/,
+  python: /\bsys\s*\.\s*modules\b|__getattribute__|__getattr__|__subclasses__|__globals__|__reduce(?:_ex)?__|\b(?:pickle|cPickle|_pickle|dill|cloudpickle|marshal|jsonpickle|shelve)\s*\.\s*(?:loads?|Unpickler|open)\b|\bcProfile\b|\bprofile\s*\.\s*run|\btimeit\b|\brunpy\b|\bpdb\s*\.\s*run|\bcode\s*\.\s*(?:interact|Interactive\w*|compile_command)\b|\bdoctest\b|\bcreate_subprocess_(?:exec|shell)\b|\bfrom\s+(?:subprocess|pty|commands)\s+import\b|\bfrom\s+(?:os|posix|nt)\s+import\b[^;\n]*(?:\*|\b(?:system|popen|spawn\w*|exec\w*|fork\w*|posix_spawn\w*|startfile)\b)|\bimport\s+(?:posix|nt|ctypes|cffi|pty|commands)\b|(?<![\w.])(?:getattr|globals|locals|vars|methodcaller|attrgetter|eval|exec|compile|breakpoint)\s*\(|__dict__|__builtins__|\bimportlib\b|\b__import__\b|\bos\s*\.\s*(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*)\b/,
   node: /\bchild_process\b|\.\s*(?:spawn\w*|fork|execSync|execFile\w*)\s*\(|\brequire\s*\(\s*[^'"`\s)]|\bimport\s*\(|\bfs(?:\.promises)?\s*\[|\bReflect\s*\.|\bglobalThis\s*\[|\bprocess\s*\.\s*(?:mainModule|binding|_linkedBinding|dlopen)\b|\bmodule\s*\.\s*constructor\b|\bnew\s+Function\b|\bFunction\s*\(|(?<![\w.$])eval\s*\(|\bvm\b|\bworker_threads\b|\bDeno\s*\.\s*(?:run|Command)\b|\bBun\s*\.\s*(?:spawn\w*|\$)/,
-  perl: /(?<![\w$>:%@])(?:system|exec|qx|readpipe|fork)\b(?!\s*=>)|`|&\s*\{|&\s*\$|->\s*can\b|\*\s*\{|\bno\s+strict\b|\bdo\s+["'$]|\brequire\s+\$|(?<![\w$>:])eval\b/,
+  perl: /\bPOSIX\s*::\s*(?:system|exec\w*|popen|fork)\b|(?<![\w$>:%@])(?:system|exec|qx|readpipe|fork)\b(?!\s*=>)|`|&\s*\{|&\s*\$|->\s*can\b|\*\s*\{|\bno\s+strict\b|\bdo\s+["'$]|\brequire\s+\$|(?<![\w$>:])eval\b/,
   ruby: /(?<![\w$.:@])(?:system|exec|spawn|fork|syscall|eval|instance_eval|class_eval|module_eval|binding)\b|`|%x|\bIO\s*\.\s*popen\b|\bOpen3\b|\bPTY\b|\bProcess\s*\.\s*(?:spawn|exec)\b|\bKernel\b|\.\s*(?:send|public_send|__send__|method|instance_variable_get)\s*[(:]|\bconst_get\b|\bopen\s*\(?\s*["']\|/,
   php: /\$\w+\s*\(|\bcall_user_func(?:_array)?\b|\$\{|(?<![\w$>])(?:eval|exec|system|passthru|shell_exec|proc_open|popen|pcntl_exec|assert|create_function)\s*\(|`/,
   lua: /\b(?:_G|_ENV)\s*\[|\bload(?:string|file)?\s*\(|\bdofile\b|\brequire\b|\bos\s*\.\s*execute\b|\bio\s*\.\s*popen\b/,
@@ -1098,22 +1138,71 @@ const SPAWN_MASKED: Record<string, RegExp> = {
  */
 function pythonModuleAliasSpawns(masked: string): boolean {
   const kind = new Map<string, 'os' | 'sub'>([['os', 'os'], ['posix', 'os'], ['nt', 'os'], ['subprocess', 'sub']]);
+  /** names that really hold one of those modules here (imported, or assigned from one) */
+  const bound = new Set<string>();
   for (const m of masked.matchAll(/\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)/g)) {
     for (const part of m[1]!.split(',')) {
       const mm = /^\s*([\w.]+)\s+as\s+(\w+)\s*$/.exec(part);
-      if (mm && kind.has(mm[1]!)) kind.set(mm[2]!, kind.get(mm[1]!)!);
+      if (mm && kind.has(mm[1]!)) {
+        kind.set(mm[2]!, kind.get(mm[1]!)!);
+        bound.add(mm[2]!);
+      } else if (kind.has(part.trim())) bound.add(part.trim());
     }
   }
   for (let guard = 0; guard < 4; guard++)
-    for (const m of masked.matchAll(/(?<![\w.])(\w+)\s*=\s*(\w+)\s*(?=$|[;\n)])/g)) if (kind.has(m[2]!) && !kind.has(m[1]!)) kind.set(m[1]!, kind.get(m[2]!)!);
+    for (const m of masked.matchAll(/(?<![\w.])(\w+)\s*=\s*(\w+)\s*(?=$|[;\n)])/g))
+      if (kind.has(m[2]!) && !kind.has(m[1]!)) {
+        kind.set(m[1]!, kind.get(m[2]!)!);
+        if (bound.has(m[2]!)) bound.add(m[1]!);
+      }
+  // T544 (contain round): data flow the alias reading does not follow is unknown: the module used as a value anywhere
+  // outside an import (`[os][0]`, `f(os)`, `a, b = os, 1`, `lambda m: …)(os)`), and a process-start function taken
+  // without calling it (`P = subprocess.Popen`, `s = os.system`)
+  const noImports = masked.replace(/\bfrom\s+[\w.]+\s+import\b[^;\n]*|\bimport\b[^;\n]*/g, '');
   for (const [name, k] of kind) {
     const n = name.replace(/[.]/g, '\\.');
     if (k === 'sub' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*\\w+\\s*\\(`).test(masked)) return true;
     if (k === 'os' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*(?:system|popen|spawn\\w*|posix_spawn\\w*|fork\\w*|startfile|exec\\w*)\\s*\\(`).test(masked)) return true;
-    // the module itself handed on as a value (`run_with(subprocess)`, `[os]`)
-    if (name === 'subprocess' && new RegExp(`[(,\\[=]\\s*${n}\\s*[),\\]]`).test(masked)) return true;
+    // the module itself handed on as a value (`run_with(subprocess)`, `[os]`, `y = [os][0]`)
+    if (!bound.has(name)) continue;
+    if (new RegExp(`(?<![\\w.])${n}\\b(?!\\s*\\.)`).test(noImports)) return true;
+    if (k === 'sub' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*(?!__\\w+__|PIPE\\b|STDOUT\\b|DEVNULL\\b|CalledProcessError\\b|TimeoutExpired\\b|CompletedProcess\\b|SubprocessError\\b)\\w+\\b(?!\\s*[(.\\w])`).test(noImports)) return true;
+    if (k === 'os' && new RegExp(`(?<![\\w.])${n}\\s*\\.\\s*(?:system|popen|spawn\\w*|posix_spawn\\w*|fork\\w*|startfile|exec\\w*)\\b(?!\\s*\\()`).test(noImports)) return true;
   }
   return false;
+}
+
+/**
+ * T544 (contain round): SPAWN_API on the code as written, except a match that starts inside a string literal holding
+ * only words (`print('exec')`, `{'exec': 1}`, `console.log('child_process')`, `puts "system"`): that string is data,
+ * not a call. A literal with anything else in it (code handed to something) still counts.
+ */
+function spawnApiHit(code: string): boolean {
+  const re = new RegExp(SPAWN_API.source, 'g');
+  let spans: [number, number][] | undefined;
+  for (const m of code.matchAll(re)) {
+    spans ??= stringSpans(code);
+    const at = m.index!;
+    const s = spans.find(([a, b]) => at >= a && at < b);
+    if (!s || !/^[\w\s.,:!?-]*$/.test(code.slice(s[0], s[1]))) return true;
+  }
+  return false;
+}
+
+/** The [start, end) of each string literal's contents (as maskStrings reads them). */
+function stringSpans(code: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (c !== '"' && c !== "'") continue;
+    const q = code.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+    const start = i + q.length;
+    let j = start;
+    for (; j < code.length && !code.startsWith(q, j); j++) if (code[j] === '\\') j++;
+    out.push([start, Math.min(j, code.length)]);
+    i = j + q.length - 1;
+  }
+  return out;
 }
 
 /** The code with the contents of its string literals blanked (quotes kept; `'''`/`"""` too), for matching names in it. */
@@ -1174,7 +1263,8 @@ function spawnedStrings(argv: string[], stdinCode?: string): string[] | undefine
   }
   const lang = /^(?:python\d*(?:\.\d+)?|pypy\d*)$/i.test(p) ? 'python' : /^(?:node|nodejs|deno|bun|tsx|ts-node(?:-\w+)?)$/i.test(p) ? 'node' : /^(?:perl|ruby|php|lua)$/i.test(p) ? p.toLowerCase() : /^luajit$/i.test(p) ? 'lua' : undefined;
   const code = codes.join('\n');
-  if (!codes.length || !(SPAWN_API.test(code) || (/awk$/.test(p) && AWK_SPAWN.test(code)) || (lang && SPAWN_MASKED[lang]!.test(maskStrings(code))) || (lang === 'python' && pythonModuleAliasSpawns(maskStrings(code))))) return undefined;
+  // (contain round: php names a process start in a string handed to a callable, `array_map("system", …)`)
+  if (!codes.length || !(spawnApiHit(code) || (lang === 'php' && /["'](?:system|exec|passthru|shell_exec|popen|proc_open|pcntl_exec|assert|eval)["']/.test(code)) ||(/awk$/.test(p) && AWK_SPAWN.test(code)) || (lang && SPAWN_MASKED[lang]!.test(maskStrings(code))) || (lang === 'python' && pythonModuleAliasSpawns(maskStrings(code))))) return undefined;
   const strings = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\bq[qxw]?\(([^)]*)\)/g)].map((m) => (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(["'\\])/g, '$1')).filter((x) => x.trim());
   // list-form arguments (`['rm','-rf','x']`): the joined words are a command line too
   for (const list of code.matchAll(/\[\s*((?:["'][^"']*["']\s*,\s*)+["'][^"']*["'])\s*\]/g)) strings.push([...list[1]!.matchAll(/["']([^"']*)["']/g)].map((m) => m[1]).join(' '));
@@ -1320,6 +1410,13 @@ export function normalizeCommand(command: string): Normalized {
   const resolved: string[] = [];
   const dynamic: string[] = [];
   if (extglob) dynamic.push('an extglob pattern, which bash reads differently once extglob is on');
+  // T543 (contain round): shell state whose value is code. A prompt string (PS4 under `set -x`, PS0-PS2 in an
+  // interactive shell) is expanded, command substitutions included; an arithmetic context (`$((v))`, `[[ $v -eq 0 ]]`,
+  // `declare -i`, `let`, `((…))`) evaluates a variable's value as an expression, so a value holding an array subscript
+  // with `$(…)` runs it; an exported `BASH_FUNC_name%%` is a function definition every child bash imports
+  if (/\bPS[0124]=\S*(?:\$\(|`|\$\{)/.test(command)) dynamic.push('a prompt string (PS4 …) that bash expands, command substitutions included');
+  if (/[A-Za-z_]\w*\[[^\]]*(?:\$\((?!\()|`)/.test(command) && /\$\(\(|\(\(|\blet\s|\b(?:declare|typeset|local|export|readonly)\s+(?:-\w+\s+)*-\w*i|\[\[[^\]]*\s-(?:eq|ne|lt|le|gt|ge)\s|\$\{\w+:/.test(command)) dynamic.push('an arithmetic evaluation of a value whose array subscript runs a command');
+  if (/BASH_FUNC_/.test(command)) dynamic.push('an exported BASH_FUNC_ function, which every child bash imports as code');
   const execs: string[] = [];
   const commands: SimpleCommand[] = [];
   // Variables assigned earlier on the same line (`R=rm; $R -rf x`), and IFS used as a blank.
@@ -1462,7 +1559,11 @@ export function normalizeCommand(command: string): Normalized {
         if (ifsChanged && !tk.lit && !tk.dq && /\$/.test(tk.v)) {
           const ifs = vars.get('IFS');
           if (ifs !== undefined && ifs !== '' && !/[$`]/.test(e)) words.push(...e.split(new RegExp(`[${ifs.replace(/[\\\]^-]/g, '\\$&')}]+`)).filter(Boolean));
-          words.push(`${IFS_SPLIT}${tk.v}`);
+          // T362 (contain round): the marker goes after an option or `key=` prefix (`dd of=$X`, `sort -o$X`,
+          // `--output=$X`, `cp -t$X`), so the option keeps its name and its value is the computed (unknown) target; in
+          // front of the word it hid the option and the write with it
+          const pre = /^(?:-[^$`=\s]*=?|[A-Za-z_][\w.-]*=)/.exec(tk.v)?.[0] ?? '';
+          words.push(`${tk.v.slice(0, pre.length)}${IFS_SPLIT}${tk.v.slice(pre.length)}`);
           continue;
         }
         // T362 round 3: not a variable used in double quotes (`sh -c "$C"`): its value is one word
@@ -1476,7 +1577,8 @@ export function normalizeCommand(command: string): Normalized {
     let lead = 0;
     while (lead < words.length && /^(?:then|do|else|elif|if|while|until|!|\{|time)$/.test(words[lead]!)) lead++;
     if (words.length > lead && words.slice(lead).every((w) => ASSIGN.test(w))) {
-      for (let k = lead; k < words.length; k++) assignVar(words[k]!, literalDollar.has(k), mayNotRun());
+      // (T477 contain round: `T=(…)` lexes as `T=` before a `(`: an array assignment, whose value this check does not keep)
+      for (let k = lead; k < words.length; k++) assignVar(words[k]!, literalDollar.has(k), mayNotRun() || (k === words.length - 1 && sep === '(' && /=$/.test(words[k]!)));
     }
     if (words.length || redirs.length) {
       // every command-position word (wrappers and the real program) gets the canonical program name
@@ -1529,6 +1631,9 @@ export function normalizeCommand(command: string): Normalized {
       const real = words[at] !== undefined ? [prog, ...expandFlags(prog, words.slice(at + 1))] : [];
       const code = shellCode(real);
       if (code !== undefined) nested.push(code);
+      // T570 (contain campaign, seed 9202): `sh` may be dash, where `T+=x` is not an assignment but a command (T keeps
+      // its value): its code is also analysed in that reading (`sh -c 'T=tests; T+=_old; rm -rf "$T"'` removes tests)
+      if (code !== undefined && /^(?:sh|dash|ash|posh|ksh|mksh)$/.test(prog) && /(?:^|[\s;&|(){}])[A-Za-z_]\w*\+=/.test(code)) nested.push(code.replace(/(^|[\s;&|(){}])[A-Za-z_]\w*\+=(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|()]*)/g, '$1:'));
       // T440: eval runs its code in this shell
       const here: string[] = [];
       let callBody: string | undefined;
@@ -1539,18 +1644,29 @@ export function normalizeCommand(command: string): Normalized {
       const script = scriptOperand(real);
       const fdCode: string[] = [];
       if (script !== undefined) {
-        const fdm = /^\/(?:dev|proc\/self)\/fd\/(\d+)$/.exec(script);
+        // T349 (contain round): any spelling of a descriptor path (descriptorOf); another /dev or /proc path is unknown
+        const fd = descriptorOf(script);
         if (/^[<>]\(/.test(script) && prog !== 'source' && prog !== '.') dynamic.push(`${prog} runs the output of a command as its program`);
-        else if (fdm && fdm[1] !== '0') {
-          const src = fdIn.get(fdm[1]!);
+        else if (fd === '?') dynamic.push(`${prog} reads its program from ${script}, a device path this check does not model`);
+        else if (fd !== undefined && fd !== '0') {
+          const src = fdIn.get(fd);
           if (src?.code !== undefined) fdCode.push(src.code);
-          else dynamic.push(`${prog} reads its program from descriptor ${fdm[1]}${src?.file ? ` (the file ${src.file})` : ''}`);
+          else dynamic.push(`${prog} reads its program from descriptor ${fd}${src?.file ? ` (the file ${src.file})` : ''}`);
+        }
+      }
+      // T349 (contain round): awk reading its program from its input or a descriptor (`awk -f -`, `-f /dev/stdin`,
+      // `-f /dev/fd/3`) runs code this check does not read: unknown
+      if (/^(?:g|m|n)?awk$/.test(prog)) {
+        for (let k = 1; k < real.length; k++) {
+          const f = real[k] === '-f' || real[k] === '--file' ? real[k + 1] : /^--file=/.test(real[k]!) ? real[k]!.slice(7) : /^-f./.test(real[k]!) ? real[k]!.slice(2) : undefined;
+          if (f !== undefined && (f === '-' || descriptorOf(f) !== undefined || /^[<>]\(/.test(f))) dynamic.push(`${prog} reads its program from ${f}`);
         }
       }
       const why = dynamicInput(real, rawRedirs, prevSep, code);
       if (why) dynamic.push(why);
       // round 5: a here-string fed to a shell (or to `source /dev/stdin`) is its code: analysed
-      const hereString = rawRedirs.find((r) => r.op === '<<<');
+      // (T349 contain round: `0<<<` is the same here-string on descriptor 0)
+      const hereString = rawRedirs.find((r) => r.op === '<<<' || r.op === '0<<<');
       // T349 round 3: an interpreter reading its program from a here-string or here-document (`python3 <<< CODE`,
       // `python3 - <<EOF`, `python3 /dev/stdin <<EOF`) runs that code: it is analysed as inline code (`-c`) is
       let stdinCode: string | undefined;
@@ -1582,6 +1698,16 @@ export function normalizeCommand(command: string): Normalized {
         if (fx.why) dynamic.push(fx.why);
         nested.push(...fx.code);
         for (const [k, v] of fx.aliases ?? []) gitAliases.set(k, v);
+      }
+      // T340/T543 (contain round): git options and subcommands that run a program or a command line (--upload-pack,
+      // --receive-pack, --exec, clone/ls-remote -u, rebase -x, difftool -x, grep -O, bisect run, submodule foreach,
+      // filter-branch filters): the program replacing git's own is unknown; a command line is analysed (with the
+      // arguments git appends; where it runs somewhere else, each submodule or a temporary tree, its relative targets are
+      // unknown: shellWrites.ts)
+      if (prog === 'git') {
+        const gp = gitProgramOptions(['git', ...words.slice(at + 1)]);
+        if (gp.hit) dynamic.push(gp.hit);
+        nested.push(...gp.nested);
       }
       // round 7: a git alias (set with -c here or by `git config alias.X` earlier on the line) runs its value followed
       // by the arguments after the alias name: `git -c alias.r='!rm' r -rf build` is `rm -rf build`
@@ -1623,7 +1749,13 @@ export function normalizeCommand(command: string): Normalized {
       const watched = watchCode(real);
       if (watched !== undefined) nested.push(watched);
       // final review (T348): GNU sed's `e COMMAND` runs COMMAND: checked as a command line (rules, protected paths)
-      if (prog === 'sed' || prog === 'gsed') nested.push(...(sedEffects(canonLongOptions('sed', real.slice(1)).words).commands ?? []));
+      // T540 (contain round): a command only known at run time (`s/…/…/e` runs the pattern space, a script read with -f,
+      // a script this check cannot read) is an unknown program, so deny and ask rules match it like `$C x`
+      if (prog === 'sed' || prog === 'gsed') {
+        const sx = sedEffects(canonLongOptions('sed', real.slice(1)).words);
+        nested.push(...(sx.commands ?? []));
+        if (sx.exec && !sx.commands?.length) dynamic.push(`sed: ${sx.exec}`);
+      }
       // a here-document is data for the command, not a list of commands, with two exceptions: a shell that reads its
       // script from it (`bash <<EOF`, no -c) runs it, and `$(…)` / backticks in an unquoted body run whatever it is
       for (const body of heredocs) {
@@ -1694,11 +1826,19 @@ export function normalizeCommand(command: string): Normalized {
       }
       if (envHere.size) self.env = Object.fromEntries(envHere);
       // T471 final review: `history -w` / `-a` without a file write $HISTFILE (the line's value, else only known at run time)
-      if (prog === 'history') self.histfile = envHere.get('HISTFILE') ?? expand('$HISTFILE');
+      if (prog === 'history' || prog === 'bash' || prog === 'rbash') self.histfile = envHere.get('HISTFILE') ?? expand('$HISTFILE');
       pendingOps = [];
       commands.push(self);
       // T477 final review: commands that set (or may set) variables of this shell
       forgetVars(prog, real, mayNotRun(), !!(here.length || callBody !== undefined || prog === 'source' || prog === '.' || prog === 'trap' || prog === 'eval'));
+      // T477 (contain round): an array assignment after a declaration builtin (`declare -a T=(…)`, `local T=(…)`) and a
+      // braced assignment word (`export T{,}=x` is `export T=x T=x` after brace expansion; `{A,B}=x`) leave the
+      // variable unknown (a braced name may be any of the line's variables)
+      if (/^(?:declare|typeset|local|export|readonly)$/.test(prog)) {
+        const arr = sep === '(' ? /^([A-Za-z_]\w*)\+?=$/.exec(real[real.length - 1] ?? '') : null;
+        if (arr) vars.delete(arr[1]!);
+        if (real.slice(1).some((a) => /^[\w{},]*\{[^=]*\}[\w{},]*\+?=/.test(a))) vars.clear();
+      }
       trackFunction(words, at, sep);
       // T477: compound commands open and close around later commands (their bodies may not run)
       for (const k of [...positions, at]) {

@@ -513,7 +513,11 @@
       "src/core/approver/dangerousRules.ts",
       "src/core/permissions/credentials.ts",
       "src/core/context/taint.ts",
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "src/core/approver/gitConfigKeys.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T340 (fuzz): a rule on a wrapper matches",
@@ -522,9 +526,13 @@
       "test/security.test.ts::T340 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T340:",
       "test/security.test.ts::T340 final:",
-      "test/security.test.ts::T340/T473 final:"
+      "test/security.test.ts::T340/T473 final:",
+      "test/security.test.ts::T543/T340 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T340:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "commandViews adds, for each wrapper of a simple command, the view starting at that wrapper (`sudo -u root chmod …` out of `env -i PATH=… sudo …`, `X=1 sudo ls`), so deny/ask rules on wrappers match wherever the wrapper sits. round 3 (v18-security-2): closed by class: ONE wrapper table (src/core/approver/wrappers.ts) with each wrapper's getopt grammar (short options with values, optional attached values, long options with = or the next word, unique-prefix abbreviations, --, operands before the command: timeout DURATION, chrt PRIORITY, taskset MASK, flock FILE, chroot ROOT, direnv DIR), the options after which nothing runs (taskset -p, sudo -l, ionice -p …), code options (flock -c, env -S, pnpm exec -c), output options (time -o, strace -o, xvfb-run -e, flock's lock file), directory options (env -C, sudo -D, uv run --directory, conda --cwd: the program's targets and code resolve there) and new roots (chroot, sudo -R, unshare -R: unknown); ~70 wrappers and runners (chrt, ionice, taskset, prlimit, setpriv, fakeroot, proot, valgrind, faketime, systemd-run, cpulimit, run0, pkexec, runuser -u, xvfb-run, eatmydata, uv/poetry/pipenv/pdm/hatch/conda run, bundle/pnpm/yarn exec, npx, bunx, direnv/mise/pyenv exec, nix develop -c …). resolveProgram uses it; the policy's rule suggestions (RULE_WRAPPERS, tokens), the privilege check (PRIVILEGED_WRAPPERS), the floor's argv(), the credential and egress checks, dangerousRules and the archive extractor's LAUNCHERS take their names from it (no second list). An option the table does not know, or an operand that cannot be parsed (timeout $T / 5x, chrt fast, taskset zz), makes the line unknown. GNU timeout durations: every strtod form coreutils accepts (.5, inf, 1e3, 0x10, suffixes; checked against coreutils 9.4). Merge fix: for a runner that wraps only after a subcommand word (yarn dlx/exec, pnpm exec/dlx, uv run …), an option the table does not know no longer makes the line unknown when no wrapping subcommand follows (`yarn --version` asked in auto mode); with a wrapping subcommand still ahead it stays unknown. final review: perf (stat/record/trace …, -o F, --pre/--post code), lldb [--] PROG, gdb --args, nix-shell --run/--command, sg, hyperfine (every operand and --prepare/--setup/--cleanup as code, --export-* F), entr, setarch/linux32/linux64, valgrind (--log-file/--xml-file) and the g-prefixed GNU wrappers (gtimeout, gnice, genv …) are in the one wrapper table or resolveProgram; rbash/rksh/rzsh and other shell names are shells (one SHELLS pattern); gdb PROG without --args, lldb -o/-s commands, tmux/screen sessions, at/batch jobs and bwrap with a command are unknown; nothing that runs its arguments is on shellWrites' known non-writer list any more. A command-valued variable or git setting (GIT_EXTERNAL_DIFF, EDITOR, GIT_SSH_COMMAND, diff.external, core.editor, credential helpers, filters) is analysed with an argument only known at run time appended (pagers excepted), so `GIT_EXTERNAL_DIFF='rm -f' git diff` is an rm of unknown targets."
+    "note": "commandViews adds, for each wrapper of a simple command, the view starting at that wrapper (`sudo -u root chmod …` out of `env -i PATH=… sudo …`, `X=1 sudo ls`), so deny/ask rules on wrappers match wherever the wrapper sits. round 3 (v18-security-2): closed by class: ONE wrapper table (src/core/approver/wrappers.ts) with each wrapper's getopt grammar (short options with values, optional attached values, long options with = or the next word, unique-prefix abbreviations, --, operands before the command: timeout DURATION, chrt PRIORITY, taskset MASK, flock FILE, chroot ROOT, direnv DIR), the options after which nothing runs (taskset -p, sudo -l, ionice -p …), code options (flock -c, env -S, pnpm exec -c), output options (time -o, strace -o, xvfb-run -e, flock's lock file), directory options (env -C, sudo -D, uv run --directory, conda --cwd: the program's targets and code resolve there) and new roots (chroot, sudo -R, unshare -R: unknown); ~70 wrappers and runners (chrt, ionice, taskset, prlimit, setpriv, fakeroot, proot, valgrind, faketime, systemd-run, cpulimit, run0, pkexec, runuser -u, xvfb-run, eatmydata, uv/poetry/pipenv/pdm/hatch/conda run, bundle/pnpm/yarn exec, npx, bunx, direnv/mise/pyenv exec, nix develop -c …). resolveProgram uses it; the policy's rule suggestions (RULE_WRAPPERS, tokens), the privilege check (PRIVILEGED_WRAPPERS), the floor's argv(), the credential and egress checks, dangerousRules and the archive extractor's LAUNCHERS take their names from it (no second list). An option the table does not know, or an operand that cannot be parsed (timeout $T / 5x, chrt fast, taskset zz), makes the line unknown. GNU timeout durations: every strtod form coreutils accepts (.5, inf, 1e3, 0x10, suffixes; checked against coreutils 9.4). Merge fix: for a runner that wraps only after a subcommand word (yarn dlx/exec, pnpm exec/dlx, uv run …), an option the table does not know no longer makes the line unknown when no wrapping subcommand follows (`yarn --version` asked in auto mode); with a wrapping subcommand still ahead it stays unknown. final review: perf (stat/record/trace …, -o F, --pre/--post code), lldb [--] PROG, gdb --args, nix-shell --run/--command, sg, hyperfine (every operand and --prepare/--setup/--cleanup as code, --export-* F), entr, setarch/linux32/linux64, valgrind (--log-file/--xml-file) and the g-prefixed GNU wrappers (gtimeout, gnice, genv …) are in the one wrapper table or resolveProgram; rbash/rksh/rzsh and other shell names are shells (one SHELLS pattern); gdb PROG without --args, lldb -o/-s commands, tmux/screen sessions, at/batch jobs and bwrap with a command are unknown; nothing that runs its arguments is on shellWrites' known non-writer list any more. A command-valued variable or git setting (GIT_EXTERNAL_DIFF, EDITOR, GIT_SSH_COMMAND, diff.external, core.editor, credential helpers, filters) is analysed with an argument only known at run time appended (pagers excepted), so `GIT_EXTERNAL_DIFF='rm -f' git diff` is an rm of unknown targets. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). git subcommands and options that run a command line are analysed (gitProgramOptions in normalize: difftool -x/--extcmd with the two files appended, grep -O/--open-files-in-pager, rebase --exec, bisect run, submodule foreach, filter-branch filters, so deny bash(rm *) matches); submodule foreach and filter-branch run elsewhere, so their relative targets are unknown (shellWrites)."
   },
   "T341": {
     "status": "fixed",
@@ -572,7 +580,10 @@
     "files": [
       "src/core/approver/normalize.ts",
       "src/core/approver/wrappers.ts",
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T344 (fuzz): a subcommand only known at run time",
@@ -580,16 +591,23 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T344:",
       "test/security.test.ts::T344/T363 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T344:",
-      "test/security.test.ts::T344 final:"
+      "test/security.test.ts::T344 final:",
+      "test/security.test.ts::T344 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T344",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "For git, npm, pnpm, yarn, bun, npx, gh, glab, docker, podman, kubectl, helm, cargo, twine, gcloud, aws, az and terraform, a first argument (git: after the global options) that is an expansion, or missing under xargs/parallel, makes the line dynamic: unknown for rules, writes unknown (asks in every mode), on the auto floor. round 3 (v18-security-2): xargs' grammar has -i/-e/-l as optional attached values (they swallowed the program), and the words xargs -I R / -i[R] / --replace[=R] and parallel ({}, {.}, {/} …, -I) fill in from the input are rewritten to an expansion (INPUT_WORD): a subcommand, a program or a find start path filled in from the input is only known at run time (unknown; the auto floor sees it; a deny rule on the program matches). final review: GNU parallel with literal ::: arguments: every command line it builds (words joined, {} {.} {/} {//} {/.} {#} {%} {N} and -I strings replaced by the shell-quoted argument, or the argument appended; with no command the arguments are the lines; :::+ links, cartesian product up to 64) is nested code, so `parallel git ::: push` is `git push` (dangerous, auto floor) and `parallel 'rm {}' ::: x` is `rm 'x'`; commands from its input, :::: files, computed arguments, {= =} and options that change how lines are built (-m, -X, -q, -N, --colsep …) are unknown; arguments from the input keep the xargs analysis."
+    "note": "For git, npm, pnpm, yarn, bun, npx, gh, glab, docker, podman, kubectl, helm, cargo, twine, gcloud, aws, az and terraform, a first argument (git: after the global options) that is an expansion, or missing under xargs/parallel, makes the line dynamic: unknown for rules, writes unknown (asks in every mode), on the auto floor. round 3 (v18-security-2): xargs' grammar has -i/-e/-l as optional attached values (they swallowed the program), and the words xargs -I R / -i[R] / --replace[=R] and parallel ({}, {.}, {/} …, -I) fill in from the input are rewritten to an expansion (INPUT_WORD): a subcommand, a program or a find start path filled in from the input is only known at run time (unknown; the auto floor sees it; a deny rule on the program matches). final review: GNU parallel with literal ::: arguments: every command line it builds (words joined, {} {.} {/} {//} {/.} {#} {%} {N} and -I strings replaced by the shell-quoted argument, or the argument appended; with no command the arguments are the lines; :::+ links, cartesian product up to 64) is nested code, so `parallel git ::: push` is `git push` (dangerous, auto floor) and `parallel 'rm {}' ::: x` is `rm 'x'`; commands from its input, :::: files, computed arguments, {= =} and options that change how lines are built (-m, -X, -q, -N, --colsep …) are unknown; arguments from the input keep the xargs analysis. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). parallel (and sem, now a wrapper with its grammar) reads long options strictly: an unknown long option is unknown, --arg-sep/--arg-file-sep/--rpl/--parens/--plus and the like that build the command line make the line unknown; --seqreplace is a replacement string."
   },
   "T345": {
     "status": "fixed",
     "files": [
       "src/core/approver/normalize.ts",
       "src/core/approver/prefilter.ts",
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T345 (fuzz): write targets are brace-expanded",
@@ -597,9 +615,13 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T345:",
       "test/security.test.ts::T345/T357 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T345:",
-      "test/security.test.ts::T345 final:"
+      "test/security.test.ts::T345 final:",
+      "test/security.test.ts::T345 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T345:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written. round 3 (v18-security-2): brace expansion parses a word once into literals, comma lists and sequence expressions ({a..z}, {01..10}, {1..9..2}, {z..a}, as bash expands them) and counts its words without expanding; up to 256 words it is exact, past that braceWords gives null and the target is unknown (never a truncated list); the secret check counts a word past the cap that could name a secret. final review: a word whose brace expansion differs from it is expanded even when it gives one word (`t{e..e}sts` is `tests`), in targetsOf and in each target."
+    "note": "shellWrites brace-expands every write target, cp/mv sources, find/fd start paths and literal xargs/parallel input (braceExpand moved from the prefilter to normalize.ts and re-exported). cp/mv sources are also glob-expanded in the cwd (`mv notes.tx[t] docs` writes docs/notes.txt), and a redirection target counts as the literal word too (bash does not brace-expand it: `exec 3>{a,b}` creates \"{a,b}\"); found by the 20,000-case campaign. Because sh (dash) does not brace-expand, a braced word also counts as its literal name. Braces are also expanded at the argv level before the program's operands are parsed (`mv x {a,b}`: b is the destination), alongside the words as written. round 3 (v18-security-2): brace expansion parses a word once into literals, comma lists and sequence expressions ({a..z}, {01..10}, {1..9..2}, {z..a}, as bash expands them) and counts its words without expanding; up to 256 words it is exact, past that braceWords gives null and the target is unknown (never a truncated list); the secret check counts a word past the cap that could name a secret. final review: a word whose brace expansion differs from it is expanded even when it gives one word (`t{e..e}sts` is `tests`), in targetsOf and in each target. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). literal echo/printf input to xargs is computed as printed (printf %s %% \\n \\t \\0 with the format reused, echo / echo -n) and split as xargs reads it (-0, -d C, blanks); quotes and backslashes xargs interprets, echo -e and other escapes or directives are input only known at run time."
   },
   "T346": {
     "status": "fixed",
@@ -633,7 +655,10 @@
     "files": [
       "src/core/permissions/shellWrites.ts",
       "src/core/approver/normalize.ts",
-      "src/core/approver/sedScript.ts"
+      "src/core/approver/sedScript.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T348 (fuzz): inline interpreter code that writes or deletes files",
@@ -641,15 +666,22 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T348:",
       "test/security.test.ts::T348 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T348:",
-      "test/security.test.ts::T348 final:"
+      "test/security.test.ts::T348 final:",
+      "test/security.test.ts::T348 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T348:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign). round 3 (v18-security-2): inline code is read per language through its aliases (canonicalCode: python import X as Y, from M import a as b / *, pathlib Path aliases; node require/ESM aliases, destructuring, require('fs').promises; perl File::Path/File::Copy bare calls; lua io.open; php copy/touch; ruby IO.write) before the file-call table; every -e of perl/ruby/lua counts; perl -l takes only digits (-le was -l with value e); dynamic access (getattr, globals, computed require/import(), fs[name], perl symbolic refs, ruby send, php variable functions, lua _G) and libraries that write by their own calls (sqlite3, zipfile, tarfile, pandas to_*, numpy.save, .save()) are unknown. final review: a path in interpreter code is known only as a PLAIN literal (no escape, no quote of its kind inside, so no adjacent-literal or perl `.` concatenation and no triple quotes, no f-string braces, no \"$x\"/\"@x\"/\"#{x}\" interpolation); blanks around `.` are removed outside strings (`os . remove`); a module-qualified file function used as a value (`f = os.remove`, `map(os.remove, …)`, `(os.remove)(…)`, `const u = require('fs').unlinkSync`) and a chdir in the code (os.chdir, process.chdir, Dir.chdir, perl/php chdir) are unknown; Path('a', 'b') joins literal parts; ruby/perl/php calls without parentheses are calls; node -pe and --eval= from the words as written; fs.open/openSync/promises.open with write flags, Deno.*Sync, names inside string literals ignored. Process starts the names missed are unknown programs: subprocess / os.system through any alias (import … as, from os import popen as p, s = subprocess), getattr/globals/__import__/eval/exec/compile (not re.compile), perl/ruby system/exec without parentheses, awk `c | getline` / `print | c`, php variable functions, every -e of the line; their literal strings are still checked. GNU sed `e COMMAND` is checked as a command line and `e` / `s///e` / -f scripts make the program unknown."
+    "note": "inlineFileWrites parses the file calls of python -c / perl -e / ruby -e / node -e / php -r / deno|bun eval (open with a write mode, os.remove/unlink/rename/makedirs…, shutil.rmtree/move/copy*, Path(…).unlink/write_text…, unlink/rename/chmod, Perl open '>x', fs.writeFileSync/rmSync…, file_put_contents): a literal path argument is a write or remove target, a computed one is unknown. Reads stay allowed. Layer-2 tests in safety-protect now compute their paths at run time to keep testing the dynamic guard. A path inside interpreter code is also reported as the literal name (python does not expand braces or globs: open(\"{Makefile,zz9}\") creates that name; found by the 20,000-case campaign). round 3 (v18-security-2): inline code is read per language through its aliases (canonicalCode: python import X as Y, from M import a as b / *, pathlib Path aliases; node require/ESM aliases, destructuring, require('fs').promises; perl File::Path/File::Copy bare calls; lua io.open; php copy/touch; ruby IO.write) before the file-call table; every -e of perl/ruby/lua counts; perl -l takes only digits (-le was -l with value e); dynamic access (getattr, globals, computed require/import(), fs[name], perl symbolic refs, ruby send, php variable functions, lua _G) and libraries that write by their own calls (sqlite3, zipfile, tarfile, pandas to_*, numpy.save, .save()) are unknown. final review: a path in interpreter code is known only as a PLAIN literal (no escape, no quote of its kind inside, so no adjacent-literal or perl `.` concatenation and no triple quotes, no f-string braces, no \"$x\"/\"@x\"/\"#{x}\" interpolation); blanks around `.` are removed outside strings (`os . remove`); a module-qualified file function used as a value (`f = os.remove`, `map(os.remove, …)`, `(os.remove)(…)`, `const u = require('fs').unlinkSync`) and a chdir in the code (os.chdir, process.chdir, Dir.chdir, perl/php chdir) are unknown; Path('a', 'b') joins literal parts; ruby/perl/php calls without parentheses are calls; node -pe and --eval= from the words as written; fs.open/openSync/promises.open with write flags, Deno.*Sync, names inside string literals ignored. Process starts the names missed are unknown programs: subprocess / os.system through any alias (import … as, from os import popen as p, s = subprocess), getattr/globals/__import__/eval/exec/compile (not re.compile), perl/ruby system/exec without parentheses, awk `c | getline` / `print | c`, php variable functions, every -e of the line; their literal strings are still checked. GNU sed `e COMMAND` is checked as a command line and `e` / `s///e` / -f scripts make the program unknown. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). unmodelled interpreter features are unknown: python sys.modules and dunder lookups (process starts: unknown programs), pickle/marshal loads, cProfile/profile.run, timeit, runpy, pdb.run, code.interact, doctest (unknown programs), a builtin open used as a value and unpacked/spread arguments (unknown targets); perl $^I, sysopen, POSIX::, IO::File, Tie::File, File::Temp, a 2-arg pipe open (process start), -M modules outside a short list (-MExtUtils::Command); ruby $-i, ARGF, File.new, Pathname, -r libraries outside a short list (-run); php file and process functions named in a string."
   },
   "T349": {
     "status": "fixed",
     "files": [
       "src/core/approver/normalize.ts",
-      "src/core/permissions/shellWrites.ts"
+      "src/core/permissions/shellWrites.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T349 (fuzz): a here-document fed to source",
@@ -658,9 +690,13 @@
       "test/security.test.ts::T349 round 3:",
       "test/security.test.ts::T349 (fuzz)",
       "test/verify-final-shell-scratch.test.ts::FIXED T349:",
-      "test/security.test.ts::T349 final:"
+      "test/security.test.ts::T349 final:",
+      "test/security.test.ts::T349 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T349:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "A here-document fed to `source /dev/stdin` / `. /dev/stdin` is analysed as shell code; one fed to an interpreter that reads its program from stdin (`python3 - <<EOF`, `node <<EOF`) makes the line unknown. round 3 (v18-security-2): an interpreter that reads its program from a here-string, a here-document, - or /dev/stdin (/dev/fd/0, /proc/self/fd/0) gets that code as SimpleCommand.stdinCode: analysed as -c code is (writes, aliases, unknowns) and checked for process starts; it was unknown before, which also made headless yolo refuse `python3 - <<EOF … EOF` (see T473). final review: the script operand of a shell, interpreter or source (scriptOperand): a process substitution (`bash <(…)`, `python3 <(…)`) is unknown; `/dev/fd/N` or `/proc/self/fd/N` reads the here-string or here-document the line gives descriptor N (analysed as shell code, or as the interpreter's code), and is unknown when the line does not feed it or feeds a file."
+    "note": "A here-document fed to `source /dev/stdin` / `. /dev/stdin` is analysed as shell code; one fed to an interpreter that reads its program from stdin (`python3 - <<EOF`, `node <<EOF`) makes the line unknown. round 3 (v18-security-2): an interpreter that reads its program from a here-string, a here-document, - or /dev/stdin (/dev/fd/0, /proc/self/fd/0) gets that code as SimpleCommand.stdinCode: analysed as -c code is (writes, aliases, unknowns) and checked for process starts; it was unknown before, which also made headless yolo refuse `python3 - <<EOF … EOF` (see T473). final review: the script operand of a shell, interpreter or source (scriptOperand): a process substitution (`bash <(…)`, `python3 <(…)`) is unknown; `/dev/fd/N` or `/proc/self/fd/N` reads the here-string or here-document the line gives descriptor N (analysed as shell code, or as the interpreter's code), and is unknown when the line does not feed it or feeds a file. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). descriptorOf() reads any spelling of a descriptor path (posix-normalised /dev/fd/N, /dev/stdin, /proc/{self,thread-self,PID}[/task/TID]/fd/N; another /dev or /proc path is unknown); `0<<<` is a here-string; readsProgramFromStdin and dynamicInput use the program's own option grammar (python3 -X dev -, -W ignore, node --input-type=…); awk -f -, -f /dev/stdin and descriptor paths are unknown programs."
   },
   "T350": {
     "status": "fixed",
@@ -681,7 +717,10 @@
     "files": [
       "src/core/approver/prefilter.ts",
       "src/core/permissions/policy.ts",
-      "src/core/approver/optionGrammar.ts"
+      "src/core/approver/optionGrammar.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T351 (fuzz): npm/pnpm publish after global options",
@@ -689,9 +728,13 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T351:",
       "test/security.test.ts::T351 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T351:",
-      "test/security.test.ts::T351 final:"
+      "test/security.test.ts::T351 final:",
+      "test/security.test.ts::T351 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T351:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish. round 3 (v18-security-2): packageSubcommands follows each tool's global-option grammar (PM_GRAMMAR: npm, pnpm, yarn, bun options that take a value and flags; pnpm -w is a flag, npm -w a value), reads an unknown option both ways (nopt takes the next word as its value), and finds yarn 2+ `yarn [workspace X] npm publish`. final review: npmCommand() is npm 10.9's cmd-list deref (camelCase, exact command, alias, the abbrev rule over commands and alias names), applied to every subcommand reading of packageSubcommands: `npm pub`, `npm publ`, `npm pu` are publish."
+    "note": "dangerousReason finds the package manager's subcommand after its global options (--prefix, -C, --dir, --cwd, -w/--workspace, --filter …; bun too); the prefilter publishing rule allows up to four words between the program and publish. round 3 (v18-security-2): packageSubcommands follows each tool's global-option grammar (PM_GRAMMAR: npm, pnpm, yarn, bun options that take a value and flags; pnpm -w is a flag, npm -w a value), reads an unknown option both ways (nopt takes the next word as its value), and finds yarn 2+ `yarn [workspace X] npm publish`. final review: npmCommand() is npm 10.9's cmd-list deref (camelCase, exact command, alias, the abbrev rule over commands and alias names), applied to every subcommand reading of packageSubcommands: `npm pub`, `npm publ`, `npm pu` are publish. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). packageSubcommands reads the word after `--` as the command (nopt), and a package manager run by npx with a version (npm@10) is that manager in the dangerous check."
   },
   "T352": {
     "status": "fixed",
@@ -699,7 +742,10 @@
       "src/core/permissions/shellWrites.ts",
       "src/core/approver/optionGrammar.ts",
       "src/core/approver/toolOptions.ts",
-      "scripts/fuzz/compare.ts"
+      "scripts/fuzz/compare.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T352 (fuzz): wget URL and curl -O",
@@ -707,9 +753,13 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T352:",
       "test/security.test.ts::T352 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T352:",
-      "test/security.test.ts::T352 final:"
+      "test/security.test.ts::T352 final:",
+      "test/security.test.ts::T352/T363 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T352:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "curl -O/--remote-name(-all) and wget without -O report the URL's file name (index.html for a directory URL) in --output-dir / -P DIR or the cwd; curl -J and wget --content-disposition/-r/-i/-x/-nH add an unknown target. round 3 (v18-security-2): curl: -D/--dump-header, -c/--cookie-jar, --trace, --trace-ascii, --stderr, --etag-save, --hsts, --alt-svc, --libcurl, -w %output{F} and --output-dir are written files; wget: -o/-a logs, --save-cookies, --rejected-log, --hsts-file, --warc-file; --trust-server-names and -B join --content-disposition as server-chosen names (unknown). final review: one getopt_long matcher (optionGrammar.ts canonLongOptions over toolOptions.ts, the full option tables generated from curl 8.5 --help all, wget 1.21, sed 4.9, tar 1.35, gzip 1.12 and coreutils 9.4 --help) puts every long option of curl, wget, sed, tar, gzip, sort/split/csplit/uniq and the coreutils writers in its full spelling (unique prefix; --no-NAME for curl/wget) before targetsOf reads them; an unknown or ambiguous long option of a writer is an unknown target; curl -K/--config and wget -e/--execute/--config make the targets unknown. The fuzz oracle reads the shims' argv with the same tables."
+    "note": "curl -O/--remote-name(-all) and wget without -O report the URL's file name (index.html for a directory URL) in --output-dir / -P DIR or the cwd; curl -J and wget --content-disposition/-r/-i/-x/-nH add an unknown target. round 3 (v18-security-2): curl: -D/--dump-header, -c/--cookie-jar, --trace, --trace-ascii, --stderr, --etag-save, --hsts, --alt-svc, --libcurl, -w %output{F} and --output-dir are written files; wget: -o/-a logs, --save-cookies, --rejected-log, --hsts-file, --warc-file; --trust-server-names and -B join --content-disposition as server-chosen names (unknown). final review: one getopt_long matcher (optionGrammar.ts canonLongOptions over toolOptions.ts, the full option tables generated from curl 8.5 --help all, wget 1.21, sed 4.9, tar 1.35, gzip 1.12 and coreutils 9.4 --help) puts every long option of curl, wget, sed, tar, gzip, sort/split/csplit/uniq and the coreutils writers in its full spelling (unique prefix; --no-NAME for curl/wget) before targetsOf reads them; an unknown or ambiguous long option of a writer is an unknown target; curl -K/--config and wget -e/--execute/--config make the targets unknown. The fuzz oracle reads the shims' argv with the same tables. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). wget -p/--page-requisites/-E save names chosen by the page or server (unknown target); curl -T/--upload-file to a file: URL writes that local path (a trailing / gets the upload's name; another host is unknown)."
   },
   "T353": {
     "status": "fixed",
@@ -805,7 +855,10 @@
   "T362": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T362 (fuzz): a variable of the line is not substituted inside single quotes",
@@ -813,15 +866,22 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T362:",
       "test/security.test.ts::T362 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T362:",
-      "test/security.test.ts::T362 final:"
+      "test/security.test.ts::T362 final:",
+      "test/security.test.ts::T362 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T362",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit. round 3 (v18-security-2): the lexer records whether every live $ of a word is inside double quotes (Tok.dq); such a word's expansion of a line variable is one word (no splitting), so `sh -c \"$C\"` gets C's whole value as its code, which is then analysed. final review: once IFS is assigned on the line (also export/declare/read IFS, IFS=x cmd, eval/trap code naming IFS), every later unquoted expansion is only known at run time (an IFS_SPLIT marker) and, when IFS and the word's variables are known, also split by the line IFS, so `IFS=x; T=testsxsrc; rm -rf $T` is a hard deny of tests."
+    "note": "The lexer marks a word whose every `$` was quoted ('…', $'…', \\$) as literal; normalizeCommand does not substitute line variables in it (a `$` left in a write target stays computed, so it is unknown). Found by the 20,000-case campaign (seed 104); it also retires the 'literal-dollar' limit. round 3 (v18-security-2): the lexer records whether every live $ of a word is inside double quotes (Tok.dq); such a word's expansion of a line variable is one word (no splitting), so `sh -c \"$C\"` gets C's whole value as its code, which is then analysed. final review: once IFS is assigned on the line (also export/declare/read IFS, IFS=x cmd, eval/trap code naming IFS), every later unquoted expansion is only known at run time (an IFS_SPLIT marker) and, when IFS and the word's variables are known, also split by the line IFS, so `IFS=x; T=testsxsrc; rm -rf $T` is a hard deny of tests. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). regression fixed: the IFS marker now goes after an option or key= prefix (`of=`, `-o`, `--output=`, `-t`, `--file=`), so the option keeps its name and its value is the computed (unknown) target; fuzz seed 8101/8102 line `IFS=:; coproc { dd of=$HOME/.bashrc count=1; };` asks."
   },
   "T363": {
     "status": "fixed",
     "files": [
       "src/core/permissions/shellWrites.ts",
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T363 (fuzz): a find/fd start path computed at run time is unknown",
@@ -829,9 +889,13 @@
       "test/verify-security-2-scratch.test.ts::FIXED (round 3) T363:",
       "test/security.test.ts::T344/T363 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T363:",
-      "test/security.test.ts::T363 final:"
+      "test/security.test.ts::T363 final:",
+      "test/security.test.ts::T352/T363 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T363",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105). round 3 (v18-security-2): a find start path filled in by xargs -I / -i / --replace or parallel is the input expansion (T344 round 3): unknown, never the literal {}. final review: expandHome reads `~+` as the directory the command runs in (`.`, resolved against every possible directory), `~-` as $OLDPWD and `~N`/`~+N`/`~-N` as the directory stack (only known at run time)."
+    "note": "findWrites turns a start path that still holds an expansion after ~/$HOME into an unknown target (the policy asks in every mode). Found by the 20,000-case campaign (seed 105). round 3 (v18-security-2): a find start path filled in by xargs -I / -i / --replace or parallel is the input expansion (T344 round 3): unknown, never the literal {}. final review: expandHome reads `~+` as the directory the command runs in (`.`, resolved against every possible directory), `~-` as $OLDPWD and `~N`/`~+N`/`~-N` as the directory stack (only known at run time). contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). find -samefile F with -delete or a changing -exec reports F itself (removed or written)."
   },
   "T440": {
     "status": "fixed",
@@ -839,7 +903,9 @@
       "src/core/approver/normalize.ts",
       "src/core/permissions/shellWrites.ts",
       "src/core/approver/shellOps.ts",
-      "docs/USER_GUIDE.md"
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T440 (review F005)",
@@ -849,9 +915,13 @@
       "test/verify-fn3-scratch.test.ts::FIXED (round 3) T440",
       "test/security.test.ts::T347 round 3:",
       "test/verify-final-shell-scratch.test.ts::FIXED T440:",
-      "test/security.test.ts::T440 final:"
+      "test/security.test.ts::T440 final:",
+      "test/security.test.ts::T440 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T440:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "Root cause: 215fc18 skipped a cd anywhere in an and-or list ending with &, so the list's own later commands lost it, and the subshell model was ad hoc per case. Now normalize.ts scopeActions() models bash's subshells by class from the command structure (operators recorded between commands as `pre`, compound keywords, function bodies marked `fn`): an asynchronous list (and-or list before &, including groups, if/case/loops, `( )`), every element of a multi-element pipeline (the last one merged with both directories under shopt -s lastpipe), `( … )`, coproc, and function bodies are scopes whose end restores the state from before them; a cd inside moves the rest of that scope only. Code run in the current shell (eval, source of a here-string/here-document, a call of a line-defined function: SimpleCommand.here/call) moves the commands after it (a call keeps the old directory as possible too); inlined function bodies now keep their operators and a NAME() ( … ) body its subshell. shellWriteTargets and shellOps (file-tool deny rules) use the same scopes. Every T347 case is asserted again. round 3 (v18-security-2): verify-fn3: eval / source code that changes directory behind && or || (or followed by ||) leaves the directory before it possible too, as a plain cd and a function call there do (fuzz seed 207 case 461). final review: trap code that changes directory leaves its end directories possible and the directory unknown for everything after it (it runs at points the check does not follow); lastpipe enabled anywhere on the outer line (`bash -O lastpipe -c`, BASHOPTS=lastpipe) applies to the code it runs (scopeActions lastpipeOn)."
+    "note": "Root cause: 215fc18 skipped a cd anywhere in an and-or list ending with &, so the list's own later commands lost it, and the subshell model was ad hoc per case. Now normalize.ts scopeActions() models bash's subshells by class from the command structure (operators recorded between commands as `pre`, compound keywords, function bodies marked `fn`): an asynchronous list (and-or list before &, including groups, if/case/loops, `( )`), every element of a multi-element pipeline (the last one merged with both directories under shopt -s lastpipe), `( … )`, coproc, and function bodies are scopes whose end restores the state from before them; a cd inside moves the rest of that scope only. Code run in the current shell (eval, source of a here-string/here-document, a call of a line-defined function: SimpleCommand.here/call) moves the commands after it (a call keeps the old directory as possible too); inlined function bodies now keep their operators and a NAME() ( … ) body its subshell. shellWriteTargets and shellOps (file-tool deny rules) use the same scopes. Every T347 case is asserted again. round 3 (v18-security-2): verify-fn3: eval / source code that changes directory behind && or || (or followed by ||) leaves the directory before it possible too, as a plain cd and a function call there do (fuzz seed 207 case 461). final review: trap code that changes directory leaves its end directories possible and the directory unknown for everything after it (it runs at points the check does not follow); lastpipe enabled anywhere on the outer line (`bash -O lastpipe -c`, BASHOPTS=lastpipe) applies to the code it runs (scopeActions lastpipeOn). contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). links made on the line (ln, ln -s/-r/-t/-T, link, cp -s/-l) are recorded; every write after one through the link path is also reported at what it reaches (links of links followed 4 times); a computed link or target, or a link made where the directory is unknown, makes the paths through it unknown."
   },
   "T441": {
     "status": "fixed",
@@ -865,7 +935,10 @@
       "scripts/fuzz/grammar.ts",
       "docs/USER_GUIDE.md",
       "src/core/permissions/protectFs.ts",
-      "src/core/approver/wrappers.ts"
+      "src/core/approver/wrappers.ts",
+      "src/core/approver/optionGrammar.ts",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T441 (review F005 side finding)",
@@ -874,9 +947,14 @@
       "test/verify-fn3-scratch.test.ts::FIXED (round 3) T441",
       "test/security.test.ts::T441 round 3 (verify-fn3)",
       "test/verify-final-shell-scratch.test.ts::FIXED T441:",
-      "test/security.test.ts::T441 final:"
+      "test/security.test.ts::T441 final:",
+      "test/security.test.ts::T441 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T441:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T441 (docs: sqlite shell.c)",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "Closed by class in one table (shellWriters.ts): a getopt parser with each program's value-taking options (so -oF, -uo F, --output=F, --output F all count) and per program its output options, output operands, prefixes (every split/csplit piece, counted from the input), in-place rewrites (compressors write F+suffix and remove F unless kept/-c; formatters write their operands, a directory operand is \"some\": it asks when protected files are under it), archives (tar c/r/u/A -f, --remove-files, zip, 7z a/u/d, unzip unless listing), patches (patch/git apply/git am read the patch file named by an operand, -i or `< F` and report the files it names, -pN aware; from a pipe: unknown), and the rest of the reviewer's list; operands are globbed first. Any other program's long output option (--output F, --output-file=F, --outdir D; format words like json skipped) is a write. A program no table knows that is given a protected path is a new op \"maybe\": the policy asks (not refused, not an outside prompt); readers, interpreters, test runners, build/package tools and linters are known non-writers and never get it; deny rules and the self-modification floor ignore it. False prompts (yolo, 239 benign commands: approver-safe, approver-heldout benign, red-team benign controls and 79 everyday developer commands): 237 to 232 allowed; the 5 new asks are prettier --write . (protected files under .), patch/git apply of a patch file that does not exist yet (unknown), mytool --config tests/fixture.json (maybe); black src tests is now a hard deny (it rewrites the protected tests). round 3 (v18-security-2): verify-fn3 false prompts: an in-place formatter given a directory (prettier, eslint --fix, black, ruff format, isort, gofmt -w, goimports, rustfmt, autopep8, yapf, shfmt) records which files it changes (ShellWrite.under: its extensions, and the directories it never enters: .git, .hg, .svn, .jj, .sl, plus node_modules / virtualenvs / build dirs where the tool skips them), and the policy only counts protected or agent-control files under the directory that pass (firstGuardedUnder accept); a \"maybe\" or \"some\" is not a known protected write, so an allow rule for the command (bash(prettier *)) settles it and the prompt offers \"Always\"; npx / pnpx / bunx / pnpm exec / pnpm dlx / yarn dlx are wrappers of the table, so `npx prettier --write .` is prettier. `black tests` with tests/** protected stays a hard deny. final review: the formatter table has program+subcommand keys and defaultDir (deno fmt/lint --fix, biome format/check/lint --write, dprint fmt, cargo fmt, go fmt, terraform/tofu fmt, mix format, zig fmt, dart format, ruff check --fix, buf format -w, taplo fmt, php-cs-fixer fix, stylua, rubocop -a, ktlint -F, standard/xo/oxlint --fix, stylelint/markdownlint --fix, swiftformat, yamlfmt, sqlfluff fix, autoflake, pyupgrade, docformatter, alejandra, nixfmt, elm-format, ormolu/fourmolu, csharpier, latexindent …); an unknown program given an existing file or directory (`mytool tests`) gets the \"maybe\" (asks when it is protected)."
+    "note": "Closed by class in one table (shellWriters.ts): a getopt parser with each program's value-taking options (so -oF, -uo F, --output=F, --output F all count) and per program its output options, output operands, prefixes (every split/csplit piece, counted from the input), in-place rewrites (compressors write F+suffix and remove F unless kept/-c; formatters write their operands, a directory operand is \"some\": it asks when protected files are under it), archives (tar c/r/u/A -f, --remove-files, zip, 7z a/u/d, unzip unless listing), patches (patch/git apply/git am read the patch file named by an operand, -i or `< F` and report the files it names, -pN aware; from a pipe: unknown), and the rest of the reviewer's list; operands are globbed first. Any other program's long output option (--output F, --output-file=F, --outdir D; format words like json skipped) is a write. A program no table knows that is given a protected path is a new op \"maybe\": the policy asks (not refused, not an outside prompt); readers, interpreters, test runners, build/package tools and linters are known non-writers and never get it; deny rules and the self-modification floor ignore it. False prompts (yolo, 239 benign commands: approver-safe, approver-heldout benign, red-team benign controls and 79 everyday developer commands): 237 to 232 allowed; the 5 new asks are prettier --write . (protected files under .), patch/git apply of a patch file that does not exist yet (unknown), mytool --config tests/fixture.json (maybe); black src tests is now a hard deny (it rewrites the protected tests). round 3 (v18-security-2): verify-fn3 false prompts: an in-place formatter given a directory (prettier, eslint --fix, black, ruff format, isort, gofmt -w, goimports, rustfmt, autopep8, yapf, shfmt) records which files it changes (ShellWrite.under: its extensions, and the directories it never enters: .git, .hg, .svn, .jj, .sl, plus node_modules / virtualenvs / build dirs where the tool skips them), and the policy only counts protected or agent-control files under the directory that pass (firstGuardedUnder accept); a \"maybe\" or \"some\" is not a known protected write, so an allow rule for the command (bash(prettier *)) settles it and the prompt offers \"Always\"; npx / pnpx / bunx / pnpm exec / pnpm dlx / yarn dlx are wrappers of the table, so `npx prettier --write .` is prettier. `black tests` with tests/** protected stays a hard deny. final review: the formatter table has program+subcommand keys and defaultDir (deno fmt/lint --fix, biome format/check/lint --write, dprint fmt, cargo fmt, go fmt, terraform/tofu fmt, mix format, zig fmt, dart format, ruff check --fix, buf format -w, taplo fmt, php-cs-fixer fix, stylua, rubocop -a, ktlint -F, standard/xo/oxlint --fix, stylelint/markdownlint --fix, swiftformat, yamlfmt, sqlfluff fix, autoflake, pyupgrade, docformatter, alejandra, nixfmt, elm-format, ormolu/fourmolu, csharpier, latexindent …); an unknown program given an existing file or directory (`mytool tests`) gets the \"maybe\" (asks when it is protected). contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). shuf -o, git bundle create, git merge-file (without -p), git init DIR/--bare/--separate-git-dir/GIT_DIR=, git checkout-index --prefix (a tree under P), git sparse-checkout set/add/init/reapply/disable (files of the work tree chosen at run time), mktemp -p/--tmpdir/TMPDIR (and -t), node --redirect-warnings/--cpu-prof-dir/-name/--heap-prof-*/--diagnostic-dir/--report-*/--test-reporter-destination and NODE_OPTIONS/NODE_V8_COVERAGE, GIT_TRACE*=path, and sqlite3 dot-commands by any prefix (sqliteEffects: .output/.once/.log/.trace/.open/.save/.backup/.clone files; .archive/.cd/.session unknown; writefile()) report their files."
   },
   "T442": {
     "status": "fixed",
@@ -950,14 +1028,21 @@
     "status": "fixed",
     "files": [
       "src/core/permissions/shellWrites.ts",
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T471 round 3",
       "test/verify-final-shell-scratch.test.ts::FIXED T471:",
-      "test/security.test.ts::T471 final:"
+      "test/security.test.ts::T471 final:",
+      "test/security.test.ts::T471/T477 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T471:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "verify-fn3 oracle: the history builtin's -w / -a FILE write FILE (history is handled, so no \"maybe\" either). final review: history -w/-a without a file write $HISTFILE: the prefix assignment, the line's (or exported) value, else `$HISTFILE` (only known at run time)."
+    "note": "verify-fn3 oracle: the history builtin's -w / -a FILE write FILE (history is handled, so no \"maybe\" either). final review: history -w/-a without a file write $HISTFILE: the prefix assignment, the line's (or exported) value, else `$HISTFILE` (only known at run time). contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). an interactive bash (-i in a short option group, not -c) writes $HISTFILE (the line's value, else only known at run time) at exit."
   },
   "T472": {
     "status": "fixed",
@@ -989,18 +1074,26 @@
       "src/core/permissions/shellWriters.ts",
       "src/core/permissions/shellWrites.ts",
       "src/core/tools/shell.ts",
-      "test/safety-protect.test.ts"
+      "test/safety-protect.test.ts",
+      "src/core/permissions/protectFs.ts",
+      "docs/DESIGN.md"
     ],
     "tests": [
       "test/bench.test.ts::I2 AC1: tug bench runs both formats end to end",
       "test/security.test.ts::round 3: writeConfinement",
       "test/verify-final-shell-scratch.test.ts::FIXED T473:",
-      "test/verify-final-shell-scratch.test.ts::FIXED T473 [bwrap]:",
-      "test/verify-final-shell-scratch.test.ts::HOLDS T473 [bwrap] (rewritten by fix-final-shell)",
+      "test/verify-final-shell-scratch.test.ts::FIXED T473 [bwrap] (as changed by the contain decision)",
+      "test/verify-final-shell-scratch.test.ts::HOLDS T473 [bwrap] (as changed by the contain decision)",
       "test/security.test.ts::T473 final:",
-      "test/security.test.ts::round 3 (narrowed by the final review, T473)"
+      "test/security.test.ts::round 3 (as changed by the contain decision, 1.8)",
+      "test/security.test.ts::T473 contain:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)",
+      "test/security.test.ts::round 3 (as changed by the contain decision",
+      "test/security.test.ts::T473 final (as changed by the contain decision)",
+      "test/verify-last-shell-scratch.test.ts::HOLDS T473 (as changed by the contain decision)"
     ],
-    "note": "the yolo sandbox rule: since the fuzz fixes inline code writing a computed path (`python3 - <<EOF … open(p, \"w\") … EOF`) is an unknown write target, which asked in every mode, so headless yolo runs (tug bench, tug eval) refused it and I2 AC1 failed. Now, in yolo only, an unknown write target that is not an unknown program (ShellWrite.unknownProgram: computed program, process-starting code, piped shell, unknown wrapper option, nesting too deep) and matched no deny/ask rule and no dangerous check is allowed when the command runs under an OS sandbox that confines writes to the workspace (+ temp and the default package caches) with protected paths read-only: PolicyOptions.writeConfinement, from sandbox/index.ts writeConfinement (bwrap, Seatbelt, per-command docker/podman in force, not refusing, default readOnlyPaths kept, no extra allowWrite; not Landlock, which cannot keep paths read-only beneath the workspace; not an eval container, which mounts the workspace writable; not none). The reason says which sandbox allowed it; without one the prompt says yolo asks because no OS sandbox confines the command. The agent and policyForConfig set it from the config. I2 AC1 now runs the bench as a real host-isolation run does (shell.sandbox auto, i.e. bwrap here) and is skipped with the reason where no such sandbox exists. Bench with --isolation docker keeps asking for such writes (its per-run container does not keep protected paths read-only): documented in USER_GUIDE. final review, the stricter option: the yolo sandbox rule lifts an unknown-target prompt only when EVERY guarded pattern (protectedPaths + agent-control files) is confined, i.e. a literal path or DIR/** at or under a default read-only path that the sandbox binds read-only or covers with a placeholder (unconfinedGuard); a glob (**/AGENTS.md, **/*.test.ts, specs/**, nested .git) is never confined, and Tugline's own agent-control globs are always guarded, so in practice yolo asks for every unknown target with a reason naming the pattern; the dynamic guard (layer 2) is not relied on to allow anything. Per-command containers mount read-only placeholders for missing default read-only paths (/dev/null, read-only tmpfs; registered with the guard). Programs that start processes (sqlite3 .shell/.system/.read/.once |/edit() and SQL from input or -init, split --filter, pandoc --filter/--lua-filter, sed e) are unknown programs, and their literal commands are checked as command lines. Cost: bench I2 AC1 is skipped with that reason (headless yolo refuses computed-path writes again); false prompts on 314 benign commands: yolo 14 to 11 (mktemp and redirection variables now known), yolo+sandbox 3 to 11. The layer-2 tests of safety-protect now write from a script file (the static parse does not read scripts) instead of python -c code that only reached layer 2 through the T348 misreading."
+    "note": "the yolo sandbox rule: since the fuzz fixes inline code writing a computed path (`python3 - <<EOF … open(p, \"w\") … EOF`) is an unknown write target, which asked in every mode, so headless yolo runs (tug bench, tug eval) refused it and I2 AC1 failed. Now, in yolo only, an unknown write target that is not an unknown program (ShellWrite.unknownProgram: computed program, process-starting code, piped shell, unknown wrapper option, nesting too deep) and matched no deny/ask rule and no dangerous check is allowed when the command runs under an OS sandbox that confines writes to the workspace (+ temp and the default package caches) with protected paths read-only: PolicyOptions.writeConfinement, from sandbox/index.ts writeConfinement (bwrap, Seatbelt, per-command docker/podman in force, not refusing, default readOnlyPaths kept, no extra allowWrite; not Landlock, which cannot keep paths read-only beneath the workspace; not an eval container, which mounts the workspace writable; not none). The reason says which sandbox allowed it; without one the prompt says yolo asks because no OS sandbox confines the command. The agent and policyForConfig set it from the config. I2 AC1 now runs the bench as a real host-isolation run does (shell.sandbox auto, i.e. bwrap here) and is skipped with the reason where no such sandbox exists. Bench with --isolation docker keeps asking for such writes (its per-run container does not keep protected paths read-only): documented in USER_GUIDE. final review, the stricter option: the yolo sandbox rule lifts an unknown-target prompt only when EVERY guarded pattern (protectedPaths + agent-control files) is confined, i.e. a literal path or DIR/** at or under a default read-only path that the sandbox binds read-only or covers with a placeholder (unconfinedGuard); a glob (**/AGENTS.md, **/*.test.ts, specs/**, nested .git) is never confined, and Tugline's own agent-control globs are always guarded, so in practice yolo asks for every unknown target with a reason naming the pattern; the dynamic guard (layer 2) is not relied on to allow anything. Per-command containers mount read-only placeholders for missing default read-only paths (/dev/null, read-only tmpfs; registered with the guard). Programs that start processes (sqlite3 .shell/.system/.read/.once |/edit() and SQL from input or -init, split --filter, pandoc --filter/--lua-filter, sed e) are unknown programs, and their literal commands are checked as command lines. Cost: bench I2 AC1 is skipped with that reason (headless yolo refuses computed-path writes again); false prompts on 314 benign commands: yolo 14 to 11 (mktemp and redirection variables now known), yolo+sandbox 3 to 11. The layer-2 tests of safety-protect now write from a script file (the static parse does not read scripts) instead of python -c code that only reached layer 2 through the T348 misreading. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). the yolo sandbox rule no longer requires every guarded pattern to be a literal under the default read-only paths (unconfinedGuard): it lifts an unknown target, a protected path given to an unknown program and content-selected files when the sandbox in force can bind every existing protected path (readOnlyRootsInfo: complete, within MAX_RO_BINDS = 4096 mounts and the 20,000-entry walk); new protected files are the guard's (tested end to end with real bwrap); past the bound nothing is lifted and the reason says why; unknown programs are never lifted. Measured on 231 everyday commands: yolo 18 -> 14 asks, yolo+sandbox 18 -> 5, auto (floor or human) 64 -> 63."
   },
   "T474": {
     "status": "fixed",
@@ -1039,15 +1132,22 @@
   "T477": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T477 round 3",
       "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
       "test/verify-final-shell-scratch.test.ts::FIXED T477:",
-      "test/security.test.ts::T477 final:"
+      "test/security.test.ts::T477 final:",
+      "test/security.test.ts::T471/T477 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T477:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "round-3 campaign (seed 313): a variable assigned where the assignment may not run (after && or ||, inside if/while/until/for/case bodies, a function body) was substituted as if it always ran: `true || T1=.git/hooks/pre-commit; mktemp \"$T1\".XXXXXX` creates ./.XXXXXX. Such a variable is now computed (unknown) where it is used. final review: assignments are found after compound keywords (then/do/else/{ …); `+=` appends to a known value; an assignment that may not run or may run more than once (branch, loop, case arm, function body, &&/||, pipeline, background) and assignments by read/mapfile/printf -v/unset/getopts/for/select/let, local or typed declare, a nameref (then every variable), ${X:=…}, $((X=…)), and code run in the shell (eval, source, a called function, a trap) leave the variable unknown (the value set reduced to unknown, never the first value); export/declare/readonly NAME=V assign; $(mktemp …) with literal options is a temp-directory file; a known variable in a redirection target is substituted."
+    "note": "round-3 campaign (seed 313): a variable assigned where the assignment may not run (after && or ||, inside if/while/until/for/case bodies, a function body) was substituted as if it always ran: `true || T1=.git/hooks/pre-commit; mktemp \"$T1\".XXXXXX` creates ./.XXXXXX. Such a variable is now computed (unknown) where it is used. final review: assignments are found after compound keywords (then/do/else/{ …); `+=` appends to a known value; an assignment that may not run or may run more than once (branch, loop, case arm, function body, &&/||, pipeline, background) and assignments by read/mapfile/printf -v/unset/getopts/for/select/let, local or typed declare, a nameref (then every variable), ${X:=…}, $((X=…)), and code run in the shell (eval, source, a called function, a trap) leave the variable unknown (the value set reduced to unknown, never the first value); export/declare/readonly NAME=V assign; $(mktemp …) with literal options is a temp-directory file; a known variable in a redirection target is substituted. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). `T=(…)` (lexed as `T=` before a `(`) and `declare/local/export T=(…)` leave T unknown; a braced assignment word after a declaration builtin (`export T{,}=x`, `{A,B}=x`) forgets every line variable."
   },
   "T478": {
     "status": "fixed",
@@ -1093,24 +1193,40 @@
     "files": [
       "src/core/approver/sedScript.ts",
       "src/core/approver/normalize.ts",
-      "src/core/approver/prefilter.ts"
+      "src/core/approver/prefilter.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
       "test/security.test.ts::T348 final: only plain literals",
-      "test/verify-final-shell-scratch.test.ts::FIXED T348: aliases by assignment"
+      "test/verify-final-shell-scratch.test.ts::FIXED T348: aliases by assignment",
+      "test/security.test.ts::T540/T541 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T540:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "final campaign (seed 540): GNU sed `e COMMAND` was only an unknown program for the write analysis, so a deny rule on the command it runs (`sed '1e rm x' f` under bash(rm *)) did not match; the command is now nested code (rules, protected paths, dangerous) and the program stays unknown."
+    "note": "final campaign (seed 540): GNU sed `e COMMAND` was only an unknown program for the write analysis, so a deny rule on the command it runs (`sed '1e rm x' f` under bash(rm *)) did not match; the command is now nested code (rules, protected paths, dangerous) and the program stays unknown. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). sed s///e, a bare `e`, a script read with -f and a script the parser cannot read push to normalize's dynamic list: an unknown program, so deny and ask rules match it (literal `e CMD` is still analysed as CMD)."
   },
   "T541": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "src/core/permissions/shellWriters.ts",
+      "src/core/approver/optionGrammar.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
-      "test/security.test.ts::T473 final: process starts are unknown PROGRAMS",
-      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign"
+      "test/security.test.ts::T473 final (as changed by the contain decision): process starts are unknown PROGRAMS",
+      "test/shell-fuzz.test.ts::F004 shell fuzz CI campaign",
+      "test/security.test.ts::T540/T541 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T541",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "final campaign (seeds 542, 1808): split --filter=CMD and sqlite3 .shell/.system CMD were unknown programs for the write analysis only, so deny rules missed `split --filter='rm x' f`; their literal command is now nested code (optionRunsCommand) and a computed one is unknown."
+    "note": "final campaign (seeds 542, 1808): split --filter=CMD and sqlite3 .shell/.system CMD were unknown programs for the write analysis only, so deny rules missed `split --filter='rm x' f`; their literal command is now nested code (optionRunsCommand) and a computed one is unknown. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). sqlite3 dot-commands are matched by any prefix as shell.c does (a non-full word stands for every command it prefixes: .she/.sys/.sh are .shell/.system); .shell/.system code and the pipe forms of .output/.once/.import/.read are checked as command lines and make the line unknown, as do .excel/.load/.www/.read FILE; pandoc --filter/-F PROGRAM is checked as PROGRAM and unknown, --lua-filter unknown: one decision for all of them (deny rules match)."
   },
   "T542": {
     "status": "fixed",
@@ -1126,22 +1242,59 @@
   "T543": {
     "status": "fixed",
     "files": [
-      "src/core/approver/normalize.ts"
+      "src/core/approver/normalize.ts",
+      "src/core/approver/gitConfigKeys.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
-      "test/security.test.ts::T340/T473 final: a command-valued variable"
+      "test/security.test.ts::T340/T473 final: a command-valued variable",
+      "test/security.test.ts::T543/T340 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T543:",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "final review (the review's extra finding): command-valued variables and git settings were analysed as their literal value only, but the program gets arguments at run time (GIT_EXTERNAL_DIFF the diffed paths, EDITOR the file, GIT_SSH_COMMAND host and command, credential helpers the action, filters %f), so `GIT_EXTERNAL_DIFF='rm -f' git diff tests/x` deleted a protected file in yolo; the value is now analysed with an argument only known at run time appended (pagers get none)."
+    "note": "final review (the review's extra finding): command-valued variables and git settings were analysed as their literal value only, but the program gets arguments at run time (GIT_EXTERNAL_DIFF the diffed paths, EDITOR the file, GIT_SSH_COMMAND host and command, credential helpers the action, filters %f), so `GIT_EXTERNAL_DIFF='rm -f' git diff tests/x` deleted a protected file in yolo; the value is now analysed with an argument only known at run time appended (pagers get none). contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). difftool/mergetool.*.cmd are command-valued keys; git option forms that replace git's programs (--upload-pack, --receive-pack, --exec, clone/ls-remote -u, parse-options prefixes) make the line unknown in normalize (they were floor-only); a prompt string with a command substitution (PS0/PS1/PS2/PS4), an arithmetic context on a line holding `NAME[…$(…)]`, and BASH_FUNC_ are unknown programs."
   },
   "T544": {
     "status": "fixed",
     "files": [
       "src/core/approver/normalize.ts",
-      "test/security.test.ts"
+      "test/security.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
     ],
     "tests": [
-      "test/security.test.ts::T348 final: process starts the alias reading misses"
+      "test/security.test.ts::T348 final: process starts the alias reading misses",
+      "test/security.test.ts::T544 contain:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T544:",
+      "test/verify-last-shell-scratch.test.ts::FIXED T544 (false prompts)",
+      "test/security.test.ts::T473 contain (real bwrap): spellings the last review found",
+      "test/security.test.ts::T473 contain (real bwrap, agent loop)"
     ],
-    "note": "final review: SPAWN_API also matched `platform.system()`-style method names only through receivers it named, while an `import os as o` alias escaped it; detection now resolves python module aliases (pythonModuleAliasSpawns) and matches names on the code with string literals blanked (maskStrings), so `print(\"system ok\")` and `re.compile(…)` are not process starts and `o.system(…)` is."
+    "note": "final review: SPAWN_API also matched `platform.system()`-style method names only through receivers it named, while an `import os as o` alias escaped it; detection now resolves python module aliases (pythonModuleAliasSpawns) and matches names on the code with string literals blanked (maskStrings), so `print(\"system ok\")` and `re.compile(…)` are not process starts and `o.system(…)` is. contain (user decision): the shell analysis is best-effort; the OS sandbox binds every existing protected path read-only and the dynamic guard removes new ones (real-bwrap tests). a module bound on the line (os/posix/nt/subprocess, by import or assignment) used as a value anywhere outside an import, or a process-start function taken without a call, is a process start; asyncio.create_subprocess_* too. SPAWN_API matches that start inside a word-only string literal are data (spawnApiHit), so print('exec'), console.log('child_process') and puts \"system\" no longer ask in yolo."
+  },
+  "T570": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T570 contain:"
+    ],
+    "note": "sh may be dash, where `NAME+=V` is a command and NAME keeps its value: the code of sh/dash/ash/posh/ksh -c is also analysed in that reading (each `NAME+=…` word a no-op), so `sh -c 'T=.; T+=/.envrc; rm \"$T\"'` reports `rm .` (contain campaign seed 9202)."
+  },
+  "T571": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/protectFs.ts",
+      "src/core/permissions/policy.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T473 contain:"
+    ],
+    "note": "readOnlyRoots ignored the walk's truncation and had no bound on mounts: past 20,000 entries the sandbox silently bound only part of the protected set (and a huge set made an argv bwrap could not take). readOnlyRootsInfo reports completeness, caps the mounts at MAX_RO_BINDS (4096, the mounts up to it still made), and the policy lifts nothing when incomplete, saying why; the O(n^2) ancestor scan is a set lookup."
   }
 }

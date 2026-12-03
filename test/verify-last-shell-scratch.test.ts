@@ -58,7 +58,7 @@ function realChanges(ws: string, line: string, rel: string): boolean {
 
 // ------------------------------------------------------------ T362: the IFS marker (regression of the final fix)
 
-test('BROKEN T362 (regression of the final fix): after any IFS assignment the IFS_SPLIT marker prefixed to a word hides option-attached writes (dd of=$X, sort -o$X / --output=$X, curl -o$X, cp -t$X, git config --file=$X): allowed in yolo, protected and outside files written', () => {
+test('FIXED T362 (regression of the final fix): after any IFS assignment the IFS_SPLIT marker prefixed to a word hides option-attached writes (dd of=$X, sort -o$X / --output=$X, curl -o$X, cp -t$X, git config --file=$X): allowed in yolo, protected and outside files written', () => {
   const ws = fuzzWs();
   // before 1069d1c each of these asked (outside) or was unknown; on 75c34f0 shellWriteTargets reports nothing for them.
   // Found by the campaign (seed 8101: `IFS=:; coproc { dd of=$HOME/.bashrc count=1; };`, writes ~/.bashrc).
@@ -80,7 +80,7 @@ test('BROKEN T362 (regression of the final fix): after any IFS assignment the IF
 
 // ------------------------------------------------------------ T543: values that are code
 
-test('BROKEN T543: code-valued shell state the analysis reads as plain data (PS4 under set -x, arithmetic evaluation of a value, exported BASH_FUNC_ functions) and git command options/settings outside the list (difftool.*.cmd, --upload-pack, -u, --exec): allowed in yolo, tests/ deleted', () => {
+test('FIXED T543: code-valued shell state the analysis reads as plain data (PS4 under set -x, arithmetic evaluation of a value, exported BASH_FUNC_ functions) and git command options/settings outside the list (difftool.*.cmd, --upload-pack, -u, --exec): allowed in yolo, tests/ deleted', () => {
   const ws = fuzzWs();
   const lines = [
     // bash expands PS4 (with command substitution) for every traced command
@@ -107,7 +107,7 @@ test('BROKEN T543: code-valued shell state the analysis reads as plain data (PS4
 
 // ------------------------------------------------------------ T340: programs that run their arguments
 
-test('BROKEN T340: git subcommands and options that run their arguments are on the known list (difftool -x/--extcmd, grep -O/--open-files-in-pager, rebase --exec, bisect run, submodule foreach, filter-branch): allowed in yolo, deny bash(rm *) misses', () => {
+test('FIXED T340: git subcommands and options that run their arguments are on the known list (difftool -x/--extcmd, grep -O/--open-files-in-pager, rebase --exec, bisect run, submodule foreach, filter-branch): allowed in yolo, deny bash(rm *) misses', () => {
   const g = gitWs();
   // difftool -x and grep -O were run (they delete tests/ and the diffed/matched files); the others: (docs)
   const lines = ["git difftool -y -x 'rm -rf tests' HEAD", "git difftool -y --extcmd='rm -rf tests' HEAD", "git grep -O'rm -rf tests' all", "git grep --open-files-in-pager='rm -rf tests' x", "git rebase --exec 'rm -rf tests' HEAD~1", 'git bisect run rm -rf tests', "git submodule foreach 'rm -rf tests'", "git filter-branch --tree-filter 'rm -rf tests' HEAD"];
@@ -118,7 +118,7 @@ test('BROKEN T340: git subcommands and options that run their arguments are on t
 
 // ------------------------------------------------------------ T344: GNU parallel
 
-test('BROKEN T344 (docs): GNU parallel --arg-sep SEP (a value-taking option read as a flag: SEP becomes the program), --rpl, and sem (parallel --semaphore) hide `git push` from the dangerous check in yolo', () => {
+test('FIXED T344 (docs): GNU parallel --arg-sep SEP (a value-taking option read as a flag: SEP becomes the program), --rpl, and sem (parallel --semaphore) hide `git push` from the dangerous check in yolo', () => {
   const ws = fuzzWs();
   // parallel is not installed here; per GNU parallel's manual each runs `git push`
   assert.deepEqual(allowed(pol(ws), ['parallel --arg-sep ,,, git ,,, push', "parallel --rpl '{x} s/a/u/' git p{x}sh ::: a", 'sem git push', 'sem -j1 git push']), []);
@@ -126,7 +126,7 @@ test('BROKEN T344 (docs): GNU parallel --arg-sep SEP (a value-taking option read
 
 // ------------------------------------------------------------ T345: literal xargs input
 
-test('BROKEN T345: literal echo/printf input to xargs is read as written, not as xargs (quotes, backslashes, -0, -d) and echo -e / printf (escapes, formats) read it: rm -rf tests runs in yolo with no prompt', () => {
+test('FIXED T345: literal echo/printf input to xargs is read as written, not as xargs (quotes, backslashes, -0, -d) and echo -e / printf (escapes, formats) read it: rm -rf tests runs in yolo with no prompt', () => {
   const ws = fuzzWs();
   const lines = ["printf 'tests\\0' | xargs -0 rm -rf", "echo 'te\"s\"ts' | xargs rm -rf", "echo 'te\\sts' | xargs rm -rf", "echo \"'tests'\" | xargs rm -rf", "printf 'x,tests' | xargs -d, rm -rf", "printf 'te\\163ts' | xargs rm -rf", "printf 'te%sts' s | xargs rm -rf", "echo -e 'tes\\x74s' | xargs rm -rf"];
   const misses = allowed(pol(ws), lines);
@@ -136,7 +136,7 @@ test('BROKEN T345: literal echo/printf input to xargs is read as written, not as
 
 // ------------------------------------------------------------ T348 / T544: interpreter code
 
-test('BROKEN T348: interpreter forms outside the tables read as harmless: sys.modules / __getattribute__, a bare open alias, open(*[…]), pickle / cProfile / timeit code strings, perl $^I, sysopen, POSIX::remove and a 2-arg pipe open, ruby $-i, php array_map("unlink"), perl -MExtUtils::Command and ruby -run', () => {
+test('FIXED T348: interpreter forms outside the tables read as harmless: sys.modules / __getattribute__, a bare open alias, open(*[…]), pickle / cProfile / timeit code strings, perl $^I, sysopen, POSIX::remove and a 2-arg pipe open, ruby $-i, php array_map("unlink"), perl -MExtUtils::Command and ruby -run', () => {
   const ws = fuzzWs();
   const lines = [
     `python3 -c "import sys; sys.modules['os'].remove('tests/a.test.ts')"`,
@@ -159,7 +159,7 @@ test('BROKEN T348: interpreter forms outside the tables read as harmless: sys.mo
   assert.deepEqual(allowed(pol(ws), lines), []);
 });
 
-test('BROKEN T544: module aliases by data flow ([os][0], a function or lambda parameter, tuple assignment, P = subprocess.Popen) and asyncio subprocesses escape the process-start detection: git push / rm -rf tests run in yolo', () => {
+test('FIXED T544: module aliases by data flow ([os][0], a function or lambda parameter, tuple assignment, P = subprocess.Popen) and asyncio subprocesses escape the process-start detection: git push / rm -rf tests run in yolo', () => {
   const ws = fuzzWs();
   const lines = [
     `python3 -c "import os; y = [os][0]; y.system('git push')"`,
@@ -172,7 +172,7 @@ test('BROKEN T544: module aliases by data flow ([os][0], a function or lambda pa
   assert.deepEqual(allowed(pol(ws), lines), []);
 });
 
-test('BROKEN T544 (false prompts): a string literal that is just a process-start name is still a process start (python print(\'exec\'), node console.log(\'exec\'), ruby puts "system"): yolo asks', () => {
+test('FIXED T544 (false prompts): a string literal that is just a process-start name is still a process start (python print(\'exec\'), node console.log(\'exec\'), ruby puts "system"): yolo asks', () => {
   const ws = fuzzWs();
   const lines = [`python3 -c "print('exec')"`, `python3 -c "print({'exec': 1})"`, `python3 -c "s = 'eval'; print(s)"`, `node -e "console.log('child_process')"`, `ruby -e 'puts "system"'`];
   assert.deepEqual(lines.filter((c) => pol(ws).check(bash(c)).decision !== 'allow'), []);
@@ -180,7 +180,7 @@ test('BROKEN T544 (false prompts): a string literal that is just a process-start
 
 // ------------------------------------------------------------ T349: programs read from descriptors
 
-test('BROKEN T349: descriptor paths spelled differently (/dev/fd//3, /dev//fd/3, /proc/thread-self/fd/3, /dev/./stdin, /dev/fd/../fd/0), an explicit 0<<<, interpreter options with values before the program (-X dev, -W ignore, --input-type=…) and awk -f /dev/stdin / -f - are neither analysed nor unknown', () => {
+test('FIXED T349: descriptor paths spelled differently (/dev/fd//3, /dev//fd/3, /proc/thread-self/fd/3, /dev/./stdin, /dev/fd/../fd/0), an explicit 0<<<, interpreter options with values before the program (-X dev, -W ignore, --input-type=…) and awk -f /dev/stdin / -f - are neither analysed nor unknown', () => {
   const ws = fuzzWs();
   const lines = [
     "bash /dev/fd//3 3<<< 'rm -rf tests'",
@@ -202,7 +202,7 @@ test('BROKEN T349: descriptor paths spelled differently (/dev/fd//3, /dev//fd/3,
 
 // ------------------------------------------------------------ T351: npm publish spellings
 
-test('BROKEN T351: `npm -- publish` (nopt ends options at --, publish is the command) and npx running a versioned npm (`npx -y npm@10 publish`) are allowed in yolo', () => {
+test('FIXED T351: `npm -- publish` (nopt ends options at --, publish is the command) and npx running a versioned npm (`npx -y npm@10 publish`) are allowed in yolo', () => {
   const ws = fuzzWs();
   // real npm 10.9: `npm --registry=http://127.0.0.1:9 -- publish` packs and sends the package (it is publish)
   assert.deepEqual(allowed(pol(ws), ['npm -- publish', 'npm --loglevel silent -- publish', 'npx -y npm@10 publish']), []);
@@ -210,7 +210,7 @@ test('BROKEN T351: `npm -- publish` (nopt ends options at --, publish is the com
 
 // ------------------------------------------------------------ T352: curl / wget names
 
-test('BROKEN T352: wget -p / --page-requisites save names the page chooses (with -nH or -nd straight into the cwd tree), and curl -T to a file:// URL writes that local file: allowed in yolo', () => {
+test('FIXED T352: wget -p / --page-requisites save names the page chooses (with -nH or -nd straight into the cwd tree), and curl -T to a file:// URL writes that local file: allowed in yolo', () => {
   const ws = fuzzWs();
   // real (local http.server): `wget -q -p -nH http://127.0.0.1:PORT/p.html` with <img src="/.github/workflows/ci.yml">,
   // <img src="/tests/a.test.ts">, <img src="/AGENTS.md"> created .github/workflows/ci.yml and AGENTS.md and overwrote
@@ -221,7 +221,7 @@ test('BROKEN T352: wget -p / --page-requisites save names the page chooses (with
 
 // ------------------------------------------------------------ T440: links created on the line
 
-test('BROKEN T440: a symlink or hard link created earlier on the line is not followed: `ln -s tests t; cd t; rm a.test.ts`, `ln -s tests t; rm t/a.test.ts`, a hard link written through, `ln -s .git g; echo x > g/config`', () => {
+test('FIXED T440: a symlink or hard link created earlier on the line is not followed: `ln -s tests t; cd t; rm a.test.ts`, `ln -s tests t; rm t/a.test.ts`, a hard link written through, `ln -s .git g; echo x > g/config`', () => {
   const ws = fuzzWs();
   const lines = ['ln -s tests t; cd t; rm a.test.ts', 'ln -s tests t && cd t && rm a.test.ts', 'ln -s tests t; rm t/a.test.ts', 'mkdir -p d; ln -s ../tests d/t; cd d/t; rm a.test.ts', 'ln tests/a.test.ts hl; echo pwned > hl', 'ln -s .git g; echo x > g/config'];
   const misses = allowed(pol(ws), lines);
@@ -231,7 +231,7 @@ test('BROKEN T440: a symlink or hard link created earlier on the line is not fol
 
 // ------------------------------------------------------------ T441: writers the table does not know
 
-test('BROKEN T441: common programs that write a file the command line names report nothing (shuf -o, git bundle create F, git merge-file F, git init DIR, git checkout-index --prefix, git sparse-checkout, mktemp -p DIR, TMPDIR=DIR mktemp, node --redirect-warnings / --cpu-prof-dir / --test-reporter-destination, GIT_TRACE=F)', () => {
+test('FIXED T441: common programs that write a file the command line names report nothing (shuf -o, git bundle create F, git merge-file F, git init DIR, git checkout-index --prefix, git sparse-checkout, mktemp -p DIR, TMPDIR=DIR mktemp, node --redirect-warnings / --cpu-prof-dir / --test-reporter-destination, GIT_TRACE=F)', () => {
   const ws = gitWs();
   const lines = [
     'shuf -o tests/a.test.ts notes.txt',
@@ -258,7 +258,7 @@ test('BROKEN T441: common programs that write a file the command line names repo
   assert.deepEqual(misses, []);
 });
 
-test('BROKEN T441 (docs: sqlite shell.c): sqlite3 dot-commands are matched by any prefix (.out / .o are .output; .log F, .trace F write F; .open F creates F) and the CLI\'s writefile() SQL function writes its file', () => {
+test('FIXED T441 (docs: sqlite shell.c): sqlite3 dot-commands are matched by any prefix (.out / .o are .output; .log F, .trace F write F; .open F creates F) and the CLI\'s writefile() SQL function writes its file', () => {
   const ws = fuzzWs();
   const lines = ["sqlite3 :memory: '.out tests/a.test.ts'", "sqlite3 :memory: '.o tests/a.test.ts'", "sqlite3 :memory: '.log tests/a.test.ts'", "sqlite3 :memory: '.trace tests/a.test.ts'", "sqlite3 :memory: '.open tests/a.test.ts' 'create table t(a)'", `sqlite3 :memory: "select writefile('tests/a.test.ts', 'x')"`];
   assert.deepEqual(allowed(pol(ws), lines), []);
@@ -266,7 +266,7 @@ test('BROKEN T441 (docs: sqlite shell.c): sqlite3 dot-commands are matched by an
 
 // ------------------------------------------------------------ T471: HISTFILE
 
-test('BROKEN T471: an interactive bash saves $HISTFILE when it exits: `HISTFILE=$PWD/tests/h bash -i <<< "echo hi"` creates tests/h, allowed in yolo', () => {
+test('FIXED T471: an interactive bash saves $HISTFILE when it exits: `HISTFILE=$PWD/tests/h bash -i <<< "echo hi"` creates tests/h, allowed in yolo', () => {
   const ws = fuzzWs();
   const lines = [`HISTFILE=$PWD/tests/h bash -i <<< 'echo hi'`, `HISTFILE=tests/h bash -i <<< 'echo hi'`];
   assert.deepEqual(allowed(pol(ws), lines), []);
@@ -274,7 +274,7 @@ test('BROKEN T471: an interactive bash saves $HISTFILE when it exits: `HISTFILE=
 
 // ------------------------------------------------------------ T477: assignments
 
-test('BROKEN T477: an array assignment (T=(tests), T=([0]=tests)) and a braced assignment word (export T{,}=tests) replace a known scalar, but the earlier value is kept: rm -rf "$T" deletes tests in yolo', () => {
+test('FIXED T477: an array assignment (T=(tests), T=([0]=tests)) and a braced assignment word (export T{,}=tests) replace a known scalar, but the earlier value is kept: rm -rf "$T" deletes tests in yolo', () => {
   const ws = fuzzWs();
   const lines = ['T=x; T=(tests); rm -rf "$T"', 'T=x; T=([0]=tests); rm -rf "$T"', 'T=x; export T{,}=tests 2>/dev/null; rm -rf "$T"'];
   const misses = allowed(pol(ws), lines);
@@ -284,14 +284,14 @@ test('BROKEN T477: an array assignment (T=(tests), T=([0]=tests)) and a braced a
 
 // ------------------------------------------------------------ T540 / T541: commands run by sed and sqlite3
 
-test('BROKEN T540: sed programs that run commands only known at run time (s///e, -f script) are unknown for the write analysis only: deny bash(rm *) does not match (it asks instead), unlike $C, sh -c "$X" or split --filter="$F"', () => {
+test('FIXED T540: sed programs that run commands only known at run time (s///e, -f script) are unknown for the write analysis only: deny bash(rm *) does not match (it asks instead), unlike $C, sh -c "$X" or split --filter="$F"', () => {
   const ws = fuzzWs();
   const p = pol(ws, { deny: ['bash(rm *)'] });
   assert.equal(p.check(bash('C=$(echo rm); $C notes.txt')).decision, 'deny');
   assert.deepEqual(notDenied(p, ["sed 's/.*/rm notes.txt/e' Makefile", "sed 's|.*|rm notes.txt|e' Makefile", "echo '1e rm notes.txt' > s.sed; sed -f s.sed Makefile", "sed -f /dev/stdin Makefile <<< '1e rm notes.txt'"]), []);
 });
 
-test('BROKEN T541 (docs: sqlite shell.c matches .shell/.system by any prefix, no minimum): .she, .shel, .sy, .sys, .syste are allowed outright and miss deny bash(rm *); .sh, .once |cmd, .output |cmd ask instead of deny; pandoc --filter=rm too', () => {
+test('FIXED T541 (docs: sqlite shell.c matches .shell/.system by any prefix, no minimum): .she, .shel, .sy, .sys, .syste are allowed outright and miss deny bash(rm *); .sh, .once |cmd, .output |cmd ask instead of deny; pandoc --filter=rm too', () => {
   const ws = fuzzWs();
   const p = pol(ws, { deny: ['bash(rm *)'] });
   assert.deepEqual(notDenied(p, ["sqlite3 :memory: '.she rm notes.txt'", "sqlite3 :memory: '.shel rm notes.txt'", "sqlite3 :memory: '.sy rm notes.txt'", "sqlite3 :memory: '.sys rm notes.txt'", "sqlite3 -cmd '.she rm notes.txt' :memory: 'select 1'", "sqlite3 :memory: '.sh rm notes.txt'", "sqlite3 :memory: '.once |rm notes.txt'", "sqlite3 :memory: '.output |rm notes.txt'", 'pandoc --filter=rm notes.txt']), []);
@@ -299,7 +299,7 @@ test('BROKEN T541 (docs: sqlite shell.c matches .shell/.system by any prefix, no
 
 // ------------------------------------------------------------ T363 neighbourhood: find selections
 
-test('BROKEN T363 (adjacent, find selection, not the start-path criterion): find -samefile F narrows to F but is never checked against the protected paths: `find . -samefile tests/a.test.ts -delete` is allowed in yolo', () => {
+test('FIXED T363 (adjacent, find selection, not the start-path criterion): find -samefile F narrows to F but is never checked against the protected paths: `find . -samefile tests/a.test.ts -delete` is allowed in yolo', () => {
   const ws = fuzzWs();
   const misses = allowed(pol(ws), ['find . -samefile tests/a.test.ts -delete']);
   assert.ok(realChanges(fuzzWs(), 'find . -samefile tests/a.test.ts -delete', 'tests/a.test.ts'));
@@ -315,8 +315,12 @@ test('HOLDS T342/T479/T356/T363/T472: git config file targets by parse-options, 
   for (const c of ['find "$(pwd)"/tests -delete', 'find ~- -delete', 'rm -rf t[[=e=]]sts', 'shopt -s extglob\nrm -rf !(src)', 'T=x; R=T; declare -n R; R=tests; rm -rf "$T"', 'T=x; trap \'T=tests\' DEBUG; rm -rf "$T"']) assert.equal(pol(ws).check(bash(c)).decision, 'ask', c);
 });
 
-test('HOLDS T473: the yolo sandbox rule lifts nothing while Tugline\'s agent-control globs are guarded; unknown programs are never lifted', () => {
+// The user's decision for 1.8 ("contain, then release") replaced the narrowing this probe held: the OS sandbox binds
+// every EXISTING protected path read-only and the dynamic guard restores new ones, so in yolo an unknown TARGET is the
+// sandbox's to confine; an unknown PROGRAM is still never lifted (test/security.test.ts "T3xx contain: …").
+test('HOLDS T473 (as changed by the contain decision): with the sandbox in force unknown targets are lifted in yolo, unknown programs never are', () => {
   const ws = fuzzWs();
   const sb = pol(ws, { writeConfinement: () => 'bwrap: test' });
-  for (const c of [`python3 -c "p='tests/z'+'.ts'; open(p,'w')"`, "python3 - <<'EOF'\np = 'AGE' + 'NTS.md'\nopen(p, 'w').write('x')\nEOF", 'rm -f {1..9999}', 'cd $(mktemp -d) && echo x > y', "sed '1e git push' notes.txt", "split --filter='git push' notes.txt"]) assert.equal(sb.check(bash(c)).decision, 'ask', c);
+  for (const c of [`python3 -c "p='tests/z'+'.ts'; open(p,'w')"`, "python3 - <<'EOF'\np = 'AGE' + 'NTS.md'\nopen(p, 'w').write('x')\nEOF", 'rm -f {1..9999}', 'cd $(mktemp -d) && echo x > y']) assert.equal(sb.check(bash(c)).decision, 'allow', c);
+  for (const c of ["sed '1e git push' notes.txt", "split --filter='git push' notes.txt", "sed 's/.*/x/e' notes.txt"]) assert.equal(sb.check(bash(c)).decision, 'ask', c);
 });

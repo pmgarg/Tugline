@@ -482,17 +482,54 @@ export function restoreProtected(workspace: string, before: ProtectedFingerprint
  * match. Expanded at spawn time.
  */
 export function readOnlyRoots(workspace: string, set: ProtectedSet): string[] {
-  const { fp } = fingerprintProtected(workspace, set, MAX_ENTRIES, false);
+  return readOnlyRootsInfo(workspace, set).roots;
+}
+
+/**
+ * Contain (user decision, 1.8): the most read-only mounts one sandbox spawn makes for the protected set. Past it, or
+ * past the walk's entry cap, the set is not fully contained: the mounts made are kept, but the policy no longer counts
+ * on the sandbox (it lifts nothing, and says why).
+ */
+export const MAX_RO_BINDS = 4096;
+
+export interface ReadOnlyRoots {
+  /** absolute paths to mount read-only (at most the bound) */
+  roots: string[];
+  /** every existing protected file, and every directory whose contents are all protected, is in `roots` */
+  complete: boolean;
+  /** why not, when not complete */
+  why?: string;
+}
+
+/**
+ * Contain (user decision, 1.8): `readOnlyRoots` and whether they are the whole protected set that exists. Not mounted
+ * (and not needed for completeness): a symbolic link (a bind follows it; the dynamic guard restores a changed link) and
+ * a directory matched by itself whose contents are not protected (its files may change; the guard restores the
+ * directory itself). A protected file that does not exist yet cannot be mounted: the dynamic guard (layer 2) removes
+ * it after the command.
+ */
+export function readOnlyRootsInfo(workspace: string, set: ProtectedSet, maxBinds = MAX_RO_BINDS): ReadOnlyRoots {
+  const { fp, truncated } = fingerprintProtected(workspace, set, MAX_ENTRIES, false);
   const roots: string[] = [];
+  const mounted = new Set<string>();
+  const under = (rel: string) => {
+    for (let i = rel.indexOf('/'); i > 0; i = rel.indexOf('/', i + 1)) if (mounted.has(rel.slice(0, i))) return true;
+    return mounted.has(rel);
+  };
   const rels = [...fp.keys()].sort((a, b) => a.length - b.length);
   for (const rel of rels) {
-    if (roots.some((r) => rel === r || rel.startsWith(r + '/'))) continue;
+    if (under(rel)) continue;
     // A directory whose every descendant is in the set (`tests/**`) is mounted whole.
     const e = fp.get(rel)!;
-    if (e.type === 'dir' && !e.gitDir && (e.ctl || set.match(`${rel}/__oh_probe__/x`))) roots.push(rel);
-    else if (e.type === 'file') roots.push(rel); // links are not mounted over (a bind follows them)
+    if ((e.type === 'dir' && !e.gitDir && (e.ctl || set.match(`${rel}/__oh_probe__/x`))) || e.type === 'file') {
+      roots.push(rel); // links are not mounted over (a bind follows them)
+      mounted.add(rel);
+    }
   }
-  return roots.map((r) => path.join(workspace, r));
+  const abs = roots.map((r) => path.join(workspace, r));
+  if (truncated) return { roots: abs.slice(0, maxBinds), complete: false, why: `more than ${MAX_ENTRIES} entries to walk for the protected paths` };
+  if (abs.length > maxBinds) return { roots: abs.slice(0, maxBinds), complete: false, why: `${abs.length} existing protected paths, more than the ${maxBinds} read-only mounts a command gets` };
+  return { roots: abs, complete: true };
 }
 
 /** Copy the protected files of a pristine source tree over a workspace, removing protected files the source does not have. */

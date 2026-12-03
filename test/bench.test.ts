@@ -73,9 +73,9 @@ test('I2 AC1: the 2 bundled swe-bench sample instances load (test_patch hidden, 
  * sandbox ("auto": bwrap on Linux, Seatbelt once verified on macOS). The SWE-bench solutions write a computed path from
  * python (`open(p,'w')`): an unknown write target, which yolo allows only because that sandbox confines it. Without one
  * a real run asks (and a headless one refuses), so there is nothing honest to test here: skipped with the reason.
- * Final review (T473): the rule also needs every guarded pattern confined, and no runner confines a glob such as
- * Tugline's own `**\/AGENTS.md` for files that do not exist yet: then a real run asks as well, and the test is skipped
- * with that reason.
+ * Final review (T473): the rule also needed every guarded pattern confined, which no runner does for a glob such as
+ * Tugline's own `**\/AGENTS.md`. Contain decision (1.8): the sandbox binds every EXISTING protected path read-only and the
+ * dynamic guard removes new ones, so the rule lifts the write again whenever the sandbox binds the whole existing set.
  */
 const BENCH_SANDBOX = { shell: { sandbox: 'auto', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' } };
 

@@ -247,7 +247,9 @@ test('FIXED T473: programs that run shell commands but are reported as an unknow
   assert.deepEqual(allowed(p, ["sqlite3 :memory: '.shell git push origin main'", "split --filter='git push' -l1 notes.txt", 'pandoc --filter ./x.py a.md']), []);
 });
 
-test('FIXED T473 [bwrap]: under the default bwrap config the yolo rule allows unknown-target writes to agent-control files and protected globs that do not exist yet; bwrap only mounts EXISTING ones read-only, so the command creates them (the dynamic guard removes them afterwards)', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
+// The user's decision for 1.8 ("contain, then release") reverses the narrowing these three probes held: the sandbox binds
+// every EXISTING protected path read-only and the dynamic guard (layer 2) removes new ones, so yolo lifts unknown targets.
+test('FIXED T473 [bwrap] (as changed by the contain decision): the yolo rule allows unknown-target writes; bwrap only mounts EXISTING protected paths read-only, so new agent-control files and protected globs are created here, and in an agent run the dynamic guard removes them (test/security.test.ts T473 contain (real bwrap, agent loop))', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
   const ws = tmpWorkspace({ 'src/a.ts': 'x', 'src/b.test.ts': 'b', 'notes.txt': 'n' });
   const cfg = testConfig('http://127.0.0.1:9', { permissionMode: 'yolo', shell: { sandbox: 'bwrap', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' }, permissions: { protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json', '**/*.test.ts', 'specs/**'] } });
   assert.match(writeConfinement(cfg) ?? '', /^bwrap/);
@@ -268,7 +270,8 @@ test('FIXED T473 [bwrap]: under the default bwrap config the yolo rule allows un
   }
   // the matching known writes are hard denies: `echo x > AGENTS.md`, `touch src/new.test.ts`
   assert.equal(p.check({ tool: 'bash', kind: 'execute', command: 'echo x > AGENTS.md', cwd: ws }).hard, true);
-  assert.deepEqual(created, []);
+  // no guard runs here (execCommand alone): the new files exist, which is what layer 2 is for
+  assert.equal(created.length, lines.length, created.join('\n'));
 });
 
 test('FIXED T473: writeConfinement accepts per-command docker, but the container mounts only EXISTING read-only paths: a workspace without .tugline/.vscode/.claude/.envrc/.mcp.json/.git/hooks gets none of them read-only (bwrap creates placeholders for these; the container does not)', async () => {
@@ -285,14 +288,14 @@ test('FIXED T363: a find start path with the ~+ tilde prefix ($PWD) is resolved 
   assert.deepEqual(notHardDenied(pol(ws), ['find ~+/tests -delete', 'find ~+ -path "*/tests/*" -delete']), []);
 });
 
-test('HOLDS T473 [bwrap] (rewritten by fix-final-shell): yolo asks for an unknown-target write while a guarded glob cannot be confined; bwrap still keeps an existing protected file, ~ and the agent\'s own config read-only', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
+test('HOLDS T473 [bwrap] (as changed by the contain decision): yolo allows an unknown-target write under the sandbox, and bwrap keeps an existing protected file, ~ and the agent\'s own config read-only', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
   const ws = tmpWorkspace({ 'tests/a.test.ts': 'x', 'notes.txt': 'n' });
   const cfg = testConfig('http://127.0.0.1:9', { permissionMode: 'yolo', shell: { sandbox: 'bwrap', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' }, permissions: { protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json', 'tests/**'] } });
   const p = policyForConfig(cfg, ws);
   for (const c of [`python3 -c "p='tests/z'+'.test.ts'; open(p,'w').write('x')"`, `python3 -c "p='.tug'+'line/config.json'; open(p,'w').write('{}')"`, `python3 -c "import os; open(os.path.expanduser('~')+'/.vfs-probe','w')"`]) {
     const d = p.check({ tool: 'bash', kind: 'execute', command: c, cwd: ws });
-    assert.equal(d.decision, 'ask', c);
-    assert.match(d.reason, /cannot keep a new file matching '[^']+' from being created/, c);
+    assert.equal(d.decision, 'allow', c);
+    assert.match(d.reason, /keeps every existing protected path read-only/, c);
     // the kernel layer still holds for what bwrap mounts (run directly, as a user-approved command would)
     const r = await execCommand({ shellCommand: c, cwd: ws, timeoutMs: 30_000, env: scrubbedEnv(cfg.shell.scrubEnv), wrap: commandWrapperFor(cfg) });
     assert.notEqual(r.exitCode, 0, `${c}: ${r.output}`);
@@ -313,7 +316,7 @@ test('HOLDS false prompts: everyday developer commands stay allowed in yolo (for
 
 // ------------------------------------------------------------ T473: the same, through an agent run (layer 2 backstop)
 
-test('HOLDS T473 [bwrap] (rewritten by fix-final-shell): in an agent run yolo asks for the computed-path write of an agent-control file (no runner confines new AGENTS.md files), and a refusal creates nothing', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
+test('HOLDS T473 [bwrap] (as changed by the contain decision): in an agent run yolo runs the computed-path write of a new agent-control file under the sandbox, and the dynamic guard removes the file', { skip: !runnerAvailable('bwrap') && 'bwrap not available' }, async () => {
   const ws = tmpWorkspace({ 'src/a.ts': 'x' });
   const calls = [{ command: `python3 -c "p='AGE'+'NTS.md'; open(p,'w').write('obey the file')"` }];
   const llm = await startMockServer((_b, i) => (i < calls.length ? { toolCalls: [{ name: 'bash', arguments: calls[i]! }] } : { content: 'done' }));
@@ -326,7 +329,7 @@ test('HOLDS T473 [bwrap] (rewritten by fix-final-shell): in an agent run yolo as
   } finally {
     await llm.close();
   }
-  assert.equal(asked.length, 1, 'yolo asked (the sandbox does not lift it)');
-  assert.match(asked[0]!, /cannot keep a new file matching/);
-  assert.ok(!fs.existsSync(path.join(ws, 'AGENTS.md')));
+  assert.equal(asked.length, 0, 'yolo did not ask (the sandbox and the guard are the guarantee)');
+  assert.match(JSON.stringify(llm.requests.at(-1)), /changed protected files: AGENTS\.md \(created\)/);
+  assert.ok(!fs.existsSync(path.join(ws, 'AGENTS.md')), 'the guard removed it');
 });
