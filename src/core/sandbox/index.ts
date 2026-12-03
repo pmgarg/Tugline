@@ -1040,7 +1040,7 @@ export function sandboxWrapper(cfg: HarnessConfig, workspace?: string, avail: (k
       // own (Chromium's process singleton needs one: refusing socket(AF_UNIX) made every headless Chrome abort).
       const want = { unix: strict, otherFamilies: net !== 'host' };
       const guard = want.unix || want.otherFamilies ? socketGuardAvailable() : false;
-      if (strict && !guard) return refusingSpec(spec, 'the strict sandbox cannot refuse unix sockets here (a nested bwrap with a seccomp filter does not work on this machine; on Ubuntu 23.10+ AppArmor's bwrap-userns-restrict profile prevents it)');
+      if (strict && !guard) return refusingSpec(spec, 'the strict sandbox cannot refuse unix sockets here (a nested bwrap with a seccomp filter does not work on this machine; on Ubuntu 23.10+ the AppArmor profile bwrap-userns-restrict prevents it)');
       const socket = net === 'proxy' ? proxyFor(cfg).socket : undefined;
       const env = socket ? proxyEnv(spec.env, `http://127.0.0.1:${BRIDGE_PORT}`) : spec.env;
       const strictScope = strict ? { env: spec.env, keep: [path.dirname(path.dirname(realOr(process.execPath))), ...[bwrapPath()].filter((b): b is string => !!b)] } : undefined;
