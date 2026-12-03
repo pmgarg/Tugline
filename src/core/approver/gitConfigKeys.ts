@@ -199,6 +199,8 @@ export function gitConfigHit(argv: string[]): { why: string; category: 'persiste
 }
 
 /** T491 round 4: per subcommand, the options whose value is a program git runs (T500: instaweb's server and browser). */
+/** Arguments only known at run time that git appends to a command it runs (normalize.ts INPUT_WORD, without the import cycle). */
+const GIT_RUN_ARGS = '${__xargs_input__}';
 const PROGRAM_OPTIONS: Record<string, string[]> = {
   clone: ['upload-pack'],
   fetch: ['upload-pack'],
@@ -222,8 +224,8 @@ const PROGRAM_OPTION_SUBS = new Set([...Object.keys(PROGRAM_OPTIONS), 'rebase', 
  * option, or a word only known at run time, is a hit. T500: instaweb `--httpd`/`--browser`, svn `--authors-prog` and
  * daemon `--access-hook` name programs too.
  */
-export function gitProgramOptions(argv: string[]): { hit?: string; nested: string[] } {
-  const out: { hit?: string; nested: string[] } = { nested: [] };
+export function gitProgramOptions(argv: string[]): { hit?: string; nested: string[]; elsewhere?: string } {
+  const out: { hit?: string; nested: string[]; elsewhere?: string } = { nested: [] };
   if (argv[0] !== 'git') return out;
   const g = parseGitGlobal(argv);
   for (const at of g.subs) {
@@ -238,7 +240,8 @@ export function gitProgramOptions(argv: string[]): { hit?: string; nested: strin
         if (o.negated) continue;
         if (PROGRAM_OPTIONS[sub!]?.includes(o.id)) out.hit ??= `git ${sub} ${o.spelled}${o.spelled !== `--${o.id}` ? ` (--${o.id})` : ''} runs the program ${o.value ?? '(none given)'} in place of git's own`;
         if ((sub === 'rebase' && o.id === 'exec') || (sub === 'difftool' && o.id === 'extcmd')) {
-          if (o.value !== undefined) out.nested.push(o.value);
+          // (difftool's command gets the two files it compares)
+          if (o.value !== undefined) out.nested.push(sub === 'difftool' ? `${o.value} ${GIT_RUN_ARGS} ${GIT_RUN_ARGS}` : o.value);
         }
       }
       out.hit ??= p.problems[0] && `${p.problems[0]} (git takes any unambiguous prefix of an option, so it cannot be told from one that runs a program)`;
@@ -268,9 +271,30 @@ export function gitProgramOptions(argv: string[]): { hit?: string; nested: strin
         out.hit ??= `git ${sub} ${name} runs the program ${val ?? '(next word)'} in place of git's own`;
       }
       if ((sub === 'rebase' && (name === '-x' || name === '--exec')) || (sub === 'difftool' && (name === '-x' || name === '--extcmd'))) {
-        if (val !== undefined) out.nested.push(val);
+        if (val !== undefined) out.nested.push(sub === 'difftool' ? `${val} ${GIT_RUN_ARGS} ${GIT_RUN_ARGS}` : val);
       } else if (sub === 'rebase' && /^-x./.test(a)) out.nested.push(a.slice(2));
     }
+    // T340 (contain round): git grep -O<cmd> / --open-files-in-pager=<cmd> (any unique prefix from --op) runs <cmd> with
+    // the matching files; a short cluster holding O (`-iO…`) is read as -O (fail closed)
+    if (sub === 'grep') {
+      for (const a of args) {
+        if (a === '--') break;
+        const name = a.replace(/=[\s\S]*$/, '');
+        if (name.length >= 4 && '--open-files-in-pager'.startsWith(name) && a.includes('=')) out.nested.push(`${a.slice(a.indexOf('=') + 1)} ${GIT_RUN_ARGS}`);
+        else if (/^-[a-zA-Z]*O./.test(a)) out.nested.push(`${a.slice(a.indexOf('O') + 1)} ${GIT_RUN_ARGS}`);
+      }
+    }
+    // T340 (contain round): filter-branch runs its filters (and --setup) through the shell, in a temporary tree
+    if (sub === 'filter-branch') {
+      for (let i = 0; i < args.length; i++) {
+        const m = /^--(?:(?:env|tree|index|parent|msg|commit|tag-name)-filter|setup)(?:=([\s\S]*))?$/.exec(args[i]!);
+        if (!m) continue;
+        const v = m[1] ?? args[++i];
+        if (v !== undefined) out.nested.push(v);
+        out.elsewhere ??= `git filter-branch ${args[i]!.replace(/=[\s\S]*$/, '')} runs code in a temporary tree, for every commit`;
+      }
+    }
+    if (sub === 'submodule' && args.includes('foreach')) out.elsewhere ??= 'git submodule foreach runs its command in every submodule';
     if (sub === 'bisect' && args[0] === 'run' && args.length > 1) out.nested.push(args.slice(1).map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`)).join(' '));
     if (sub === 'submodule') {
       const f = args.indexOf('foreach');

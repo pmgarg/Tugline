@@ -35,7 +35,7 @@ import picomatch from 'picomatch';
 import type { PermissionMode, ToolKind } from '../types.js';
 import { ignoreIndexFor, type IgnoreIndex } from './ignore.js';
 import { shellWriteTargets, UNKNOWN_CWD, unknownShown, type ShellWrite } from './shellWrites.js';
-import { fingerprintProtected, firstGuardedUnder, protectedSet, TOO_MANY } from './protectFs.js';
+import { fingerprintProtected, firstGuardedUnder, protectedSet, readOnlyRootsInfo, TOO_MANY } from './protectFs.js';
 import { isGitControlPath } from './nestedGit.js';
 import { findDangerousAllowRules, isBroadProgram, isDangerousAllowRule } from '../approver/dangerousRules.js';
 import { shellOps } from '../approver/shellOps.js';
@@ -231,7 +231,16 @@ function packageSubcommands(t: string[]): Set<string> {
   const walk = (k: number, budget: number): void => {
     for (; k < t.length; k++) {
       const a = t[k]!;
-      if (a === '--') return;
+      // T351 (contain round): nopt ends the options at `--` and the next word is still the command (`npm -- publish`)
+      if (a === '--') {
+        const next = t[k + 1];
+        if (next !== undefined) {
+          out.add(next);
+          const full = t[0] === 'npm' || /\/npm$/.test(t[0]!) ? npmCommand(next) : undefined;
+          if (full) out.add(full);
+        }
+        return;
+      }
       if (!a.startsWith('-') || a === '-') {
         out.add(a);
         // T351 final review: npm runs the command a unique abbreviation or alias names (`npm pub` is publish)
@@ -287,7 +296,8 @@ export function dangerousReason(command: string, depth = 0): string | null {
     }
   for (const t of lists) {
     if (!t.length) continue;
-    const prog = path.basename(t[0]);
+    // T351 (contain round): a package manager npx runs with a version (`npx -y npm@10 publish`) is that manager
+    const prog = path.basename(t[0]).replace(/^(npm|pnpm|yarn|bun)@[^/]*$/, '$1');
     if (PRIVILEGED_WRAPPERS.has(prog) || /^(?:su|runuser)$/.test(prog)) return 'privilege escalation';
     // N36 review finding 17: trusting a workspace lets its project config change the harness (and, with
     // trustProjectConfig, loosen the sandbox): only the user decides that, never the model
@@ -647,6 +657,8 @@ export function expandGlobTarget(abs: string): string[] {
  * Final review (T473): the first guarded pattern an OS sandbox cannot keep read-only for a file that does not exist yet,
  * or null. Confined: a literal path, or `DIR/**` with a literal DIR, at or under one of the sandbox's default read-only
  * paths (bound read-only when they exist, a read-only placeholder where they are missing: bwrap and containers alike).
+ * Contain (user decision, 1.8): no longer what the yolo sandbox rule asks for (see `containment`); kept as a helper
+ * that says which pattern a sandbox cannot cover before a file exists (the dynamic guard handles those).
  */
 export function unconfinedGuard(patterns: string[]): string | null {
   const ro = DEFAULT_READ_ONLY_PATHS.map((p) => p.replace(/\/+$/, ''));
@@ -862,6 +874,28 @@ export class PermissionPolicy {
     return null;
   }
 
+  private containCache?: { at: number; v: { sb: string | null; complete: boolean; why?: string } };
+  /**
+   * Contain (user decision, 1.8): the OS sandbox every command runs under (writeConfinement) and whether it can bind
+   * every existing protected path and agent-control file of this workspace read-only (protectFs.readOnlyRootsInfo,
+   * the same expansion the sandbox makes at spawn). Cached for a second (one check walks the protected set once).
+   */
+  private containment(): { sb: string | null; complete: boolean; why?: string } {
+    const sb = this.opts.writeConfinement?.() ?? null;
+    if (!sb) return { sb: null, complete: false };
+    const now = Date.now();
+    if (this.containCache && now - this.containCache.at < 1000 && this.containCache.v.sb === sb) return this.containCache.v;
+    let v: { sb: string | null; complete: boolean; why?: string };
+    try {
+      const info = readOnlyRootsInfo(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]));
+      v = { sb, complete: info.complete, ...(info.why ? { why: info.why } : {}) };
+    } catch (e) {
+      v = { sb, complete: false, why: `the protected paths could not be listed: ${(e as Error).message}` };
+    }
+    this.containCache = { at: now, v };
+    return v;
+  }
+
   private allowedByRule(input: CheckInput): string | undefined {
     return this.activeAllowRules().find((r) => ruleMatches(r, input, this.opts.workspace));
   }
@@ -940,9 +974,17 @@ export class PermissionPolicy {
       // T441 round 3 (verify-fn3): a "maybe" or "some" is not a known protected write: an allow rule the user wrote for
       // this command (`bash(prettier *)`) settles it, and the prompt may offer one
       const lifted = () => this.allowedByRule(input) !== undefined;
+      // contain (user decision): in yolo, a sandbox that keeps every existing protected path read-only is the guarantee
+      // for a protected path a command MAY change (an unknown program given it, files chosen by content)
+      const contained = (what: string) => {
+        if (mode !== 'yolo') return false;
+        const c = this.containment();
+        if (c.sb && c.complete) confined ??= `${what}; allowed because the command runs in the OS sandbox (${c.sb}), which keeps every existing protected path read-only`;
+        return !!(c.sb && c.complete);
+      };
       if (w.op === 'maybe') {
         const pat = expandGlobTarget(w.path).map((t) => this.protectedPattern(t)).find(Boolean);
-        if (pat && !lifted()) return { decision: 'ask', reason: `the command gives ${this.rel(w.path) ?? w.path}, which matches protected pattern '${pat}', to ${w.by}: it may change it` };
+        if (pat && !lifted() && !contained(`${w.by}: ${this.rel(w.path) ?? w.path}`)) return { decision: 'ask', reason: `the command gives ${this.rel(w.path) ?? w.path}, which matches protected pattern '${pat}', to ${w.by}: it may change it` };
         continue;
       }
       // round 6: files chosen by content (`grep -rl x . | xargs sed -i`) under a directory that holds protected files
@@ -958,7 +1000,7 @@ export class PermissionPolicy {
             }
           : undefined;
         const under = firstGuardedUnder(this.wsReal, protectedSet([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]), rel, accept);
-        if (under && !lifted()) return { decision: 'ask', reason: `the command may change protected or agent-control files under ${rel || '.'} (${w.by}; ${sel ? 'files it formats' : 'it selects them by content'}, e.g. ${under === TOO_MANY ? 'a tree too large to check' : under})` };
+        if (under && !lifted() && !contained(`${w.by} under ${rel || '.'}`)) return { decision: 'ask', reason: `the command may change protected or agent-control files under ${rel || '.'} (${w.by}; ${sel ? 'files it formats' : 'it selects them by content'}, e.g. ${under === TOO_MANY ? 'a tree too large to check' : under})` };
         continue;
       }
       if (this.inAllowedRoots(w.path, true) || scratchWrite(w.path)) continue;
@@ -969,21 +1011,20 @@ export class PermissionPolicy {
       // round 3 (the yolo sandbox rule): yolo trusts the model with the workspace; a target only known at run time is
       // then the OS sandbox's to confine, when one that keeps writes in the workspace and protected paths read-only is
       // in force for this command. An unknown PROGRAM is not (a sandbox does not stop `git push`), nor a known target.
-      // Final review (T473): only when EVERY guarded pattern (protected paths and agent-control files) is confined, i.e.
-      // the sandbox keeps a file matching it read-only even when the file does not exist yet. A bwrap, Seatbelt or
-      // container mount covers a path (existing, or a placeholder it mounts read-only where it is missing): a literal
-      // path or a `DIR/**` under one of the sandbox's read-only paths. A glob such as `**/AGENTS.md`, `**/*.test.ts`,
-      // `specs/**` matches files no mount can cover before they exist, so with one in force (Tugline's own agent-control
-      // patterns always include `**/AGENTS.md`) yolo asks: the dynamic guard (layer 2) would only remove such a file
-      // after the command, and code in the same command could already have used it.
+      // Contain (user decision, 1.8, replacing the final review's T473 narrowing): the static analysis is best-effort; the
+      // OS sandbox is the guarantee. It binds every EXISTING protected file and agent-control file read-only (a `DIR/**`
+      // directory whole), expanded at spawn, so a command the analysis misread cannot change or delete them; a NEW file
+      // matching a protected pattern is removed by the dynamic guard (layer 2) after the command; writes outside the
+      // workspace are confined by the sandbox itself. So yolo lifts an unknown target only when the sandbox can bind the
+      // whole existing set (readOnlyRootsInfo: within MAX_RO_BINDS mounts and the walk's cap); past that bound it lifts
+      // nothing and says so.
       if (mode === 'yolo' && unknownTarget && !w.unknownProgram) {
-        const sb = this.opts.writeConfinement?.() ?? null;
-        const open = sb ? unconfinedGuard([...this.opts.protectedPaths, ...AGENT_CONTROL_FILES]) : null;
-        if (sb && !open) {
-          confined ??= `${shown}; allowed because the command runs in the OS sandbox (${sb})`;
+        const c = this.containment();
+        if (c.sb && c.complete) {
+          confined ??= `${shown}; allowed because the command runs in the OS sandbox (${c.sb}), which keeps every existing protected path read-only`;
           continue;
         }
-        if (sb) return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks: the OS sandbox (${sb.replace(/:.*$/, '')}) keeps the protected paths that exist read-only, but cannot keep a new file matching '${open}' from being created`, noAlways: true };
+        if (c.sb) return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks: the OS sandbox (${c.sb.replace(/:.*$/, '')}) cannot keep every protected path read-only here (${c.why})`, noAlways: true };
         return { decision: 'ask', reason: `the command's targets are only known when it runs (${shown}); yolo asks because no OS sandbox confines this command's writes to the workspace`, noAlways: true };
       }
       // round 5: a target only known at run time is said as such, not as "outside the workspace"

@@ -33,6 +33,8 @@ export interface WrapperSpec {
   numeric?: boolean;
   /** Options are free-form (`valgrind --tool=x`, `firejail --private`): every word starting with `-` is one option. */
   freeform?: boolean;
+  /** T344 (contain round): free-form short options, but a long option the table does not know is unknown. */
+  strictLong?: boolean;
   /** Operands before the command (timeout DURATION, chrt PRIORITY, taskset MASK, flock FILE, chroot ROOT …). */
   before?: BeforeKind[];
   /** The wrapper only runs a command after this subcommand word (`uv run`, `bundle exec`, `nix develop`). */
@@ -66,6 +68,21 @@ const SYSTEMD_RUN_LONG = ['--unit', '--property', '--description', '--slice', '-
 const SYSTEMD_RUN_FLAGS = ['--user', '--system', '--scope', '--remain-after-exit', '--send-sighup', '--same-dir', '--pty', '--pipe', '--quiet', '--verbose', '--no-block', '--wait', '--collect', '--no-ask-password', '--shell', '--slice-inherit', '--ignore-failure', '--help', '--version'];
 const UV_RUN_LONG = ['--with', '--with-editable', '--with-requirements', '--python', '--project', '--directory', '--env-file', '--package', '--extra', '--group', '--only-group', '--no-group', '--index', '--default-index', '--index-url', '--extra-index-url', '--find-links', '--index-strategy', '--keyring-provider', '--resolution', '--prerelease', '--fork-strategy', '--exclude-newer', '--link-mode', '--reinstall-package', '--refresh-package', '--upgrade-package', '--config-file', '--cache-dir', '--color', '--python-preference', '--python-platform', '--allow-insecure-host', '--config-setting', '--no-binary-package', '--no-build-package', '--no-build-isolation-package', '--no-extra'];
 const UV_RUN_FLAGS = ['--script', '--module', '--isolated', '--active', '--no-active', '--no-sync', '--locked', '--frozen', '--no-dev', '--dev', '--all-extras', '--all-groups', '--no-default-groups', '--only-dev', '--no-editable', '--exact', '--no-project', '--no-env-file', '--upgrade', '--refresh', '--reinstall', '--no-cache', '--offline', '--no-config', '--quiet', '--verbose', '--native-tls', '--no-progress', '--compile-bytecode', '--no-build-isolation', '--no-build', '--no-binary', '--no-sources', '--managed-python', '--no-managed-python', '--no-python-downloads', '--gui-script', '--all-packages', '--help'];
+/**
+ * GNU parallel (and sem, its --semaphore). T344 (contain round): a long option this table does not know is no longer
+ * read as a flag (`--arg-sep ,,,` made `,,,` the program): unknown. `--arg-sep`/`--arg-file-sep` (another `:::`),
+ * `--rpl`/`--parens` (other replacement strings) change how the command line is built: unknown (PARALLEL_UNKNOWN).
+ */
+const PARALLEL: WrapperSpec = {
+  short: 'jSPXIEdaLlnNsCMm',
+  freeform: true,
+  strictLong: true,
+  long: ['--jobs', '--sshlogin', '--joblog', '--results', '--delimiter', '--arg-file', '--colsep', '--max-args', '--timeout', '--workdir', '--tmpdir', '--replace', '--basefile', '--return', '--transfer-file', '--env', '--sshloginfile', '--memfree', '--load', '--nice', '--retries', '--halt', '--delay', '--tag-string', '--tagstring', '--arg-sep', '--arg-file-sep', '--rpl', '--parens', '--seqreplace', '--sshdelay', '--block', '--block-size', '--recstart', '--recend', '--group-by', '--ctagstring', '--termseq', '--limit', '--max-replace-args', '--max-chars', '--max-procs', '--memsuspend', '--template', '--slf', '--wd', '--id', '--semaphorename', '--semaphoretimeout', '--st', '--header', '--eof', '--profile', '--retry-failed-from', '--sqlmaster', '--sqlworker', '--sqlandworker'],
+  longFlags: ['--keep-order', '--tag', '--ctag', '--line-buffer', '--lb', '--group', '--ungroup', '--verbose', '--dry-run', '--dryrun', '--null', '--pipe', '--pipepart', '--quote', '--eta', '--progress', '--bar', '--no-notice', '--will-cite', '--xargs', '--plus', '--link', '--shuf', '--nonall', '--onall', '--trim', '--noswap', '--semaphore', '--fg', '--bg', '--wait', '--compress', '--files', '--resume', '--resume-failed', '--retry-failed', '--csv', '--tty', '--open-tty', '--version', '--help', '--silent', '--no-run-if-empty', '--show-limits', '--use-cpus-instead-of-cores', '--use-cores-instead-of-threads', '--use-sockets-instead-of-threads', '--number-of-cpus', '--number-of-cores', '--number-of-threads', '--number-of-sockets', '--linebuffer', '--cat', '--fifo', '--regexp', '--round-robin', '--roundrobin', '--joblog-append', '--halt-on-error', '--sshlogin-file', '--citation', '--bibtex', '--keeporder', '--interactive', '--controlmaster', '--quote-arg', '--shellquote', '--tmux', '--tmuxpane', '--unsafe', '--embed'],
+  input: true,
+};
+/** Parallel options that change how the command line is built from the input: the line is unknown. */
+const PARALLEL_UNKNOWN = /^--(?:arg-sep|arg-file-sep|rpl|parens|template|tmux|tmuxpane|embed|plus|shellquote|onall|nonall|sqlmaster|sqlworker|sqlandworker)$/;
 
 /** The wrappers (program name, lower case, as `progName` gives it). */
 export const WRAPPERS: Readonly<Record<string, WrapperSpec>> = {
@@ -98,7 +115,9 @@ export const WRAPPERS: Readonly<Record<string, WrapperSpec>> = {
   pkexec: { flags: '', long: ['--user'], longFlags: ['--disable-internal-agent', '--keep-cwd', '--help', '--version'], privileged: true },
   runuser: { short: 'ugGcsw', flags: 'flmpPh', long: ['--user', '--group', '--supp-group', '--command', '--session-command', '--shell', '--whitelist-environment'], longFlags: ['--fast', '--login', '--preserve-environment', '--pty', '--help', '--version'], requires: ['-u', '--user'], privileged: true },
   xargs: { short: 'aEIdLnPs', optShort: 'eil', flags: '0oprtx', long: ['--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-chars', '--process-slot-var'], optLong: ['--eof', '--replace', '--max-lines'], longFlags: ['--null', '--interactive', '--no-run-if-empty', '--verbose', '--exit', '--show-limits', '--open-tty', '--help', '--version'], input: true },
-  parallel: { short: 'jSPXIEdaLlnNsCMm', freeform: true, long: ['--jobs', '--sshlogin', '--joblog', '--results', '--delimiter', '--arg-file', '--colsep', '--max-args', '--timeout', '--workdir', '--tmpdir', '--replace', '--basefile', '--return', '--transfer-file', '--env', '--sshloginfile', '--memfree', '--load', '--nice', '--retries', '--halt', '--delay', '--tag-string', '--tagstring'], input: true },
+  parallel: PARALLEL,
+  // T344 (contain round): sem is parallel --semaphore
+  sem: { ...PARALLEL, input: undefined },
   flock: { short: 'wEc', flags: 'sexnuoFhV', long: ['--wait', '--timeout', '--conflict-exit-code', '--command'], longFlags: ['--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--close', '--no-fork', '--verbose', '--help', '--version'], before: ['lockfile'], code: ['-c', '--command'] },
   strace: { short: 'eopsuabIXPSOEnA', freeform: true, long: ['--output', '--signal', '--trace', '--user', '--string-limit', '--env', '--attach', '--trace-path', '--decode-fds', '--status', '--quiet', '--silence', '--absolute-timestamps', '--timestamps', '--summary-sort-by', '--columns'], noRun: ['-p', '--attach'], outputs: ['-o', '--output'] },
   ltrace: { short: 'eopsuaAnDlFxLSwrRT', freeform: true, long: ['--output', '--library', '--config', '--align', '--indent'], noRun: ['-p'], outputs: ['-o', '--output'] },
@@ -266,8 +285,9 @@ function parseOptions(t: string[], j: number, spec: WrapperSpec, name: string, f
     if (spec.chdir?.includes(opt)) fx.chdir.push(v);
     if (spec.root?.includes(opt)) fx.why ??= `${name} ${opt} runs the command under another root directory`;
     if (name === 'xargs' && (opt === '-I' || opt === '-i' || opt === '--replace')) (fx.replace ??= []).push(v === '' ? '{}' : v);
-    if (name === 'parallel' && (opt === '-I' || opt === '--replace')) (fx.replace ??= []).push(v);
+    if ((name === 'parallel' || name === 'sem') && (opt === '-I' || opt === '--replace' || opt === '--seqreplace')) (fx.replace ??= []).push(v);
   };
+  if ((name === 'parallel' || name === 'sem') && t.slice(j).some((a) => PARALLEL_UNKNOWN.test(longName(spec, a.replace(/=[\s\S]*$/, '')) ?? ''))) fx.why ??= `${name} builds the command line with options this check does not model (--arg-sep, --rpl …)`;
   while (j < t.length) {
     const a = t[j]!;
     if (a === '--') return beforeSub ? j : j + 1;
@@ -282,7 +302,7 @@ function parseOptions(t: string[], j: number, spec: WrapperSpec, name: string, f
       const given = eq > 0 ? a.slice(0, eq) : a;
       const full = longName(spec, given);
       if (!full) {
-        if (!spec.freeform) fx.why ??= `${name} option ${given} is not one this check knows`;
+        if (!spec.freeform || spec.strictLong) fx.why ??= `${name} option ${given} is not one this check knows`;
         j++;
         continue;
       }

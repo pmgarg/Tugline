@@ -350,3 +350,63 @@ export function parseGitArgs(sub: string, args: string[]): ParsedArgs | undefine
   const t = gitOptionTable(sub);
   return t ? parseArgs(args, t, `git ${sub}`) : undefined;
 }
+
+// ------------------------------------------------------------ sqlite3 dot-commands
+
+/** The sqlite3 CLI's dot-commands (shell.c, 3.4x). */
+const SQLITE_DOT = ['archive', 'auth', 'backup', 'bail', 'binary', 'cd', 'changes', 'check', 'clone', 'connection', 'crlf', 'databases', 'dbconfig', 'dbinfo', 'dbtotxt', 'dump', 'echo', 'eqp', 'excel', 'exit', 'expert', 'explain', 'filectrl', 'fullschema', 'headers', 'help', 'import', 'imposter', 'indexes', 'intck', 'limit', 'lint', 'load', 'log', 'mode', 'nonce', 'nullvalue', 'once', 'open', 'output', 'parameter', 'print', 'progress', 'prompt', 'quit', 'read', 'recover', 'restore', 'save', 'scanstats', 'schema', 'selftest', 'separator', 'session', 'sha3sum', 'shell', 'show', 'stats', 'system', 'tables', 'timeout', 'timer', 'trace', 'unmodule', 'version', 'vfsinfo', 'vfslist', 'vfsname', 'width', 'www'];
+
+export interface SqliteEffects {
+  /** command lines a dot-command runs (`.shell CMD`, `.output |CMD`), with the arguments sqlite gives them */
+  commands: string[];
+  /** a dot-command runs a program this check cannot name (`.excel`, `.load`, `.www`, `.read FILE`, a computed one) */
+  program?: string;
+  /** files dot-commands and SQL functions write */
+  files: string[];
+  /** a write whose file is only known at run time (`.archive`, `.cd`, `.session`, a computed writefile()) */
+  unknown?: string;
+}
+
+/**
+ * T541 (contain round): sqlite3 dot-commands as the CLI reads them. shell.c matches a dot-command by any prefix of its
+ * name (`.she`, `.sys`, `.o`, `.out`), so a word that is not a full name stands for every command it is a prefix of
+ * (fail closed): `.sh` may be .shell, `.o` .output/.once/.open. The pipe forms (`.output |CMD`, `.once |CMD`,
+ * `.import "|CMD"`, `.read |CMD`) run CMD; `writefile('F', …)` in SQL writes F.
+ */
+export function sqliteEffects(scripts: string[]): SqliteEffects {
+  const out: SqliteEffects = { commands: [], files: [] };
+  for (const sql of scripts) {
+    for (const line of sql.split(/\n|;(?=\s*\.)/)) {
+      const m = /^\s*\.(\S*)\s*([\s\S]*)$/.exec(line);
+      if (m) {
+        const word = m[1]!.toLowerCase();
+        const rest = m[2]!;
+        const args = [...rest.matchAll(/'([^']*)'|"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((x) => x[1] ?? x[2] ?? x[3] ?? '');
+        const names = SQLITE_DOT.includes(word) ? [word] : word ? SQLITE_DOT.filter((n) => n.startsWith(word)) : [];
+        const is = (...n: string[]) => names.some((x) => n.includes(x));
+        const piped = args.find((a) => a.startsWith('|'));
+        if (is('shell', 'system')) {
+          if (rest.trim()) out.commands.push(rest.trim());
+          else out.program ??= `sqlite3 .${word} runs a shell`;
+        }
+        if (piped !== undefined && is('output', 'once', 'import', 'read')) out.commands.push(`${piped.slice(1)} ${'${__xargs_input__}'}`.trim());
+        if (is('excel', 'load', 'www') || (is('once', 'output') && args.some((a) => /^-[ewx]$/.test(a)))) out.program ??= `sqlite3 .${word} runs a program (an editor, a viewer or an extension)`;
+        if (is('read') && piped === undefined) out.program ??= `sqlite3 .${word} reads dot-commands (a shell included) from a file`;
+        if (is('output', 'once', 'log', 'trace', 'open', 'save', 'backup', 'clone')) {
+          const f = args.filter((a) => !a.startsWith('-') && !a.startsWith('|')).pop();
+          if (f !== undefined && !/^(?:on|off|stdout|stderr)$/i.test(f)) out.files.push(f);
+        }
+        if (is('archive', 'cd', 'session', 'dbtotxt', 'recover')) out.unknown ??= `sqlite3 .${word} writes files named at run time`;
+        if (/[$`]/.test(word)) out.program ??= 'sqlite3 dot-command only known at run time';
+        continue;
+      }
+      // SQL: the CLI's writefile() and edit() functions
+      for (const w of line.matchAll(/\bwritefile\s*\(\s*(?:'([^']*)'|([^,)]*))/gi)) {
+        if (w[1] !== undefined) out.files.push(w[1]);
+        else out.unknown ??= 'sqlite3 writefile() of a path computed at run time';
+      }
+      if (/\bedit\s*\(/i.test(line)) out.program ??= 'sqlite3 edit() runs an editor';
+    }
+  }
+  return out;
+}

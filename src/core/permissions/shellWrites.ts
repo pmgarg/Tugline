@@ -23,7 +23,7 @@ import { patternByFlag, READ_ONLY_PROGRAMS, SEARCH_VALUE_FLAGS } from '../approv
 import { genericOutputs, NAMED_WRITERS, namedWrites } from './shellWriters.js';
 import { WRAPPER_NAMES } from '../approver/wrappers.js';
 import { canonLongOptions, parseGitArgs } from '../approver/optionGrammar.js';
-import { parseGitGlobal } from '../approver/gitConfigKeys.js';
+import { gitProgramOptions, parseGitGlobal } from '../approver/gitConfigKeys.js';
 
 export interface ShellWrite {
   /** Absolute path (lexically resolved against the command's cwd; symlinks are resolved by the caller). */
@@ -305,6 +305,16 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
         else if (a === '-w' || a === '--write-out') for (const m of args[k + 1]!.matchAll(/%output\{(?:>>)?([^}]*)\}/g)) add(m[1], 'write', 'curl -w %output');
       }
       if (outDir !== undefined) add(outDir, 'write', 'curl --output-dir');
+      // T352 (contain round): an upload (-T / --upload-file) to a file:// URL writes that local file (a URL ending in
+      // `/` gets the uploaded file's name); a file URL with a host other than localhost is unknown
+      const up = optValue(args, ['-T', '--upload-file']);
+      if (up !== undefined) {
+        for (const u of args.filter((a) => /^file:/i.test(a))) {
+          const m = /^file:\/\/(localhost)?(\/[\s\S]*)$/i.exec(u);
+          if (!m) out.push({ path: `${UNKNOWN_CWD}/<file URL ${u}>`, op: 'write', by: 'curl -T to a file: URL' });
+          else add(m[2]!.endsWith('/') ? `${m[2]}${path.basename(up)}` : m[2]!.replace(/^\/{2,}/, '/'), 'write', 'curl -T to a file: URL');
+        }
+      }
       // T352 (fuzz): -O / --remote-name saves under the URL's file name (in --output-dir, else the cwd); -J lets the
       // server choose the name: only known at run time
       if (args.some((a) => a === '-O' || a === '--remote-name' || a === '--remote-name-all')) {
@@ -328,7 +338,8 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
       // T352 (fuzz): without -O, wget saves each URL under its file name (in -P DIR, else the cwd); a name chosen by the
       // server (--content-disposition, -r, -i) is only known at run time
       if (o === undefined) {
-        if (args.some((a) => /^(?:--content-disposition|--trust-server-names|-r|--recursive|-m|--mirror|-i|--input-file|-x|--force-directories|-nH|-B|--base)$/.test(a))) out.push({ path: `${UNKNOWN_CWD}/<names chosen by wget>`, op: 'write', by: 'wget' });
+        // (T352 contain round: -p / --page-requisites save the names the page links to)
+        if (args.some((a) => /^(?:--content-disposition|--trust-server-names|-r|--recursive|-m|--mirror|-i|--input-file|-x|--force-directories|-nH|-B|--base|-p|--page-requisites|-E|--adjust-extension|--html-extension)$/.test(a))) out.push({ path: `${UNKNOWN_CWD}/<names chosen by wget>`, op: 'write', by: 'wget' });
         for (const u of args.filter((a) => /^[a-z][\w+.-]*:\/\//i.test(a))) add(path.join(dir ?? '.', urlFileName(u)), 'write', 'wget');
       }
       break;
@@ -381,6 +392,41 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
         if (parsed?.problems.length) for (const w of raw.slice(ci + 1).filter((x) => !x.startsWith('-')).slice(1)) if (w !== pos[1]) out.push({ path: computedTarget(expandHome(w)) ? `${UNKNOWN_CWD}/${w}` : path.resolve(gcwd, expandHome(w)), op: 'write', by: 'git clone' });
         if (pos[1]) out.push(...(computedTarget(expandHome(pos[1])) ? [{ path: `${UNKNOWN_CWD}/${pos[1]}`, op: 'write' as const, by: 'git clone' }] : [{ path: path.resolve(gcwd, expandHome(pos[1])), op: 'write' as const, by: 'git clone' }]));
       }
+      // T340 (contain round): code git runs somewhere else (submodule foreach in every submodule, filter-branch filters in
+      // a temporary tree): its relative targets are only known at run time
+      const elsewhere = gitProgramOptions(c.rawArgv?.length ? c.rawArgv : c.argv).elsewhere;
+      if (elsewhere) out.push({ path: `${UNKNOWN_CWD}/<files of code git runs elsewhere>`, op: 'write', by: elsewhere });
+      // T441 (contain round): subcommands that write files their arguments name
+      const opnds =(dd < 0 ? rest : rest.slice(0, dd)).filter((x) => !x.startsWith('-'));
+      if (sub === 'bundle' && rest[0] === 'create' && opnds[1] !== undefined) add(opnds[1], 'write', 'git bundle create');
+      // merge-file writes its first file unless -p / --stdout
+      if (sub === 'merge-file' && !rest.some((x) => x === '-p' || x === '--stdout' || /^-[a-z]*p/.test(x))) {
+        const files = (c.rawArgv ?? c.argv).slice(1).filter((x) => !x.startsWith('-')).slice(-3);
+        if (files.length === 3) add(files[0], 'write', 'git merge-file');
+        else out.push({ path: `${UNKNOWN_CWD}/<git merge-file>`, op: 'write', by: 'git merge-file' });
+      }
+      // init DIR (or GIT_DIR=DIR, --separate-git-dir DIR) creates the repository and its hooks there
+      if (sub === 'init') {
+        const raw = c.rawArgv ?? c.argv;
+        const ii = parseGitGlobal(raw).subs.find((k) => raw[k] === 'init') ?? -1;
+        const parsed = ii >= 0 ? parseGitArgs('init', raw.slice(ii + 1)) : undefined;
+        const dir = parsed && !parsed.problems.length ? parsed.operands[0] : opnds[0];
+        const sep = parsed?.options.find((o) => o.id === 'separate-git-dir')?.value;
+        const gd = c.env?.GIT_DIR;
+        if (dir !== undefined) add(dir, 'write', 'git init');
+        if (sep !== undefined) add(sep, 'write', 'git init --separate-git-dir');
+        if (gd !== undefined) add(gd, 'write', 'git init (GIT_DIR)');
+        if (!parsed || parsed.problems.length) out.push({ path: `${UNKNOWN_CWD}/<git init>`, op: 'write', by: 'git init (options this check cannot place)' });
+      }
+      // checkout-index --prefix=P writes the index's files under P
+      if (sub === 'checkout-index') {
+        const pre = rest.map((x, k) => (/^--prefix=/.test(x) ? x.slice(9) : x === '--prefix' ? rest[k + 1] : undefined)).find((x) => x !== undefined);
+        if (pre === undefined) out.push({ path: workTop(gcwd), op: 'some', by: 'git checkout-index' });
+        else if (/\/$/.test(pre)) out.push(computedTarget(pre) ? { path: `${UNKNOWN_CWD}/${pre}`, op: 'write', by: 'git checkout-index --prefix' } : { path: path.resolve(gcwd, expandHome(pre)), op: 'tree', by: 'git checkout-index --prefix' });
+        else out.push({ path: `${UNKNOWN_CWD}/${pre}<files>`, op: 'write', by: 'git checkout-index --prefix' });
+      }
+      // sparse-checkout set/add/init/reapply/disable remove (and restore) work-tree files outside the cone
+      if (sub === 'sparse-checkout' && /^(?:set|add|init|reapply|disable)$/.test(opnds[0] ?? '')) out.push({ path: workTop(gcwd), op: 'some', by: `git sparse-checkout ${opnds[0]} (removes work-tree files outside the cone)` });
       // T326: `--output FILE` (log, show, diff, format-patch …) and `-o` of format-patch (a directory) and archive write files
       for (let k = 0; k < rest.length && (dd < 0 || k < dd); k++) {
         if ((rest[k] === '--output' || rest[k] === '--output-directory') && rest[k + 1]) add(rest[k + 1], 'write', `git ${sub} ${rest[k]}`);
@@ -409,6 +455,41 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
     // T471 final review: without a file operand the history goes to $HISTFILE
     else if (at >= 0) add(c.histfile ?? '$HISTFILE', 'write', 'history -w ($HISTFILE)');
   }
+  // T441 (contain round): writers whose output the tables above did not name
+  {
+    const rw = (rawArgv?.length ? rawArgv : c.argv).slice(1);
+    /** values of long options (exact names or unique prefixes from `min` characters) and short ones, as written */
+    const values = (longs: string[], shorts: string[] = [], min = 0): string[] => {
+      const vs: string[] = [];
+      for (let k = 0; k < rw.length; k++) {
+        const a = rw[k]!;
+        if (a === '--') break;
+        const name = a.replace(/=[\s\S]*$/, '');
+        if (a.startsWith('--') && longs.some((l) => l === name || (min && name.length >= min && l.startsWith(name)))) vs.push(a.includes('=') ? a.slice(a.indexOf('=') + 1) : (rw[++k] ?? ''));
+        else for (const s of shorts) if (a === s) vs.push(rw[++k] ?? '');
+        else if (a.startsWith(s) && a.length > 2 && /^-[A-Za-z]$/.test(s)) vs.push(a.slice(2));
+      }
+      return vs.filter((v) => v !== '');
+    };
+    if (prog === 'shuf') for (const v of values(['--output'], ['-o'], 3)) add(v, 'write', 'shuf -o');
+    if (prog === 'node' || prog === 'nodejs') {
+      const nodeOpts = (c.env?.NODE_OPTIONS ?? '').split(/\s+/).filter(Boolean);
+      rw.unshift(...nodeOpts);
+      for (const v of values(['--redirect-warnings', '--cpu-prof-name', '--heap-prof-name', '--report-filename', '--test-reporter-destination', '--trace-event-file-pattern'])) add(v, 'write', 'node output option');
+      for (const v of values(['--cpu-prof-dir', '--heap-prof-dir', '--diagnostic-dir', '--report-directory', '--report-dir'])) add(v, 'write', 'node output directory');
+      for (const k of ['NODE_V8_COVERAGE', 'NODE_REDIRECT_WARNINGS']) if (c.env?.[k]) add(c.env[k], 'write', k);
+    }
+    // mktemp without a template (or with -t) names the file in -p DIR / --tmpdir=DIR, else in $TMPDIR
+    if (prog === 'mktemp' && !rw.some((a) => a === '-u' || a === '--dry-run')) {
+      const tmpl = rw.filter((a, k) => !a.startsWith('-') && !/^(?:-p|--tmpdir|--suffix)$/.test(rw[k - 1] ?? ''))[0];
+      const dir = values(['--tmpdir'], ['-p'], 3)[0] ?? (tmpl === undefined || rw.some((a) => /^-[A-Za-z]*t/.test(a)) ? c.env?.TMPDIR : undefined);
+      if (dir !== undefined) add(path.join(dir, path.basename(tmpl ?? 'tmp.XXXXXXXXXX')), 'write', 'mktemp (a new file in this directory)');
+    }
+    // git's trace variables name a file (an absolute path) the trace is written to, by any git the line runs
+    for (const [k, v] of Object.entries(c.env ?? {})) if (/^GIT_TRACE\w*$/.test(k) && (v.startsWith('/') || /[$`~]/.test(v))) add(v, 'write', k);
+  }
+  // T471 (contain round): an interactive bash (`bash -i`, `-il`, `--login -i`) saves its history to $HISTFILE at exit
+  if (/^r?bash$/.test(prog) && (rawArgv?.length ? rawArgv : c.argv).slice(1).some((a) => /^-[A-Za-z]*i[A-Za-z]*$/.test(a) && !/^-[A-Za-z]*c/.test(a))) add(c.histfile ?? '$HISTFILE', 'write', 'bash -i (saves its history to $HISTFILE at exit)');
   // T441: the files other programs write because the command line names them (output options, output operands,
   // prefixes, in-place rewrites, archives, patches): one table (shellWriters.ts); a program no table knows that gets a
   // long output option (`--output F`) writes F too
@@ -434,6 +515,13 @@ function targetsOf(c: SimpleCommand, cwd: string, braced = false, globbed = fals
   // path that is not a string literal is only known at run time (the policy asks)
   // T348/T349 round 3: every -e of the line and a program read from a here-string / here-document, aliases resolved
   const inline = inlineCode(c);
+  // T348 (contain round): a library loaded by an option whose functions act on @ARGV / ARGV (perl -MExtUtils::Command
+  // -e rm_f F, ruby -run -e rm F) or that the analysis does not model writes what it is given: only known at run time
+  if (inline && /^(?:perl|ruby)$/.test(inline.lang)) {
+    const mods = (rawArgv?.length ? rawArgv : c.argv).slice(1).flatMap((w, k, all) => (/^-[Mm]-?$|^-r$/.test(w) ? [all[k + 1] ?? ''] : /^-[Mm]-?./.test(w) ? [w.replace(/^-[Mm]-?/, '')] : /^-r./.test(w) && inline.lang === 'ruby' ? [w.slice(2)] : []));
+    const odd = mods.find((m) => !/^(?:strict|warnings|utf8|feature|constant|English|Data::Dumper|List::Util|Scalar::Util|JSON(?:::PP)?|Time::HiRes|Time::Piece|Getopt::Long|Encode|open(?:=.*)?|json|set|pp|time|date|securerandom|digest|base64|shellwords|optparse|ostruct|benchmark|bigdecimal|prime|English)(?:=.*)?$/.test(m.replace(/=.*$/, '')));
+    if (odd !== undefined) out.push({ path: `${UNKNOWN_CWD}/<files named by ${prog} code>`, op: 'write', by: `${prog} code that writes files it names at run time (it loads ${odd || 'a module'}, whose functions this check does not model)` });
+  }
   for (const code of inline?.codes ?? []) {
     const canon = canonicalCode(inline!.lang, code);
     const fx = inlineFileWrites(canon.code, inline!.lang);
@@ -559,6 +647,16 @@ export function canonicalCode(lang: string, code: string): { code: string; unkno
   const sub = (name: string, to: string, call = false) => {
     c = c.replace(new RegExp(`(?<![\\w.$])${reEsc(name)}${call ? '(?=\\s*\\()' : '\\.'}`, 'g'), call ? to : `${to}.`);
   };
+  // T348 (contain round): features the reading below does not model are unknown, never harmless: python's dynamic
+  // access (sys.modules, dunder lookups), a builtin used as a value (`f = open`); perl's in-place edit by `$^I`, sysopen,
+  // POSIX:: and IO::File / Tie::File / File::Temp; ruby's `$-i`; php callables named by a string (`array_map("unlink",…)`)
+  {
+    const mc = maskStrings(c);
+    if (lang === 'python' && (/\bsys\s*\.\s*modules\b|__getattribute__|__getattr__|__class__|__subclasses__|__globals__|__code__|__reduce(?:_ex)?__|__self__|__func__/.test(mc) || /(?<![\w.])open\b(?!\s*\()/.test(mc.replace(/\bfrom\s+[\w.]+\s+import\b[^;\n]*|\bimport\b[^;\n]*/g, '')))) unknown = 'it reaches functions dynamically or uses a builtin as a value';
+    else if (lang === 'perl' && /\$\^I\b|\bsysopen\b|\bPOSIX\s*::|\bIO::File\b|\bTie::File\b|\bFile::Temp\b|\bsyswrite\b|\bselect\s*\(\s*\w+\s*\)/.test(mc)) unknown = 'it edits or opens files by means this check does not model ($^I, sysopen, POSIX, IO::File …)';
+    else if (lang === 'ruby' && /\$-i\b|\$PROGRAM_NAME|\bARGF\b|\bFile\s*\.\s*new\b|\bIO\s*\.\s*(?:sysopen|new|copy_stream)\b|\bPathname\b|\bTempfile\b/.test(mc)) unknown = 'it edits or opens files by means this check does not model ($-i, ARGF, File.new, Pathname …)';
+    else if (lang === 'php' && /["'](?:unlink|rmdir|rename|copy|touch|chmod|chown|mkdir|symlink|link|file_put_contents|fopen|fwrite|tempnam|move_uploaded_file)["']/.test(c)) unknown = 'it names a file function in a string (a callable)';
+  }
   if (lang === 'python') {
     if (/\b(?:getattr|globals|locals|vars|methodcaller|attrgetter)\s*\(|__dict__|__builtins__/.test(c)) unknown = 'it reaches functions by name (getattr, globals …)';
     else if (/\bimport\s+(?:[\w.]+\s*,\s*)*(?:sqlite3|zipfile|tarfile|shelve|dbm|gzip|bz2|lzma|pickle|csv|json|yaml|tempfile|fileinput)\b|\bfrom\s+(?:sqlite3|zipfile|tarfile|shelve|dbm|gzip|bz2|lzma|fileinput)\b|\.to_(?:csv|parquet|excel|json|pickle|feather|hdf|sql|html|latex|markdown|stata)\s*\(|\b(?:np|numpy)\.(?:save\w*|tofile)\s*\(|\.savefig\s*\(|\.tofile\s*\(|\.save\s*\(|\.dump\s*\(/.test(c)) {
@@ -735,6 +833,11 @@ export function inlineFileWrites(code: string, lang = 'python'): { targets: { pa
       text = code.slice(at).split(/[;\n]|\bor\b|\|\||\bif\b|\bunless\b|\bdo\b|\{/)[0]!;
     }
     const args = splitArgs(text);
+    // T348 (contain round): unpacked or spread arguments (`open(*['x','w'])`, `fs.rmSync(...a)`): only known at run time
+    if (args.some((x) => /^(?:\*|\.\.\.)/.test(x))) {
+      unknown ??= `${name}() with unpacked arguments`;
+      continue;
+    }
     const base = name.replace(/^.*[.]/, '');
     if (name.startsWith('.')) {
       // a method: only a path object's (`Path('x').unlink()`); `.replace`/`.rename` on anything else is a string method
@@ -886,6 +989,12 @@ function globalGitDir(globals: string[], cwd: string): string | undefined {
 }
 
 /** The git directory for `dir`: the nearest `.git` above it (a gitfile's `gitdir:` followed), or undefined. */
+/** The top of the work tree `dir` is in (where `.git` is), or `dir` itself. */
+function workTop(dir: string): string {
+  const g = findGitDir(dir);
+  return g && path.basename(g) === '.git' ? path.dirname(g) : dir;
+}
+
 function findGitDir(dir: string): string | undefined {
   for (let d = dir; ; d = path.dirname(d)) {
     const g = path.join(d, '.git');
@@ -1020,8 +1129,11 @@ function findWrites(c: SimpleCommand, cwd: string): ShellWrite[] {
   // round 5: an in-place editor (sed -i, perl -pi, tee, truncate …) on every match changes every file under the start
   // paths: a 'tree' write, refused when protected files are under them
   const op: ShellWrite['op'] = filtered ? 'write' : removing ? 'remove' : 'tree';
+  // T363 (contain round): `-samefile F` selects F (and its hard links): F itself is deleted or changed
+  const same: ShellWrite[] = [];
+  if (FIND_PROGRAMS.has(prog!)) for (let k = 0; k < args.length - 1; k++) if (args[k] === '-samefile') same.push(computedTarget(expandHome(args[k + 1]!)) ? { path: `${UNKNOWN_CWD}/${args[k + 1]}`, op: removing ? 'remove' : 'write', by } : { path: path.resolve(cwd, expandHome(args[k + 1]!)), op: removing ? 'remove' : 'write', by: `${by} (-samefile)` });
   // T363 (fuzz): a start path computed at run time (`find $(echo .github) -delete`) is only known when it runs
-  return starts.flatMap((s) => braceExpand(s)).map((s) => (computedTarget(expandHome(s)) ? { path: `${UNKNOWN_CWD}/${s}`, op, by } : { path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }));
+  return [...same, ...starts.flatMap((s) => braceExpand(s)).map((s) => (computedTarget(expandHome(s)) ? { path: `${UNKNOWN_CWD}/${s}`, op, by } : { path: path.resolve(cwd, expandHome(s)), op, by, ...(filtered && tests.length ? { select: { tests, start: s } } : {}) }))];
 }
 
 /**
@@ -1110,7 +1222,13 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
   const piped = prev && (prev.sep === '|' || prev.sep === '|&');
   const fromFile = c.redirs.some((r) => /^\d*<(?!<)/.test(r.op)) || (c.head ?? []).some((a) => /^(?:-a|--arg-file)/.test(a));
   const p = piped ? prev!.argv[0] : undefined;
-  if (piped && (p === 'echo' || p === 'printf') && !fromFile) return prev!.argv.slice(1).filter((a) => !/^-[neE]+$/.test(a)).flatMap((a) => a.split(/\s+/)).filter(Boolean).flatMap(withLiteral).map(at);
+  // T345 (contain round): literal echo / printf input is read as those programs print it and as xargs then reads it
+  // (literalXargsInput); a form either does that this check does not model is input only known at run time
+  if (piped && (p === 'echo' || p === 'printf') && !fromFile) {
+    const words = literalXargsInput(prev!.argv, c.head ?? []);
+    if (words === undefined) return [{ path: `${UNKNOWN_CWD}/<${by} input>`, op: 'write', by: `${by} on input it reads differently from the line (quotes, escapes, formats, a delimiter)` }];
+    return words.flatMap(withLiteral).map(at);
+  }
   // round 5: `grep -rl … PATHS` / `rg -l … PATHS` print file names under their path arguments (default .): every file
   // under them is a candidate, as for an unfiltered find
   // round 6: selected by content, so an editor on them is a 'some' write (the policy asks when protected files are
@@ -1136,6 +1254,56 @@ function xargsWrites(c: SimpleCommand, prev: SimpleCommand | undefined, cwd: str
     for (const x of names) out.push({ ...at(x), op: 'write' });
   }
   return out;
+}
+
+/**
+ * T345 (contain round): the words xargs gets from a literal `echo …` / `printf FORMAT …` (canonical argv), or undefined
+ * when either program or xargs reads the text in a way this check does not model. printf: the directives `%s` / `%%`
+ * and the escapes `\n` `\t` `\0` `\\`, the format reused for the remaining arguments; echo: no option (`-n` only).
+ * xargs: `-0` / `--null` splits at NUL, `-d C` / `--delimiter=C` at C; by default at blanks, and a quote or backslash in
+ * the text (which xargs would interpret) is not modelled.
+ */
+function literalXargsInput(argv: string[], xargsHead: string[]): string[] | undefined {
+  const [p, ...args] = argv;
+  let text: string;
+  if (p === 'echo') {
+    let rest = args;
+    let nl = '\n';
+    if (rest[0] === '-n') {
+      rest = rest.slice(1);
+      nl = '';
+    }
+    if (rest.some((a) => /^-[neE]+$/.test(a) && rest.indexOf(a) === 0) || rest.some((a) => /\\/.test(a))) return undefined; // escapes (xpg_echo, -e)
+    text = rest.join(' ') + nl;
+  } else {
+    if (!args.length || /^-/.test(args[0]!)) return undefined;
+    const fmt = args[0]!;
+    if (/%(?!s|%)/.test(fmt.replace(/%%/g, '')) || /\\(?![nt0\\])/.test(fmt)) return undefined;
+    const esc = (s: string) => s.replace(/\\(.)/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch === 't' ? '\t' : ch === '0' ? '\0' : ch));
+    const rest = args.slice(1);
+    const per = (fmt.match(/%s/g) ?? []).length;
+    text = '';
+    let k = 0;
+    do {
+      text += esc(fmt).replace(/%%|%s/g, (m) => (m === '%%' ? '%' : (rest[k++] ?? '')));
+    } while (per > 0 && k < rest.length);
+  }
+  // xargs's own reading
+  let delim: string | undefined;
+  for (let k = 0; k < xargsHead.length; k++) {
+    const a = xargsHead[k]!;
+    if (a === '-0' || a === '--null' || /^-[A-Za-z]*0/.test(a)) delim = '\0';
+    else if (a === '-d' || a === '--delimiter') delim = xargsHead[k + 1];
+    else if (/^--delimiter=/.test(a)) delim = a.slice(12);
+    else if (/^-d./.test(a)) delim = a.slice(2);
+  }
+  if (delim !== undefined) {
+    const d = delim === '\\n' ? '\n' : delim === '\\t' ? '\t' : delim === '\\0' ? '\0' : delim;
+    if (d.length !== 1) return undefined;
+    return text.split(d).filter((w, k, all) => w !== '' || k < all.length - 1).filter((w) => w !== '');
+  }
+  if (/['"\\]/.test(text)) return undefined;
+  return text.split(/[ \t\n]+/).filter(Boolean);
 }
 
 /** The path operands of a recursive grep / rg / ag / ack that lists files (`-l`, `-L`, `--files`), or undefined. */
@@ -1310,6 +1478,11 @@ function walkLineIn(command: string, cwd: string, depth: number): { writes: Shel
     if (unk) out.push(...shellWriteTargets(code, UNKNOWN_DIR, depth + 1).filter((w) => w.path.startsWith(UNKNOWN_CWD)).map(underUnknown));
   };
   const late: string[] = [];
+  /** T440 (contain round): links the line makes (absolute link path → what it reaches, or null when that is unknown). */
+  const links = new Map<string, string | null>();
+  /** where in `out` the writes after each link begin (the link's own creation is not through it) */
+  const linkAt = new Map<string, number>();
+  let linksUnknown = false;
   // round 4: code only known at run time (a computed program, a shell fed by a pipe, an alias …) writes who knows what
   if (n.dynamic.length) out.push({ path: `${UNKNOWN_CWD}/<code computed at run time>`, op: 'write', by: `code only known at run time (${n.dynamic[0]})`, unknownProgram: true });
   // round 4: with CDPATH set (inline or exported, or inherited) or cdable_vars on, a relative `cd x` can go anywhere
@@ -1393,6 +1566,14 @@ function walkLineIn(command: string, cwd: string, depth: number): { writes: Shel
       cdirs = [...new Set(moved.filter((x): x is string => x !== null))];
     }
     for (const d of cdirs) out.push(...targetsOf(c, d), ...xargsWrites(c, prev, d));
+    // T440 (contain round): a link made on the line (ln, ln -s, link, cp -s/-l) is followed by the paths after it
+    if (prog === 'ln' || prog === 'link' || ((prog === 'cp' || prog === 'gcp') && (c.rawArgv ?? c.argv).slice(1).some((a) => /^-[A-Za-z]*[sl]|^--(?:symbolic-link|link)$/.test(a)))) {
+      if (cunknown) linksUnknown = true;
+      for (const d of cdirs) for (const [from, to] of linksMade(c, d)) if (from === '?') linksUnknown = true; else {
+          links.set(from, to);
+          linkAt.set(from, out.length);
+        }
+    }
     // after a `cd` we cannot follow the relative targets also land under an unknown directory: policy asks for those
     if (cunknown) out.push(...[...targetsOf(c, UNKNOWN_DIR), ...xargsWrites(c, prev, UNKNOWN_DIR)].filter((w) => w.path.startsWith(UNKNOWN_CWD)).map(underUnknown));
     // T341 (fuzz): the code this command runs (`sh -c`, `eval`, `$(…)`, find -exec, a called function) runs where the
@@ -1466,7 +1647,74 @@ function walkLineIn(command: string, cwd: string, depth: number): { writes: Shel
   const rest = [...new Set([...late, ...[...n.shell, ...n.subst, ...n.execs].filter((x) => !tied.has(x))])];
   const all = [...new Set([...seen, dir, ...alt])].slice(0, 6);
   for (const code of rest) innerAt(code, all, everUnknown || unknown);
+  // T440 (contain round): a path through a link made on the line (`ln -s tests t; rm t/a.test.ts`, `ln -s tests t; cd
+  // t; rm a.test.ts`, a hard link written through) also reaches what the link points at: that target is reported too
+  // (links of links followed a few times); a link whose target is computed, or made where the directory is unknown,
+  // makes the paths through it unknown
+  if (links.size || linksUnknown) {
+    const index = new Map(out.map((w, i) => [w, i] as const));
+    let todo = out.filter((w) => !w.path.startsWith(UNKNOWN_CWD));
+    for (let round = 0; round < 4 && todo.length; round++) {
+      const next: ShellWrite[] = [];
+      for (const w of todo) {
+        for (const [from, to] of links) {
+          if (w.path !== from && !w.path.startsWith(from + '/')) continue;
+          // (only writes after the link was made: making it, or a write before it, does not go through it)
+          if ((index.get(w) ?? Infinity) < (linkAt.get(from) ?? 0)) continue;
+          const v: ShellWrite = to === null ? { path: `${UNKNOWN_CWD}/<through the link ${path.basename(from)}>`, op: w.op === 'maybe' ? 'maybe' : 'write', by: `${w.by} through a link made on the line` } : { ...w, path: to + w.path.slice(from.length), by: `${w.by} (through the link ${path.basename(from)})` };
+          next.push(v);
+        }
+      }
+      out.push(...next);
+      todo = next.filter((w) => !w.path.startsWith(UNKNOWN_CWD));
+    }
+    if (linksUnknown) out.push({ path: `${UNKNOWN_CWD}/<a link made where the directory is unknown>`, op: 'write', by: 'ln (a link made where the directory is only known at run time)' });
+  }
   return { writes: out, end: endState };
+}
+
+/** T440 (contain round): the links an ln / link / cp -s / cp -l command makes in `cwd`: link path → target (null: unknown). */
+function linksMade(c: SimpleCommand, cwd: string): [string, string | null][] {
+  const raw = (c.rawArgv?.length ? c.rawArgv : c.argv).slice(1);
+  const prog = c.argv[0];
+  let symbolic = prog === 'cp' || prog === 'gcp' ? raw.some((a) => /^-[A-Za-z]*s|^--symbolic-link$/.test(a)) : false;
+  let relative = false;
+  let noTargetDir = false;
+  let targetDir: string | undefined;
+  const ops: string[] = [];
+  for (let k = 0; k < raw.length; k++) {
+    const a = raw[k]!;
+    if (a === '--') {
+      ops.push(...raw.slice(k + 1));
+      break;
+    }
+    if (/^--target-directory=/.test(a)) targetDir = a.slice(a.indexOf('=') + 1);
+    else if (a === '--target-directory' || a === '-t') targetDir = raw[++k];
+    else if (a === '--suffix' || a === '-S') k++;
+    else if (a === '--symbolic') symbolic = true;
+    else if (a === '--relative') relative = true;
+    else if (a === '--no-target-directory') noTargetDir = true;
+    else if (/^-[A-Za-z]+$/.test(a) && prog !== 'link') {
+      if (a.includes('t')) targetDir = a.slice(a.indexOf('t') + 1) || raw[++k];
+      if (prog === 'ln' && a.includes('s')) symbolic = true;
+      if (a.includes('r') && prog === 'ln') relative = true;
+      if (a.includes('T')) noTargetDir = true;
+    } else if (!a.startsWith('-') || a === '-') ops.push(a);
+  }
+  const computed = (x: string) => /[$`*?[{]/.test(x);
+  const out: [string, string | null][] = [];
+  const one = (target: string, link: string) => {
+    const linkAbs = path.resolve(cwd, expandHome(link));
+    if (computed(target) || computed(link)) return void out.push([computed(link) ? '?' : linkAbs, null]);
+    out.push([linkAbs, symbolic && !relative ? path.resolve(path.dirname(linkAbs), target) : path.resolve(cwd, expandHome(target))]);
+  };
+  if (targetDir !== undefined) for (const t of ops) one(t, path.join(targetDir, path.basename(t)));
+  else if (ops.length === 1) one(ops[0]!, path.basename(ops[0]!));
+  else if (ops.length === 2) {
+    const [t, l] = ops as [string, string];
+    one(t, !noTargetDir && isDir(path.resolve(cwd, expandHome(l))) ? path.join(l, path.basename(t)) : l);
+  } else if (ops.length > 2) for (const t of ops.slice(0, -1)) one(t, path.join(ops[ops.length - 1]!, path.basename(t)));
+  return out;
 }
 
 /** The start paths of a find command line (canonical argv; options -H/-L/-P/-D/-O skipped), '.' when none. */

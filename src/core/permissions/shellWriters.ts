@@ -13,6 +13,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { sqliteEffects } from '../approver/optionGrammar.js';
 
 export interface NamedWrite {
   path: string;
@@ -583,17 +584,14 @@ export function namedWrites(raw: string[], cwd: string, stdinFile?: string): Wri
           program = true;
         }
       }
-      for (const sql of sqls) {
-        for (const m of sql.matchAll(/(?:^|\n|;)\s*\.(?:output|once|save|backup(?:\s+\S+)?)\s+(?:'([^']*)'|"([^"]*)"|(\S+))/g)) {
-          const f = m[1] ?? m[2] ?? m[3];
-          if (f && !/^-[a-z]/.test(f)) w(f, 'sqlite3 dot-command');
-        }
-        for (const m of sql.matchAll(/\b(?:VACUUM\s+(?:\w+\s+)?INTO|ATTACH(?:\s+DATABASE)?)\s+'([^']*)'/gi)) w(m[1], 'sqlite3 SQL');
-        if (/(?:^|\n|;)\s*\.(?:shell|system|sh|read|import\s+['"]?\||excel|edit)\b|(?:^|\n|;)\s*\.(?:output|once)\s+(?:-[ex]\b|['"]?\|)|\bedit\s*\(/i.test(sql)) {
-          unknown = 'sqlite3 runs a shell command (.shell / .system)';
-          program = true;
-        }
-      }
+      // T441/T541 (contain round): dot-commands by any prefix, as the CLI matches them (sqliteEffects)
+      const fx = sqliteEffects(sqls);
+      for (const f of fx.files) w(f, 'sqlite3 dot-command');
+      for (const sql of sqls) for (const m of sql.matchAll(/\b(?:VACUUM\s+(?:\w+\s+)?INTO|ATTACH(?:\s+DATABASE)?)\s+'([^']*)'/gi)) w(m[1], 'sqlite3 SQL');
+      if (fx.commands.length || fx.program) {
+        unknown = fx.program ?? 'sqlite3 runs a shell command (.shell / .system, a piped .output)';
+        program = true;
+      } else if (fx.unknown) unknown ??= fx.unknown;
       break;
     }
     case 'mktemp': {
