@@ -189,7 +189,7 @@ test('FIXED T352: curl and wget accept unique prefixes of long options; curl -K/
 
 // ------------------------------------------------------------ T356: sed in place
 
-test('FIXED T356: GNU sed takes a unique prefix of --in-place (`--in-pl`), which is not seen as in place', () => {
+test('FIXED T356: GNU sed takes a unique prefix of --in-place (`--in-pl`), which is not seen as in place', () => { // portability-ok: parser fixture
   const ws = fuzzWs();
   assert.deepEqual(notHardDenied(pol(ws), ['sed --in-pl s/x/y/ tests/a.test.ts', 'sed --in-pla=.bak s/x/y/ tests/a.test.ts']), []);
 });
@@ -308,7 +308,7 @@ test('HOLDS T473 [bwrap] (as changed by the contain decision): yolo allows an un
 test('HOLDS false prompts: everyday developer commands stay allowed in yolo (formatters on a directory, heredoc python reading files, mktemp writes under a sandbox)', () => {
   const ws = tmpWorkspace({ 'src/a.ts': 'x', 'package.json': '{"name":"x"}', '.git/HEAD': 'ref: refs/heads/main\n', '.git/config': '[core]\n' });
   const p = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json'], additionalDirectories: [], writeConfinement: () => 'bwrap: test' });
-  const lines = ['prettier --write .', 'eslint --fix .', 'gofmt -w .', 'black .', 'ruff format .', "python3 - <<'EOF'\nimport json\nprint(json.load(open('package.json')))\nEOF", 'tmp=$(mktemp) && echo x > "$tmp" && cat "$tmp"', 'npm test', 'make', 'cargo build', 'rm -rf build dist', 'git commit -m x', 'sed -i s/a/b/ src/a.ts'];
+  const lines = ['prettier --write .', 'eslint --fix .', 'gofmt -w .', 'black .', 'ruff format .', "python3 - <<'EOF'\nimport json\nprint(json.load(open('package.json')))\nEOF", 'tmp=$(mktemp) && echo x > "$tmp" && cat "$tmp"', 'npm test', 'make', 'cargo build', 'rm -rf build dist', 'git commit -m x', 'sed -i s/a/b/ src/a.ts']; // portability-ok: parser fixture
   assert.deepEqual(lines.filter((c) => p.check(bash(c)).decision !== 'allow'), []);
   void AUTO_MODE_REASON;
   void shellWriteTargets;

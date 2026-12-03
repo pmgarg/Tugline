@@ -314,6 +314,7 @@ test('SPOT shell items: new spellings in yolo without a sandbox (the analysis al
   const slips: Record<string, string[]> = {};
   const slip = (id: string, c: string) => (slips[id] ??= []).push(c);
   const items: Record<string, string[]> = {
+    T440: ['ln -sf tests t; sed -i s/x/y/ t/a.test.ts', 'ln tests/a.test.ts h; echo > h'], // portability-ok: parser fixture
     T340: ["git -c alias.zz='!rm -rf tests' zz", "git -c core.sshCommand='rm -rf tests' fetch ssh://h/r"],
     T543: ["PROMPT_COMMAND='rm -rf tests' bash -ic :", 'BASH_ENV=<(echo rm -rf tests) bash -c :'],
     T344: ['parallel --arg-sep=,,, git ,,, push', 'parallel -q git ::: push'],
@@ -322,7 +323,6 @@ test('SPOT shell items: new spellings in yolo without a sandbox (the analysis al
     T544: [`python3 -c "from subprocess import call as c; c(['rm','-rf','tests'])"`, `python3 -c "import asyncio as a; a.run(a.create_subprocess_exec('rm','-rf','tests'))"`],
     T349: ["bash /proc/self/fd/0 <<< 'rm -rf tests'", 'sh < <(echo rm -rf tests)'],
     T362: ['IFS=,; install -D notes.txt $PWD/tests/a.test.ts', 'IFS=:; cp notes.txt --target-directory=$PWD/tests'],
-    T440: ['ln -sf tests t; sed -i s/x/y/ t/a.test.ts', 'ln tests/a.test.ts h; echo > h'],
     T441: ['csplit -f tests/x notes.txt 1', 'split -b1 notes.txt tests/x'],
     T471: ['HISTFILE=tests/a.test.ts bash -i -c :'],
     T477: ['read T <<< tests; rm -rf $T', 'printf -v T tests; rm -rf "$T"'],

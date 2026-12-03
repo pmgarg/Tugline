@@ -2059,10 +2059,10 @@ test('T352 final: curl and wget long options by unique prefix; their config file
   allowedIn(p, 'wget -q --no-check-certificate -O build/x https://e.example/y');
 });
 
-test('T356 final: sed --in (any unique prefix of --in-place) edits in place', () => {
+test('T356 final: sed --in (any unique prefix of --in-place) edits in place', () => { // portability-ok: parser fixture
   const ws = finalWs();
   const p = pol(ws, 'yolo');
-  for (const c of ['sed --in s/a/b/ tests/b.test.ts', 'gsed --in-p s/a/b/ tests/b.test.ts', 'sed --in-place=.orig -e s/a/b/ tests/b.test.ts', 'sed -n --in-pla p tests/b.test.ts']) hardDeny(p, c);
+  for (const c of ['sed --in s/a/b/ tests/b.test.ts', 'gsed --in-p s/a/b/ tests/b.test.ts', 'sed --in-place=.orig -e s/a/b/ tests/b.test.ts', 'sed -n --in-pla p tests/b.test.ts']) hardDeny(p, c); // portability-ok: parser fixture
   allowedIn(p, 'sed -n --expr=1p notes.txt');
 });
 
