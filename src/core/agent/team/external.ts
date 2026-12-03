@@ -24,9 +24,9 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import type { Agent } from '../agent.js';
 import type { HarnessConfig } from '../../config.js';
-import { EXTERNAL_PRESETS, externalAgentGate, resolveExternal, startMeteringProxy, substitute, type ExternalArm } from '../../eval/external.js';
+import { EXTERNAL_PRESETS, externalAgentGate, resolveExternal, startMeteringProxy, substitute, type ExternalArm, type ProxyUsage } from '../../eval/external.js';
 import { BRIDGE_JS, BRIDGE_PORT } from '../../sandbox/index.js';
-import { admitCall, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
+import { admitCall, prepareAdmission, requestOutputTokens, settleCall, withAdmissionScope, type AdmissionScope, type BudgetPool, type Ticket } from '../../llm/admission.js';
 import type { ChatMessage } from '../../types.js';
 import { costOf } from '../../llm/client.js';
 import { scrubbedEnv } from '../../tools/shell.js';
@@ -77,6 +77,7 @@ export function externalBwrapArgs(o: { worktree: string; state: string; socket: 
     writable: [o.worktree, o.state],
     readOnlyOver: [path.join(o.worktree, '.git')],
     network: 'bridge',
+    bridgeSocket: o.socket,
     cwd: o.worktree,
     argv: [process.execPath, '-e', BRIDGE_JS, o.socket, String(BRIDGE_PORT), '/bin/bash', '-c', o.command],
   });
@@ -159,7 +160,6 @@ export async function runExternalOnce(o: {
   const profile = o.lead.llm.profile;
   const usage: ExternalUsage = { promptTokens: 0, completionTokens: 0, costUsd: 0, llmCalls: 0 };
   let refused = 0;
-  const tickets: (Ticket | undefined)[] = [];
   // F15: the SAME admission point as every model call (C7 day/session limits, the inherited and team pools)
   const scope: AdmissionScope = { config: o.lead.config, sessionId: o.sessionId, depth: o.lead.depth + 1, kind: 'external', role: o.memberName, pools: o.pools };
   // F11: the member gets a per-run dummy key; the proxy puts the real credentials on the way out, so the real key
@@ -168,40 +168,44 @@ export async function runExternalOnce(o: {
   const realHeaders: Record<string, string> = { ...(profile.headers ?? {}), ...(profile.apiKey ? { authorization: `Bearer ${profile.apiKey}` } : {}) };
   const proxy = await startMeteringProxy(profile.baseUrl, {
     headers: realHeaders,
+    // T127: the first call after local midnight waits (bounded) for the org answer, as LLMClient.complete does
+    prepare: () => prepareAdmission(scope),
     admit: (body) => {
       let req: { messages: ChatMessage[]; maxTokens?: number };
       try {
         const j = JSON.parse(body.toString('utf8'));
         const messages = Array.isArray(j.messages) ? j.messages : [{ role: 'user', content: JSON.stringify(j.input ?? j.prompt ?? j) }];
-        req = { messages, maxTokens: Number(j.max_tokens ?? j.max_completion_tokens ?? j.max_output_tokens) || undefined };
+        // T391 round 3: the call's worst-case output is reserved until it settles (the request's own limit, or the profile's)
+        req = { messages, maxTokens: requestOutputTokens(j, profile) };
       } catch {
-        req = { messages: [{ role: 'user', content: body.toString('utf8') }] };
+        req = { messages: [{ role: 'user', content: body.toString('utf8') }], maxTokens: requestOutputTokens(undefined, profile) };
       }
+      let ticket: Ticket | undefined;
       try {
-        tickets.push(withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); })));
-        return undefined;
+        ticket = withAdmissionScope(scope, () => admitCall(profile, req, (m) => { throw new Error(m); }));
       } catch (e) {
         refused++;
         o.lead.journalWrite({ type: 'refusal', tool: 'external_model_call', code: 'budget', member: o.memberName, reason: (e as Error).message });
         return (e as Error).message;
       }
-    },
-    settle: (u) => {
-      const t = tickets.shift();
-      // releases the reservation, settles the pools and writes the ledger line (kind "external"), like any call
-      settleCall(t, u ? { promptTokens: u.prompt, completionTokens: u.completion, ...(u.estimated ? { estimated: true } : {}) } : undefined, profile.model, profile);
-      if (!u) return;
-      const cost = costOf({ promptTokens: u.prompt, completionTokens: u.completion }, profile);
-      const d = { promptTokens: u.prompt, completionTokens: u.completion, costUsd: cost, llmCalls: 1 };
-      usage.promptTokens += d.promptTokens;
-      usage.completionTokens += d.completionTokens;
-      usage.costUsd += d.costUsd;
-      usage.llmCalls++;
-      o.lead.absorbUsage(d);
-      o.lead.emitEvent({ type: 'usage', usage: { promptTokens: u.prompt, completionTokens: u.completion }, costUsd: cost, latencyMs: 0, model: profile.model, role: o.memberName });
-      o.onUsage?.(usage);
+      // T391 round 4: this call's own ticket, released when THIS call settles (calls complete in any order)
+      return { settle: (u: ProxyUsage) => settle(ticket, u) };
     },
   });
+  /** One admitted call settled: releases ITS reservation, settles the pools and writes the ledger line (kind "external"), like any call. */
+  function settle(t: Ticket | undefined, u: ProxyUsage): void {
+    settleCall(t, u ? { promptTokens: u.prompt, completionTokens: u.completion, ...(u.estimated ? { estimated: true } : {}) } : undefined, profile.model, profile);
+    if (!u) return;
+    const cost = costOf({ promptTokens: u.prompt, completionTokens: u.completion }, profile);
+    const d = { promptTokens: u.prompt, completionTokens: u.completion, costUsd: cost, llmCalls: 1 };
+    usage.promptTokens += d.promptTokens;
+    usage.completionTokens += d.completionTokens;
+    usage.costUsd += d.costUsd;
+    usage.llmCalls++;
+    o.lead.absorbUsage(d);
+    o.lead.emitEvent({ type: 'usage', usage: { promptTokens: u.prompt, completionTokens: u.completion }, costUsd: cost, latencyMs: 0, model: profile.model, role: o.memberName });
+    o.onUsage?.(usage);
+  }
   const state = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oh-ext-')));
   const sock = path.join(state, 'm.sock');
   const fwd = net.createServer((c) => {

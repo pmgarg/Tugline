@@ -45,7 +45,12 @@ export class LspClient {
   private buf = Buffer.alloc(0);
   private nextId = 1;
   private pending = new Map<number, Pending>();
+  /** open documents in least-recently-touched order (first = next LRU eviction) */
   private open = new Map<string, { version: number; text: string }>();
+  /** uri → diagnostics sequence when the last didOpen/didChange was sent (a publish after it answers that change) */
+  private readonly changedAt = new Map<string, number>();
+  /** F026: every document notification sent (tests, debugging) */
+  readonly syncLog: string[] = [];
   /** uri → latest published diagnostics and when they arrived */
   readonly diagnostics = new Map<string, { items: LspDiagnostic[]; at: number; seq: number }>();
   /** uri → resultId of the last pull (sent back as previousResultId) */
@@ -68,7 +73,7 @@ export class LspClient {
   constructor(
     readonly name: string,
     private spec: SpawnSpec,
-    private opts: { root: string; initializationOptions?: unknown; requestTimeoutMs: number; startTimeoutMs: number; settings?: Record<string, unknown>; languageId?: (abs: string) => string },
+    private opts: { root: string; initializationOptions?: unknown; requestTimeoutMs: number; startTimeoutMs: number; settings?: Record<string, unknown>; languageId?: (abs: string) => string; maxOpenDocuments?: number },
   ) {}
 
   get pid(): number | undefined {
@@ -123,7 +128,7 @@ export class LspClient {
           // N46: no applyEdit: a server never writes files; every edit goes through our edit engine and permissions
           workspace: { workspaceFolders: true, configuration: true, applyEdit: false, workspaceEdit: { documentChanges: true }, symbol: { dynamicRegistration: false }, didChangeWatchedFiles: { dynamicRegistration: false }, diagnostics: { refreshSupport: false } },
           textDocument: {
-            synchronization: { didSave: false, dynamicRegistration: false },
+            synchronization: { didSave: true, willSave: false, willSaveWaitUntil: false, dynamicRegistration: false },
             definition: { linkSupport: true },
             typeDefinition: { linkSupport: true },
             implementation: { linkSupport: true },
@@ -268,26 +273,106 @@ export class LspClient {
     const cur = this.open.get(uri);
     const seq = this.diagSeq;
     if (!cur) {
+      if (text === undefined && !fs.existsSync(abs)) {
+        this.open.set(uri, { version: 1, text: content });
+        return { seq, sent: false };
+      }
+      this.evictFor(uri);
       this.open.set(uri, { version: 1, text: content });
-      if (text === undefined && !fs.existsSync(abs)) return { seq, sent: false };
-      this.notify('textDocument/didOpen', { textDocument: { uri, languageId: this.opts.languageId?.(abs) ?? LANGUAGE_ID[path.extname(abs).toLowerCase()] ?? 'plaintext', version: 1, text: content } });
+      this.send('textDocument/didOpen', { textDocument: { uri, languageId: this.opts.languageId?.(abs) ?? LANGUAGE_ID[path.extname(abs).toLowerCase()] ?? 'plaintext', version: 1, text: content } });
       return { seq, sent: true };
     }
+    // touched: the most recently used goes last
+    this.open.delete(uri);
+    this.open.set(uri, cur);
     if (text === undefined && !fs.existsSync(abs)) {
       // the agent deleted it: close the document so the server stops reporting on a file that is gone
       this.open.delete(uri);
       this.diagnostics.delete(uri);
-      this.notify('textDocument/didClose', { textDocument: { uri } });
+      this.changedAt.delete(uri);
+      this.send('textDocument/didClose', { textDocument: { uri } });
       this.notify('workspace/didChangeWatchedFiles', { changes: [{ uri, type: 3 }] });
       return { seq, sent: true };
     }
     if (cur.text !== content) {
       cur.version++;
       cur.text = content;
-      this.notify('textDocument/didChange', { textDocument: { uri, version: cur.version }, contentChanges: [{ text: content }] });
+      this.send('textDocument/didChange', { textDocument: { uri, version: cur.version }, contentChanges: [{ text: content }] });
       return { seq, sent: true };
     }
     return { seq, sent: false };
+  }
+
+  /** A document notification: logged, and remembered so a publish after it is known to answer it. */
+  private send(method: string, params: any): void {
+    this.notify(method, params);
+    const td = params?.textDocument;
+    if (this.syncLog.length < 500) this.syncLog.push(`${method.replace('textDocument/', '')} ${String(td?.uri ?? '').split('/').pop()}${td?.version !== undefined ? ` v${td.version}` : ''}`);
+    if (td?.uri && (method === 'textDocument/didOpen' || method === 'textDocument/didChange')) this.changedAt.set(td.uri, this.diagSeq);
+  }
+
+  /**
+   * F026: Tugline wrote `abs` itself (an edit tool): bring the server's copy up to date (didChange with the next
+   * version; didOpen when `open` is set and it was not open) and tell it the file was saved (didSave). A document
+   * the server has not opened is left alone: it reads such files from disk.
+   */
+  documentWritten(abs: string, text: string, opts: { open?: boolean } = {}): void {
+    if (!this.alive) return;
+    const uri = toUri(abs);
+    if (!this.open.has(uri) && !opts.open) return;
+    this.syncInfo(abs, text);
+    const save = this.capabilities?.textDocumentSync?.save;
+    if (save === false) return;
+    this.send('textDocument/didSave', { textDocument: { uri }, ...(save && typeof save === 'object' && save.includeText ? { text } : {}) });
+  }
+
+  /**
+   * The diagnostics sequence to wait after for `abs` when a change was sent that no publish has answered yet (the
+   * edit hook synced it before verification looked), else undefined.
+   */
+  awaitingSeq(abs: string): number | undefined {
+    const uri = toUri(abs);
+    const at = this.changedAt.get(uri);
+    if (at === undefined) return undefined;
+    const d = this.diagnostics.get(uri);
+    return !d || d.seq <= at ? at : undefined;
+  }
+
+  /** The version and text the server has for an open document (tests). */
+  openText(abs: string): { version: number; text: string } | undefined {
+    return this.open.get(toUri(abs));
+  }
+
+  /**
+   * F026: Tugline deleted `abs` itself (apply_patch, an undo or a rollback of a created file): didClose when the
+   * server had it open, and a watched-file deletion so it drops the file from its project (like a deletion found by
+   * `sync`).
+   */
+  documentDeleted(abs: string): void {
+    if (!this.alive) return;
+    const uri = toUri(abs);
+    this.closeDocument(abs);
+    this.notify('workspace/didChangeWatchedFiles', { changes: [{ uri, type: 3 }] });
+  }
+
+  /** didClose one document. */
+  closeDocument(abs: string): void {
+    const uri = toUri(abs);
+    if (!this.open.delete(uri)) return;
+    this.diagnostics.delete(uri);
+    this.changedAt.delete(uri);
+    if (this.alive) this.send('textDocument/didClose', { textDocument: { uri } });
+  }
+
+  /** LRU: make room for one more open document (a server keeps every open document's analysis in memory). */
+  private evictFor(uri: string): void {
+    const max = this.opts.maxOpenDocuments ?? 0;
+    if (!max) return;
+    while (this.open.size >= max) {
+      const oldest = this.open.keys().next().value as string | undefined;
+      if (oldest === undefined || oldest === uri) return;
+      this.closeDocument(fromUri(oldest));
+    }
   }
 
   isOpen(abs: string): boolean {
@@ -386,6 +471,14 @@ export class LspClient {
     if (!this.proc) return;
     const p = this.proc;
     if (this.alive) {
+      // F026: close every document we opened (the session is over), then shut down
+      for (const uri of [...this.open.keys()]) {
+        try {
+          this.closeDocument(fromUri(uri));
+        } catch {
+          break;
+        }
+      }
       try {
         await this.request('shutdown', null, 2000);
         this.notify('exit', null);

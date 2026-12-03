@@ -40,7 +40,16 @@ export interface AdmissionScope {
   /** role tag (main, summarizer, explore, approver, editor, …) */
   role?: string;
   /** per-run budget of the enclosing agent run (agent.maxCostUsd / agent.maxTokens) */
-  run?: { maxCostUsd?: number; maxTokens?: number; spent: () => { costUsd: number; tokens: number } };
+  run?: {
+    maxCostUsd?: number;
+    maxTokens?: number;
+    spent: () => { costUsd: number; tokens: number };
+    /**
+     * T391 round 3: what the run's in-flight calls hold (each call's worst case, from admission to settle). A scope
+     * rebuilt for every call (the agent's) passes one stable object per run; without it the `run` object itself is the key.
+     */
+    held?: Reserved;
+  };
   /** the caller records usage itself (e.g. through a usage event); settle must not record it again */
   metered?: boolean;
   /**
@@ -99,6 +108,11 @@ export interface AdmissionPolicy {
   settle?(scope: AdmissionScope, usage: Usage, model: string, profile: ModelProfile): void;
   /** Rough cost of a usage for this profile (pricing), used for estimates. */
   cost(usage: Usage, profile: ModelProfile): number;
+  /**
+   * Optional, awaited before `check` (T127): fetch what the synchronous check needs, bounded (the org-usage answer
+   * after local midnight). Errors are ignored; `check` still decides, failing closed where its policy says so.
+   */
+  prepare?(scope: AdmissionScope): Promise<void>;
 }
 
 const als = new AsyncLocalStorage<AdmissionScope>();
@@ -106,6 +120,20 @@ let policy: AdmissionPolicy | undefined;
 
 export function setAdmissionPolicy(p: AdmissionPolicy | undefined): void {
   policy = p;
+}
+
+/**
+ * Await the policy's `prepare` for the current scope, or the one given (LLMClient.complete, the metering proxy of
+ * external team members and the raw FIM / next-edit hooks call it before `admitCall`, T127).
+ */
+export async function prepareAdmission(given?: AdmissionScope): Promise<void> {
+  const scope = given ?? als.getStore();
+  if (!scope || !policy?.prepare) return;
+  try {
+    await policy.prepare(scope);
+  } catch {
+    /* the check decides */
+  }
 }
 
 /** Run `fn` with this admission scope (nested calls inherit it). */
@@ -133,6 +161,14 @@ export function limitState(v: number | undefined | null): 'unlimited' | 'exhaust
 // ------------------------------------------------------------ reservations
 
 const byDay = new Map<string, Reserved>();
+/** T391 round 3: in-flight reservations of runs that bring no `held` object, keyed by their `run` object */
+const byRun = new WeakMap<object, Reserved>();
+function runHeld(run: NonNullable<AdmissionScope['run']>): Reserved {
+  if (run.held) return run.held;
+  let r = byRun.get(run);
+  if (!r) byRun.set(run, (r = { tokens: 0, costUsd: 0 }));
+  return r;
+}
 const bySession = new Map<string, Reserved>();
 const rootOf = (id: string) => id.replace(/(?:-sub(?:-\d+)?)+$/, '');
 const add = (m: Map<string, Reserved>, k: string, r: Reserved, sign: 1 | -1) => {
@@ -153,6 +189,30 @@ export function estimateCall(profile: ModelProfile, req: { messages: Parameters<
   return { promptTokens, maxOutputTokens, tokens: promptTokens + maxOutputTokens, costUsd: cost({ promptTokens, completionTokens: maxOutputTokens }, profile) };
 }
 
+/** T391 round 3: the largest output a proxied request's own limit is taken at (a larger or unparsable number is this) */
+export const MAX_OUTPUT_RESERVE = 1_000_000;
+/** the output reserved for a proxied request that names no limit and a profile that has none */
+export const DEFAULT_OUTPUT_RESERVE = 8192;
+
+/**
+ * T391 round 3: the worst-case output of a request an external program sends through a metering proxy, for its
+ * reservation: the limit the request names (OpenAI max_tokens / max_completion_tokens, Responses max_output_tokens,
+ * Ollama options.num_predict), else the profile's maxOutputTokens, else DEFAULT_OUTPUT_RESERVE; at least 1 and at
+ * most MAX_OUTPUT_RESERVE (the upstream may honour a larger request, so the request's own number is not cut to the
+ * profile's: that would let N concurrent calls each reserve less than they may use).
+ */
+export function requestOutputTokens(body: Record<string, unknown> | undefined, profile: Pick<ModelProfile, 'maxOutputTokens'>): number {
+  const opts = body?.options as Record<string, unknown> | undefined;
+  for (const v of [body?.max_tokens, body?.max_completion_tokens, body?.max_output_tokens, opts?.num_predict]) {
+    if (v === undefined || v === null) continue;
+    const n = Number(v);
+    // Ollama's num_predict -1 / -2 mean "until the context is full": the most, not nothing
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.ceil(n), MAX_OUTPUT_RESERVE) : MAX_OUTPUT_RESERVE;
+  }
+  const p = profile.maxOutputTokens;
+  return typeof p === 'number' && Number.isFinite(p) && p > 0 ? Math.min(Math.ceil(p), MAX_OUTPUT_RESERVE) : DEFAULT_OUTPUT_RESERVE;
+}
+
 export interface Ticket {
   scope: AdmissionScope;
   est: CallEstimate;
@@ -169,7 +229,7 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
   if (!scope) return undefined;
   // v1.2 N18/N34: shared budgets (inherited run budget, workflow, team) are checked even without a C7 policy
   const pools = scope.pools ?? [];
-  if (!policy && !pools.length) return undefined;
+  if (!policy && !pools.length && !scope.run) return undefined;
   const est = estimateCall(profile, req, policy?.cost ?? (() => 0));
   const checkPools = () => {
     for (const p of pools) {
@@ -177,19 +237,27 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
       if (why) refuse(why);
     }
   };
-  if (!policy) {
-    checkPools();
-    for (const p of pools) addTo(p.reserved, est, 1);
-    return { scope, est, released: false };
-  }
-  // the enclosing run's own budget (agent.maxCostUsd / agent.maxTokens)
+  // T012: the enclosing run's own budget is checked whether or not a limits policy is registered
+  // T391 round 3: against what it has spent PLUS what its in-flight calls hold (spent moves only when a call settles,
+  // so N concurrent calls were each admitted against the same unspent budget)
   if (scope.run) {
     const spent = scope.run.spent();
+    const held = runHeld(scope.run);
     const c = limitState(scope.run.maxCostUsd);
     const t = limitState(scope.run.maxTokens);
+    const inFlight = (what: string) => (what ? `, and calls in flight hold up to ${what}` : '');
     if (c === 'exhausted' || t === 'exhausted') refuse('Stopped before the model call: the run budget is exhausted (agent.maxCostUsd / agent.maxTokens is 0).');
-    if (c === 'limited' && est.costUsd > 0 && spent.costUsd + est.costUsd > scope.run.maxCostUsd!) refuse(`Stopped before the model call: it could cost up to $${est.costUsd.toFixed(4)} and this run has spent $${spent.costUsd.toFixed(4)} of its $${scope.run.maxCostUsd!.toFixed(4)} budget (agent.maxCostUsd).`);
-    if (t === 'limited' && spent.tokens + est.tokens > scope.run.maxTokens!) refuse(`Stopped before the model call: it could use up to ${est.tokens} tokens and this run has used ${spent.tokens} of its ${scope.run.maxTokens} (agent.maxTokens).`);
+    if (c === 'limited' && est.costUsd > 0 && spent.costUsd + held.costUsd + est.costUsd > scope.run.maxCostUsd!) refuse(`Stopped before the model call: it could cost up to $${est.costUsd.toFixed(4)} and this run has spent $${spent.costUsd.toFixed(4)} of its $${scope.run.maxCostUsd!.toFixed(4)} budget (agent.maxCostUsd)${inFlight(held.costUsd > 0 ? `$${held.costUsd.toFixed(4)}` : '')}.`);
+    if (t === 'limited' && spent.tokens + held.tokens + est.tokens > scope.run.maxTokens!) refuse(`Stopped before the model call: it could use up to ${est.tokens} tokens and this run has used ${spent.tokens} of its ${scope.run.maxTokens} (agent.maxTokens)${inFlight(held.tokens > 0 ? `${held.tokens} tokens` : '')}.`);
+  }
+  const hold = () => {
+    if (scope.run) addTo(runHeld(scope.run), est, 1);
+    for (const p of pools) addTo(p.reserved, est, 1);
+  };
+  if (!policy) {
+    checkPools();
+    hold();
+    return { scope, est, released: false };
   }
   const home = scope.config.homeDir;
   const root = rootOf(scope.sessionId);
@@ -199,7 +267,7 @@ export function admitCall(profile: ModelProfile, req: { messages: Parameters<typ
   checkPools();
   add(byDay, home, est, 1);
   add(bySession, root, est, 1);
-  for (const p of pools) addTo(p.reserved, est, 1);
+  hold();
   return { scope, est, released: false };
 }
 
@@ -212,6 +280,8 @@ function addTo(r: Reserved, by: Reserved, sign: 1 | -1): void {
 export function settleCall(t: Ticket | undefined, usage: Usage | undefined, model: string, profile: ModelProfile): void {
   if (!t || t.released) return;
   t.released = true;
+  // T391 round 3: the run gives back the reservation (its spent() records the actual usage)
+  if (t.scope.run) addTo(runHeld(t.scope.run), t.est, -1);
   // v1.2 N18/N34: pools give back the reservation and keep the actual usage
   for (const p of t.scope.pools ?? []) {
     addTo(p.reserved, t.est, -1);
@@ -244,7 +314,10 @@ export type RawTicket =
     }
   | { ok: false; reason: string };
 /** Admit one raw /completions request (not made through LLMClient): prompt text, output limit, model. */
-export type AdmitHook = (promptText: string, maxTokens: number, model: string) => RawTicket;
+export type AdmitHook = ((promptText: string, maxTokens: number, model: string) => RawTicket) & {
+  /** T127: await before calling the hook (bounded): fetches what the synchronous check needs, such as the org answer for a new day */
+  prepare?: () => Promise<void>;
+};
 
 /**
  * v1.1 R4 (batch 3): admission for requests that bypass LLMClient (VS Code autocomplete / FIM and
@@ -255,11 +328,12 @@ export type AdmitHook = (promptText: string, maxTokens: number, model: string) =
  * whichever copy of the extension code calls it.
  */
 export function rawAdmission(config: HarnessConfig, o: { kind: string; role: string; sessionId?: string; pricing?: ModelProfile['pricing'] }): AdmitHook {
-  return (promptText, maxTokens, model) => {
+  const scopeOf = (): AdmissionScope => ({ config, sessionId: o.sessionId ?? `vscode-${o.kind}`, depth: 0, kind: o.kind, role: o.role });
+  const hook: AdmitHook = (promptText, maxTokens, model) => {
     const profile = { model, maxOutputTokens: maxTokens, pricing: o.pricing } as ModelProfile;
     let ticket: Ticket | undefined;
     try {
-      ticket = withAdmissionScope({ config, sessionId: o.sessionId ?? `vscode-${o.kind}`, depth: 0, kind: o.kind, role: o.role }, () =>
+      ticket = withAdmissionScope(scopeOf(), () =>
         admitCall(profile, { messages: [{ role: 'user', content: promptText }], maxTokens }, (m) => {
           throw new Error(m);
         }),
@@ -277,4 +351,6 @@ export function rawAdmission(config: HarnessConfig, o: { kind: string; role: str
       cancelled: () => settleCall(ticket, { promptTokens: estimateTokens(promptText), completionTokens: 0, estimated: true }, model, profile),
     };
   };
+  hook.prepare = () => prepareAdmission(scopeOf());
+  return hook;
 }

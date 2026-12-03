@@ -49,11 +49,9 @@ export function clearNavCache(): void {
 export function maskNonCode(text: string, lang: Lang): string {
   const blank = (m: string) => m.replace(/[^\n]/g, ' ');
   // one pass, leftmost match wins, so `//` inside a string and quotes inside comments are handled
-  const parts = [String.raw`\/\*[\s\S]*?\*\/`, lang === 'py' ? String.raw`"""[\s\S]*?"""|'''[\s\S]*?'''` : '', String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`, lang === 'ts' ? String.raw`\x60(?:[^\x60\\]|\\[\s\S])*\x60` : '', lang === 'py' || lang === 'rb' ? '#.*' : String.raw`\/\/.*`].filter(Boolean);
-  return text.replace(new RegExp(parts.join('|'), 'g'), (m) => {
-    if (lang === 'rs' && /^'/.test(m) && m.length > 3 && !m.endsWith("'")) return m; // lifetimes
-    return blank(m);
-  });
+  const parts = [String.raw`\/\*[\s\S]*?\*\/`, lang === 'py' ? String.raw`"""[\s\S]*?"""|'''[\s\S]*?'''` : '', (lang === 'rs' ? String.raw`"(?:[^"\\\n]|\\.)*"|'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'` : String.raw`"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`), lang === 'ts' ? String.raw`\x60(?:[^\x60\\]|\\[\s\S])*\x60` : '', lang === 'py' || lang === 'rb' ? '#.*' : String.raw`\/\/.*`].filter(Boolean);
+  // Rust: only real char literals ('a', '\n', '\u{..}') are strings; a lifetime ('a) must not open one (T112)
+  return text.replace(new RegExp(parts.join('|'), 'g'), blank);
 }
 
 async function load(workspace: string, rel: string): Promise<FileSyms | undefined> {
@@ -117,8 +115,11 @@ export function identifierAt(lineText: string, col?: number): string | undefined
 
 const FAMILY: Record<Lang, string> = { ts: 'ts', py: 'py', go: 'go', rs: 'rs', java: 'java', rb: 'rb', c: 'c', php: 'php' };
 
+/** Escape every regex metacharacter of a model-supplied name (T149). */
+export const escapeRe = (x: string): string => x.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+
 function nameRe(name: string, qualified = false): RegExp {
-  const n = name.replace(/[$]/g, '\\$');
+  const n = escapeRe(name);
   return qualified ? new RegExp(`(?:\\.|::)\\s*(${n})(?![\\w$])`, 'g') : new RegExp(`(?<![\\w$])(${n})(?![\\w$])`, 'g');
 }
 
@@ -129,9 +130,10 @@ function imports(f: FileSyms, name: string, from: FileSyms): boolean {
     const pkg = /^\s*package\s+([\w.]+)/m.exec(from.text)?.[1];
     if (pkg && new RegExp(`^\\s*package\\s+${pkg.replace(/\./g, '\\.')}\\s*;`, 'm').test(f.text)) return true;
   }
-  const re = nameRe(name);
+  // T115: the import must name the module that holds the definition (its file basename), not merely mention the identifier
   const base = path.posix.basename(from.rel).replace(/\.[^.]+$/, '');
-  return f.lines.some((l, i) => /^\s*(import|from|use|require|export\s+(\*|\{)|const\s.*=\s*require\()|\brequire\(/.test(l) && ((re.lastIndex = 0), re.test(f.code[i]) || l.includes(base)));
+  const mod = new RegExp(`(?:^|[\\s/.'"\`:])${escapeRe(base)}(?:$|[\\s/.'"\`;:,})])`);
+  return f.lines.some((l) => /^\s*(import|from|use|require|export\s+(\*|\{)|const\s.*=\s*require\()|\brequire\(/.test(l) && mod.test(l));
 }
 
 export interface ResolvedDef {

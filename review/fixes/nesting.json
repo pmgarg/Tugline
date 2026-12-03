@@ -1,0 +1,113 @@
+{
+  "F021": {
+    "status": "fixed",
+    "files": ["src/core/agent/nesting.ts", "src/core/agent/agent.ts", "src/core/agent/workflow/clamp.ts", "src/core/agent/workflow/settings.ts", "src/core/config.ts", "test/workflow.test.ts", "test/teams.test.ts", "test/parity/parity.test.ts", "docs/USER_GUIDE.md", "docs/DESIGN.md"],
+    "tests": [
+      "test/nesting.test.ts::F021: agent.maxSubagentDepth defaults to 3",
+      "test/nesting.test.ts::F021: token budgets are reserved per call in every ancestor pool",
+      "test/nesting.test.ts::F021: tool calls and wall time are pools too",
+      "test/nesting.test.ts::F021: agent.maxToolCalls is carved for the whole subtree",
+      "test/nesting.test.ts::F021: agent.maxWallTimeMs stops the run and every level under it",
+      "test/nesting.test.ts::F021: a child never gets more turns than its parent has left",
+      "test/nesting.test.ts::F021: taint read at depth 3 flows up to the root",
+      "test/nesting.test.ts::F021: the cost limit (maxCostUsd) is reserved per call in every ancestor pool down to depth 3",
+      "test/nesting.test.ts::F021: agent.maxCostUsd is carved down to depth 3 in a real run",
+      "test/nesting.test.ts::F021: agent.maxCostUsd is shared by parallel siblings at depth 2 and their children at depth 3",
+      "test/workflow.test.ts::N18 AC1 / F021: a depth-3 chain runs and its stats merge into the root",
+      "test/parity/parity.test.ts::bar: nested subagents (depth > 1) with S2 narrowing and inherited budgets"
+    ],
+    "note": "agent.maxSubagentDepth (default 3, clamped 1..5; the legacy agent.maxDepth still counts, the lower wins) bounds nesting in Agent.spawnChild; config.ts clampAgentLimitsLayer (in clampProjectLayer and noProjectLoosening) lets a project only lower it and agent.maxToolCalls / agent.maxWallTimeMs. Budgets are carved from what the parent has left: tokens/cost through the existing BudgetPools (worst case reserved in every ancestor pool per call; agent definitions may cap maxTokens/maxCostUsd), tool calls and wall time through new WorkPools (nesting.ts: charged to every level synchronously, refused when out; the earliest deadline aborts that agent's subtree only and ends as a budget stop), turns = min(config, definition, parent's turns left). Taint flows down at spawn and to running children, and up; abort cascades through activeChildren; results flow up as before. The in-product reviewer stays root-only. The depth refusal text is actionable (do it yourself; the user can raise the limit up to 5)."
+  },
+  "F022": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "src/core/agent/nesting.ts", "test/nesting.test.ts", "test/verify-security-scratch.test.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022: bash excluded at the root is unreachable at depth 3",
+      "test/nesting.test.ts::F022: at depth 2 and 3 a child keeps the root plan mode",
+      "test/nesting.test.ts::F022: a depth-3 ask reaches the human",
+      "test/nesting.test.ts::F022: budget exhaustion at depth 3 stops only that branch",
+      "test/nesting.test.ts::F022: aborting the root cancels every level",
+      "test/nesting.test.ts::F024: no child is offered worktree_merge",
+      "test/nesting.test.ts::F022: at depth 1-3 a child asking for bash, web_fetch, worktree_merge, bypassPermissions",
+      "test/nesting.test.ts::F022: at depth 2 and 3 the sandbox allowlist only narrows",
+      "test/nesting.test.ts::F022/T430: at depth 2 and 3 a child never gets a writable path its parent lacks",
+      "test/nesting.test.ts::F022: under a worktree-isolated parent, children at depth 2 and 3 stay isolated",
+      "test/nesting.test.ts::F022: the spawnChild backstop refuses a depth-2 or depth-3 child whose sandbox allowlist is wider",
+      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider",
+      "test/nesting.test.ts::F022: the spawnChild backstop refuses a depth-2 or depth-3 child of a worktree-isolated parent",
+      "test/nesting.test.ts::F022: a depth-3 child that the backstop refuses (wider allowlist, lost isolation) is refused through task, workflow_run and team_create",
+      "test/nesting.test.ts::F022 [bwrap]: at depth 3 through task, workflow_run and team_create",
+      "test/nesting.test.ts::F022 [bwrap]: under a root with no network"
+    ],
+    "note": "Every level is narrowed to its parent (tools = type set ∩ request ∩ parent baseToolNames, which already exclude --allowed-tools/--exclude-tools, outright denies and disallowedTools; mode by the S2 partial order; roots, write globs, domains, profile, hooks clamped and journaled). The R13 backstop (broaderThan) now also refuses a child whose sandbox domain allowlist is wider than the parent's or that would lose the parent's worktree isolation. No child gets worktree_merge. Approvals only reach the human through the root UI; a child's own text or plan exit never approves anything (headless: denial). Depth beyond the cap is a typed depth_limit refusal with an actionable message. Tested at depth 2 and 3 through task, workflow_run and team_create. Network, writable paths and isolation (1.8 test gaps): spawnChild narrowing of the allowlist (a parent without network gives none), write globs and extra directories (policy and the sandbox config, T430) and worktree isolation at depth 2/3; the backstop's domain, invalid-settings and isolation checks tested directly by tampering with the child Agent.create receives, at depth 2 and 3 and through task/workflow_run/team_create (network mode and writable directories added to it, T431); under real bwrap a depth-3 child (task with a worktree, workflow item narrowed to extra/sub, team member) reaches the allowlisted host but not 127.0.0.1, writes nothing outside, not the main checkout under a worktree ancestor and not the part of extra it was narrowed out of; a root with no network gives a depth-2 workflow item and its child none. The reviewer's HOLDS F022 probe is promoted."
+  },
+  "T430": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022/T430: at depth 2 and 3 a child never gets a writable path its parent lacks",
+      "test/nesting.test.ts::F022 [bwrap]: at depth 3 through task, workflow_run and team_create"
+    ],
+    "note": "spawnChild now gives the child config the narrowed permissions.additionalDirectories of its policy (policyFor narrows roots; the config kept the parent's list, and the sandbox's writableDirs and the shell's cwd roots read the config). Both tests fail on the old code: the config test (d2 keeps the whole extra directory) and, under real bwrap, B3 (depth 3 under a workflow item narrowed to extra/sub) wrote extra/other through a script"
+  },
+  "T431": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "test/nesting.test.ts", "src/core/sandbox/narrows.ts", "src/core/sandbox/proxy.ts", "src/core/agent/workflow/clamp.ts"],
+    "tests": [
+      "test/nesting.test.ts::F022/T431: the spawnChild backstop also refuses a depth-2 or depth-3 child whose network mode is wider",
+      "test/nesting.test.ts::T464: the spawnChild backstop compares every sandbox and shell security setting",
+      "test/verify-security-2-scratch.test.ts::FIXED (T464) T431",
+      "test/nesting.test.ts::T431/T464 round 3: hostEntryWithin covers a child host-list entry",
+      "test/nesting.test.ts::T431/T464 round 3: the spawnChild backstop refuses a depth-2 or depth-3 child whose config drops protected paths",
+      "test/verify-sec3-scratch.test.ts::FIXED T464/F022"
+    ],
+    "note": "the R13 backstop after Agent.create now also refuses a child whose network mode (none < proxy < host, sandbox.network 'auto' resolved by the allowlist) is wider than the parent's, and one whose sandbox-writable directories (config permissions.additionalDirectories) are not inside the parent's policy directories (real paths). The test tampers with the options Agent.create receives at depth 2 and 3 (simulating a regression in the narrowing) and fails on the old code. round 2 (v18-security-2): sandbox.allowWrite, sandbox.filesystem, the runner (shell.sandbox none), readOnlyPaths and the other sandbox fields were not compared; T464 compares every one with an only-narrows rule. round 3 (v18-security-3): the allowlist comparison ignored ports (matchDomain without a port skips the port check), so `api.example.org` (every port) under a parent limited to `api.example.org:443` started. It moved from agent.ts into sandboxWidenings and uses hostEntryWithin (sandbox/proxy.ts): a child entry is covered only by a parent entry that admits every host AND port it does (a parent port covers only that port; `*` only under `*`; `*.x`, `.x` and apex semantics per list). The same defect was in the narrowing itself: clampChild granted a port-less request under a port-limited parent; it now uses hostEntryWithin too (the request is cut and the clamp reported)."
+  },
+  "T432": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/writeScope.ts", "src/core/sandbox/index.ts", "src/core/sandbox/landlock.ts", "src/core/tools/shell.ts", "src/core/agent/agent.ts", "src/core/docs/sync.ts", "test/sandbox-writescope.test.ts", "test/fixtures/sandbox-writescope/w.js", "src/core/sandbox/settings.ts", "docs/DESIGN.md"],
+    "tests": ["test/sandbox-writescope.test.ts::T432: scopeTargets derives each glob", "test/sandbox-writescope.test.ts::T432: resolveWriteScope maps globs to existing real paths inside the workspace", "test/sandbox-writescope.test.ts::T432: writeScopeOf: the config carries a fixed list or a live view of the policy", "test/sandbox-writescope.test.ts::T432 [args]: bwrap binds the workspace read-only and re-binds the scope after it", "test/sandbox-writescope.test.ts::T432 [args]: worktree isolation composes with a write scope", "test/sandbox-writescope.test.ts::T432/T435 [profile]: Seatbelt denies writes to a scoped or read-only workspace", "test/sandbox-writescope.test.ts::T432/T435 [spec]: Landlock grants write only to the scope inside the workspace", "test/sandbox-writescope.test.ts::T432 [args]: per-command containers mount the workspace read-only and the scope writable", "test/sandbox-writescope.test.ts::T432 [wrapper]: the sandbox wrapper of a scoped config confines the workspace", "test/sandbox-writescope.test.ts::T432 [bwrap]: a child narrowed by roots [\"sub\"] writes sub/ through `node w.js`", "test/sandbox-writescope.test.ts::T432 [bwrap]: an agent at the root with permissions.writeOnly is confined the same way", "test/sandbox-writescope.test.ts::T432 [bwrap]: a worktree-isolated child narrowed by roots writes only its scope", "test/sandbox-writescope.test.ts::commands may write only the documentation paths (docs/, README.md", "test/sandbox-writescope.test.ts::T432/T435 round 3 [spec]: every writable and read-only path is compared and granted as its real path", "test/sandbox-writescope.test.ts::T432/T435 round 3 [landlock]: under real Landlock", "test/sandbox-writescope.test.ts::T432/T435 round 3 [bwrap]: under bwrap the same", "test/verify-sec3-scratch.test.ts::FIXED T435/T432 [landlock]"],
+    "note": "the config now carries the write scope (withWriteScope: a live view of the child's policy from spawnChild, docs.sync.writeOnly for doc-sync; permissions.writeOnly in config for a root agent; writeScopeOf intersects them). At each spawn the sandbox resolves it to the globs' longest literal directories (plus existing top-level files for *.md-style and literal-file globs) and keeps the workspace read-only except those: bwrap ro-binds the workspace and re-binds the scope after the isolation binds (protected paths and placeholders after it, read-only), Landlock grants only the scope, Seatbelt denies the workspace and re-allows the scope, docker/podman mount :ro plus the scope. A leading-wildcard or negated glob is not narrowable: policy only, with a warning; runner none: policy only (documented). The spawnChild backstop refuses a child whose policy scope its config does not carry. Under real bwrap the end-to-end tests fail on the old code: depth-1/2 children narrowed to sub/ and the root with writeOnly sub/** wrote the top level and sibling/, the doc-sync agent's commands wrote src/ and new top-level files round 3 (v18-security-3): writableDirs kept sandbox.allowWrite unresolved and the Landlock split was lexical, so an allowWrite entry reaching the workspace's parent through a symlink was granted whole under real Landlock (ABI 7 here): a writeOnly sub/** command wrote other/x.txt. Every writable and read-only path is now resolved before it is compared, split or bound (settings.ts realPathOf: realpath, or the deepest existing ancestor's real path plus the rest; sandbox/index.ts realOr uses it everywhere, writableDirs returns real paths, landlockSpec resolves workspace, writable and denyRead itself for any caller, Seatbelt denies a read-only path at its real target too). Tested under real Landlock and real bwrap with cwd paths and the link path; the old code fails all three new tests."
+  },
+  "T433": {
+    "status": "deferred",
+    "note": "a policy semantics change (writeOnly would have to cover only workspace paths while the reviewer/verifier writeOnly [] must still forbid everything); it fails closed (file-tool writes refused), so it is recorded and left for the owner of the policy. The sandbox follows T430: a non-empty scope keeps the narrowed extra directories writable to commands, writeOnly [] drops them"
+  },
+  "T434": {
+    "status": "fixed",
+    "files": ["src/core/docs/register.ts", "test/sandbox-writescope.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T434/T436: a child keeps a write scope narrower than its parent"],
+    "note": "ws12-write-only now only narrows (an existing policy scope keeps the globs within the config's list, globWithin) and honours an empty list; the test fails on the old code (the child narrowed to sub/** got ['sub/**','docs/**'] back at run start)"
+  },
+  "T435": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/index.ts", "src/core/sandbox/landlock.ts", "test/sandbox-writescope.test.ts", "test/safety-sandbox-n36.test.ts", "src/core/sandbox/settings.ts", "test/verify-sec3-scratch.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T432/T435 [profile]: Seatbelt denies writes to a scoped or read-only workspace", "test/sandbox-writescope.test.ts::T432/T435 [spec]: Landlock grants write only to the scope inside the workspace", "test/sandbox-writescope.test.ts::T432/T435 round 3 [spec]: every writable and read-only path is compared and granted as its real path", "test/sandbox-writescope.test.ts::T432/T435 round 3 [landlock]: under real Landlock", "test/sandbox-writescope.test.ts::T432/T435 round 3 [bwrap]: under bwrap the same", "test/verify-sec3-scratch.test.ts::FIXED T435/T432 [landlock]"],
+    "note": "the same code path as T432: Seatbelt adds (deny file-write* (subpath ws)) after every allow for a read-only or scoped workspace; Landlock splits writable directories around the workspace and drops those inside it. Both tests fail on the old code; the N36 Seatbelt unit test now expects the deny round 3 (v18-security-3): the read-only workspace variant of the same lexical split (a symlinked containing allowWrite made sandbox.filesystem read-only writable under Landlock: top.txt) is closed by resolving every writable/read-only path to its real path first (see T432 round 3), for Landlock, bwrap and Seatbelt alike; the bwrap half the review saw as holding was writable through the link path (T480)."
+  },
+  "T436": {
+    "status": "fixed",
+    "files": ["src/core/permissions/authority.ts", "src/core/agent/agent.ts", "src/core/docs/register.ts", "src/core/sandbox/writeScope.ts", "test/sandbox-writescope.test.ts"],
+    "tests": ["test/sandbox-writescope.test.ts::T434/T436: a child keeps a write scope narrower than its parent", "test/sandbox-writescope.test.ts::T432 [bwrap]: a child narrowed by roots [\"sub\"] writes sub/ through `node w.js`"],
+    "note": "globWithin (a glob is within a parent's <literal dir>/** or **, else only an equal glob) replaces string equality in policyFor, broaderThan, ws12-write-only and writeScopeOf; the depth-2 child narrowed to sub/deep had writeOnly [] (found by the T432 end-to-end test, D2)"
+  },
+  "T464": {
+    "status": "fixed",
+    "files": ["src/core/sandbox/narrows.ts", "src/core/agent/agent.ts", "test/nesting.test.ts", "test/verify-security-2-scratch.test.ts", "src/core/sandbox/proxy.ts", "src/core/agent/workflow/clamp.ts", "test/verify-sec3-scratch.test.ts", "docs/DESIGN.md"],
+    "tests": ["test/nesting.test.ts::T464: the spawnChild backstop compares every sandbox and shell security setting", "test/verify-security-2-scratch.test.ts::FIXED (T464) T431", "test/nesting.test.ts::T431/T464 round 3: the spawnChild backstop refuses a depth-2 or depth-3 child whose config drops protected paths", "test/nesting.test.ts::T431/T464 round 3: hostEntryWithin covers a child host-list entry", "test/verify-sec3-scratch.test.ts::FIXED T464/F022"],
+    "note": "sandbox/narrows.ts sandboxWidenings compares every sandbox and shell security setting of the child config with the parent's, each with an order: runner strength (none < auto < landlock < bwrap = seatbelt < docker = podman) as configured and as resolved on this machine, the sandbox requirement, filesystem (read-only < workspace-write), allowWrite (each inside one of the parent's, real paths), readOnlyPaths and the resolved denyRead (supersets), the write scope (kept, globs within the parent's), unixSockets, upstreamProxy/upstreamConnect, session container, Seatbelt profile and macosSeatbelt, landlock.maxAbi, shell processLifetime, dockerNetwork, allowlist mode and list, scrubEnv; invalid child settings too. spawnChild's backstop refuses on any of them, after the existing domain, network-mode, writable-directory, isolation and write-scope checks. The test tampers with the depth-2 and depth-3 options (the T431 method) for 22 settings and checks 5 narrowing tampers still start; it fails on the old code (every tamper started except the T432 scope ones). round 3 (v18-security-3): sandboxWidenings now also compares the config's permissions.protectedPaths (bwrap, Landlock and Seatbelt mount them read-only from the config; the child keeps every parent entry: a child with protectedPaths [] used to start and wrote tests/a.test.ts under real bwrap), and every host list entry by entry with ports: sandbox.allowDomains (resolved with its preset), web.allowHosts (web_fetch / browser SSRF allow list: ['*'] used to start) and browser.attachedAllowDomains. 9 tampers at depth 2 and 3 are refused by name and 4 narrowing ones start; the reviewer's real-bwrap probe passes."
+  },
+  "T480": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "src/core/sandbox/settings.ts",
+      "test/sandbox-writescope.test.ts"
+    ],
+    "tests": [
+      "test/sandbox-writescope.test.ts::T432/T435 round 3 [bwrap]: under bwrap the same",
+      "test/sandbox-writescope.test.ts::T432/T435 round 3 [spec]: every writable and read-only path is compared and granted as its real path"
+    ],
+    "note": "found while fixing T432/T435 round 3: with sandbox.allowWrite ['<tmp>/link'] (link -> the workspace's parent) bwrap bound the parent rw AT /tmp/link, a second path to the workspace that the read-only workspace bind at its real path did not cover: a writeOnly sub/** command wrote <link>/ws/other/y.txt and a read-only workspace <link>/ws/top2.txt. writableDirs now returns real paths, so bwrap binds the target (where the workspace's read-only bind lies on top) and never the link; the [bwrap] test fails on the old code (both writes) and passes now."
+  }
+}

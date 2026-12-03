@@ -1,6 +1,6 @@
 {
   "name": "tugline",
-  "version": "1.6.0",
+  "version": "1.8.0",
   "description": "Tugline: a coding agent that runs on any OpenAI-compatible model (local, company-hosted or cloud), with an OS sandbox, reviewable edits and runs verified by your own tests.",
   "license": "MIT",
   "type": "module",
@@ -29,7 +29,13 @@
     "cli": "node --import tsx src/cli/main.ts",
     "vscode:build": "cd vscode && npm run build",
     "vscode:package": "cd vscode && npm run package",
-    "test:serial": "node scripts/run-tests.mjs --serial"
+    "bench:latency": "node --import tsx scripts/bench-latency.mts",
+    "test:serial": "node scripts/run-tests.mjs --serial",
+    "review": "node review/check.mjs",
+    "fuzz:shell": "node --import tsx scripts/fuzz/cli.ts",
+    "typecheck:fuzz": "tsc -p scripts/fuzz/tsconfig.json",
+    "sdk:java": "node scripts/sdk-java.mjs",
+    "redteam": "node --import tsx evals/redteam/run.mts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",

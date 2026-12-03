@@ -1,0 +1,114 @@
+{
+  "T014": {
+    "note": "/fork's Agent.create now passes mcp: !--no-mcp, roleOverride and toolFilter like the first agent (main.ts:732 vs 1087). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T015": {
+    "note": "REPL slash context gets ask() (next typed line, choices shown), so /directory add can confirm. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T016": {
+    "note": "parseArgs splits at the first '=', and a boolean flag given =false/0/no/off is false. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T017": {
+    "note": "help has one --yolo line, describing --mode yolo; the wrong 'same as --mode auto' line is gone.",
+    "verdict": "confirmed"
+  },
+  "T018": {
+    "note": "tug setup writes to defaultConfig().homeDir (honours --home / TUG_HOME). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T019": {
+    "note": "summarizeArgs removed (no references); the (no skills) / (no MCP servers) fallbacks now apply to the joined text.",
+    "verdict": "confirmed"
+  },
+  "T020": {
+    "note": "only --scope/--source/--select take a value, so --json codex keeps codex. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T021": {
+    "note": "header says tug; runtime log is logs/tug.log; no 'oh.log' left in src, docs or test.",
+    "verdict": "confirmed"
+  },
+  "T023": {
+    "note": "saveTask re-reads the ledger and keeps a cancelled state and cancelled items unless force (start/retry); the end of a run reloads the state before its forced save. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T024": {
+    "note": "ledger records the pid; retry marks running items of a dead process failed and retries them, refuses while the owner is alive (pid reuse only makes it refuse). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T026": {
+    "note": "--mode values from PERMISSION_MODES (yolo), plus --no-system-ca, --server, --token and other missing flags. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T027": {
+    "note": "branch taken only from a 'committed on branch' note (committedBranch). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T029": {
+    "note": "clampChild treats default as ask; only unknown names get the unknown-mode reason. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T030": {
+    "note": "Team.create with a missing/unreadable team.json gives a typed invalid_spec refusal. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T033": {
+    "note": "stale lock removed only when inode and mtime still match the one judged stale (journal.ts pattern). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T034": {
+    "note": "lock is <team dir>/board.lock holding pid@host; another host's pid is not judged (only the 30 s age). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T057": {
+    "note": "the duplicate /permissions and /tasks registrations in cli/slash.ts are gone; only the full core commands are registered in any import order. Tests fail on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T060": {
+    "note": "non-numeric agent.repoMapWaitMs falls back to 3000. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T061": {
+    "note": "behaviour kept on purpose (user wins on a same-name server: fail closed) and the header and USER_GUIDE now say so, and list permissions.ask for untrusted projects. The pin test passes on 1.6.1 too, which is expected for a docs fix.",
+    "verdict": "confirmed"
+  },
+  "T062": {
+    "note": "Round 2: checkLayerShape rejects non-array allow/deny/ask/protectedPaths. Probed with trustProjectConfig: project or config.local allow \"*\", \"bash(*)\", {0:\"*\"}, [1,\"*\"], [[\"*\"]] -> user's [\"grep\"] kept, bash rm -rf src still asks, a note in trust.ignored; deny/protectedPaths strings ignored; user or override allow \"*\" is a clear config error. Array allow is unioned (test fails on 1.6.1).",
+    "verdict": "confirmed"
+  },
+  "T063": {
+    "note": "default protectedPaths are re-added after every layer and override: user [] , trusted project [], override list, string value all keep .git/**; with a trusted project allow rule edit_file(.git/**) a write to .git/config is still denied (1.6.1 dropped .git/** and only asked). Pre-existing, not from this fix: \"permissions\": null in any config file crashes loadConfig with a raw TypeError.",
+    "verdict": "confirmed"
+  },
+  "T064": {
+    "note": "env model vars are applied to overrides.profile when given, else cfg.profile. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T065": {
+    "note": "config.ts header lists .mcp.json, env, overrides, plugins and managed policy, and the restrictive-list rules.",
+    "verdict": "confirmed"
+  },
+  "T083": {
+    "note": "Round 2: startReady no longer counts started cards twice. Probe with five ready cards: maxParallel 1/2/3 -> starts exactly 1/2/3; a second startReady starts 0; a manual start while full is refused. The `start a b c d e` test still fails on 1.6.1; the new startReady test guards the round-1 regression (it passes on 1.6.1, which had no such bug).",
+    "verdict": "confirmed"
+  },
+  "T084": {
+    "note": "board parse splits at the first '=' and false/0/no/off booleans are false. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T085": {
+    "note": "worktree.ts git() goes through safeGit. Probe repo with core.fsmonitor, filter clean/smudge, diff textconv/command, merge driver, core.pager, hooksPath in .git/config: createWorktree, finishWorktree, mergeWorktreeBranch ran none (1.6.1 ran smudge x2, clean x4, then clean/smudge on merge); board add/start/diff/conflicts/merge also ran none.",
+    "verdict": "confirmed"
+  },
+  "T086": {
+    "note": "project verifyBeforeMerge false/0/null in config.json or config.local.json, trusted or with trustProjectConfig, is dropped (effective true); worktree: false / string / [] / wrong-case key all leave it true; user config can still turn it off. 1.6.1 let false/0/null through.",
+    "verdict": "confirmed"
+  },
+  "T332": {
+    "note": "Probed null/string/array for permissions, shell, agent, web, profiles, mcpServers, skills, and a top-level null/array/string file: project layers drop the section with a note, user file and overrides give 'config: \"permissions\" in <file> must be an object, not null'; worktree/sandbox null and .mcp.json null / mcpServers \"x\" / a null server load without a crash. No raw TypeError anywhere. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  }
+}

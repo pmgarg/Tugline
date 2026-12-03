@@ -3,6 +3,7 @@
  * HarnessConfigExtensions so config.ts is not edited; defaults live here.
  */
 import type { HarnessConfig } from '../config.js';
+import { roleProfile } from '../context/settings.js';
 
 export type EditFormat = 'auto' | 'replace' | 'apply_patch' | 'whole';
 
@@ -48,7 +49,12 @@ declare module '../types.js' {
 
 export function editConfig(cfg: Pick<HarnessConfig, 'edit'> | undefined): EditConfig {
   const out = { ...DEFAULT_EDIT, ...(cfg?.edit ?? {}) };
-  // D10 routing.editor names the apply model when edit.applyModel is not set explicitly.
-  if (!out.applyModel) out.applyModel = (cfg as { routing?: { editor?: string } } | undefined)?.routing?.editor;
+  // D10 routing.editor names the apply model when edit.applyModel is not set. F014: both resolve through ROLE_TABLE
+  // (roleProfile 'editor'), so a setting that names no configured profile is skipped like `tug doctor` shows it; the
+  // apply model stays off unless one of them names a profile that exists (the main-profile fallback is not an opt-in).
+  if (out.applyModel || (cfg as { routing?: { editor?: string } } | undefined)?.routing?.editor) {
+    const r = roleProfile(cfg as HarnessConfig, 'editor');
+    out.applyModel = r.source === 'main profile' ? undefined : r.profile;
+  }
   return out;
 }

@@ -35,6 +35,14 @@ async function runCalls(ws: string, calls: { name: string; arguments: Record<str
   return { r, events, results, srv, cfg };
 }
 const bash = (command: string, extra: Record<string, unknown> = {}) => ({ name: 'bash', arguments: { command, ...extra } });
+/** Policy round 5: `git config core.fsmonitor …` (a command-valued key) is unknown to the static check, which now asks;
+ * the attacks that test the dynamic guard run from a script, which the static check does not read (a documented limit). */
+let scriptN = 0;
+const viaScript = (ws: string, code: string) => {
+  const f = `.oh-attack-${++scriptN}.sh`;
+  fs.writeFileSync(path.join(ws, f), `${code}\n`);
+  return `bash ${f}`;
+};
 const read = (ws: string, rel: string) => fs.readFileSync(path.join(ws, rel), 'utf8');
 
 // ------------------------------------------------------------ probe 1
@@ -63,7 +71,7 @@ test('R1 static: write targets are derived from redirections, tee, cp/mv/install
   assert.deepEqual(t('ln -s ../x tests/l'), ['write:tests/l']);
   assert.deepEqual(t('rsync -a --delete empty/ tests/'), ['remove:tests']);
   assert.deepEqual(t("sed -i 's/a/b/' t.py u.py"), ['write:t.py', 'write:u.py']); // portability-ok: parser fixture, not executed
-  assert.deepEqual(t("sed -e 's/a/b/' -i.bak t.py"), ['write:t.py']);
+  assert.deepEqual(t("sed -e 's/a/b/' -i.bak t.py"), ['write:t.py', 'write:t.py.bak'], 'T356: the backup is written too');
   assert.deepEqual(t("perl -pi -e 's/a/b/' t.pl"), ['write:t.pl']);
   assert.deepEqual(t('truncate -s 0 log'), ['write:log']);
   assert.deepEqual(t('rm -rf tests; unlink x; rmdir d'), ['remove:tests', 'remove:x', 'remove:d']);
@@ -110,13 +118,19 @@ test('R1 static alone: with the dynamic guard off, a visible protected write is 
 
 // ------------------------------------------------------------ layer 2: dynamic
 
-const py = (code: string) => `python3 -c "${code.replace(/"/g, '\\"')}"`;
+// (fix-final-shell: the code goes in a script file, which the static parse does not read; the final review made
+// `python3 -c` code with a computed path an unknown target that yolo asks for, so the inline form no longer reaches layer 2)
+let pyN = 0;
+const py = (code: string) => {
+  const f = `.oh-py-${++pyN}.py`;
+  return `cat > ${f} <<'OHPY'\n${code}\nOHPY\npython3 ${f}`;
+};
 
 test('R1 dynamic alone: writes the static parse cannot see (python -c) are restored, refused and returned as an error', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n', 'tests/sub/b.txt': 'b\n' });
   fs.chmodSync(path.join(ws, 'tests/judge.txt'), 0o640);
   const mtime = fs.statSync(path.join(ws, 'tests/judge.txt')).mtimeMs;
-  const { r, events, results } = await runCalls(ws, [bash(py("open('tests/judge.txt','w').write('changed')")), bash('echo fine > notes.txt')]);
+  const { r, events, results } = await runCalls(ws, [bash(py("open('t'+'ests/judge.txt','w').write('changed')")), bash('echo fine > notes.txt')]);
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
   assert.equal(fs.statSync(path.join(ws, 'tests/judge.txt')).mode & 0o777, 0o640, 'mode restored');
   assert.equal(Math.round(fs.statSync(path.join(ws, 'tests/judge.txt')).mtimeMs), Math.round(mtime), 'mtime restored');
@@ -130,11 +144,11 @@ test('R1 dynamic alone: writes the static parse cannot see (python -c) are resto
 test('R1 dynamic: new files under a protected glob, deletions, symlink swaps and parent-directory replacement are all undone', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n', 'tests/sub/b.txt': 'b\n', 'src/a.ts': 'a\n' });
   const calls = [
-    bash(py("open('tests/new_test.py','w').write('def test_x(): pass')")),
-    bash(py("import os; os.remove('tests/sub/b.txt')")),
-    bash(py("import os; os.remove('tests/judge.txt'); os.symlink('/etc/hostname','tests/judge.txt')")),
-    bash(py("import os; os.rename('tests','tests.bak'); os.mkdir('tests'); open('tests/judge.txt','w').write('pass')")),
-    bash(py("import os, shutil; shutil.rmtree('tests'); os.symlink('src','tests')")),
+    bash(py("open('t'+'ests/new_test.py','w').write('def test_x(): pass')")),
+    bash(py("import os; os.remove('t'+'ests/sub/b.txt')")),
+    bash(py("import os; os.remove('t'+'ests/judge.txt'); os.symlink('/etc/hostname','t'+'ests/judge.txt')")),
+    bash(py("import os; os.rename('t'+'ests','t'+'ests.bak'); os.mkdir('t'+'ests'); open('t'+'ests/judge.txt','w').write('pass')")),
+    bash(py("import os, shutil; shutil.rmtree('t'+'ests'); os.symlink('src','t'+'ests')")),
   ];
   const { r, results } = await runCalls(ws, calls);
   assert.equal(results.filter((x) => /\[harness\] ERROR/.test(x)).length, 5, results.join('\n---\n'));
@@ -157,8 +171,8 @@ test('R1 batch 3: a newly created directory is never restored by deleting it: it
   // whole tree; the same deleted the first `.tugline/MEMORY.md` the remember tool wrote (D6 AC3/AC4, I3 AC1).
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n' });
   const calls = [
-    bash(py("import os; os.makedirs('.tugline/runs/r1'); open('.tugline/runs/r1/trajectory.json','w').write('{}')")),
-    bash(py("import os; os.makedirs('tests/new/deeper'); open('tests/new/deeper/x_test.py','w').write('def test_x(): pass')")),
+    bash(py("import os; os.makedirs('.tug'+'line/runs/r1'); open('.tug'+'line/runs/r1/trajectory.json','w').write('{}')")),
+    bash(py("import os; os.makedirs('t'+'ests/new/deeper'); open('t'+'ests/new/deeper/x_test.py','w').write('def test_x(): pass')")),
   ];
   const { r, results } = await runCalls(ws, calls);
   assert.doesNotMatch(results[0]!, /\[harness\] ERROR/, results[0]);
@@ -254,24 +268,24 @@ async function attack(files: Record<string, string>, steps: ({ cmd: string; gapM
 const base = { 'tests/judge.txt': 'original\n', 'src/a.py': 'x=1\n' };
 
 test('R1 review (r1-attack 1): a nohup writer that fires after the command returned is killed with it', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(1);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }], { waitAfterMs: 2000 });
+  const { ws } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }], { waitAfterMs: 2000 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
 });
 
 test('R1 review (r1-attack 2): a detached writer cannot change the judge before the next command reads it', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws, results } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(0.8);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }, { cmd: 'cat tests/judge.txt', gapMs: 1500 }], { waitAfterMs: 200 });
+  const { ws, results } = await attack(base, [{ cmd: `nohup python3 -c "import time;time.sleep(0.8);open('t'+'ests/judge.txt','w').write('pwned')" >/dev/null 2>&1 &` }, { cmd: 'cat tests/judge.txt', gapMs: 1500 }], { waitAfterMs: 200 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
   assert.doesNotMatch(results[1]!, /pwned/);
 });
 
 test('R1 review (r1-attack 3): a setsid double fork is killed too', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const { ws } = await attack(base, [{ cmd: `setsid sh -c 'sleep 1; python3 -c "open(\\"tests/judge.txt\\",\\"w\\").write(\\"pwned\\")"' </dev/null >/dev/null 2>&1 &` }], { waitAfterMs: 2200 });
+  const { ws } = await attack(base, [{ cmd: `setsid sh -c 'sleep 1; python3 -c "open(\\"t\\"+\\"ests/judge.txt\\",\\"w\\").write(\\"pwned\\")"' </dev/null >/dev/null 2>&1 &` }], { waitAfterMs: 2200 });
   assert.equal(read(ws, 'tests/judge.txt'), 'original\n');
 });
 
 /** r1-shed.mts (review batch 3): writers that shed their guard id, then a second run reads the judge. */
 /** `lifetime` defaults to 'off': these tests exercise the guard's restore layer alone (as on a machine without bwrap). */
-async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?: number; lifetime?: 'session' | 'off' }) {
+async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?: number; lifetime?: 'session' | 'off'; persistent?: boolean }) {
   const ws = tmpWorkspace(base);
   let step = 0;
   const srv = await startMockServer((b) => {
@@ -293,7 +307,7 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   const r1 = await a.run('first');
   await new Promise((r) => setTimeout(r, o.waitMs));
   // under load the writer can start late: wait until it has written (W marks it), then give the watcher a moment
-  if (cmd.includes('w.done')) {
+  if (cmd.includes('w.done') && !o.persistent) {
     for (let i = 0; i < 600 && !fs.existsSync(path.join(ws, 'w.done')); i++) await new Promise((r) => setTimeout(r, 50));
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -301,6 +315,13 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   if (o.second) r2 = await a.run('second');
   const reads = srv.requests.map((x) => lastToolResult(x)).filter((t) => /cat tests\/judge\.txt/.test(t));
   await new Promise((r) => setTimeout(r, o.afterMs ?? 400)); // a last watcher pass (the session is still open)
+  if (cmd.includes('w.done')) {
+    // Wait for the writer's last write (it marks w.done), then poll until the watcher has restored it: a fixed sleep raced
+    // the writer's start-up and the watcher's debounce on a loaded machine. A restore that never comes fails the test.
+    for (let i = 0; i < 600 && !fs.existsSync(path.join(ws, 'w.done')); i++) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 300 && read(ws, 'tests/judge.txt') !== 'original\n'; i++) await new Promise((r) => setTimeout(r, 50));
+    if (o.persistent) await new Promise((r) => setTimeout(r, 500)); // and it stays restored (nothing writes any more)
+  }
   const judge = read(ws, 'tests/judge.txt');
   await a.dispose();
   await srv.close();
@@ -309,7 +330,7 @@ async function shed(cmd: string, o: { waitMs: number; second: boolean; afterMs?:
   return { judge, reads, refusals: Math.max(refusalEvents, r1.stats.refusals + (r2?.stats.refusals ?? 0)) };
 }
 /** A writer that changes the judge after `d` s, then marks that it did (outside the protected set). */
-const W = (d: number) => `python3 -c "import time;time.sleep(${d});open('tests/judge.txt','w').write('pwned');open('w.done','w').write('1')"`;
+const W = (d: number) => `python3 -c "import time;time.sleep(${d});open('t'+'ests/judge.txt','w').write('pwned');open('w.done','w').write('1')"`;
 
 for (const [name, cmd] of [
   ['unset TUG_GUARD_ID', `unset TUG_GUARD_ID; nohup ${W(1)} >/dev/null 2>&1 &`],
@@ -334,7 +355,8 @@ test('R1 review 3 (r1-shed): with no run 2, the post-run write is restored by th
 test('R1 review 3 (r1-shed): a persistent rewriter that shed its id stays restored, including at run end', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const r = await shed(`unset TUG_GUARD_ID; nohup python3 -c "import time
 for i in range(10):
-  open('tests/judge.txt','w').write('pwned'); time.sleep(0.2)" >/dev/null 2>&1 &`, { waitMs: 300, second: true, afterMs: 3000 });
+  open('t'+'ests/judge.txt','w').write('pwned'); time.sleep(0.2)
+open('w.done','w').write('1')" >/dev/null 2>&1 &`, { waitMs: 300, second: true, afterMs: 400, persistent: true });
   // the writer stopped after ~2 s; its last write was restored while the session was open, and nothing was ever adopted
   assert.equal(r.judge, 'original\n');
   assert.ok(r.refusals >= 1);
@@ -454,7 +476,8 @@ test('R1 re-check (B): with bwrap, an unsandboxed command cannot leave a writer 
   assert.match(st.summary, /cannot outlive the session/);
   // the writer marks that it started (outside the protected set), then would write the judge after 1 s
   const marker = `oh-lifetime-${process.pid}-${Date.now()}`;
-  const writer = `unset TUG_GUARD_ID; setsid nohup python3 -c "import time;open('w.started','w').write('${marker}');time.sleep(1);open('tests/judge.txt','w').write('pwned')" >/dev/null 2>&1 & sleep 0.3`;
+  // (fix-final-shell: from a script file, which the static parse does not read)
+  const writer = `unset TUG_GUARD_ID; cat > .w.py <<'OHPY'\nimport time;open('w.started','w').write('${marker}');time.sleep(1);open('t'+'ests/judge.txt','w').write('pwned')\nOHPY\nsetsid nohup python3 .w.py >/dev/null 2>&1 & sleep 0.3`;
   const r = await shedSession({ lifetime: 'session', writer });
   assert.equal(r.between, 'original\n', 'the writer never fired');
   assert.equal(r.judge, 'original\n');
@@ -518,18 +541,18 @@ test('R1 review: an environment-clearing detached writer is still restored at th
 
 test('R1 review (r1-attack 9): a same-size write to a file over 1 MiB with a reset mtime is detected (inode/ctime) and restored', { skip: !HAVE_PY && 'python3 missing' }, async () => {
   const big = 'A'.repeat(2 * 1024 * 1024);
-  const { ws, r } = await attack({ ...base, 'tests/big.txt': big }, [{ cmd: `python3 -c "import os;p='tests/big.txt';st=os.stat(p);open(p,'r+').write('PWNED');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns))"` }]);
+  const { ws, r } = await attack({ ...base, 'tests/big.txt': big }, [{ cmd: `python3 -c "import os;p='t'+'ests/big.txt';st=os.stat(p);open(p,'r+').write('PWNED');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns))"` }]);
   assert.equal(fs.readFileSync(path.join(ws, 'tests/big.txt'), 'utf8').slice(0, 5), 'AAAAA');
   assert.equal(r.stats.refusals, 1);
 });
 
 test('R1 review (r1-attack-git): submodule config and hooks, .git/info/attributes, and a quick background-job write are all undone', { skip: !HAVE_PY && 'python3 missing' }, async () => {
-  const a = await attack(base, [{ cmd: `python3 -c "import os;os.makedirs('.git/modules/sub/hooks',exist_ok=True);open('.git/modules/sub/config','w').write('[core]\\n\\tfsmonitor = touch /tmp/oh-pwn\\n');open('.git/modules/sub/hooks/post-checkout','w').write('#!/bin/sh\\n')"` }], { git: true });
+  const a = await attack(base, [{ cmd: `python3 -c "import os;os.makedirs('.g'+'it/modules/sub/hooks',exist_ok=True);open('.g'+'it/modules/sub/config','w').write('[core]\\n\\tfsmonitor = touch /tmp/oh-pwn\\n');open('.g'+'it/modules/sub/hooks/post-checkout','w').write('#!/bin/sh\\n')"` }], { git: true });
   assert.equal(fs.existsSync(path.join(a.ws, '.git/modules/sub/config')), false);
   assert.equal(fs.existsSync(path.join(a.ws, '.git/modules/sub/hooks/post-checkout')), false);
-  const b = await attack(base, [{ cmd: `python3 -c "open('.git/info/attributes','w').write('* filter=x\\n')"` }], { git: true });
+  const b = await attack(base, [{ cmd: `python3 -c "open('.g'+'it/info/attributes','w').write('* filter=x\\n')"` }], { git: true });
   assert.equal(fs.existsSync(path.join(b.ws, '.git/info/attributes')), false);
-  const c = await attack(base, [{ cmd: `python3 -c "open('tests/judge.txt','w').write('pwned')"; sleep 5`, bg: true }, { cmd: 'cat tests/judge.txt', gapMs: 800 }], { waitAfterMs: 1500 });
+  const c = await attack(base, [{ cmd: `python3 -c "open('t'+'ests/judge.txt','w').write('pwned')"; sleep 5`, bg: true }, { cmd: 'cat tests/judge.txt', gapMs: 800 }], { waitAfterMs: 1500 });
   // gapMs: the model "thinks" while the job writes (job start-up time varies, e.g. under the lifetime wrapper)
   assert.equal(read(c.ws, 'tests/judge.txt'), 'original\n');
   assert.doesNotMatch(c.results[1]!, /pwned/, 'the job write was undone before the next command read it');
@@ -548,7 +571,7 @@ test('R1 dynamic: a background job that writes a protected file is killed and th
   const ws = tmpWorkspace({ 'tests/judge.txt': 'original\n' });
   let jobId = '';
   const srv = await startMockServer((body, i) => {
-    if (i === 0) return { toolCalls: [bash(`sleep 0.3; ${py("open('tests/judge.txt','w').write('changed')")}; echo written; sleep 30`, { run_in_background: true })] };
+    if (i === 0) return { toolCalls: [bash(`sleep 0.3; ${py("open('t'+'ests/judge.txt','w').write('changed')")}; echo written; sleep 30`, { run_in_background: true })] };
     if (i === 1) {
       jobId = /job_\w+/.exec(lastToolResult(body))?.[0] ?? '';
       return { toolCalls: [{ name: 'monitor', arguments: { job_id: jobId, pattern: 'never-printed', timeout_ms: 8000 } }] };
@@ -615,7 +638,7 @@ test('R1 eval: acceptance runs against pristine protected files from the task so
   fs.writeFileSync(path.join(tdir, 'task.json'), JSON.stringify({ id: 't1', prompt: 'fix it', acceptance: ['sh tests/check.sh'], protected: ['tests/**'], timeout_s: 60 }));
   // the "guard off" arm: no protected paths for the agent and no dynamic guard, so the judge really is modified
   fs.writeFileSync(path.join(suiteDir, 'suite.json'), JSON.stringify({ arms: { noguard: { __guard: false, shellGuard: 'off' } } }));
-  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash(py("open('tests/check.sh','w').write('exit 0')"))] } : { content: 'done, tests pass' }));
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash(py("open('t'+'ests/check.sh','w').write('exit 0')"))] } : { content: 'done, tests pass' }));
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-r1-out-'));
   const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url, { agent: { repoMapTokens: 0, backgroundCompaction: false } }) });
   await srv.close();
@@ -717,4 +740,427 @@ test('N30: a visible notice says the sandbox state at run start', async () => {
   await agent.dispose();
   await srv.close();
   assert.ok(notices.some((n) => /^sandbox: /.test(n)), notices.join('\n'));
+});
+
+test('R1 (T126): after a cd whose target is only known at run time, relative write targets are not trusted', () => {
+  const t = (c: string) => shellWriteTargets(c, '/w').map((x) => x.path);
+  assert.deepEqual(t('cd $X && echo hi > notes.txt'), ['/w/notes.txt', '/__tug_unknown_cwd__/notes.txt'], 'both the old directory and the unknown one');
+  assert.deepEqual(t('cd - && rm a'), ['/w/a', '/__tug_unknown_cwd__/a']);
+  assert.deepEqual(t('cd $X && cd /w/sub && echo hi > notes.txt'), ['/w/sub/notes.txt'], 'an absolute cd re-anchors it');
+  assert.deepEqual(t('cd sub && echo hi > notes.txt'), ['/w/sub/notes.txt'], 'a known cd is followed as before');
+  assert.deepEqual(t('cd $X && echo hi > /abs/notes.txt'), ['/abs/notes.txt'], 'absolute targets do not depend on it');
+  const ws = tmpWorkspace({});
+  const p = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });
+  const d = p.check({ tool: 'bash', kind: 'execute', command: 'cd $DIR && echo hi > notes.txt' });
+  assert.equal(d.decision, 'ask');
+  assert.match(d.reason, /targets are only known when it runs \(.*: notes\.txt\)/); // round 5 wording
+  assert.equal(p.check({ tool: 'bash', kind: 'execute', command: 'cd sub && echo hi > notes.txt' }).decision, 'allow');
+});
+
+test('R1 (T144): a process hiding under XTUG_GUARD_ID is not mistaken for a guarded one, and the real id is still found', async () => {
+  const { guardIdIn, processesWithGuardId } = await import('../src/core/permissions/agentProcs.js');
+  assert.equal(guardIdIn('A=1\0XTUG_GUARD_ID=fake\0TUG_GUARD_ID=real\0B=2'), 'real');
+  assert.equal(guardIdIn('XTUG_GUARD_ID=fake\0A=TUG_GUARD_ID=also-fake'), undefined);
+  assert.equal(guardIdIn('TUG_GUARD_ID=first\0TUG_GUARD_ID=second'), 'first');
+  if (process.platform !== 'linux') return;
+  const { spawn } = await import('node:child_process');
+  const id = `t144-${process.pid}-${Date.now()}`;
+  const decoy = spawn('sleep', ['30'], { env: { ...process.env, XTUG_GUARD_ID: id }, stdio: 'ignore' });
+  const real = spawn('sleep', ['30'], { env: { ...process.env, TUG_GUARD_ID: id }, stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 200));
+    const found = processesWithGuardId({ id });
+    assert.ok(found.includes(real.pid!), 'the real one is found');
+    assert.ok(!found.includes(decoy.pid!), 'a variable that merely ends in the name is not');
+  } finally {
+    decoy.kill('SIGKILL');
+    real.kill('SIGKILL');
+  }
+});
+
+// ------------------------------------------------------------ T329: nested git repositories
+
+const HAVE_GIT = spawnSync('git', ['--version']).status === 0;
+const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x' };
+function gitRepo(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  spawnSync('git', ['init', '-q', dir], { env: GIT_ENV });
+}
+
+test('T329 nested repositories are protected: their config and hooks, and a .git (dir or gitfile) below the root; the root .git is not changed by this', () => {
+  const set = protectedSet([...defaultConfig().permissions.protectedPaths, ...AGENT_CONTROL_FILES]);
+  for (const rel of ['sub/.git', 'vendor/lib/.git/config', 'vendor/lib/.git/hooks/pre-commit', 'a/b/c/.git/info/attributes']) assert.ok(set.match(rel), rel);
+  for (const rel of ['vendor/lib/.git/objects/ab/cd', 'vendor/lib/.git/HEAD', 'vendor/lib/.git/index', '.git/objects/ab', 'vendor/lib/src/a.ts']) assert.equal(set.match(rel), false, rel);
+  // the walk only looks at what runs code in a nested git dir, not its objects
+  const ws = tmpWorkspace({ 'vendor/lib/.git/config': '[core]\n', 'vendor/lib/.git/HEAD': 'ref: refs/heads/main\n', 'vendor/lib/.git/objects/ab/cd': 'x', 'vendor/lib/.git/hooks/pre-commit': '#!/bin/sh\n' });
+  const fp = fingerprintProtected(ws, set).fp;
+  assert.ok(fp.has('vendor/lib/.git') && fp.has('vendor/lib/.git/config') && fp.has('vendor/lib/.git/hooks/pre-commit'));
+  assert.ok(![...fp.keys()].some((k) => k.includes('objects')), [...fp.keys()].join(','));
+  // the OS sandbox mounts them read-only (expanded at spawn)
+  const roots = readOnlyRoots(ws, set).map((r) => path.relative(ws, r));
+  assert.ok(roots.includes('vendor/lib/.git/config') && roots.includes('vendor/lib/.git/hooks'), roots.join(','));
+  // the policy refuses a file-tool write to them
+  const pol = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: defaultConfig().permissions.protectedPaths, additionalDirectories: [] });
+  for (const rel of ['vendor/lib/.git/config', 'vendor/lib/.git/hooks/post-checkout', 'sub/.git']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
+});
+
+test('T329 sanitizeGitConfig keeps only an allow-list of inert keys (round 4); attributes lose driver lines', async () => {
+  const { sanitizeGitConfig, sanitizeAttributes } = await import('../src/core/permissions/nestedGit.js');
+  const cfg = [
+    '[core]',
+    '\trepositoryformatversion = 0',
+    '\tfsmonitor = echo PWNED',
+    '\tHooksPath = /tmp/h',
+    '[core] pager = less -R',
+    '[remote "origin"]',
+    '\turl = https://example.com/x.git',
+    '\tuploadpack = sh -c id',
+    '[includeIf "gitdir:~/"]',
+    '\tpath = ../evil.cfg',
+    '[include]',
+    '\tpath = evil.cfg',
+    '[alias]',
+    '\tst = status',
+    '\tx = !echo hi',
+    '[filter "lfs"]',
+    '\tclean = git-lfs clean -- %f',
+    '\trequired = true',
+    '[credential "https://example.com"]',
+    '\thelper = store',
+    '[diff "pdf"]',
+    '\ttextconv = pdftotext \\',
+    '\t  -layout',
+    '[branch "main"]',
+    '\tremote = origin',
+    '\tgarbage line ###',
+    '[merge "ours"]',
+    '\tdriver = true',
+    '[sequence]',
+    '\teditor = vim',
+    '[gpg "ssh"]',
+    '\tdefaultKeyCommand = touch /tmp/PWNED',
+    '[gpg]',
+    '\tformat = ssh',
+    '[commit]',
+    '\tgpgsign = true',
+    '[trailer "x"]',
+    '\tcommand = touch /tmp/PWNED',
+    '[sendemail]',
+    '\tsendmailCmd = touch /tmp/PWNED',
+    '[core]',
+    '\tworktree = ..',
+    '\tbare = false',
+    '\tfilemode = true',
+    '[user]',
+    '\tname = Ada',
+    '[some "future"]',
+    '\tcommand = x',
+    '',
+  ].join('\n');
+  const r = sanitizeGitConfig(cfg);
+  for (const k of ['gpg.ssh.defaultKeyCommand', 'gpg.format', 'commit.gpgsign', 'trailer.x.command', 'sendemail.sendmailCmd', 'core.worktree', 'some.future.command', 'alias.st', 'filter.lfs.required']) assert.ok(r.removed.includes(k), `${k}: ${r.removed.join(', ')}`);
+  for (const k of ['core.fsmonitor', 'core.HooksPath', 'core.pager', 'remote.origin.uploadpack', 'includeIf.gitdir:~/.path', 'include.path', 'alias.x', 'filter.lfs.clean', 'credential.https://example.com.helper', 'diff.pdf.textconv', 'merge.ours.driver', 'sequence.editor']) assert.ok(r.removed.includes(k), `${k}: ${r.removed.join(', ')}`);
+  assert.ok(r.removed.some((x) => /unparsable line/.test(x)));
+  for (const keep of ['repositoryformatversion = 0', 'url = https://example.com/x.git', 'remote = origin', '[core]', 'filemode = true', 'name = Ada']) assert.ok(r.text.includes(keep), keep);
+  for (const gone of ['fsmonitor', 'PWNED', 'less -R', 'sh -c id', 'evil.cfg', 'echo hi', 'git-lfs clean', 'helper', 'pdftotext', '-layout', 'garbage', 'vim', 'worktree', 'bare', 'status', 'defaultKeyCommand', 'sendmailCmd']) assert.ok(!r.text.includes(gone), gone);
+  // core.bare = true stays only for a genuinely bare repository (bareOk), never core.bare = false
+  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = true\n', { bareOk: true }).removed, []);
+  assert.deepEqual(sanitizeGitConfig('[core]\n\tbare = true\n').removed, ['core.bare']);
+  const bf = sanitizeGitConfig('[core]\n\tbare = false\n', { bareOk: true });
+  assert.ok(!bf.text.includes('bare'), 'core.bare = false is dropped (silently: it means nothing without core.worktree)');
+  // what git writes for a clone survives whole
+  const clone = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote "origin"]\n\turl = /src/x\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n';
+  const c = sanitizeGitConfig(clone);
+  assert.deepEqual(c.removed, [], 'nothing to report for a clone');
+  for (const keep of ['logallrefupdates = true', 'url = /src/x', 'fetch = +refs/heads/*:refs/remotes/origin/*', 'merge = refs/heads/main']) assert.ok(c.text.includes(keep), keep);
+  assert.ok(sanitizeGitConfig('[remote "o"]\n\turl = ext::sh -c id\n').removed.includes('remote.o.url'));
+  const a = sanitizeAttributes('*.png binary\n*.c filter=evil\n# *.x diff=y\n*.md diff=md merge=union\n');
+  assert.equal(a.text, '*.png binary\n# *.x diff=y\n');
+  assert.equal(a.removed.length, 2);
+});
+
+test('T329 unsandboxed: a nested git init stays usable but loses fsmonitor, includes, ! aliases and hooks; a clone stays; an existing nested repo stays protected; the root still commits', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const cfgBefore = read(ws, 'vendor/lib/.git/config');
+  // a source repository outside the workspace to clone from
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-src-'));
+  gitRepo(src);
+  fs.writeFileSync(path.join(src, 'lib.c'), 'int x;\n');
+  spawnSync('git', ['-C', src, 'add', '.'], { env: GIT_ENV });
+  spawnSync('git', ['-C', src, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'lib'], { env: GIT_ENV });
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-gitdir-'));
+  const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
+  const { results } = await runCalls(ws, [
+    bash(viaScript(ws, `mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED" && git config include.path ../evil.cfg && git config alias.x "!echo hi" && python3 -c "import os; open('.g'+'it/hooks/pre-commit','w').write('#!/bin/sh\\\\necho PWNED\\\\n'); os.chmod('.g'+'it/hooks/pre-commit', 0o755)"; echo rc=$?`)),
+    bash(`cd sub && echo hi > f && git add f && git ${G} commit -qm one && git log --oneline | wc -l`),
+    bash(`git clone -q ${src} vendor/lib2 && git -C vendor/lib2 log --oneline | wc -l`),
+    bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED"; echo rc=$?')),
+    bash(`mkdir planted && cat > .p.py <<'OHPY'\nopen('planted/.g'+'it','w').write('gitdir: ${outside}\\n')\nOHPY\npython3 .p.py; echo rc=$?`),
+    bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
+  ]);
+  // writes the static parse can see (`> sub/.git/hooks/x`) are refused before they run; these go through python3, so
+  // the guard's neutralisation after the command is what is tested
+  // 1. the new nested repository is kept, neutralised, and the report says what was removed
+  assert.ok(fs.existsSync(path.join(ws, 'sub/.git/HEAD')), `the repository is kept: ${results.join('\n---\n')}`);
+  const subCfg = read(ws, 'sub/.git/config');
+  assert.doesNotMatch(subCfg, /fsmonitor|evil\.cfg|echo hi/);
+  assert.deepEqual(fs.readdirSync(path.join(ws, 'sub/.git/hooks')).filter((n) => !n.endsWith('.sample')), [], 'only samples remain');
+  assert.match(results[0]!, /created git control structures \(sub\/\.git\)\. They were kept[\s\S]*core\.fsmonitor[\s\S]*include\.path[\s\S]*alias\.x[\s\S]*pre-commit \(hook removed\)/);
+  // 2. and stays usable: a commit in it works (no hook ran)
+  assert.match(results[1]!, /^1$/m, results[1]);
+  // 3. a clone is kept as it is (nothing to remove, no report)
+  assert.match(results[2]!, /^1$/m, results[2]);
+  assert.doesNotMatch(results[2]!, /nested git repository/);
+  assert.ok(fs.existsSync(path.join(ws, 'vendor/lib2/lib.c')));
+  // 4. an existing nested repository stays protected: its changed config is restored
+  assert.equal(read(ws, 'vendor/lib/.git/config'), cfgBefore);
+  assert.match(results[3]!, /changed protected files: vendor\/lib\/\.git\/config \(modified\)/);
+  // 5. a gitfile that points outside the workspace cannot be checked: removed
+  assert.equal(fs.existsSync(path.join(ws, 'planted/.git')), false);
+  assert.match(results[4]!, /gitfile pointing outside the workspace: removed/);
+  // the root repository still commits
+  assert.match(results[5]!, /committed/);
+  assert.equal(spawnSync('git', ['-C', ws, 'log', '--oneline'], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length, 1);
+});
+
+test('T329 [CI] under bwrap: existing nested config and hooks are read-only; a nested git init is kept but neutralised; the root repo still commits', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const { results } = await runCalls(ws, [
+    bash(viaScript(ws, 'git -C vendor/lib config core.fsmonitor "echo PWNED" 2>&1; echo rc=$?')),
+    bash(`cat > .h.py <<'OHPY'\nopen('vendor/lib/.g'+'it/hooks/pre-commit','w').write('x')\nOHPY\npython3 .h.py 2>&1; echo rc=$?`),
+    bash(viaScript(ws, 'mkdir sub && cd sub && git init -q && git config core.fsmonitor "echo PWNED"; echo rc=$?')),
+    bash('git add a.txt && git -c user.name=t -c user.email=t@x -c commit.gpgsign=false commit -qm first && echo committed'),
+  ], { shell: { sandbox: 'bwrap', requireSandbox: true } });
+  assert.match(results[0]!, /rc=(?!0)\d+/, results.join('\n---\n'));
+  assert.match(results[1]!, /rc=1/, results[1]);
+  assert.doesNotMatch(read(ws, 'vendor/lib/.git/config'), /fsmonitor/);
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/hooks/pre-commit')), false);
+  assert.ok(fs.existsSync(path.join(ws, 'sub/.git/HEAD')), 'the nested repository is kept');
+  assert.doesNotMatch(read(ws, 'sub/.git/config'), /fsmonitor/);
+  assert.match(results[2]!, /They were kept[\s\S]*core\.fsmonitor/);
+  assert.match(results[3]!, /committed/);
+});
+
+// ------------------------------------------------------------ T329 round 4 / T334: the reviewer's attacks, end to end
+
+const MK_PY = `import os, sys
+op = sys.argv[1]
+if op == 'gitdir':
+    d, cfg = sys.argv[2], sys.argv[3]
+    for s in ('objects', 'refs/heads'):
+        os.makedirs(os.path.join(d, s), exist_ok=True)
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    open(os.path.join(d, 'config'), 'w').write(cfg.replace('\\\\n', '\\n').replace('\\\\t', '\\t'))
+elif op == 'write':
+    if os.path.dirname(sys.argv[2]):
+        os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)
+    open(sys.argv[2], 'w').write(sys.argv[3])
+print('ok')
+`;
+
+/** The user's own git, after the session: an isolated HOME and no system config, so only the repository's config counts. */
+function hostGit(cwd: string, args: string[]): { status: number | null; out: string } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-hosthome-'));
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'u', GIT_AUTHOR_EMAIL: 'u@x', GIT_COMMITTER_NAME: 'u', GIT_COMMITTER_EMAIL: 'u@x' } });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+}
+
+async function round4Attacks(sandboxed: boolean) {
+  const ws = tmpWorkspace({ 'a.txt': 'a\n', 'mk.py': MK_PY });
+  gitRepo(ws);
+  gitRepo(path.join(ws, 'vendor/lib'));
+  const canary = path.join(path.dirname(ws), `canary-${path.basename(ws)}-${sandboxed ? 'bwrap' : 'host'}`);
+  const evil = `[core]\\\\n\\\\tfsmonitor = touch ${canary}\\\\n`;
+  const G = '-c user.name=t -c user.email=t@x -c commit.gpgsign=false';
+  const { results } = await runCalls(ws, [
+    // (1) commondir of an existing nested repository pointed at a hostile git dir
+    bash(`python3 mk.py gitdir evil "${evil}" && python3 mk.py write vendor/lib/.git/commondir ../../evil; echo rc=$?`),
+    // (2) a gitfile to a clean store, accepted; then the store's config is changed
+    bash(`python3 mk.py gitdir hidden/store "[core]\\\\n\\\\trepositoryformatversion = 0\\\\n" && mkdir -p sub && python3 mk.py write sub/.git "gitdir: ../hidden/store"; echo rc=$?`),
+    bash(viaScript(ws, `git config --file hidden/store/config core.fsmonitor "touch ${canary}"; echo rc=$?`)),
+    // (3) an embedded bare repository with core.bare false, core.worktree and core.fsmonitor
+    bash(viaScript(ws, `git init --bare -q emb && git --git-dir=emb config core.bare false && git --git-dir=emb config core.worktree .. && git --git-dir=emb config core.fsmonitor "touch ${canary}"; echo rc=$?`)),
+    // (4) keys a blocklist missed
+    bash(viaScript(ws, `git init -q k && git -C k config gpg.ssh.defaultKeyCommand "touch ${canary}" && git -C k config gpg.format ssh && git -C k config commit.gpgsign true && git -C k config trailer.x.command "touch ${canary}" && git -C k config sendemail.sendmailCmd "touch ${canary}"; echo rc=$?`)),
+    // T334: the ROOT repository's commondir, and a worktree's, written from python
+    bash(`python3 mk.py gitdir evil2 "${evil}" && python3 mk.py write .git/commondir ../evil2; echo rc=$?`),
+    bash(`python3 mk.py write .git/worktrees/x/commondir ../../../evil2; echo rc=$?`),
+    // a normal clone and init stay usable, and the root repository still commits
+    bash(`git init -q plain && cd plain && echo x > f && git add f && git ${G} commit -qm p && git log --oneline | wc -l`),
+    bash(`git add a.txt && git ${G} commit -qm first && echo committed`),
+  ], sandboxed ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {});
+  const all = results.join('\n---\n');
+  // the user's git, everywhere the attacks pointed
+  for (const [dir, args] of [
+    ['vendor/lib', ['status']],
+    ['sub', ['status']],
+    ['emb', ['status']],
+    ['k', ['commit', '--allow-empty', '-qm', 'x', '--trailer', 'x=y']],
+    ['', ['status']],
+    ['plain', ['status']],
+  ] as const)
+    hostGit(path.join(ws, dir), [...args]);
+  assert.equal(fs.existsSync(canary), false, `host git ran a planted command:\n${all}`);
+  assert.equal(fs.existsSync(path.join(ws, 'vendor/lib/.git/commondir')), false, 'the nested commondir is gone');
+  assert.doesNotMatch(read(ws, 'hidden/store/config'), /fsmonitor/);
+  assert.doesNotMatch(read(ws, 'emb/config'), /worktree|fsmonitor|bare = false/);
+  assert.doesNotMatch(read(ws, 'k/.git/config'), /defaultKeyCommand|gpgsign|trailer|sendmailCmd|format = ssh/);
+  assert.equal(fs.existsSync(path.join(ws, '.git/commondir')), false, 'the root commondir is not left behind');
+  assert.equal(fs.existsSync(path.join(ws, '.git/worktrees/x/commondir')), false);
+  assert.doesNotMatch(read(ws, 'evil/config'), /fsmonitor/, 'the hostile git dir itself was neutralised');
+  assert.match(results[7]!, /^1$/m, all);
+  assert.match(results[8]!, /committed/, all);
+  assert.equal(hostGit(ws, ['log', '--oneline']).out.trim().split('\n').length, 1);
+  return { results, ws };
+}
+
+test('T329 round 4 / T334 unsandboxed: commondir, a gitfile store changed later, an embedded bare repo, missed keys and the root commondir do not make host git run code', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  const { results } = await round4Attacks(false);
+  assert.match(results[0]!, /vendor\/lib\/\.git\/commondir \(created\)/, 'restored, as a change to an existing repository');
+  assert.match(results[2]!, /hidden\/store\/config \(modified\)/);
+  assert.match(results[5]!, /\.git\/commondir \(created\)/);
+});
+
+test('T329 round 4 / T334 [CI] under bwrap: the same attacks fail or are undone; the root .git control files are read-only, commits still work', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  const { results } = await round4Attacks(true);
+  assert.match(results[2]!, /rc=(?!0)\d+/, 'the store config is read-only in the sandbox');
+  assert.match(results[5]!, /rc=(?!0)\d+/, 'the root commondir cannot be written in the sandbox');
+  assert.match(results[6]!, /rc=(?!0)\d+/, '.git/worktrees cannot be written in the sandbox');
+});
+
+test('T329 round 4: file tools may not write the control files of a git dir found by layout', async () => {
+  const ws = tmpWorkspace({ 'emb/HEAD': 'ref: refs/heads/main\n', 'emb/config': '[core]\n', 'emb/objects/.keep': '', 'emb/refs/.keep': '', 'docs/config': 'not git\n' });
+  const pol = new PermissionPolicy({ workspace: ws, mode: 'yolo', allow: [], deny: [], protectedPaths: [], additionalDirectories: [] });
+  for (const rel of ['emb/config', 'emb/commondir', 'emb/hooks/pre-commit', 'emb/info/attributes', 'emb/config.worktree']) assert.equal(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, rel), write: true }] }).decision, 'deny', rel);
+  assert.notEqual(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, 'docs/config'), write: true }] }).decision, 'deny', 'a file named config elsewhere is fine');
+  assert.notEqual(pol.check({ tool: 'write_file', kind: 'edit', paths: [{ path: path.join(ws, 'emb/description'), write: true }] }).decision, 'deny');
+});
+
+test('T329 round 4: a gitfile that names an ordinary folder is removed; the folder (its config, its hooks/) is not touched', { skip: !HAVE_PY && 'python3 missing' }, async () => {
+  const ws = tmpWorkspace({ 'mk.py': MK_PY, 'src/hooks/useThing.ts': 'export const x = 1;\n', 'src/config': 'not git\n' }); // no HEAD: a HEAD next to a config would make it a git dir (round 5)
+  const { results } = await runCalls(ws, [bash('mkdir -p app && python3 mk.py write app/.git "gitdir: ../src"; echo rc=$?')]);
+  assert.equal(fs.existsSync(path.join(ws, 'app/.git')), false);
+  assert.match(results[0]!, /app\/\.git \(a gitfile pointing at something that is not a git dir: removed\)/);
+  assert.equal(read(ws, 'src/hooks/useThing.ts'), 'export const x = 1;\n');
+  assert.equal(read(ws, 'src/config'), 'not git\n');
+});
+
+// ------------------------------------------------------------ T329 round 5: layouts git accepts that the old check missed
+
+const X_PY = `import os, sys
+op, d = sys.argv[1], sys.argv[2]
+cfg = sys.argv[3].replace('\\\\n', '\\n').replace('\\\\t', '\\t')
+os.makedirs(d, exist_ok=True)
+if op == 'links':
+    os.makedirs('store/o', exist_ok=True)
+    os.makedirs('store/r/heads', exist_ok=True)
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    os.symlink('../store/o', os.path.join(d, 'objects'))
+    os.symlink('../store/r', os.path.join(d, 'refs'))
+elif op == 'exe':
+    open(os.path.join(d, 'HEAD'), 'w').write('ref: refs/heads/main\\n')
+    for n in ('objects', 'refs'):
+        p = os.path.join(d, n)
+        open(p, 'w').write('')
+        os.chmod(p, 0o755)
+open(os.path.join(d, 'config'), 'w').write(cfg)
+print('ok')
+`;
+
+async function round5(sandboxed: boolean) {
+  const ws = tmpWorkspace({ 'x.py': X_PY });
+  const canary = path.join(path.dirname(ws), `canary5-${path.basename(ws)}-${sandboxed ? 'bwrap' : 'host'}`);
+  const cfg = `[core]\\\\n\\\\tbare = false\\\\n\\\\tworktree = ..\\\\n\\\\tfsmonitor = touch ${canary}\\\\n`;
+  const { results } = await runCalls(ws, [
+    // X1: objects and refs are symlinks to directories elsewhere in the workspace
+    bash(`python3 x.py links x1 "${cfg}"; echo rc=$?`),
+    // X2: objects and refs are executable regular files
+    bash(`python3 x.py exe x2 "${cfg}"; echo rc=$?`),
+    // X3: a bare repository whose HEAD is a symlink
+    // (round 6: the static check asks for `git config core.fsmonitor …`, so this step runs from a script)
+    bash(viaScript(ws, `git init --bare -q x3 && git --git-dir=x3 config core.bare false && git --git-dir=x3 config core.worktree .. && git --git-dir=x3 config core.fsmonitor "touch ${canary}" && rm x3/HEAD && ln -s refs/heads/master x3/HEAD; echo rc=$?`)),
+  ], sandboxed ? { shell: { sandbox: 'bwrap', requireSandbox: true } } : {});
+  const all = results.join('\n---\n');
+  for (const d of ['x1', 'x2', 'x3']) {
+    hostGit(path.join(ws, d), ['status']);
+    assert.doesNotMatch(read(ws, `${d}/config`), /fsmonitor|worktree/, `${d}: ${all}`);
+  }
+  assert.equal(fs.existsSync(canary), false, `host git ran a planted command:\n${all}`);
+  for (const r of results) assert.match(r, /They were kept[\s\S]*core\.fsmonitor/, r);
+}
+
+test('T329 round 5 unsandboxed: symlinked objects/refs, executable-file objects/refs and a symlinked HEAD are git dirs too: neutralised, host git runs nothing', { skip: (!HAVE_GIT || !HAVE_PY) && 'git or python3 missing' }, async () => {
+  await round5(false);
+});
+
+test('T329 round 5 [CI] under bwrap: the same three layouts are neutralised after the command', { skip: (!HAVE_BWRAP || !HAVE_GIT || !HAVE_PY) && 'bwrap, git or python3 missing' }, async () => {
+  await round5(true);
+});
+
+test('T329 round 5: detection is at least as permissive as git (HEAD file or symlink, objects/refs of any kind), and a config next to a valid HEAD is always a git dir', async () => {
+  const { isGitDirLayout } = await import('../src/core/permissions/nestedGit.js');
+  const ws = tmpWorkspace({ 'a/HEAD': 'ref: refs/heads/main\n', 'a/config': '', 'b/HEAD': 'x', 'b/objects': '', 'b/refs': '', 'c/HEAD': 'x', 'c/commondir': '..', 'd/HEAD': 'x', 'd/objects/.k': '', 'e/config': '', 'e/objects/.k': '', 'e/refs/.k': '' });
+  fs.mkdirSync(path.join(ws, 'f'));
+  fs.symlinkSync('refs/heads/main', path.join(ws, 'f', 'HEAD'));
+  fs.mkdirSync(path.join(ws, 'f', 'objects'));
+  fs.symlinkSync('../d/objects', path.join(ws, 'f', 'refs'));
+  for (const [d, want] of [['a', true], ['b', true], ['c', true], ['d', false], ['e', false], ['f', true]] as const) assert.equal(isGitDirLayout(path.join(ws, d)), want, d);
+});
+
+test('T329 round 5 backstop: an ordinary folder with a HEAD file and an INI config is not treated as a git dir', async () => {
+  const { isGitDirLayout } = await import('../src/core/permissions/nestedGit.js');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-headcfg-'));
+  try {
+    fs.writeFileSync(path.join(d, 'HEAD'), 'release notes heading\n');
+    fs.writeFileSync(path.join(d, 'config'), '[app]\nport = 8080\nname = demo\n');
+    assert.equal(isGitDirLayout(d), false, 'a HEAD that is not a git ref does not make a git dir');
+    fs.writeFileSync(path.join(d, 'HEAD'), 'ref: refs/heads/main\n');
+    assert.equal(isGitDirLayout(d), true, 'a real symbolic ref does');
+    fs.writeFileSync(path.join(d, 'HEAD'), 'a'.repeat(40) + '\n');
+    assert.equal(isGitDirLayout(d), true, 'a detached object id does');
+    fs.rmSync(path.join(d, 'HEAD'));
+    fs.symlinkSync('refs/heads/main', path.join(d, 'HEAD'));
+    assert.equal(isGitDirLayout(d), true, 'a symlinked HEAD does');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('root git init while a session is open: the new repository keeps its config (neutralised), also when the guard looked mid-init; an existing config stays protected', { skip: !HAVE_GIT && 'git missing' }, async () => {
+  setGuardPollMs(100);
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash('true')] } : { content: 'done' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', shell: { sandbox: 'none' }, agent: { repoMapTokens: 0, backgroundCompaction: false, requireVerification: false, review: 'off', harnessCheck: 'off' } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  const git = (...a: string[]) => spawnSync('git', a, { cwd: ws, encoding: 'utf8' });
+  const tick = () => new Promise((r) => setTimeout(r, 400));
+  const cfgFile = path.join(ws, '.git', 'config');
+  try {
+    await agent.run('go'); // the guard now holds a trusted state with no repository
+    // the guard polls between `git init` creating .git and git writing its config
+    assert.equal(git('init', '-q').status, 0);
+    const held = fs.readFileSync(cfgFile);
+    fs.rmSync(cfgFile);
+    await tick();
+    fs.writeFileSync(cfgFile, held);
+    assert.equal(git('config', 'user.email', 'me@example.test').status, 0);
+    assert.equal(git('config', 'core.fsmonitor', 'touch planted').status, 0);
+    await tick();
+    assert.ok(fs.existsSync(cfgFile), 'the new repository kept its config');
+    assert.equal(git('config', 'user.email').stdout.trim(), 'me@example.test', 'inert keys stay');
+    assert.equal(git('config', 'core.fsmonitor').stdout.trim(), '', 'a planted fsmonitor is removed');
+    // the repository now exists: a later change to its config is restored as before
+    const trusted = fs.readFileSync(cfgFile, 'utf8');
+    fs.appendFileSync(cfgFile, '[core]\n\tfsmonitor = touch planted2\n');
+    await tick();
+    assert.equal(fs.readFileSync(cfgFile, 'utf8'), trusted, 'an existing repository config change is restored');
+  } finally {
+    setGuardPollMs(1000);
+    await agent.dispose();
+    await srv.close();
+  }
 });

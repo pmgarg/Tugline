@@ -1,0 +1,53 @@
+{
+  "F030": {
+    "status": "fixed",
+    "files": [
+      "sdk/java/pom.xml",
+      "sdk/java/README.md",
+      "sdk/java/src/main/java/dev/tugline/sdk/TuglineClient.java",
+      "sdk/java/src/main/java/dev/tugline/sdk/ClientHandlers.java",
+      "sdk/java/src/main/java/dev/tugline/sdk/AgentEvent.java",
+      "sdk/java/src/main/java/dev/tugline/sdk/Json.java",
+      "test/conformance/SdkJavaDriver.java",
+      "test/conformance/drivers/sdk-java.ts",
+      "test/conformance/surfaces.ts",
+      "test/parity/parity.test.ts",
+      "test/platform-sdk.test.ts",
+      "scripts/sdk-java.mjs",
+      "package.json",
+      ".github/workflows/ci.yml",
+      "docs/USER_GUIDE.md",
+      "docs/TESTING.md",
+      "scripts/sdk-java-serve.mjs",
+      "sdk/java/src/test/java/dev/tugline/sdk/ServeIntegrationTest.java",
+      "sdk/java/src/test/java/dev/tugline/sdk/ServeReviewIntegrationTest.java"
+    ],
+    "tests": [
+      "test/parity/parity.test.ts::the Java SDK passes the same cross-SDK contract",
+      "test/conformance/suite.ts::passes all",
+      "test/platform-sdk.test.ts::F030: the Java SDK passes its integration tests against `tug serve`",
+      "test/platform-sdk.test.ts::F030: the Java SDK has no runtime dependencies",
+      "sdk/java/src/test/java/dev/tugline/sdk/TuglineClientTest.java::permissionHandlerThatThrowsIsDenied",
+      "sdk/java/src/test/java/dev/tugline/sdk/TuglineClientTest.java::elicitationDeclinesWithoutAHandlerAndCancelsOnFailure",
+      "sdk/java/src/test/java/dev/tugline/sdk/TuglineClientTest.java::theTokenIsNeverInToStringOrMessages",
+      "sdk/java/src/test/java/dev/tugline/sdk/TlsTest.java::anUntrustedCertificateIsRefusedAndTheTokenIsNeverSent",
+      "sdk/java/src/test/java/dev/tugline/sdk/JsonTest.java::deepNestingIsRefusedNotAStackOverflow",
+      "test/platform-sdk.test.ts::F030: the Java SDK passes its integration tests against `tug serve` (WebSocket; reviewer off, and a reviewed run)",
+      "sdk/java/src/test/java/dev/tugline/sdk/ServeReviewIntegrationTest.java::aReviewedRunStreamsTheReviewAndAsksOnlyForTheAgentsOwnCalls"
+    ],
+    "note": "New Java 17 SDK in sdk/java (Maven, JDK-only runtime, hand-written strict JSON, WebSocket via java.net.http): connect/auth, run, typed event stream, permission/ask/plan/elicit handlers that fail closed, abort and future cancel, close. The Node parity and conformance tests drive it through the same scenarios as the TS and Python SDKs (javac-compiled runner, skips only without a JDK); `npm run sdk:java` builds and tests it; CI job sdk-java. Outside the sdk area: test/conformance/surfaces.ts (registry accepts directory keys in INFRASTRUCTURE) and the sdk-java driver. v18-function fix: the integration test failed once `tug serve` ran the in-product reviewer by default (its mock answered the reviewer with a bash call, a non-verdict, so the agent took another turn and asked again). The SDK tests test the SDK, so their server now sets agent.review \"off\" explicitly (also the Python client's server in the same file); a new ServeReviewIntegrationTest runs against a second server with the default config (reviewer on): review start/verdict/end events arrive as AgentEvent.Other in the stream, needs_work then pass, the final text carries \"Reviewed: passed\", and the reviewer's read of .env (an ask it may never put to a person) is refused inside the server, so the client's handler sees only the agent's bash. Both servers come from scripts/sdk-java-serve.mjs, shared by the node test and `npm run sdk:java`, which now starts them itself (CLI from source via tsx, else dist/), says before Maven runs why it cannot, and fails when the servers ran but an integration test was skipped. CI job sdk-java passes (sdk:java, the V8 parity + F030 step, the sdk-java conformance driver)."
+  },
+  "T420": {
+    "status": "fixed",
+    "files": [
+      "src/sdk/index.ts",
+      "docs/USER_GUIDE.md",
+      "test/platform-sdk.test.ts"
+    ],
+    "tests": [
+      "test/platform-sdk.test.ts::T420: the application's own tools are always sent, also when tool search defers the harness's tools",
+      "test/platform-sdk.test.ts::G6 AC1: the example in examples/sdk runs against the mock server"
+    ],
+    "note": "Code bug, not an outdated test: with 1.8's extra harness tools the default tool count passed agent.toolSearchThreshold (20), so tool search went active in every SDK run and the application's own tools (createAgent tools / defineTool) were deferred behind tool_search: the example's `multiply` was not offered at request 0 (G6 AC1) and a model that never calls tool_search could not use the app's tool. App tools are now core (always sent) unless the app opts in with defineTool({defer: true}) or core: false; harness tools are still deferred as before."
+  }
+}

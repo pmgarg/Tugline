@@ -11,8 +11,10 @@
 import http from 'node:http';
 import { registerCliCommand } from '../core/commands.js';
 import type { HarnessConfig } from '../core/config.js';
+import { experimentalBlocked } from '../core/experimental.js';
 import { SecretVault } from '../core/secrets/vault.js';
 import { parseFlags } from '../core/schedule/cli.js';
+import { redactSecrets } from '../core/util/text.js';
 import { ChannelGateway } from './gateway.js';
 import { PairingStore } from './pairing.js';
 import { readRequestBody, SlackAdapter } from './slack.js';
@@ -23,7 +25,7 @@ import { WebhookChannelAdapter } from './webhook.js';
 const CHANNELS: ChannelName[] = ['telegram', 'slack', 'webhook'];
 
 /** Build the enabled adapters, with tokens from the secrets vault (never from config files). */
-export async function createAdapters(config: HarnessConfig, vault = new SecretVault(config.homeDir)): Promise<{ adapters: Partial<Record<ChannelName, ChannelAdapter>>; secrets: string[]; problems: string[] }> {
+export async function createAdapters(config: HarnessConfig, vault = new SecretVault(config.homeDir), onError?: (channel: ChannelName, e: Error) => void): Promise<{ adapters: Partial<Record<ChannelName, ChannelAdapter>>; secrets: string[]; problems: string[] }> {
   const cc = channelsConfig(config);
   const adapters: Partial<Record<ChannelName, ChannelAdapter>> = {};
   const secrets: string[] = [];
@@ -40,7 +42,7 @@ export async function createAdapters(config: HarnessConfig, vault = new SecretVa
   };
   if (cc.telegram.enabled) {
     const token = await get(cc.telegram.tokenSecret);
-    if (token) adapters.telegram = new TelegramAdapter({ token, apiBase: cc.telegram.apiBase, pollTimeoutS: cc.telegram.pollTimeoutS });
+    if (token) adapters.telegram = new TelegramAdapter({ token, apiBase: cc.telegram.apiBase, pollTimeoutS: cc.telegram.pollTimeoutS, onError: onError ? (e) => onError('telegram', e) : undefined });
   }
   if (cc.slack.enabled) {
     const token = await get(cc.slack.tokenSecret);
@@ -109,6 +111,8 @@ registerCliCommand({
   help: () => USAGE,
   needsModel: false,
   async run(argv, ctx) {
+    // v1.8 F017/F018: the chat gateway (Telegram, Slack, webhook) is experimental and off by default
+    if (experimentalBlocked(ctx.config, 'gateway', (t) => ctx.write(t))) return 2;
     const f = parseFlags(argv, ['owner']);
     const sub = f._[0];
     const cc = channelsConfig(ctx.config);
@@ -154,7 +158,9 @@ registerCliCommand({
         return 0;
       }
       case 'start': {
-        const { adapters, secrets, problems } = await createAdapters(ctx.config);
+        const secretsSeen: string[] = [];
+        const { adapters, secrets, problems } = await createAdapters(ctx.config, undefined, (ch, e) => ctx.write(`[${ch}] ${redactSecrets(e.message, secretsSeen).slice(0, 200)}`));
+        secretsSeen.push(...secrets);
         for (const p of problems) ctx.write(`warning: ${p}`);
         if (!Object.keys(adapters).length) {
           ctx.write('no channel is enabled and configured (set channels.telegram.enabled / slack / webhook in config, and the tokens with tug channels token).');

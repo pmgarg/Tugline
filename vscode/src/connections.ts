@@ -100,6 +100,8 @@ export interface Connection {
   maxOutputTokens?: number;
   toolMode: ToolMode;
   vision?: boolean;
+  /** F015: a smaller model on the same server for summaries and quick tasks (smallProfile); only ever set by the user accepting a suggestion */
+  smallModel?: string;
   /** names of the custom headers (their values are secrets) */
   headerNames?: string[];
   lastTest?: LastTest;
@@ -124,10 +126,13 @@ export interface ConnectionInput {
   provider?: string;
   baseUrl: string;
   model: string;
-  contextWindow?: number;
-  maxOutputTokens?: number;
+  /** omitted keeps the saved value; null clears it (auto) */
+  contextWindow?: number | null;
+  maxOutputTokens?: number | null;
   toolMode?: string;
   vision?: boolean;
+  /** F015: omitted keeps the saved value; '' or null removes it */
+  smallModel?: string | null;
   /** typed: replaces the saved key */
   apiKey?: string;
   /** remove the saved key */
@@ -179,6 +184,42 @@ export function checkInput(i: ConnectionInput): string | undefined {
     if (h.value !== undefined && /[\r\n]/.test(h.value)) return `The value of ${h.name} must be one line.`;
   }
   return undefined;
+}
+
+/** The panel message for one step of a draft's test. Plain data only: a function in a posted message cannot be cloned (T262). */
+export function connTestMessage(reqId: number, name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { type: 'connTest', reqId, name, state, detail, ...extra };
+}
+
+/**
+ * Results of tests run on a form before it was saved (T290): 'Add and use' after a passing test keeps that result
+ * instead of showing 'Not tested yet'. Keyed by server and model, as a saved connection's own last test is.
+ */
+export class DraftTests {
+  private readonly m = new Map<string, { t: LastTest; fp?: string }>();
+  private key(baseUrl: string, model: string): string {
+    return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}\n${model.trim()}`;
+  }
+  /** `fp` (see testFingerprint) pins the result to the key and headers it was tested with. */
+  remember(baseUrl: string, model: string, t: LastTest, fp?: string): void {
+    this.m.delete(this.key(baseUrl, model));
+    this.m.set(this.key(baseUrl, model), { t, fp });
+    while (this.m.size > 20) this.m.delete(this.m.keys().next().value as string);
+  }
+  /** The remembered result, unless the fingerprint of what is being saved differs from what was tested. */
+  recall(baseUrl: string, model: string, fp?: string): LastTest | undefined {
+    const e = this.m.get(this.key(baseUrl, model));
+    if (!e) return undefined;
+    if (e.fp !== undefined && e.fp !== fp) return undefined;
+    return e.t;
+  }
+}
+
+/** A hash of everything a test depends on: server, model, key and headers. A saved draft reuses a test only if it matches. */
+export function testFingerprint(p: { baseUrl: string; model: string; apiKey?: string; headers?: Record<string, string> | { name: string; value?: string }[] }): string {
+  const h = p.headers ?? {};
+  const hs = (Array.isArray(h) ? h.map((x) => [x.name, x.value ?? ''] as [string, string]) : Object.entries(h)).map(([k, v]) => `${k.toLowerCase()}=${v}`).sort();
+  return crypto.createHash('sha256').update(JSON.stringify([p.baseUrl.trim().replace(/\/+$/, '').toLowerCase(), p.model.trim(), p.apiKey ?? '', hs])).digest('hex');
 }
 
 export class ConnectionStore {
@@ -254,7 +295,8 @@ export class ConnectionStore {
     const id = old?.id ?? crypto.randomBytes(6).toString('hex');
     const moved = !!old && !sameOrigin(old.baseUrl, baseUrl);
     const provider = i.provider && i.provider !== 'custom' ? i.provider : providerFor(baseUrl);
-    const toolMode: ToolMode = i.toolMode === 'native' || i.toolMode === 'text' ? i.toolMode : 'auto';
+    // T259: a field the caller leaves out keeps its saved value (null clears the numbers)
+    const toolMode: ToolMode = i.toolMode === undefined && old ? old.toolMode : i.toolMode === 'native' || i.toolMode === 'text' ? i.toolMode : 'auto';
     let dropped = false;
     // the key
     if (typeof i.apiKey === 'string' && i.apiKey.trim()) await this.secrets.store(keyName(id), i.apiKey.trim());
@@ -289,10 +331,11 @@ export class ConnectionStore {
       provider,
       baseUrl,
       model: i.model.trim(),
-      contextWindow: posInt(i.contextWindow),
-      maxOutputTokens: posInt(i.maxOutputTokens),
+      contextWindow: i.contextWindow === undefined && old ? old.contextWindow : posInt(i.contextWindow ?? undefined),
+      maxOutputTokens: i.maxOutputTokens === undefined && old ? old.maxOutputTokens : posInt(i.maxOutputTokens ?? undefined),
       toolMode,
-      vision: i.vision === true ? true : undefined,
+      vision: i.vision === undefined && old ? old.vision : i.vision === true ? true : undefined,
+      smallModel: i.smallModel === undefined && old ? old.smallModel : typeof i.smallModel === 'string' && i.smallModel.trim() ? i.smallModel.trim().slice(0, 200) : undefined,
       headerNames: headerNames?.length ? headerNames : undefined,
       // a changed server or model has not been tested yet
       lastTest: old && !moved && old.model === i.model.trim() ? old.lastTest : undefined,

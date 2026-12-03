@@ -3,8 +3,9 @@
  * connection, and stay with the server they were saved for.
  */
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
-import { checkInput, ConnectionStore, defaultName, friendly, PROVIDERS, providerFor, type MementoLike, type SecretsLike } from '../vscode/src/connections.js';
+import { checkInput, connTestMessage, ConnectionStore, DraftTests, testFingerprint, defaultName, friendly, PROVIDERS, providerFor, type MementoLike, type SecretsLike } from '../vscode/src/connections.js';
 
 import { governedConfig, clientProfile } from '../vscode/src/settingsConfig.js';
 import { tmpWorkspace } from './helpers.js';
@@ -156,4 +157,76 @@ test('connections: a stale value echoed back by globalState after two quick writ
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(store.activeId(), a.id);
   assert.equal(store.get(b.id)?.model, 'm2', 'the store hands out copies: callers cannot change it by accident');
+});
+
+test('T259: saving with fields left out keeps the saved values; null clears the numbers', async () => {
+  const { store } = fakes();
+  const { connection } = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'm1', contextWindow: 65536, maxOutputTokens: 8192, toolMode: 'text', vision: true });
+  const r = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'm2' });
+  assert.equal(r.connection.contextWindow, 65536);
+  assert.equal(r.connection.maxOutputTokens, 8192);
+  assert.equal(r.connection.toolMode, 'text');
+  assert.equal(r.connection.vision, true);
+  assert.equal(r.connection.model, 'm2');
+  const cleared = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'm2', contextWindow: null, maxOutputTokens: null, toolMode: 'auto', vision: false });
+  assert.equal(cleared.connection.contextWindow, undefined);
+  assert.equal(cleared.connection.maxOutputTokens, undefined);
+  assert.equal(cleared.connection.toolMode, 'auto');
+  assert.equal(cleared.connection.vision, undefined);
+  // a new connection with nothing given gets the defaults
+  const fresh = await store.save({ baseUrl: 'http://localhost:1234/v1', model: 'x' });
+  assert.equal(fresh.connection.toolMode, 'auto');
+  assert.equal(fresh.connection.contextWindow, undefined);
+});
+
+test('T262: a connection-test message is plain data (it can be posted to a webview: no functions in it)', () => {
+  const m = connTestMessage(7, 'server', 'ok', 'answered', { suggestBaseUrl: 'http://x/v1' });
+  assert.deepEqual(m, { type: 'connTest', reqId: 7, name: 'server', state: 'ok', detail: 'answered', suggestBaseUrl: 'http://x/v1' });
+  assert.doesNotThrow(() => structuredClone(m));
+  assert.deepEqual(JSON.parse(JSON.stringify(connTestMessage(1, 'done', 'fail'))), { type: 'connTest', reqId: 1, name: 'done', state: 'fail' });
+  // the host builds every connTest message through it
+  const host = fs.readFileSync('vscode/src/connectionsHost.ts', 'utf8');
+  assert.doesNotMatch(host, /type: 'connTest'/);
+});
+
+test('T290: a test passed on an unsaved draft is remembered for the connection saved right after', async () => {
+  const { store } = fakes();
+  const dt = new DraftTests();
+  const result = { ok: true, at: 1, latencyMs: 120, tools: 'native' as const };
+  dt.remember('http://localhost:11434/v1/', ' qwen ', result);
+  assert.deepEqual(dt.recall('http://localhost:11434/v1', 'qwen'), result, 'slash and spaces do not matter');
+  assert.equal(dt.recall('http://localhost:11434/v1', 'other'), undefined);
+  assert.equal(dt.recall('http://other/v1', 'qwen'), undefined);
+  for (let i = 0; i < 30; i++) dt.remember(`http://h${i}/v1`, 'm', result);
+  assert.equal(dt.recall('http://localhost:11434/v1', 'qwen'), undefined, 'bounded');
+  // the host wiring: a new connection without a last test takes the remembered one
+  const { connection } = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'qwen' });
+  assert.equal(connection.lastTest, undefined);
+  dt.remember(connection.baseUrl, connection.model, result);
+  const t = dt.recall(connection.baseUrl, connection.model)!;
+  await store.setLastTest(connection.id, t);
+  assert.deepEqual(store.get(connection.id)!.lastTest, result);
+  // round 2: a test is reused only if the key, URL, headers and model are unchanged since it ran
+  const fp = testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k1', headers: { 'X-A': '1' } });
+  dt.remember('http://h/v1', 'm', result, fp);
+  assert.deepEqual(dt.recall('http://h/v1', 'm', fp), result);
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k2', headers: { 'X-A': '1' } })), undefined, 'key changed');
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1', model: 'm', apiKey: 'k1', headers: { 'X-A': '2' } })), undefined, 'header changed');
+  assert.equal(dt.recall('http://h/v1', 'm', testFingerprint({ baseUrl: 'http://h/v1/', model: 'm', apiKey: 'k1', headers: { 'x-a': '1' } })), result, 'slash and header-name case do not matter');
+  const host = fs.readFileSync('vscode/src/connectionsHost.ts', 'utf8');
+  assert.match(host, /draftTests\.remember\(/);
+  assert.match(host, /testFingerprint\(/);
+  assert.match(host, /draftTests\.recall\(/);
+});
+
+test('F015: a connection keeps the small model the user accepted; leaving it out keeps it, an empty value removes it', async () => {
+  const { store } = fakes();
+  const { connection } = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b', smallModel: 'llama3.1:8b' });
+  assert.equal(connection.smallModel, 'llama3.1:8b');
+  const again = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b' });
+  assert.equal(again.connection.smallModel, 'llama3.1:8b', 'omitted keeps the saved value');
+  const cleared = await store.save({ id: connection.id, baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b', smallModel: '' });
+  assert.equal(cleared.connection.smallModel, undefined);
+  const none = await store.save({ baseUrl: 'http://localhost:11434/v1', model: 'llama3.1:70b' });
+  assert.equal(none.connection.smallModel, undefined, 'never set unless the user accepts one');
 });

@@ -25,11 +25,12 @@ const port = Number(arg('port') ?? 3128);
 const allow = JSON.parse(arg('allow') ?? '[]') as string[];
 const privateOk = JSON.parse(arg('trusted-private') ?? '[]') as string[];
 const upstream = arg('upstream');
-const proxy = new DomainProxy({ allowDomains: allow, privateOk, upstream, noProxy: privateOk });
+const proxy = new DomainProxy({ allowDomains: allow, privateOk, upstream, noProxy: privateOk, upstreamByName: process.argv.includes('--upstream-by-name') });
 let seen = 0;
 setInterval(() => {
-  for (const e of proxy.log.slice(seen)) process.stdout.write(JSON.stringify(e) + '\n');
-  seen = proxy.log.length;
+  // log is capped at 500 entries, so its length stops moving: count by the total ever recorded
+  for (const e of proxy.logSince(seen)) process.stdout.write(JSON.stringify(e) + '\n');
+  seen = proxy.logTotal;
 }, 500).unref();
 const sockDir = arg('socket-dir');
 if (sockDir) proxy.listenUnix(path.join(sockDir, 'proxy.sock'));

@@ -165,7 +165,7 @@ test('D1 AC3+AC4: background subagent returns a handle; task_result collects it;
     }
     return { content: 'got it' };
   });
-  // v1.2 N18: nesting is configurable (agent.maxDepth, default 2); this test keeps the depth-1 configuration
+  // v1.2 N18 / v1.8 F021: nesting is configurable (agent.maxSubagentDepth, default 3; the legacy agent.maxDepth still counts); this test keeps the depth-1 configuration
   const cfg1 = testConfig(srv.url, { permissionMode: 'yolo', ...NO_MAP });
   cfg1.agent.maxDepth = 1;
   const agent = await Agent.create({ workspace: ws, config: cfg1, mcp: false });
@@ -232,7 +232,9 @@ test('D8 AC1: at the threshold the background-precomputed summary is swapped in 
     if (n++ < 7 && tools < 7) return { toolCalls: [{ name: 'blob', arguments: { i: n } }] };
     return { content: 'finished' };
   });
-  const blob: ToolDef = { name: 'blob', kind: 'read', readOnly: true, description: 'blob', parameters: { type: 'object', properties: { i: { type: 'integer' } } }, title: () => 'blob', run: async (a: any) => ({ output: `blob ${a.i}\n` + `data-${a.i} `.repeat(1000) }) };
+  // Sized for 3.2 chars/token (T075): the 7 blobs cross the threshold exactly once. At 890 repeats the history
+  // crossed it a second time after the swap, and that second (blocking) compaction is correct behaviour.
+  const blob: ToolDef = { name: 'blob', kind: 'read', readOnly: true, description: 'blob', parameters: { type: 'object', properties: { i: { type: 'integer' } } }, title: () => 'blob', run: async (a: any) => ({ output: `blob ${a.i}\n` + `data-${a.i} `.repeat(790) }) };
   const cfg = testConfig(main.url, { permissionMode: 'yolo', profiles: { default: { contextWindow: 16000, maxOutputTokens: 1000 }, sum: { baseUrl: sumSrv.url, model: 's', apiKey: 'sk-test-1234567890abcdef', toolMode: 'native' } }, routing: { summarizer: 'sum' }, agent: { repoMapTokens: 0, promptStyle: 'compact' } });
   const events: AgentEvent[] = [];
   const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false, extraTools: [blob], ui: { onEvent: (e) => events.push(e) } });

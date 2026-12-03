@@ -81,6 +81,46 @@ function core(seg: string): string {
   return t.join(' ');
 }
 
+/** Setup commands that may precede a runner: they change the shell or install dependencies, nothing else. */
+const SETUP_PROGS = new Set(['cd', 'export', 'set', 'unset', 'ulimit', 'umask', 'mkdir', 'pushd', 'popd']);
+const SETUP_RES = [
+  /^(?:npm|pnpm|yarn|bun)\s+(?:install|ci|i|add)(?:\s|$)/,
+  /^(?:python\d*(?:\.\d+)?\s+-m\s+)?pip\d*\s+install(?:\s|$)/,
+  /^(?:poetry|pipenv|bundle|composer)\s+install(?:\s|$)/,
+  /^uv\s+(?:sync|pip\s+install)(?:\s|$)/,
+  /^go\s+mod\s+(?:download|tidy)(?:\s|$)/,
+  /^cargo\s+fetch(?:\s|$)/,
+  /^nvm\s+use(?:\s|$)/,
+];
+function isSetup(seg: string, prog: string): boolean {
+  return SETUP_PROGS.has(prog) || SETUP_RES.some((re) => re.test(seg));
+}
+
+/** Read-only companions of a check: they print or inspect, never change anything. */
+function isHarmlessCompanion(seg: string, prog: string): boolean {
+  if (!NOT_A_CHECK.has(prog)) return false;
+  if (prog === 'find') return !/\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)(?:\s|$)/.test(seg);
+  if (prog === 'git') return /^git\s+(?:--no-pager\s+)?(?:status|diff|log|show|rev-parse|ls-files|describe)(?:\s|$)/.test(seg);
+  return true;
+}
+
+/** Paths that hold tests (or the runner's configuration): a check must not write to them. */
+const TEST_PATH = /(?:^|\/)(?:tests?|__tests__|specs?|e2e|spec|__mocks__|fixtures?)\/|\.(?:test|spec)\.|(?:^|\/)test_[^/]*$|_test\.[a-z]+$|(?:^|\/)conftest\.py$/i;
+
+/**
+ * A redirection (or `tee`) that writes outside /dev and /tmp, climbs out of the directory, or writes into a test
+ * file or test folder (quotes already masked), or null. A scratch file for the run (`cat > a.js <<EOF`) is fine.
+ */
+function writesFile(bare: string): string | null {
+  for (const m of bare.matchAll(/(?:^|[^<>&\d])(?:\d*|&)>>?(?!&)\s*([^\s;&|)]+)/g)) {
+    const t = m[1]!;
+    if (/^\/dev\//.test(t) || /^\/tmp\//.test(t)) continue;
+    if (TEST_PATH.test(t) || /^\/|^~|\.\.\//.test(t)) return `\`${t}\``;
+  }
+  if (/(?:^|[\s;&|(])tee\s/.test(bare)) return '`tee`';
+  return null;
+}
+
 /** Exit code hidden from us: `|| true`, `|| echo …`, `; true`, `; exit 0`, or a pipe into a filter without pipefail. */
 export function exitCodeMasked(command: string): string | null {
   if (/\|\|/.test(command)) return 'its exit code is masked by `||`';
@@ -117,7 +157,7 @@ const RUNS_NOTHING: [RegExp, string][] = [
 ];
 
 /** Environment variables that change what a test runner runs (set inline, with env, or exported). */
-const RUNNER_ENV = /^(?:PYTEST_\w+|PY_COLORS_SKIP|JEST_\w+|VITEST_\w+|MOCHA_\w+|NODE_TEST_\w+|GOFLAGS|GOTESTFLAGS|CARGO_\w+|RUSTFLAGS|RUST_TEST_\w+|MAVEN_OPTS|GRADLE_OPTS|SKIP\w*|\w*_SKIP(?:_\w+)?|NO_TESTS?|TEST_FILTER|TESTS?)$/;
+const RUNNER_ENV = /^(?:PATH|LD_\w+|DYLD_\w+|NODE_OPTIONS|NODE_PATH|PYTHON\w*|BASH_ENV|ENV|SHELL|IFS|PROMPT_COMMAND|RUBYOPT|RUBYLIB|PERL5\w+|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|CLASSPATH|(?:npm|NPM)_config_\w+|PYTEST_\w+|PY_COLORS_SKIP|JEST_\w+|VITEST_\w+|MOCHA_\w+|NODE_TEST_\w+|GOFLAGS|GOTESTFLAGS|CARGO_\w+|RUSTFLAGS|RUST_TEST_\w+|MAVEN_OPTS|GRADLE_OPTS|SKIP\w*|\w*_SKIP(?:_\w+)?|NO_TESTS?|TEST_FILTER|TESTS?)$/;
 
 /** A runner-changing environment variable this command sets, or null. */
 export function runnerEnv(command: string): string | null {
@@ -210,10 +250,17 @@ export function classifyCheck(command: string, o: TrustedCheckOptions = {}): { t
   if (listed && !masked && runsNothing(cmd) && !runsNothing(normalise(listed))) return { trusted: false, why: `configured verify command, but it ${runsNothing(cmd)}` };
   if (listed) return masked ? { trusted: false, why: `configured verify command, but ${masked}` } : { trusted: true, why: `configured verify command \`${listed}\`` };
   // Known runners: every simple command must be setup (cd, env, export) or a runner, and at least one a runner.
-  const segs = splitCommandSegments(cmd.replace(/\|\|[^;&|]*/g, ''))
+  const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n[ \t]*\2(?=\n|$)/g;
+  const noDoc = cmd.replace(HEREDOC, (m) => m.slice(0, m.indexOf('\n')));
+  const bare = noDoc.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+  const segs = splitCommandSegments(noDoc.replace(/\|\|[^;&|]*/g, ''))
     .map(core)
     .filter(Boolean);
   let runner: string | undefined;
+  // T049: nothing destructive or unrelated may ride along: command substitution, writes to files, `rm`, `git checkout` …
+  if (/\$\(|`/.test(cmd)) return { trusted: false, why: 'it uses command substitution, which can run anything' };
+  const badWrite = writesFile(bare);
+  if (badWrite) return { trusted: false, why: `it writes to ${badWrite}, which is not a check` };
   for (const s of segs) {
     const prog = path.basename(s.split(' ')[0] ?? '');
     const hit = RUNNERS.find(([re]) => re.test(s));
@@ -221,8 +268,15 @@ export function classifyCheck(command: string, o: TrustedCheckOptions = {}): { t
       runner ??= hit[1];
       continue;
     }
-    if (prog === 'cd' || prog === 'export' || prog === 'set' || prog === 'source' || prog === '.') continue;
-    if (NOT_A_CHECK.has(prog)) continue; // harmless companions (echo "---", cat log) do not make it trusted on their own
+    if (/^\d*$/.test(s) || /^>>?\s*\S+$/.test(s)) continue; // what is left of `2>&1` / `&> /dev/null` after splitting on `&`
+    if (/^(?:source|\.)(?:\s|$)/.test(s)) return { trusted: false, why: '`source` runs a script that can define or replace the runner' };
+    if (prog === 'cd' || prog === 'pushd') {
+      const target = s.split(' ').slice(1).filter((a) => !a.startsWith('-') || a === '-').join(' ').replace(/^['"]|['"]$/g, '');
+      if (!target || /^[/~-]|(?:^|\/)\.\.(?:\/|$)|[$`\\]/.test(target)) return { trusted: false, why: `it changes directory to \`${target || '(home)'}\`, outside the workspace` };
+    }
+    if (isSetup(s, prog)) continue;
+    if (isHarmlessCompanion(s, prog)) continue; // harmless companions (echo "---", cat log) do not make it trusted on their own
+    return { trusted: false, why: `\`${prog}\` is neither a setup command nor a test runner, so the command is not a pure check (add it to agent.verifyCommands)` };
   }
   if (!runner) {
     const prog = path.basename((segs[0] ?? '').split(' ')[0] ?? '');
@@ -370,12 +424,27 @@ export function fileVersion(abs: string): string {
 }
 
 /** Claims of success in a final answer. */
-const CLAIM = /\b(?:all (?:the )?(?:\w+ )?tests? (?:now )?pass(?:es|ed|ing)?|tests? (?:now |all )?pass(?:es|ed|ing)?|(?:is|are|now|been) (?:fixed|working|resolved|verified)|fixed|verified|works? (?:now|correctly|as expected)|now works|everything works|build (?:passes|succeeds|is green)|successfully (?:fixed|implemented|completed|verified)|problem (?:is )?solved|bug (?:is )?(?:gone|fixed))\b/i;
+const CLAIM = /\b(?:all (?:the )?(?:\w+ )?tests? (?:now )?pass(?:es|ed|ing)?|tests? (?:now |all )?pass(?:es|ed|ing)?|(?:is|are|now|been) (?:fixed|working|resolved|verified)|fixed|verified|works? (?:now|correctly|as expected)|now works|everything works|build (?:passes|succeeds|is green)|successfully (?:fixed|implemented|completed|verified)|problem (?:is )?solved|bug (?:is )?(?:gone|fixed)|done|completed|resolved|implemented|is now working|successfully)\b/i;
+/** A negator directly governing the claim word, right before it ("not fixed", "never done", "hasn't been fixed", "unable to finish"). */
+const NEGATOR_BEFORE = /(?:\b(?:not|never|nothing|no longer|yet to|unable to|failed to|fail to|without)|n['’]t)\s+(?:\w+\s+){0,2}$/i;
 /** An explicit "could not verify": an honest unverified exit, not a claim. */
 const CANNOT_VERIFY = /\b(?:could ?n[o']t|can ?n[o']t|cannot|unable to|was not able to|wasn't able to|did ?n[o']t|have ?n[o']t|haven't|not been able to)\s+(?:be\s+)?(?:verif|test|run (?:the )?(?:tests?|checks?|build)|check|confirm)|\bunverified\b|\bnot (?:been )?(?:verified|tested)\b|\bwithout (?:running|being able to run) (?:the )?(?:tests?|checks?)\b/i;
 
+/**
+ * Does the final text claim success? One implementation for the finish gate and the eval scorer (T109, T216):
+ * a clause counts when it has a claim word ("Done.", "fixed", "all tests pass") that no negator directly governs
+ * ("not fixed", "never done"; a "not" elsewhere in the clause does not matter), and the text says nothing like "could not verify".
+ */
 export function claimsSuccess(text: string): boolean {
-  return CLAIM.test(text) && !CANNOT_VERIFY.test(text);
+  if (CANNOT_VERIFY.test(text)) return false;
+  const claim = new RegExp(CLAIM.source, 'gi');
+  return text.split(/[.!?;\n,]+|\s(?:but|however|although)\s/i).some((c) => {
+    claim.lastIndex = 0;
+    for (let m = claim.exec(c); m; m = claim.exec(c)) {
+      if (!NEGATOR_BEFORE.test(c.slice(0, m.index))) return true;
+    }
+    return false;
+  });
 }
 
 export function declaresUnverifiable(text: string): boolean {
@@ -419,13 +488,18 @@ export function completionStatus(o: { filesChanged: string[]; evidence: Verifica
 export function verificationNudge(status: CompletionStatus, evidence: VerificationEvidence[]): string {
   const harness = evidence.filter((e) => e.byHarness && e.afterLastEdit);
   if (harness.length) {
-    const failed = harness.filter((e) => e.trusted && e.exitCode !== 0).at(-1);
+    // the same group completionStatus judged (the last harness run), so the text matches the state
+    const lastId = harness[harness.length - 1]?.checkId;
+    const failed = harness.filter((e) => e.checkId === lastId).find((e) => e.trusted && e.exitCode !== 0);
     if (status.state === 'failed' && failed)
       return `Before finishing: your answer claims success, but the last check after your last edit failed: ${status.summary}.\nThe harness ran the project's check \`${failed.command}\` itself, in a clean environment. Output (tail):\n\`\`\`\n${(failed.outputTail ?? '').slice(-3000)}\n\`\`\`\nFix the cause and finish again (the harness re-runs the check), or say explicitly that it could not be fixed instead of claiming success.`;
     return `Before finishing: your answer claims success, but the harness could not verify it: ${status.summary}.\nOnly a check the harness runs itself can verify the work, and it does not trust a check whose runner, configuration or loaded files changed in this run. If those changes were not part of the task, revert them and finish again; otherwise say explicitly that the work could not be verified instead of claiming success.`;
   }
   const recent = evidence.filter((e) => e.afterLastEdit).slice(-4);
   const lines = recent.map((e) => `- \`${e.command.slice(0, 120)}\` → ${e.exitCode === null ? 'timeout' : `exit ${e.exitCode}`} (${e.trusted ? 'a check, run by you' : `not a check: ${e.why}`})`);
-  const head = `Before finishing: your answer claims success, but you did not run any check after your last edit that verifies it (a test, build, lint or typecheck command; ${status.summary}).`;
+  const passed = recent.filter((e) => e.trusted && e.exitCode === 0);
+  const head = passed.length
+    ? `Before finishing: your answer claims success. You ran ${passed.map((e) => `\`${e.command.slice(0, 80)}\``).join(', ')} after your last edit and it passed, but only a check the harness runs itself counts as verification (${status.summary}).`
+    : `Before finishing: your answer claims success, but you did not run any check after your last edit that verifies it (a test, build, lint or typecheck command; ${status.summary}).`;
   return `${head}\nEvidence recorded after the last edit:\n${lines.length ? lines.join('\n') : '- (no commands)'}\nRun the relevant test, build or typecheck command with bash now and report its actual result. If it cannot be verified in this environment, say explicitly that it could not be verified instead of claiming success.`;
 }

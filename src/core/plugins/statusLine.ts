@@ -19,6 +19,7 @@ import { approveHookHashes, hookHash, isHookApproved } from '../agent/hooks.js';
 import { estimateMessagesTokens } from '../util/text.js';
 import { registerSlashCommand } from '../commands.js';
 import { cacheSummary, cacheTallyFor } from '../cache/meter.js'; // WS10 N10
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface StatusLineConfig {
   command: string;
@@ -74,7 +75,7 @@ function projectStatusCommands(workspace: string): string[] {
   const out: string[] = [];
   for (const f of ['config.json', 'config.local.json']) {
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(workspace, '.tugline', f), 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+      const j = parseJsonc(fs.readFileSync(path.join(workspace, '.tugline', f), 'utf8'));
       if (typeof j?.statusLine?.command === 'string') out.push(j.statusLine.command);
     } catch {
       /* none */
@@ -85,7 +86,7 @@ function projectStatusCommands(workspace: string): string[] {
 
 function userStatusCommand(homeDir: string): string | undefined {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+    const j = parseJsonc(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
     return typeof j?.statusLine?.command === 'string' ? j.statusLine.command : undefined;
   } catch {
     return undefined;
@@ -123,15 +124,34 @@ export async function statusLineText(agent: StatusAgent, cfg: HarnessConfig, wor
     });
     p.stdin.end(input);
   });
-  // Keep colours (SGR), drop other control sequences; at most 3 lines of 300 chars.
-  return out
-    .replace(/\x1b\[(?![\d;]*m)[\d;?]*[A-Za-z]/g, '')
-    .replace(/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g, '')
-    .split('\n')
-    .map((l) => l.trimEnd().slice(0, 300))
-    .filter(Boolean)
-    .slice(0, 3)
-    .join('\n');
+  return sanitizeStatusLine(out);
+}
+
+/**
+ * Keep colours (SGR) and nothing else that is a terminal control: OSC (window title, hyperlinks, clipboard writes),
+ * DCS / APC / PM / SOS strings, every other CSI or ESC sequence, 8-bit C1 controls and other control characters.
+ * At most 3 lines of 300 characters.
+ */
+export function sanitizeStatusLine(out: string): string {
+  return (
+    out
+      // OSC (ESC ] … BEL or ESC \), also when it is never terminated: it ends at the next ESC / end of text
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+      // DCS, SOS, PM and APC strings
+      .replace(/\x1b[PX^_][^\x1b]*(?:\x1b\\)?/g, '')
+      // CSI: keep only SGR (digits and ; : then m)
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, (m) => (/^\x1b\[[\d;:]*m$/.test(m) ? m : ''))
+      // any other escape sequence (ESC, intermediates, final byte)
+      .replace(/\x1b(?!\[[\d;:]*m)[ -/]*[0-~]?/g, '')
+      // 8-bit C1 controls (0x9b is a CSI, 0x9d an OSC) and the remaining control characters
+      .replace(/[\x80-\x9f]/g, '')
+      .replace(/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g, '')
+      .split('\n')
+      .map((l) => l.trimEnd().slice(0, 300))
+      .filter(Boolean)
+      .slice(0, 3)
+      .join('\n')
+  );
 }
 
 registerSlashCommand({

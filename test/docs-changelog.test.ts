@@ -148,3 +148,19 @@ test('N17 AC2: refresh replaces an existing docstring or JSDoc; CRLF is kept; th
   assert.deepEqual(parseDocArgs('src/a.ts', '/w'), { rel: 'src/a.ts', line: undefined, symbol: undefined, all: true });
   assert.equal(parseDocArgs('../etc/passwd', '/w'), undefined);
 });
+
+test('T204: link style follows the forge: gitlab hosts and --forge, bitbucket, gitea; GitHub by default', async () => {
+  const ws = historyRepo();
+  const sha = git(ws, 'log', '-1', '--format=%h', 'HEAD~1');
+  const link = async (repoUrl: string, forge?: any) => {
+    const c = await buildChangelog({ workspace: ws, since: 'v1.0.0', repoUrl, forge });
+    return formatChangelog(c, 'keepachangelog', '1.1.0', '2026-10-29');
+  };
+  assert.match(await link('https://gitlab.com/acme/fixture'), /\(https:\/\/gitlab\.com\/acme\/fixture\/-\/commit\/[0-9a-f]{7,}\)/);
+  assert.match(await link('https://git.corp.example/acme/fixture', 'gitlab'), /git\.corp\.example\/acme\/fixture\/-\/commit\/[0-9a-f]{7,}\)/, 'a self-hosted GitLab named with --forge');
+  assert.match(await link('https://git.corp.example/acme/fixture', 'gitlab'), /\/-\/merge_requests\/12\)/);
+  assert.match(await link('https://bitbucket.org/acme/fixture'), /bitbucket\.org\/acme\/fixture\/commits\/[0-9a-f]{7,}\)/);
+  assert.match(await link('https://codeberg.org/acme/fixture'), /\/pulls\/12\)/);
+  assert.match(await link('https://github.com/acme/fixture'), /github\.com\/acme\/fixture\/commit\/[0-9a-f]{7,}\)/);
+  assert.ok(sha);
+});

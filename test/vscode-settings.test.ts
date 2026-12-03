@@ -90,3 +90,16 @@ test('WS9 settings: ide keys from config files are no longer shadowed by setting
   assert.equal(ide2.autocomplete.debounceMs, 400);
   assert.equal(ide2.autocomplete.template, 'codestral', 'autocomplete keys merge per key');
 });
+
+test('F015: tugline.smallModel (the accepted suggestion) becomes a sibling profile named as smallProfile; unset leaves smallProfile alone', () => {
+  const ws = tmpWorkspace({});
+  withUserConfig({});
+  const unset = governedConfig({ workspace: ws, get: explicitSettings(inspector({ global: { model: 'big-model' } })), env: ENV, systemPath: NOSYS });
+  assert.equal(unset.smallProfile, undefined, 'nothing is chosen silently');
+  const set = governedConfig({ workspace: ws, get: explicitSettings(inspector({ global: { model: 'big-model', smallModel: 'tiny-model' } })), env: ENV, systemPath: NOSYS, apiKey: 'sk-test-1234567890' });
+  assert.equal(set.smallProfile, `${set.profile}-small`);
+  assert.equal(set.profiles[set.smallProfile!]!.model, 'tiny-model');
+  assert.equal(set.profiles[set.profile]!.model, 'big-model');
+  assert.equal(set.profiles[set.smallProfile!]!.baseUrl, set.profiles[set.profile]!.baseUrl, 'same endpoint');
+  assert.equal(set.profiles[set.smallProfile!]!.apiKey, 'sk-test-1234567890', 'same key');
+});

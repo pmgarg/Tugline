@@ -12,6 +12,7 @@
  */
 import path from 'node:path';
 import { normalizeCommand } from './normalize.js';
+import { WRAPPER_NAMES } from './wrappers.js';
 import { selfModificationPath } from './selfmod.js';
 
 const base = (w: string) => path.basename(w).toLowerCase();
@@ -83,7 +84,8 @@ function extractorCall(prog: string, args: string[], cwd: string, workspace: str
 }
 
 const SHORT_NAMES = new Set(['ar', 'pax']);
-const LAUNCHERS = new Set(['-exec', '-execdir', '-ok', '-okdir', 'busybox', 'exec', 'command', 'builtin', 'nice', 'nohup', 'timeout', 'time', 'stdbuf', 'ionice', 'chrt', 'taskset', 'setsid', 'flock', 'watch', 'parallel', 'firejail', 'strace', 'ltrace', 'unshare', 'nsenter', 'chroot', 'fakeroot', 'proot', 'env', 'sudo', 'doas', 'xargs']);
+// T340 round 3: the one wrapper table (wrappers.ts), plus find's own launchers
+const LAUNCHERS = new Set(['-exec', '-execdir', '-ok', '-okdir', 'watch', ...WRAPPER_NAMES]);
 
 /** Why the command unpacks an archive (or decompresses onto a self-modification file), or null. */
 export function archiveExtraction(command: string, cwd: string, workspace: string, depth = 0): string | null {

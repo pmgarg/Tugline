@@ -73,9 +73,11 @@ test('first message: a prompt does not wait for a slow repo map; the map comes w
   try {
     await agent.run('hi');
     await agent.run('now fix handler3');
-    const userText = (i: number) => String(srv.requests[i].messages.filter((m: any) => m.role === 'user').at(-1).content);
-    assert.doesNotMatch(userText(0), /<repo_map/, 'the first prompt did not wait for it');
-    assert.match(userText(1), /<repo_map[\s\S]*handler3/, 'the next prompt carries it');
+    const users = (i: number) => srv.requests[i].messages.filter((m: any) => m.role === 'user').map((m: any) => String(m.content));
+    // the prompt did not wait for it: a map in the first request is the late one, attached at the turn boundary once the background build was ready
+    assert.doesNotMatch(users(0).join('\n'), /<repo_map(?! late="true")/, 'the first prompt did not wait for it');
+    assert.equal(users(1).join('\n').match(/<repo_map/g)?.length ?? 0, 1, 'it is attached once by the second prompt at the latest');
+    assert.match(users(1).join('\n'), /<repo_map[\s\S]*handler/, 'the next prompt carries it');
     assert.equal(srv.requests[2], undefined);
   } finally {
     await agent.dispose();

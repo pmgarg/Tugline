@@ -33,8 +33,8 @@ export interface SessionRow {
   completion?: Completion;
   /** how the last run stopped (StopReason) */
   stopReason?: string;
-  /** approvals / questions waiting for the user */
-  blocked: { requestId: string; title: string; kind: string }[];
+  /** approvals / questions waiting for the user (`noAlways`: an approval that must not offer "Always", T137) */
+  blocked: { requestId: string; title: string; kind: string; noAlways?: boolean }[];
   /** prompts waiting behind the current run */
   queued: number;
   worktree?: { branch: string; path: string };
@@ -47,7 +47,7 @@ export interface SessionRow {
 
 export type SessionAction =
   | { type: 'event'; e: AgentEvent }
-  | { type: 'blocked'; requestId: string; title: string; kind: string }
+  | { type: 'blocked'; requestId: string; title: string; kind: string; noAlways?: boolean }
   | { type: 'answered'; requestId: string }
   | { type: 'queued'; count: number }
   | { type: 'diff'; diff: DiffStats | undefined };
@@ -80,7 +80,7 @@ export function sessionReduce(row: SessionRow, a: SessionAction): SessionRow {
   switch (a.type) {
     case 'blocked': {
       if (row.blocked.some((b) => b.requestId === a.requestId)) return row;
-      return { ...row, status: 'blocked', blocked: [...row.blocked, { requestId: a.requestId, title: a.title, kind: a.kind }] };
+      return { ...row, status: 'blocked', blocked: [...row.blocked, { requestId: a.requestId, title: a.title, kind: a.kind, ...(a.noAlways ? { noAlways: true } : {}) }] };
     }
     case 'answered': {
       const blocked = row.blocked.filter((b) => b.requestId !== a.requestId);

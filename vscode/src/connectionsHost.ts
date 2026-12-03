@@ -6,12 +6,13 @@
  */
 import * as vscode from 'vscode';
 import type { HarnessConfig } from '../../src/core/config.js';
+import { suggestSmallModel } from '../../src/core/llm/sibling.js';
 import { LLMClient, LLMError } from '../../src/core/llm/client.js';
 import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { detectLocalServers, detectOllama, isEmbeddingModel, LOCAL_SERVERS, ollamaShow, sameModel, type LocalServer } from '../../src/core/llm/ollama.js';
 import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { ModelProfile } from '../../src/core/types.js';
-import { checkInput, ConnectionStore, friendly, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
+import { checkInput, connTestMessage, ConnectionStore, DraftTests, friendly, testFingerprint, hostOf, PROVIDERS, validUrl, type Connection, type ConnectionInput, type HeaderInput } from './connections.js';
 import { clientProfile, lockedFields, sameOrigin } from './settingsConfig.js';
 
 /** The active connection's custom headers (values are secrets), read when the agent's config is built. */
@@ -39,6 +40,7 @@ const coderish = (id: string) => /coder|code|devstral|codestral|swe|deepseek-v|q
 export class ConnectionsController {
   /** local servers to look for (tests point these at mock servers) */
   candidates: LocalServer[] = LOCAL_SERVERS;
+  private readonly draftTests = new DraftTests();
 
   constructor(private readonly d: ConnectionsDeps) {}
 
@@ -167,6 +169,7 @@ export class ConnectionsController {
     await s.update('maxOutputTokens', c.maxOutputTokens, g);
     await s.update('toolMode', c.toolMode === 'auto' ? undefined : c.toolMode, g);
     await s.update('vision', c.vision ? true : undefined, g);
+    await s.update('smallModel', c.smallModel || undefined, g); // F015
     const key = await this.d.store.key(c.id);
     if (key) await this.d.secrets.store(this.d.keyName, key);
     const headers = await this.d.store.headers(c.id);
@@ -267,8 +270,8 @@ export class ConnectionsController {
    */
   async test(m: { reqId: number; draft: Draft }): Promise<void> {
     const dr = m.draft;
-    const step = (name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: object = {}) => this.d.post({ type: 'connTest', reqId: m.reqId, step, name, state, detail, ...extra });
-    const done = (ok: boolean, extra: object = {}) => this.d.post({ type: 'connTest', reqId: m.reqId, name: 'done', state: ok ? 'ok' : 'fail', ...extra });
+    const step = (name: string, state: 'run' | 'ok' | 'warn' | 'fail', detail?: string, extra: Record<string, unknown> = {}) => this.d.post(connTestMessage(m.reqId, name, state, detail, extra));
+    const done = (ok: boolean, extra: Record<string, unknown> = {}) => this.d.post(connTestMessage(m.reqId, 'done', ok ? 'ok' : 'fail', undefined, extra));
     if (!validUrl(String(dr?.baseUrl ?? ''))) {
       step('server', 'fail', 'Enter the base URL, starting with http:// or https://.');
       return done(false);
@@ -307,6 +310,7 @@ export class ConnectionsController {
     const tools = r.nativeTools ? 'native' : r.textTools ? 'text' : 'none';
     step('tools', tools === 'native' ? 'ok' : tools === 'text' ? 'warn' : 'fail', tools === 'native' ? 'Native tool calls work' : tools === 'text' ? 'No native tool calls; the text protocol works' : 'The model did not call a tool, so it cannot edit files or run commands');
     const result = { ok: tools !== 'none', at: Date.now(), latencyMs: r.latencyMs, tools: tools as 'native' | 'text' | 'none', error: tools === 'none' ? 'no tool calls' : undefined };
+    this.draftTests.remember(p.baseUrl, p.model, result, testFingerprint(p));
     const saved = this.d.store.get(dr.id);
     if (saved && saved.baseUrl === p.baseUrl.replace(/\/+$/, '') && saved.model === p.model) {
       await this.serial(async () => {
@@ -324,7 +328,15 @@ export class ConnectionsController {
     const problem = checkInput(dr ?? ({} as Draft)) ?? (await this.lockProblem(dr.baseUrl).catch((e) => (e as Error).message));
     if (problem) return reply({ ok: false, error: problem });
     try {
-      const { connection, dropped } = await this.d.store.save(dr);
+      // T290: a test run on this form (before it was saved) counts as the connection's last test, if the key, URL,
+      // headers and model are still the ones that were tested
+      const fp = testFingerprint(await this.profileFor(dr));
+      let { connection, dropped } = await this.d.store.save(dr);
+      const tested = connection.lastTest ? undefined : this.draftTests.recall(connection.baseUrl, connection.model, fp);
+      if (tested) {
+        await this.d.store.setLastTest(connection.id, tested);
+        connection = { ...connection, lastTest: tested };
+      }
       if (m.use || connection.id === this.d.store.activeId()) await this.activateNow(connection.id, true);
       reply({ ok: true, id: connection.id, dropped, used: !!m.use });
     } catch (e) {
@@ -339,6 +351,11 @@ export class ConnectionsController {
         // network only: outside the queue
         case 'models':
           return await this.models(m);
+        case 'suggestSmall': {
+          // F015: a pure heuristic over the list the panel already has; the panel shows it as a suggestion, never applies it
+          const s = suggestSmallModel(Array.isArray(m.models) ? m.models.map(String) : [], String(m.model ?? ''));
+          return this.d.post({ type: 'connSmall', reqId: m.reqId, model: String(m.model ?? ''), suggestion: s ?? null });
+        }
         case 'detect':
           return await this.detect();
         case 'test':

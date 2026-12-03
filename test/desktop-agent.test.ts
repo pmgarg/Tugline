@@ -32,7 +32,7 @@ after(async () => {
 
 const DESKTOP = (flags: string[] = [], over: any = {}) => ({
   permissionMode: 'yolo',
-  desktop: { enabled: true, backend: 'cua', cuaDriverCommand: process.execPath, cuaDriverArgs: [FAKE, ...flags], autoApproveApps: ['Calculator'], settleMs: 0, ...over },
+  experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: process.execPath, cuaDriverArgs: [FAKE, ...flags], autoApproveApps: ['Calculator'], settleMs: 0, ...over },
 });
 
 function refIn(text: string, re: RegExp): string {
@@ -370,7 +370,7 @@ test('I1 AC1 (desktop): evals/desktop runs through the eval runner and writes re
   const srv = await startMockServer(script);
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-eval-desktop-'));
   try {
-    const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url), tasks: ['d01-calc-multiply'] });
+    const scored = await runEval({ suiteDir, outDir: out, baseConfig: testConfig(srv.url, { experimental: { desktop: true } }), tasks: ['d01-calc-multiply'] });
     assert.deepEqual(scored.map((s) => [s.task, s.outcome]), [['d01-calc-multiply', 'pass']]);
     const report = fs.readFileSync(path.join(out, 'report.md'), 'utf8');
     assert.match(report, /## Automation path statistics/);
@@ -423,4 +423,93 @@ test('security: an untrusted workspace config cannot enable desktop automation o
   assert.equal(d.cuaDriverCommand, 'cua-driver');
   assert.deepEqual(d.autoApproveApps, []);
   assert.ok(cfg.trust?.ignored.some((x) => /desktop/.test(x)));
+});
+
+// ------------------------------------------------------------ review fixes (apps-2)
+
+test('B23-lead: desktop-replay goes through the live guard: the STOP file stops a replay before any action', async () => {
+  assert.ok(recorded, 'F2 AC1 recorded a run');
+  const { steps } = readTrajectory(recorded.runDir);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-replay-home-'));
+  const stop = path.join(home, 'STOP');
+  const cfg = { ...testConfig('http://127.0.0.1:9/v1', DESKTOP([], { stopFile: stop, record: false })), homeDir: home };
+  const { DesktopSession } = await import('../src/core/automation/desktop/session.js');
+  const s = new DesktopSession({ sessionId: `rg-${Date.now()}`, workspace: tmpWorkspace(), config: cfg });
+  const b = new CuaDriverBackend({ command: process.execPath, args: [FAKE], versionPin: '0.37' });
+  await b.start();
+  const d = new ScanActVerifyDriver(b, { settleMs: 0 });
+  try {
+    const ok = await replayDesktop(d, steps, { guard: s.replayGuard });
+    assert.equal(ok.ok, true, ok.failure);
+    fs.writeFileSync(stop, 'stop\n');
+    const stopped = await replayDesktop(d, steps, { guard: s.replayGuard });
+    assert.equal(stopped.ok, false);
+    assert.match(stopped.failure ?? '', /killed[\s\S]*STOP file/);
+    fs.rmSync(stop);
+    // the destructive rule applies to a replayed step too: a recorded close/quit without an expect is refused
+    const risky = [{ seq: 1, ts: '', tool: 'desktop_apps', args: { op: 'quit', app: 'Notes' }, outcome: 'confirmed' }] as any;
+    const refused = await replayDesktop(d, risky, { guard: s.replayGuard });
+    assert.equal(refused.ok, false);
+    assert.match(refused.failure ?? '', /policy_denied[\s\S]*destructive/);
+  } finally {
+    await d.close();
+    await s.close();
+  }
+});
+
+test('B23-lead: `tug desktop-replay --dry-run` validates the recording and its policy without starting a backend', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-dry-'));
+  const line = (o: object) => JSON.stringify({ ts: '2026-01-01T00:00:00Z', outcome: 'confirmed', ...o });
+  fs.writeFileSync(path.join(dir, 'trajectory.jsonl'), [
+    line({ seq: 1, tool: 'desktop_act', args: { action: 'press' }, url: 'desktop://Calculator/Calculator', target: { role: 'button', name: '7', key: { role: 'button', name: '7', nth: 0 } } }),
+    line({ seq: 2, tool: 'desktop_key', args: { keys: 'ctrl+shift+w' }, url: 'desktop://Calculator/Calculator' }),
+    line({ seq: 3, tool: 'desktop_act', args: { action: 'press' }, url: 'desktop://Mail/Inbox', target: { role: 'button', name: 'Proceed', key: { role: 'button', name: 'Proceed', nth: 0 } } }),
+    line({ seq: 4, tool: 'desktop_act', args: { action: 'press' }, url: 'desktop://Calculator/Calculator' }),
+  ].join('\n') + '\n');
+  const cli = getCliCommand('desktop-replay')!;
+  const out: string[] = [];
+  // the command line is run with a backend that cannot start: a dry run must not need one
+  const code = await cli.run([dir, '--dry-run'], { config: testConfig('http://127.0.0.1:9/v1', { experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua', autoApproveApps: [] } }), workspace: process.cwd(), write: (t) => out.push(t) });
+  const text = out.join('');
+  assert.equal(code, 1, text);
+  assert.match(text, /DRY RUN FAIL: 3 problem/);
+  assert.match(text, /step 2 \(desktop_key\).*ctrl\+shift\+w/);
+  assert.match(text, /step 3 \(desktop_act\).*Proceed/);
+  assert.match(text, /step 4 \(desktop_act\).*semantic key/);
+  assert.ok(!/step 1/.test(text), 'a clean step has no problem');
+});
+
+test('B23-ch01: a cua-driver without a focus tool refuses "focus" instead of clicking the element', async () => {
+  const b = new CuaDriverBackend({ command: process.execPath, args: [FAKE], versionPin: '0.37' });
+  await b.start();
+  try {
+    const ws = await b.listWindows('Calculator');
+    const st = await b.windowState(ws[0].windowId);
+    const el = st.elements.find((e) => e.name === '7' || e.label === '7') ?? st.elements.find((e) => /button/i.test(String(e.role)))!;
+    const focus = await b.act(st.window, el, 'focus');
+    assert.equal(focus.ok, false);
+    assert.equal(focus.code, 'unsupported');
+    assert.match(focus.message ?? '', /never sent as a click/);
+    const press = await b.act(st.window, el, 'press');
+    assert.equal(press.ok, true, 'press is still a click');
+  } finally {
+    await b.shutdown();
+  }
+});
+
+test('B23-ch01: a cua-driver whose tool listing fails does not leave its child process running', async () => {
+  const b = new CuaDriverBackend({ command: process.execPath, args: [FAKE, '--fail-list-tools'], versionPin: '0.37' });
+  const before = new Set(listProcesses().map((p) => p.pid));
+  await assert.rejects(b.start(), /listing its tools failed|could not start/);
+  await new Promise((r) => setTimeout(r, 300));
+  const stray = listProcesses().filter((p) => !before.has(p.pid) && /fake-cua-driver/.test(p.args ?? ''));
+  assert.deepEqual(stray.map((p) => p.pid), []);
+});
+
+test('B23-ch02: a backend that cannot start is reported as backend_unavailable, not permission_denied', async () => {
+  const script: Script = (body, i) => (i === 0 ? { toolCalls: [{ name: 'desktop_windows', arguments: {} }] } : { content: 'done' });
+  const { srv } = await runAgent(script, { permissionMode: 'yolo', experimental: { desktop: true }, desktop: { enabled: true, backend: 'cua', cuaDriverCommand: '/nonexistent/cua-driver', cuaDriverArgs: [], settleMs: 0 } });
+  const res = lastToolResult(srv.requests[1]);
+  assert.match(res, /error_code: backend_unavailable/);
+  assert.ok(!/permission_denied/.test(res));
 });

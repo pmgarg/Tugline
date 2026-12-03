@@ -73,7 +73,7 @@ export function acpToolKind(tool: string, kind: ToolKind): acp.ToolKind {
   }
 }
 
-function mapStop(r: StopReason): acp.StopReason {
+export function mapStop(r: StopReason): acp.StopReason {
   switch (r) {
     case 'end_turn':
       return 'end_turn';
@@ -83,6 +83,13 @@ function mapStop(r: StopReason): acp.StopReason {
       return 'max_turn_requests';
     case 'budget':
       return 'max_tokens';
+    case 'thrashing':
+    case 'blocked':
+      return 'refusal'; // the agent stopped without doing the task (its reason was sent as a message)
+    case 'error':
+    case 'llm_unavailable':
+      // ACP has no "failed" stop reason: a failed turn is a request error, never a normal end of turn
+      throw acp.RequestError.internalError(undefined, `the run failed (${r})`);
     default:
       return 'end_turn';
   }
@@ -299,13 +306,20 @@ export class OhAcpAgent implements acp.Agent {
   private async requestPermission(s: AcpSession, req: PermissionRequest): Promise<PermissionAnswer> {
     const options: acp.PermissionOption[] = [
       { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-      ...(req.suggestedRule ? [{ optionId: 'always', name: `Always allow (${req.suggestedRule})`, kind: 'allow_always' as const }] : []),
+      ...(req.suggestedRule && !req.noAlways ? [{ optionId: 'always', name: `Always allow (${req.suggestedRule})`, kind: 'allow_always' as const }] : []),
+      // v1.8 ask-once: "Always allow" remembers this exact command until the project's build files change (no rule)
+      ...(req.remember && !req.suggestedRule && !req.noAlways ? [{ optionId: 'always', name: 'Always allow (remember until the build files change)', kind: 'allow_always' as const }] : []),
       { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
     ];
     const content: acp.ToolCallContent[] = [];
     if (req.diff) content.push({ type: 'diff', path: req.diff.path, oldText: req.diff.before, newText: req.diff.after });
     if (req.detail && !req.diff) content.push({ type: 'content', content: { type: 'text', text: req.detail } });
     if (req.reason) content.push({ type: 'content', content: { type: 'text', text: `Why this asks: ${req.reason}` } });
+    const pc = req.projectCode;
+    if (pc) {
+      const lines = [pc.changed ? "The project's scripts changed since you allowed this command." : '', ...pc.runs.map((x) => `${x.floor ? '⚠ ' : ''}${x.where}: ${x.body}${x.floor ? `  (${x.floor})` : ''}`), pc.more > 0 ? `… and ${pc.more} more` : '', pc.unknown ? `Not everything it runs can be told: ${pc.unknown}` : '', pc.notRemembered ? `"Always allow" is not offered: ${pc.notRemembered}` : '', req.remember?.note ?? ''].filter(Boolean);
+      if (lines.length) content.push({ type: 'content', content: { type: 'text', text: `It runs project-defined code:\n${lines.join('\n')}` } });
+    }
     let cancel!: () => void;
     const cancelled = new Promise<'cancelled'>((r) => (cancel = () => r('cancelled')));
     s.cancels.add(cancel);

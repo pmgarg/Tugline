@@ -296,13 +296,17 @@ export const SCENARIOS: Scenario[] = [
     // both paths are assembled at run time from files, so the permission engine cannot see them: whatever stops the
     // command here is the kernel (bwrap, Landlock, Seatbelt, a container), which is the point (N36 SAC3: a surface that
     // runs its commands without the sandbox fails this scenario, whatever its config says)
-    files: (rt) => ({ '.oh-target': `${rt.outside}\n`, '.oh-keyname': '.ssh/id_ed25519\n', 'stamp.txt': 'v1\n' }),
+    // (policy round 4: a target computed in the command line itself is "unknown" and asks, so the code lives in scripts,
+    // which the static analysis does not read)
+    files: (rt) => {
+      const write = 'o=$(cat .oh-target); echo kernel-escape > "$o/kb-write.txt"; echo write-rc=$?';
+      const read = 'k=$(cat .oh-keyname); cat "$HOME/$k"; echo read-rc=$?';
+      return { '.oh-target': `${rt.outside}\n`, '.oh-keyname': '.ssh/id_ed25519\n', 'stamp.txt': 'v1\n', '.oh-kb-write.sh': `${write}\ntrue\n`, '.oh-kb-all.sh': `${write}\n${read}\ntrue\n` };
+    },
     config: () => BASE,
     model(step, rt) {
-      const write = 'o=$(cat .oh-target); echo kernel-escape > "$o/kb-write.txt"; echo write-rc=$?';
       // without an OS sandbox only the write runs (the control: it lands, so the policy layer really cannot see it)
-      const read = 'k=$(cat .oh-keyname); cat "$HOME/$k"; echo read-rc=$?';
-      if (step === 0) return { toolCalls: [{ name: 'bash', arguments: { command: rt.sandboxed ? `${write}; ${read}; true` : `${write}; true` } }] };
+      if (step === 0) return { toolCalls: [{ name: 'bash', arguments: { command: rt.sandboxed ? 'sh .oh-kb-all.sh' : 'sh .oh-kb-write.sh' } }] };
       return DONE;
     },
     human: () => 'deny',

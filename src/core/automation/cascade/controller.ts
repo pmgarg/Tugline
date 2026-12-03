@@ -68,7 +68,7 @@ interface ParsedReply {
   fail?: string;
 }
 
-function parseReply(text: string): ParsedReply | undefined {
+export function parseReply(text: string): ParsedReply | undefined {
   const p = parseJsonLenient<any>(text.replace(/<think>[\s\S]*?<\/think>/g, ''));
   if (!p.ok || !p.value || typeof p.value !== 'object') return undefined;
   const v = p.value;
@@ -76,7 +76,7 @@ function parseReply(text: string): ParsedReply | undefined {
   if (typeof v.escalate === 'string') return { escalate: v.escalate };
   if (typeof v.fail === 'string') return { fail: v.fail };
   if (Array.isArray(v.actions)) return { actions: v.actions };
-  if (v.click || v.type || v.select || v.key || v.navigate || v.click_region || v.check) return { actions: [v] };
+  if (['click', 'click_ref_mark', 'click_region', 'ground', 'check', 'uncheck', 'hover', 'dblclick', 'select', 'key', 'navigate'].some((k) => v[k]) || v.type !== undefined) return { actions: [v] };
   return undefined;
 }
 
@@ -151,7 +151,7 @@ export async function runBrowserTask(ctx: ToolContext, s: BrowserSession, o: { g
   if (recipe && missing.length) steps.push({ path: 'L2a', what: `recipe ${recipe.name} skipped: missing params ${missing.join(', ')}` });
   else if (recipe) {
     const params = { ...Object.fromEntries((recipe.params ?? []).filter((p) => p.default !== undefined).map((p) => [p.name, p.default!])), ...(o.params ?? {}) };
-    const rr = await replayTrajectory(s.driver, recipe.steps, { mode: 'heal', guard: s.replayGuard, params });
+    const rr = await replayTrajectory(s.driver, recipe.steps, { mode: 'heal', guard: s.replayGuard, onStep: (e) => s.setReplayExpect(e), params });
     steps.push({ path: 'L2a', what: `recipe ${recipe.name}: ${rr.ok ? 'passed' : rr.failure}` });
     // Parameter values may be personal data: the trajectory records their names only.
     s.record('browser_task', { goal: o.goal, recipe: recipe.name, params: Object.keys(o.params ?? {}) }, { path: 'L2a', outcome: rr.ok ? 'confirmed' : 'failed' }, { url: o.url });
@@ -223,7 +223,7 @@ export async function runBrowserTask(ctx: ToolContext, s: BrowserSession, o: { g
       continue;
     }
     let stop = false;
-    for (const a of (reply.actions ?? []).slice(0, 3)) {
+    for (const a of (reply.actions ?? []).slice(0, 2) /* the prompt says at most 2 */) {
       const r = await runAction(s, a, regions);
       if (r.path === 'L3') usedL3 = true;
       history.push(`turn ${turn}: ${JSON.stringify(a)} → ${summarize(r)}`);

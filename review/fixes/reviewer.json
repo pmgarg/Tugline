@@ -1,0 +1,62 @@
+{
+  "F007": {
+    "status": "fixed",
+    "files": ["src/core/agent/review.ts", "src/core/agent/agent.ts", "src/core/config.ts", "src/core/policy/managed.ts", "vscode/src/settingsConfig.ts", "vscode/package.json", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/reviewer.test.ts::F007 auto: a run with no file changes is not reviewed",
+      "test/reviewer.test.ts::F007 a project config cannot turn the reviewer off",
+      "test/reviewer.test.ts::F008 with checkpoints: the diff is the workspace against"
+    ],
+    "note": "agent.review off|auto|always (default auto: the run changed files through edit tools, or through shell commands per the run's checkpoint) and agent.reviewRounds (default 2, 1-5), normalised in reviewSettings (an invalid value is auto, never off). clampReviewLayer (called from clampProjectLayer and from noProjectLoosening, so it also holds under sandbox.trustProjectConfig) lets a project only raise the mode and set whole rounds >= 1; managed policy gains `review` (validated, combined to the stricter, replaces agent.review); VS Code tugline.review is application scope. Documented in USER_GUIDE (§7, agent and routing tables, managed policy, VS Code settings) and the typed AgentConfigExtensions"
+  },
+  "F008": {
+    "status": "fixed",
+    "files": ["src/core/agent/review.ts", "src/core/agent/agent.ts", "src/core/types.ts", "src/core/context/goal.ts"],
+    "tests": [
+      "test/reviewer.test.ts::F008/F011 pass: the reviewer gets the request, the diff with the new file",
+      "test/reviewer.test.ts::F008 malformed reviewer output is needs_work with a note",
+      "test/reviewer.test.ts::F008 parseReview: strict shape",
+      "test/reviewer.test.ts::F008 with checkpoints",
+      "test/reviewer.test.ts::F008 goal state: during /goal --check the reviewer",
+      "test/reviewer.test.ts::F008 acceptance checks: the task"
+    ],
+    "note": "before the final answer (after stop hooks, harness check, verification nudge and validator) a reviewer child gets, inside one untrusted envelope: this run's brief entries (earlier ones as context), the diff (workspace vs the run's turn-1 checkpoint, plus agent edits to files checkpoints skip; else rebuilt from editHistory; unreadable files dropped; capped at 60k chars with the file list), the run's commands with exit codes and 1.5k output tails (agent and harness check), completion state, acceptance checks and the active /goal, and the answer. parseReview strips reasoning with classifierAnswerText, scans balanced JSON objects, requires one {verdict: pass|needs_work, issues[]}; no verdict, unknown or disagreeing verdicts, non-list issues, or a pass with issues are needs_work with a note"
+  },
+  "F009": {
+    "status": "fixed",
+    "files": ["src/core/agent/review.ts", "src/core/agent/agent.ts"],
+    "tests": [
+      "test/reviewer.test.ts::F009 needs_work then pass",
+      "test/reviewer.test.ts::F009 round limit",
+      "test/reviewer.test.ts::F009/F011 texts"
+    ],
+    "note": "needs_work pushes a synthetic [review] message (harness header, findings inside <untrusted_review_findings relay=harness>; not in the task brief, not user intent for the classifier, stripped from the resume taint scan) and the loop continues; the next answer is reviewed again, at most agent.reviewRounds rounds, and not continued when the budget is used up. The final answer gets the outcome appended (Reviewed: passed / Reviewer found N issue(s) still open … with each issue / Review: not run (reason)); a run that stops after a needs_work round still reports the open issues; a pass ends the review at once. RunResult.review carries the outcome"
+  },
+  "F010": {
+    "status": "fixed",
+    "files": ["src/core/agent/agent.ts", "src/core/agent/review.ts", "src/core/context/settings.ts"],
+    "tests": [
+      "test/reviewer.test.ts::F010 the reviewer cannot write",
+      "test/reviewer.test.ts::F010 abort during review",
+      "test/reviewer.test.ts::F010 the reviewer uses routing.reviewer when set",
+      "test/reviewer.test.ts::F010 a reviewer that cannot start"
+    ],
+    "note": "the reviewer is spawned with toolDefs = the parent's read-only tools (enveloped results) plus the verifier's sandboxed read-only bash, REVIEWER_POLICY (plan mode, writeOnly: [], noApprovals). New ChildSpec.noApprovals / AgentOptions.noEscalation: every ask is a denial before approval extensions, and the child gets no requestPermission/askUser/approvePlan, so nothing reaches the human. It runs inside the run's admission scope and pools (a call that does not fit is refused before sending: not run), parent.abort() stops it (removed from activeChildren after), it starts tainted (isolateTaint; taint flows up only if it read untrusted content), uses routing.reviewer (new RoutingConfig key) or the main profile at temperature 0; usage role reviewer, merged into the run stats"
+  },
+  "F011": {
+    "status": "fixed",
+    "files": ["src/core/types.ts", "src/core/agent/agent.ts", "src/cli/output.ts", "src/cli/main.ts", "src/sdk/index.ts", "vscode/src/coreBridge.ts", "vscode/src/chat.ts", "vscode/media/main.js", "vscode/media/main.css", "src/core/eval/bench.ts"],
+    "tests": [
+      "test/reviewer.test.ts::F008/F011 pass",
+      "test/reviewer.test.ts::F009/F011 texts",
+      "test/vscode-units.test.ts::F011 (VS Code): the review line",
+      "test/webview-ui.test.ts::webview: F011 the reviewer line",
+      "test/reviewer.test.ts::F010 abort during review",
+      "test/reviewer.test.ts::F008 malformed reviewer output",
+      "test/reviewer.test.ts::F007 auto: a run with no file changes is not reviewed",
+      "test/reviewer.test.ts::F009 needs_work then pass",
+      "test/reviewer.test.ts::F009 round limit"
+    ],
+    "note": "AgentEvent gains ReviewEvent (start, verdict with sanitised issues and note, end with the outcome), emitted and journaled as {type: review}; the SDK exports ReviewEvent/ReviewIssue/ReviewOutcome and RunResult.review; the CLI prints reviewLines (✓ Reviewed: passed / ✗ Reviewer found N issues + one line per issue / not run); the VS Code host attaches reviewLine(e) and main.js renders it escaped, the issues in a native <details> (no handler, CSP audit clean). bench's reviewer ablation now also switches agent.review. Tests cover pass, needs_work then pass, round limit, abort during review, malformed output, no changes in auto"
+  }
+}

@@ -9,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { applyAutoApprove, AUTO_APPROVE, LEGACY_RULES, readAutoApprove, readAutoApproveServers } from '../vscode/src/autoApprove.js';
-import { auditWebviewHtml, webviewShell, makeNonce } from '../vscode/src/webviewHtml.js';
+import { auditWebviewHtml, chatPanelHtml, webviewShell, makeNonce } from '../vscode/src/webviewHtml.js';
+import { wikiWebviewHtml } from '../vscode/src/wikiHtml.js';
 import { pickerItems } from '../vscode/src/modelPick.js';
 import { PermissionPolicy } from '../src/core/permissions/policy.js';
 import { defaultConfig, deepMerge } from '../src/core/config.js';
@@ -163,4 +164,57 @@ test('N45 RC1: the read-only fast path is WS23\'s 09b31a8 copy: abbreviated and 
   fs.mkdirSync(path.join(ws, '.git', 'info'), { recursive: true });
   fs.writeFileSync(path.join(ws, '.git', 'info', 'attributes'), '*.txt filter=x\n');
   assert.notEqual(d('git status --short'), 'allow', 'git status with a repo-local filter driver');
+});
+
+test('T260/T261/T289: the audit catches unquoted and single-quoted handlers, no false alarms on text; the main chat panel and the wiki page pass it', () => {
+  const nonce = makeNonce();
+  const shell = (body: string, script = 'let a = 1') => webviewShell({ title: 't', cspSource: 'vscode-webview://abc', nonce, style: 'body{}', body, script });
+  for (const bad of ['<div onclick=go()>x</div>', "<div onclick='go()'>x</div>", '<div class=a onmouseover = "go()">x</div>', '<img src=x onerror=alert(1)>', '<svg/onload=alert(1)>', '<div ONCLICK=go()>']) assert.equal(auditWebviewHtml(shell(bad)).ok, false, bad);
+  assert.equal(auditWebviewHtml(shell('<a href=//evil.example/x>x</a><img src=//evil.example/i.png>')).ok, false, 'protocol-relative image');
+  assert.equal(auditWebviewHtml(shell('<base href="https://evil.example/">')).ok, false, 'a <base> tag');
+  // text, comments, script bodies and attribute values that merely contain "on...=" are not handlers
+  const fine = shell('<p>Click once = "twice" and onclick="x" shown as text? no: &lt;div onclick="x"&gt;</p><!-- <b onclick="x"> --><div title="a on=1 b" data-x=\'online = "x"\'>y</div><a href="https://example.com/docs">docs</a>', 'el.innerHTML = \'<b onclick="x">\'; const s = "src=https://x";');
+  const r = auditWebviewHtml(fine);
+  assert.ok(r.ok, r.problems.join('; '));
+  // the CSP must carry form-action and base-uri 'none'
+  assert.equal(auditWebviewHtml(shell('<i>').replace("form-action 'none'; ", '')).ok, false);
+  assert.equal(auditWebviewHtml(shell('<i>').replace("base-uri 'none';", '')).ok, false);
+  // the main chat panel is built by the same CSP and passes the audit
+  const chat = chatPanelHtml({ cspSource: 'vscode-webview://abc', nonce, icons: 'vscode-resource:/m/codicons/codicon.css', style: 'vscode-resource:/m/main.css', script: 'vscode-resource:/m/main.js' });
+  const ca = auditWebviewHtml(chat);
+  assert.ok(ca.ok, ca.problems.join('; '));
+  assert.match(chat, /form-action 'none'/);
+  assert.match(chat, /base-uri 'none'/);
+  assert.match(chat, /default-src 'none'/);
+  assert.ok(!/unsafe-inline/.test(chat), 'the chat panel keeps no inline styles');
+  assert.ok(chat.includes(`<script nonce="${nonce}" src="vscode-resource:/m/main.js">`));
+  // the wiki page
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-wikiaudit-'));
+  const dir = path.join(ws, '.tugline', 'wiki');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'index.md'), '# Wiki\n\nSee [src](src/a.ts#L1) and [site](https://example.com).\n');
+  const wa = auditWebviewHtml(wikiWebviewHtml(ws, dir, 'index.md', nonce, 'vscode-webview://abc'));
+  assert.ok(wa.ok, wa.problems.join('; '));
+  fs.rmSync(ws, { recursive: true, force: true });
+});
+
+test('T279/T261: every webview module takes its nonce from crypto (makeNonce), never Math.random; the chat panel is built by chatPanelHtml', () => {
+  for (const f of fs.readdirSync('vscode/src').filter((x) => x.endsWith('.ts'))) {
+    const src = fs.readFileSync(path.join('vscode/src', f), 'utf8');
+    for (const line of src.split('\n')) if (/nonce/i.test(line) && /Math\.random/.test(line)) assert.fail(`${f}: nonce from Math.random: ${line.trim()}`);
+  }
+  const chat = fs.readFileSync('vscode/src/chat.ts', 'utf8');
+  assert.match(chat, /chatPanelHtml\(/);
+  assert.doesNotMatch(chat, /Content-Security-Policy/);
+  for (const f of ['wikiView.ts', 'previewPanel.ts']) assert.match(fs.readFileSync(path.join('vscode/src', f), 'utf8'), /nonce = makeNonce\(\)/);
+  for (const f of ['wikiHtml.ts', 'previewPanel.ts']) assert.match(fs.readFileSync(path.join('vscode/src', f), 'utf8'), /form-action 'none'; base-uri 'none'/);
+});
+
+test('T293: the legacy wildcard rules are removed only where an earlier version wrote them; a hand-written Bash(ls*) stays', () => {
+  const hand = applyAutoApprove({ permissions: { allow: ['Bash(ls*)', 'mcp__*', 'Bash(make)'] } }, ['web']);
+  assert.deepEqual(hand.permissions.allow, ['Bash(ls*)', 'mcp__*', 'Bash(make)', 'web_fetch', 'web_search'], 'no ide.autoApprove record: nothing of ours to remove');
+  const old = applyAutoApprove({ permissions: { allow: ['Bash(ls*)', 'Bash(cat *)', 'Bash(make)'] }, ide: { autoApprove: ['safeCommands'] } }, ['safeCommands']);
+  assert.deepEqual(old.permissions.allow, ['Bash(make)'], 'written by the safeCommands category of an earlier version: removed');
+  const onlyWeb = applyAutoApprove({ permissions: { allow: ['Bash(ls*)', 'mcp__*'] }, ide: { autoApprove: ['web'] } }, ['web']);
+  assert.ok(onlyWeb.permissions.allow.includes('Bash(ls*)') && onlyWeb.permissions.allow.includes('mcp__*'));
 });

@@ -142,3 +142,30 @@ export class StreamRedactor {
     return typeof v === 'string' ? (redactSecrets(v, this.secrets()) as T) : (JSON.parse(redactSecrets(JSON.stringify(v), this.secrets())) as T);
   }
 }
+
+/** The colours reviewLines uses (the CLI palette). */
+export interface ReviewPaint {
+  dim: (s: string) => string;
+  green: (s: string) => string;
+  yellow: (s: string) => string;
+}
+
+/**
+ * v1.8 F011: how the CLI shows the independent reviewer: a dim line when a round starts, "✓ Reviewed: passed" or
+ * "✗ Reviewer found N issue(s)" with one line per issue, and the outcome when the review did not pass (round limit,
+ * not run, cancelled). Reviewer text is already sanitised by the harness (no control characters).
+ */
+export function reviewLines(e: Extract<AgentEvent, { type: 'review' }>, c: ReviewPaint): string {
+  const round = `round ${e.round} of ${e.maxRounds}`;
+  if (e.phase === 'start') return c.dim(`  ↳ independent review of the run's changes (${round}${e.files ? `, ${e.files} file(s)` : ''})…\n`);
+  const issue = (i: { file?: string; line?: number; problem: string; fix?: string }) => `    - ${i.file ? `${i.file}${i.line ? `:${i.line}` : ''}: ` : ''}${i.problem}${i.fix ? c.dim(` (fix: ${i.fix})`) : ''}\n`;
+  if (e.phase === 'verdict') {
+    if (e.verdict === 'pass') return c.green(`  ✓ Reviewed: passed (${round})\n`);
+    return c.yellow(`  ✗ Reviewer found ${e.issues.length} issue${e.issues.length === 1 ? '' : 's'} (${round})${e.note ? `: ${e.note}` : ''}\n`) + e.issues.map(issue).join('');
+  }
+  const o = e.outcome;
+  if (o.status === 'passed') return '';
+  if (o.status === 'issues_open') return c.yellow(`  ✗ review: ${o.issues.length} issue${o.issues.length === 1 ? '' : 's'} left open after ${o.rounds} round${o.rounds === 1 ? '' : 's'}${o.reason ? ` (${o.reason})` : ''}\n`);
+  if (o.status === 'aborted') return c.dim('  review stopped (cancelled)\n');
+  return c.yellow(`  ? review not run: ${o.reason ?? 'unknown reason'}\n`);
+}

@@ -179,7 +179,7 @@ export async function killSessionJobs(sessionId: string): Promise<string[]> {
 export interface MonitorResult {
   matched: boolean;
   lines: string[];
-  reason: 'matched' | 'timeout' | 'exited' | 'aborted';
+  reason: 'matched' | 'timeout' | 'exited' | 'killed' | 'aborted';
   next: number;
 }
 
@@ -212,7 +212,7 @@ export async function monitorJob(j: Job, pattern: RegExp, opts: { timeoutMs: num
     if (opts.signal?.aborted) return { matched: false, lines: [], reason: 'aborted', next: offset };
     if (j.status !== 'running') {
       scan();
-      return { matched: matches.length > 0, lines: matches, reason: matches.length ? 'matched' : 'exited', next: offset };
+      return { matched: matches.length > 0, lines: matches, reason: matches.length ? 'matched' : j.status === 'killed' ? 'killed' : 'exited', next: offset };
     }
     if (Date.now() >= deadline) return { matched: false, lines: [], reason: 'timeout', next: offset };
     await new Promise((r) => setTimeout(r, 100));

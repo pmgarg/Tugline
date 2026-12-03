@@ -6,7 +6,7 @@
  *   /desktop resume          remove the STOP file and allow automation again
  *
  *   tug desktop-sandbox up [--build] | down | status     the sandboxed desktop (F10)
- *   tug desktop-replay <runDir> [--check]                strict replay of a desktop recording (F8)
+ *   tug desktop-replay <runDir> [--check] [--dry-run]    strict replay of a desktop recording (F8); --dry-run only validates it, nothing is done
  *   tug emergency-stop [--clear]                         write (or clear) ~/.tugline/STOP from any terminal
  */
 import { execFile } from 'node:child_process';
@@ -14,15 +14,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerCliCommand, registerSlashCommand } from '../../commands.js';
-import type { HarnessConfig } from '../../config.js';
+import { deepMerge, type HarnessConfig } from '../../config.js';
 import { isKilled } from '../policy/index.js';
 import { readTrajectory } from '../recorder/trajectory.js';
 import { SecretVault } from '../../secrets/vault.js';
 import { desktopConfig, type DesktopConfig } from './config.js';
+import { experimentalBlocked } from '../../experimental.js';
 import { clearStop, emergencyStop, stopFileExists, stopFilePath } from './killswitch.js';
-import { closeAllDesktopSessions, createBackend, peekDesktopSession } from './session.js';
+import { closeAllDesktopSessions, createBackend, DesktopSession, peekDesktopSession } from './session.js';
 import { ScanActVerifyDriver } from './driver.js';
-import { replayDesktop } from './replay.js';
+import { checkDesktopTrajectory, replayDesktop } from './replay.js';
 
 function run(file: string, args: string[], timeoutMs = 30 * 60_000): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
@@ -92,6 +93,7 @@ registerCliCommand({
   usage: 'up [--build] | down | status',
   needsModel: false,
   async run(argv, ctx) {
+    if (experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return 2;
     const sub = argv[0] ?? 'status';
     if (sub === 'up') {
       const r = await sandboxUp(ctx.config, { build: argv.includes('--build'), log: (s) => ctx.write(`${s}\n`) });
@@ -112,13 +114,14 @@ registerCliCommand({
 
 registerCliCommand({
   name: 'desktop-replay',
-  description: 'strictly replay a recorded desktop run (no model); --check exits 0/1 for CI',
-  usage: '<runDir> [--check]',
+  description: 'strictly replay a recorded desktop run (no model); --check exits 0/1 for CI; --dry-run only validates it',
+  usage: '<runDir> [--check] [--dry-run]',
   needsModel: false,
   async run(argv, ctx) {
+    if (experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return 2;
     const dir = argv.find((a) => !a.startsWith('--'));
     if (!dir) {
-      ctx.write('usage: tug desktop-replay <runDir> [--check]\n');
+      ctx.write('usage: tug desktop-replay <runDir> [--check] [--dry-run]\n');
       return 2;
     }
     const { steps } = readTrajectory(path.resolve(ctx.workspace, dir));
@@ -126,16 +129,34 @@ registerCliCommand({
       ctx.write(`no trajectory in ${dir}\n`);
       return 1;
     }
-    const backend = createBackend(desktopConfig(ctx.config));
-    await backend.start();
-    const d = new ScanActVerifyDriver(backend, { settleMs: desktopConfig(ctx.config).settleMs });
-    const vault = new SecretVault(ctx.config.homeDir);
+    const cfg = desktopConfig(ctx.config);
+    const s = new DesktopSession({ sessionId: `replay-${Date.now()}`, workspace: ctx.workspace, config: deepMerge(ctx.config, { desktop: { record: false } }) as HarnessConfig });
     try {
-      const r = await replayDesktop(d, steps, { resolveSecret: (ref) => vault.resolve(ref), log: (s) => ctx.write(`${s}\n`) });
-      ctx.write(`${r.ok ? 'PASS' : 'FAIL'}: ${r.steps} desktop steps replayed${r.failure ? ` · ${r.failure}` : ''}\n`);
-      return r.ok ? 0 : 1;
+      if (argv.includes('--dry-run')) {
+        // a dry run: validate the recording and the policy it would meet; nothing is started and nothing is done
+        const problems = checkDesktopTrajectory(steps, { denyApps: cfg.denyApps, requireExpectForDestructive: cfg.requireExpectForDestructive, killed: () => s.killed() });
+        ctx.write(problems.length ? `DRY RUN FAIL: ${problems.length} problem(s)\n${problems.map((p) => `  ${p}`).join('\n')}\n` : `DRY RUN PASS: ${steps.filter((x) => x.tool.startsWith('desktop_')).length} desktop steps validated (dry run, nothing was replayed)\n`);
+        return problems.length ? 1 : 0;
+      }
+      // --check (CI): the replay itself, every step through the same guard as a live action; the exit code is the verdict
+      const k = s.killed();
+      if (!k.ok) {
+        ctx.write(`FAIL: ${k.message}\n`);
+        return 1;
+      }
+      const backend = createBackend(cfg);
+      await backend.start();
+      const d = new ScanActVerifyDriver(backend, { settleMs: cfg.settleMs });
+      const vault = new SecretVault(ctx.config.homeDir);
+      try {
+        const r = await replayDesktop(d, steps, { guard: s.replayGuard, resolveSecret: (ref) => vault.resolve(ref), log: (x) => ctx.write(`${x}\n`) });
+        ctx.write(`${r.ok ? 'PASS' : 'FAIL'}: ${r.steps} desktop steps replayed${r.failure ? ` · ${r.failure}` : ''}\n`);
+        return r.ok ? 0 : 1;
+      } finally {
+        await d.close();
+      }
     } finally {
-      await d.close();
+      await s.close();
     }
   },
 });
@@ -165,6 +186,8 @@ registerSlashCommand({
   async run(args, ctx) {
     const sub = args.trim().split(/\s+/)[0];
     const cfg = desktopConfig(ctx.config);
+    // the kill switch (stop / resume) works whatever the flag says; only the status is the experimental part
+    if (sub !== 'stop' && sub !== 'resume' && experimentalBlocked(ctx.config, 'desktop', (t) => ctx.write(`${t}\n`))) return;
     if (sub === 'stop') {
       const f = emergencyStop(ctx.config.homeDir, 'stopped by the user (/desktop stop)', cfg.stopFile);
       await closeAllDesktopSessions();

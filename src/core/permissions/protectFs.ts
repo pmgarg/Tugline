@@ -18,15 +18,19 @@
  * Git's own state under `.git/` (objects, refs, index, logs, HEAD …) is changed
  * by every `git commit` and is not guarded here; `.git/hooks/**` and
  * `.git/config` (code that runs later) are. File tools still refuse all of `.git/**`.
+ * T329: the same holds for nested repositories (`vendor/lib/.git`): their config, hooks and info/attributes are
+ * guarded, and a `.git` (directory or gitfile) that appears below the root is a created protected path: protect.ts
+ * keeps it but neutralises it first (nestedGit.ts: no fsmonitor, hooks, filters, includes …).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
+import { isGitDirLayout, pointerTarget } from './nestedGit.js';
 
 /** `.git/` paths the guard watches; everything else under `.git/` is git's own bookkeeping. */
-const GIT_GUARDED = /^\.git(?:$|\/hooks(?:\/|$)|\/config$|\/info\/attributes$|\/modules\/(?:.+\/)?(?:config|hooks(?:\/.*)?|info\/attributes)$)/;
+const GIT_GUARDED = /^\.git(?:$|\/hooks(?:\/|$)|\/(?:config|config\.worktree|commondir)$|\/info\/attributes$|\/worktrees\/[^/]+\/(?:commondir|gitdir|config\.worktree)$|\/modules\/(?:.+\/)?(?:config|config\.worktree|commondir|hooks(?:\/.*)?|info\/attributes)$)/;
 /** Inside `.git/modules/<name>/…` only these are walked (objects, refs and logs are git's own state). */
 const GIT_MODULE_SKIP = new Set(['objects', 'refs', 'logs', 'lfs', 'index', 'packed-refs', 'FETCH_HEAD', 'ORIG_HEAD', 'HEAD', 'COMMIT_EDITMSG', 'description']);
 /** Paths under the protected set the harness itself writes (never through the model's shell). */
@@ -70,6 +74,10 @@ export interface ProtectedEntry {
   ctimeMs?: number;
   hash?: string;
   link?: string;
+  /** T329: this directory is a git dir by layout (HEAD + objects/ + refs/, or HEAD + commondir), not the root .git */
+  gitDir?: true;
+  /** T329: recorded because it is a control file of such a git dir (hooks/ is then mounted read-only whole) */
+  ctl?: true;
 }
 export type ProtectedFingerprint = Map<string, ProtectedEntry>;
 
@@ -110,7 +118,35 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
   const fp: ProtectedFingerprint = new Map();
   let count = 0;
   let truncated = false;
-  const visit = (rel: string, wildRoot: boolean) => {
+  const wsReal = realOr(workspace);
+  const rootGit = path.join(wsReal, '.git');
+  /** git dirs found through a gitfile or a commondir (T329 C): recorded after the walk, wherever they are */
+  const pointed: string[] = [];
+  const follow = (fileRel: string) => {
+    const t = pointerTarget(path.join(workspace, fileRel));
+    const tr = t && realOr(t);
+    if (!tr) return;
+    const r = path.relative(wsReal, tr);
+    if (r === '' || r.startsWith('..') || path.isAbsolute(r)) return; // outside the workspace: the guard removes the pointer
+    const rel = r.split(path.sep).join('/');
+    if (rel === '.git' || rel.startsWith('.git/')) return; // the root repository's own (guarded as the root)
+    pointed.push(rel);
+  };
+  /** A git dir that is not the root .git: record it and its control files (never its objects, refs …). */
+  const gitDirAt = (rel: string, st: fs.Stats) => {
+    const abs = path.join(workspace, rel);
+    fp.set(rel, { ...entryOf(abs, st, hash), gitDir: true });
+    for (const c of ['config', 'config.worktree', 'commondir', 'info/attributes']) visit(`${rel}/${c}`, false, true);
+    visit(`${rel}/hooks`, false, true);
+    let wts: string[] = [];
+    try {
+      wts = fs.readdirSync(path.join(abs, 'worktrees'));
+    } catch {
+      /* none */
+    }
+    for (const w of wts) for (const c of ['commondir', 'gitdir', 'config.worktree']) visit(`${rel}/worktrees/${w}/${c}`, false, true);
+  };
+  const visit = (rel: string, wildRoot: boolean, ctl = false) => {
     if (count++ > maxEntries) {
       truncated = true;
       return;
@@ -122,13 +158,28 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
     } catch {
       return;
     }
-    const hit = rel !== '' && set.match(rel);
-    if (hit) fp.set(rel, entryOf(abs, st, hash));
-    if (!st.isDirectory()) return;
+    const hit = rel !== '' && (ctl || set.match(rel));
+    if (hit) fp.set(rel, ctl ? { ...entryOf(abs, st, hash), ctl: true } : entryOf(abs, st, hash));
+    if (ctl && st.isFile() && /(?:^|\/)commondir$/.test(rel)) follow(rel);
+    if (!st.isDirectory()) {
+      // a nested gitfile (`sub/.git`): its git dir is guarded too, wherever it is in the workspace
+      if (rel !== '.git' && path.basename(rel) === '.git' && st.isFile()) follow(rel);
+      // T334: the root repository's commondir (and its worktrees'): what it points at inside the workspace is guarded
+      if (st.isFile() && (rel === '.git/commondir' || /^\.git\/worktrees\/[^/]+\/commondir$/.test(rel))) follow(rel);
+      return;
+    }
     if (rel === '.git') {
-      // only code that runs later is guarded inside .git (objects, refs, index … are git's own state):
-      // config, hooks, info/attributes (filters), and the same for every submodule under .git/modules
-      for (const r of ['.git/config', '.git/hooks', '.git/info/attributes', '.git/modules']) visit(r, false);
+      // only code that runs later is guarded inside .git (objects, refs, index … are git's own state): config,
+      // config.worktree, commondir (T334), hooks, info/attributes, worktrees/<n>/{commondir,gitdir,config.worktree},
+      // and the same for every submodule under .git/modules
+      for (const r of ['.git/config', '.git/config.worktree', '.git/commondir', '.git/hooks', '.git/info/attributes', '.git/modules']) visit(r, false);
+      let wts: string[] = [];
+      try {
+        wts = fs.readdirSync(path.join(abs, 'worktrees'));
+      } catch {
+        /* none */
+      }
+      for (const w of wts) for (const c of ['commondir', 'gitdir', 'config.worktree']) visit(`.git/worktrees/${w}/${c}`, false);
       return;
     }
     if (rel.startsWith('.git/modules/') && !/\/hooks(?:\/|$)/.test(rel)) {
@@ -142,13 +193,26 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
       for (const n of names) if (!GIT_MODULE_SKIP.has(n)) visit(`${rel}/${n}`, false);
       return;
     }
-    if (wildRoot && SKIP_DIRS.has(path.basename(rel)) && !hit) return;
+    if (ctl) {
+      // inside a git dir's hooks/: everything is a control file
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(abs);
+      } catch {
+        return;
+      }
+      for (const n of names) visit(`${rel}/${n}`, false, true);
+      return;
+    }
     let names: string[];
     try {
       names = fs.readdirSync(abs);
     } catch {
       return;
     }
+    // T329 B: a git dir by layout (a nested .git, an embedded bare repository, a gitdir store), not only by name
+    if (rel !== '' && (path.basename(rel) === '.git' || isGitDirLayout(abs, names)) && !within(realOr(abs), rootGit)) return gitDirAt(rel, st);
+    if (wildRoot && SKIP_DIRS.has(path.basename(rel)) && !hit) return;
     for (const n of names) visit(rel ? `${rel}/${n}` : n, wildRoot);
   };
   for (const b of set.bases) {
@@ -167,11 +231,38 @@ export function fingerprintProtected(workspace: string, set: ProtectedSet, maxEn
     }
     visit(b, b === '' || !!set.wild?.has(b));
   }
+  // T329 C: git dirs that a gitfile or a commondir points at, also when they do not look like one by themselves
+  for (let i = 0; i < pointed.length && i < 1000; i++) {
+    const rel = pointed[i]!;
+    if (fp.get(rel)?.gitDir) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(path.join(workspace, rel));
+    } catch {
+      continue;
+    }
+    // only a real git dir (git ignores one without HEAD and objects/refs or a commondir), never an ordinary folder a
+    // pointer names (its config or hooks/ are the project's files)
+    if (st.isDirectory() && !st.isSymbolicLink() && isGitDirLayout(path.join(workspace, rel))) gitDirAt(rel, st);
+  }
   return { fp, truncated };
 }
 
+function realOr(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function within(child: string, parent: string): boolean {
+  const r = path.relative(parent, child);
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+}
+
 function same(a: ProtectedEntry, b: ProtectedEntry): boolean {
-  if (a.type !== b.type || a.link !== b.link || (a.mode & 0o7777) !== (b.mode & 0o7777)) return false;
+  if (a.type !== b.type || a.link !== b.link || (a.mode & 0o7777) !== (b.mode & 0o7777) || !!a.gitDir !== !!b.gitDir) return false;
   if (a.type !== 'file') return true;
   if (a.ino !== b.ino || a.ctimeMs !== b.ctimeMs) return false;
   if (a.hash && b.hash) return a.hash === b.hash && a.size === b.size;
@@ -391,17 +482,54 @@ export function restoreProtected(workspace: string, before: ProtectedFingerprint
  * match. Expanded at spawn time.
  */
 export function readOnlyRoots(workspace: string, set: ProtectedSet): string[] {
-  const { fp } = fingerprintProtected(workspace, set, MAX_ENTRIES, false);
+  return readOnlyRootsInfo(workspace, set).roots;
+}
+
+/**
+ * Contain (user decision, 1.8): the most read-only mounts one sandbox spawn makes for the protected set. Past it, or
+ * past the walk's entry cap, the set is not fully contained: the mounts made are kept, but the policy no longer counts
+ * on the sandbox (it lifts nothing, and says why).
+ */
+export const MAX_RO_BINDS = 4096;
+
+export interface ReadOnlyRoots {
+  /** absolute paths to mount read-only (at most the bound) */
+  roots: string[];
+  /** every existing protected file, and every directory whose contents are all protected, is in `roots` */
+  complete: boolean;
+  /** why not, when not complete */
+  why?: string;
+}
+
+/**
+ * Contain (user decision, 1.8): `readOnlyRoots` and whether they are the whole protected set that exists. Not mounted
+ * (and not needed for completeness): a symbolic link (a bind follows it; the dynamic guard restores a changed link) and
+ * a directory matched by itself whose contents are not protected (its files may change; the guard restores the
+ * directory itself). A protected file that does not exist yet cannot be mounted: the dynamic guard (layer 2) removes
+ * it after the command.
+ */
+export function readOnlyRootsInfo(workspace: string, set: ProtectedSet, maxBinds = MAX_RO_BINDS): ReadOnlyRoots {
+  const { fp, truncated } = fingerprintProtected(workspace, set, MAX_ENTRIES, false);
   const roots: string[] = [];
+  const mounted = new Set<string>();
+  const under = (rel: string) => {
+    for (let i = rel.indexOf('/'); i > 0; i = rel.indexOf('/', i + 1)) if (mounted.has(rel.slice(0, i))) return true;
+    return mounted.has(rel);
+  };
   const rels = [...fp.keys()].sort((a, b) => a.length - b.length);
   for (const rel of rels) {
-    if (roots.some((r) => rel === r || rel.startsWith(r + '/'))) continue;
+    if (under(rel)) continue;
     // A directory whose every descendant is in the set (`tests/**`) is mounted whole.
     const e = fp.get(rel)!;
-    if (e.type === 'dir' && set.match(`${rel}/__oh_probe__/x`)) roots.push(rel);
-    else if (e.type === 'file') roots.push(rel); // links are not mounted over (a bind follows them)
+    if ((e.type === 'dir' && !e.gitDir && (e.ctl || set.match(`${rel}/__oh_probe__/x`))) || e.type === 'file') {
+      roots.push(rel); // links are not mounted over (a bind follows them)
+      mounted.add(rel);
+    }
   }
-  return roots.map((r) => path.join(workspace, r));
+  const abs = roots.map((r) => path.join(workspace, r));
+  if (truncated) return { roots: abs.slice(0, maxBinds), complete: false, why: `more than ${MAX_ENTRIES} entries to walk for the protected paths` };
+  if (abs.length > maxBinds) return { roots: abs.slice(0, maxBinds), complete: false, why: `${abs.length} existing protected paths, more than the ${maxBinds} read-only mounts a command gets` };
+  return { roots: abs, complete: true };
 }
 
 /** Copy the protected files of a pristine source tree over a workspace, removing protected files the source does not have. */
@@ -435,7 +563,12 @@ export function restorePristine(source: string, workspace: string, patterns: str
  * walk that hits the entry cap answers `relDir` itself (fail closed).
  */
 export const TOO_MANY = Symbol('too many entries to check');
-export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: string): string | null | typeof TOO_MANY {
+let walkCap = 100_000;
+/** Tests only: shrink (or restore, with undefined) the entry cap of `firstGuardedUnder`'s walk. */
+export function setWalkCapForTests(n: number | undefined): void {
+  walkCap = n ?? 100_000;
+}
+export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: string, accept?: (rel: string, type: string) => boolean): string | null | typeof TOO_MANY {
   const dir = relDir.replace(/^\.\/?/, '').replace(/\/$/, '');
   // Only bases that overlap the directory can match under it.
   const bases = set.bases.filter((b) => b === '' || dir === '' || b === dir || b.startsWith(dir + '/') || dir.startsWith(b + '/'));
@@ -446,7 +579,7 @@ export function firstGuardedUnder(workspace: string, set: ProtectedSet, relDir: 
     if (b === '' || set.wild?.has(b)) wild.add(nb);
     return nb;
   });
-  const { fp, truncated } = fingerprintProtected(workspace, { ...set, bases: [...new Set(sub)], wild }, 100_000);
-  for (const rel of fp.keys()) if (dir === '' || rel === dir || rel.startsWith(dir + '/')) return rel;
+  const { fp, truncated } = fingerprintProtected(workspace, { ...set, bases: [...new Set(sub)], wild }, walkCap);
+  for (const [rel, e] of fp) if ((dir === '' || rel === dir || rel.startsWith(dir + '/')) && (!accept || accept(rel, e.type))) return rel;
   return truncated ? TOO_MANY : null;
 }

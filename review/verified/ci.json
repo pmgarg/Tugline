@@ -1,0 +1,22 @@
+{
+  "T022": {
+    "note": "set -u -o pipefail so 'cmd | tee' reports the command's status; a repeated step id gets <date>-macos-N.txt; bash -n passes. Text test fails on 1.6.1 (a Mac run is not possible here).",
+    "verdict": "confirmed"
+  },
+  "T025": {
+    "note": "Round 4, run from a downloaded result dir with TUG_BENCH_ISOLATION=host and a fake TUG_BIN that prints cwd/env/args: the re-run cds to the repo, unsets TUG_BENCH_ISOLATION and adds --isolation docker when none is given; --data is realpath-resolved against the repo and rewritten to the absolute real path. Refused: --data evals/bench/evil (exists only in the cwd), symlinks in evals/bench pointing out (absolute and relative, inline and spaced, as a second --data), '--subset --data /tmp/x', '--data=', evals/benchmark-evil; --agent-version 1.6.1-evil, tugline@1.2.3-evil.tgz, latest, ./evil.tgz, https URL, a second file: value; '--isolation docker --isolation=host'. Accepted: evals/bench, evals/bench/swe-bench, 1.6.1, tugline@1.6.1. Global flags and shell syntax stay refused (rounds 2-3).",
+    "verdict": "confirmed"
+  },
+  "T058": {
+    "note": "design is true: package.json 1.6.0, vscode 1.6.1; release.yml now fails a tag when the extension's version differs from the CLI's (minus pre-release suffix), so a mismatched release cannot ship.",
+    "verdict": "confirmed"
+  },
+  "T301": {
+    "note": "design is safe: Ubuntu still blocks; macOS/Windows advisory legs now raise a warning annotation on failure (steps.tests.outcome is 'failure' under continue-on-error), and vars.TUG_REQUIRE_ALL_OS=1 makes them required.",
+    "verdict": "confirmed"
+  },
+  "T302": {
+    "note": "preflight before any publish (artefacts exist, npm publish --dry-run, npm whoami, version not on npm, vsce/ovsx verify-pat), then publishes in order and writes a summary of what is and is not published with the commands to finish. True rollback is impossible; Marketplace/Open VSX 'version already exists' is not preflighted. Text test fails on 1.6.1.",
+    "verdict": "confirmed"
+  }
+}

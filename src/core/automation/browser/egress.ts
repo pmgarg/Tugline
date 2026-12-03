@@ -12,12 +12,15 @@
  * and connects to the address it checked, so DNS rebinding cannot swap it.
  *
  * Listens on 127.0.0.1 only, on a random port, for the lifetime of one driver.
- * An upstream proxy (HTTPS_PROXY / HTTP_PROXY) is honoured for allowed traffic.
+ * An upstream proxy (HTTPS_PROXY / HTTP_PROXY) is honoured for allowed traffic. T263: it is sent the checked
+ * address (`CONNECT 93.184.216.34:443`), not the name, so it cannot resolve the name again to another address (TLS
+ * inside the tunnel still uses the name). `sandbox.upstreamConnect: "name"` (upstreamByName) sends the name, for
+ * proxies that filter by host name; the upstream's own resolution is then outside this guard (documented limit).
  */
 import http from 'node:http';
 import net from 'node:net';
 import dns from 'node:dns/promises';
-import { isPrivateAddress } from '../../tools/web.js';
+import { hostMatches, isInternalName, isPrivateAddress } from '../../tools/web.js';
 
 export interface EgressProxy {
   url: string;
@@ -33,10 +36,8 @@ export interface EgressOptions {
   extraCheck?: (host: string, port: number) => string | undefined;
   /** Upstream proxy for allowed traffic; default from HTTPS_PROXY/HTTP_PROXY (not for allowHosts, which are local). */
   upstream?: string | null;
-}
-
-function hostAllowed(host: string, allow: string[]): boolean {
-  return allow.some((h) => host === h || (h.startsWith('*.') && host.endsWith(h.slice(1))));
+  /** T263: send the host name instead of the checked address to the upstream proxy. */
+  upstreamByName?: boolean;
 }
 
 /** Decide and resolve: the address to connect to, or why not. */
@@ -44,11 +45,11 @@ export async function resolveGuarded(host: string, port: number, o: EgressOption
   const h = host.replace(/^\[|\]$/g, '').toLowerCase();
   const extra = o.extraCheck?.(h, port);
   if (extra) return { error: extra };
-  if (hostAllowed(h, o.allowHosts)) {
+  if (hostMatches(h, o.allowHosts)) {
     const address = net.isIP(h) ? h : (await dns.lookup(h).catch(() => undefined))?.address;
     return address ? { address, allowListed: true } : { error: `cannot resolve ${h}` };
   }
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal')) return { error: `internal host ${h} (SSRF guard; add it to web.allowHosts if intended)` };
+  if (isInternalName(h)) return { error: `internal host ${h} (SSRF guard; add it to web.allowHosts if intended)` };
   let addrs: string[];
   if (net.isIP(h)) addrs = [h];
   else {
@@ -89,7 +90,9 @@ export async function startEgressProxy(o: EgressOptions): Promise<EgressProxy> {
       }
       const s = net.connect(Number(up.port || 80), up.hostname, () => {
         const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(up.username)}:${decodeURIComponent(up.password)}`).toString('base64')}\r\n` : '';
-        s.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`);
+        const h = o.upstreamByName ? host.replace(/^\[|\]$/g, '') : address;
+        const target = `${net.isIPv6(h) ? `[${h}]` : h}:${port}`;
+        s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
         let buf = '';
         const onData = (d: Buffer) => {
           buf += d.toString('latin1');

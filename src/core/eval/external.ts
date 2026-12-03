@@ -171,12 +171,19 @@ export interface Meter {
 }
 
 function usageFrom(text: string): { prompt: number; completion: number } | undefined {
-  // JSON body, or the last SSE chunk that carries usage.
-  const candidates = text.trim().startsWith('{') ? [text] : text.split('\n').filter((l) => l.startsWith('data:') && l.includes('usage')).map((l) => l.slice(5));
+  // JSON body, the last SSE chunk that carries usage, or (Ollama's native API) the last NDJSON line with its counts
+  const t = text.trim();
+  const lines = t.split('\n');
+  const candidates = t.startsWith('{') && !(lines.length > 1 && lines.every((l) => l.trim().startsWith('{'))) ? [t] : lines.filter((l) => /usage|prompt_eval_count|eval_count|billed_units/.test(l)).map((l) => l.replace(/^data:\s?/, ''));
   for (const c of candidates.reverse()) {
     try {
-      const u = JSON.parse(c).usage ?? JSON.parse(c).response?.usage;
-      if (u) return { prompt: Number(u.prompt_tokens ?? u.input_tokens ?? 0), completion: Number(u.completion_tokens ?? u.output_tokens ?? 0) };
+      const j = JSON.parse(c);
+      const u = j.usage ?? j.response?.usage;
+      if (u) return { prompt: Number(u.prompt_tokens ?? u.input_tokens ?? u.total_tokens ?? 0), completion: Number(u.completion_tokens ?? u.output_tokens ?? 0) };
+      // T462: Ollama (/api/chat, /api/generate, /api/embed) and Cohere-style rerankers (meta.billed_units)
+      if (typeof j.prompt_eval_count === 'number' || typeof j.eval_count === 'number') return { prompt: Number(j.prompt_eval_count ?? 0), completion: Number(j.eval_count ?? 0) };
+      const bu = j.meta?.billed_units;
+      if (bu && (typeof bu.input_tokens === 'number' || typeof bu.search_units === 'number')) return { prompt: Number(bu.input_tokens ?? 0), completion: Number(bu.output_tokens ?? 0) };
     } catch {
       /* not JSON */
     }
@@ -184,16 +191,67 @@ function usageFrom(text: string): { prompt: number; completion: number } | undef
   return undefined;
 }
 
+/**
+ * T462: what a request the metering proxy forwards is, by its upstream path (every path buildUpstreamTarget lets
+ * through has a class; anything else is refused, so a path added to MODEL_API_PATHS later fails closed here):
+ *   generate  chat/completions, completions, responses, messages, Ollama /api/chat and /api/generate: a model call
+ *   embed     embeddings, rerank, Ollama /api/embed and /api/embeddings: billed per input token, no output
+ *   free      the model list and model info (`/models`, `/models/<id>`, Ollama /api/tags /api/show /api/version
+ *             /api/ps, llama.cpp /props /health, the base path itself): nothing runs, nothing is billed
+ * Both billed classes are admitted at the gate and settled to the ledger; `free` requests are forwarded only without
+ * a body beyond a small one (Ollama's /api/show takes `{"model": …}`).
+ */
+export type ProxyCallKind = 'generate' | 'embed' | 'free';
+export function proxyCallKind(upstreamBase: URL, target: URL): ProxyCallKind | undefined {
+  const base = upstreamBase.pathname.replace(/\/+$/, '');
+  const sub = target.pathname.startsWith(`${base}/`) || target.pathname === base ? target.pathname.slice(base.length) : undefined;
+  if (sub === undefined) return undefined;
+  const p = sub.replace(/^\/v1(?=\/)/, '');
+  if (/^\/(?:chat\/completions|completions|responses|messages)$/.test(p) || /^\/api\/(?:chat|generate)$/.test(sub)) return 'generate';
+  if (/^\/(?:embeddings|rerank)$/.test(p) || /^\/api\/(?:embed|embeddings)$/.test(sub)) return 'embed';
+  if (/^\/models(?:\/[A-Za-z0-9._:@+-]{1,200})?$/.test(p) || /^\/api\/(?:tags|show|version|ps)$/.test(sub) || /^(?:\/(?:props|health)?)?$/.test(sub)) return 'free';
+  return undefined;
+}
+
+/** T462: an embedding or rerank request as the gate's admission sees it: its input text, and no output (max_tokens 1). */
+function embedAdmissionBody(body: Buffer): Buffer {
+  try {
+    const j = JSON.parse(body.toString('utf8'));
+    const parts = [j.input, j.prompt, j.query, j.documents, j.texts, j.text].filter((x) => x !== undefined);
+    return Buffer.from(JSON.stringify({ input: parts.length ? parts : j, max_tokens: 1 }));
+  } catch {
+    return Buffer.from(JSON.stringify({ input: body.toString('utf8'), max_tokens: 1 }));
+  }
+}
+
+/** A `free` request may carry at most this much body (Ollama /api/show's `{"model": …}`). */
+const FREE_BODY_MAX = 4096;
+
 /** A pass-through proxy in front of the real endpoint that meters every model request. */
+/** What one forwarded billed request used (undefined: it never reached the model, e.g. the upstream failed). */
+export type ProxyUsage = { prompt: number; completion: number; estimated: boolean } | undefined;
+
+/** T391 round 4: one admitted call. Its own `settle` is called exactly once, with that call's usage. */
+export interface AdmittedCall {
+  settle(usage: ProxyUsage): void;
+}
+
 /**
  * v1.2 N34: a gate in front of the upstream for agents whose model calls must be admitted (an external CLI as a
- * team member): `admit` may refuse a model call (answered 429, never forwarded); `settle` gets the usage after it.
+ * team member): `admit` may refuse a model call (a reason: answered 429, never forwarded).
+ * T391 round 4 (v18-security-4): a gate that holds something per call (a budget reservation) returns that call's own
+ * AdmittedCall, and the proxy settles exactly that one when THIS request's response ends: requests complete in any
+ * order (a short call started after a long one finishes first), so pairing settles with admissions by arrival order
+ * released the wrong reservation and let the run go over its budget. `settle` on the gate is only for gates that keep
+ * nothing per call (meters, tests): it gets every settled call's usage.
  */
 export interface ProxyGate {
-  admit(body: Buffer): string | undefined;
+  admit(body: Buffer): string | undefined | AdmittedCall;
+  /** T127: awaited before `admit` (bounded), e.g. the org-usage answer for a new day */
+  prepare?(): Promise<void>;
   /** F11: headers the proxy sets on every forwarded request (the real credentials; the agent only ever had a dummy key) */
   headers?: Record<string, string>;
-  settle(usage: { prompt: number; completion: number; estimated: boolean } | undefined): void;
+  settle?(usage: ProxyUsage): void;
 }
 
 /**
@@ -218,7 +276,7 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = Buffer.concat(chunks);
       // /v1/chat/completions on the proxy → <upstream path>/chat/completions (the proxy URL ends in /v1 like the profile's).
       // G4: only to the upstream's origin, only an allowed API path; anything else is refused before any header is added
@@ -234,7 +292,16 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
         res.end(JSON.stringify({ error: { message: 'metering proxy: refused request target (only the model API paths of the configured endpoint)', type: 'invalid_request' } }));
         return;
       }
-      const isModelCall = /\/(chat\/completions|completions|responses|messages)$/.test(target.pathname);
+      // T462: every forwarded request has a class; a billed one (a model call, an embedding or rerank) is admitted at
+      // the gate and settled to the ledger, a free one (the model list) carries no real body; anything else is refused
+      const kind = proxyCallKind(up, target);
+      if (!kind || (kind === 'free' && body.length > FREE_BODY_MAX)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: kind ? 'metering proxy: refused a body on a model-list request' : 'metering proxy: refused request target (not a metered model API path)', type: 'invalid_request' } }));
+        return;
+      }
+      const isModelCall = kind === 'generate';
+      const billed = kind !== 'free';
       if (isModelCall && !meter.systemPrompt) {
         try {
           const j = JSON.parse(body.toString('utf8'));
@@ -247,15 +314,27 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
           /* not JSON */
         }
       }
-      if (isModelCall && gate) {
-        const why = gate.admit(body);
-        if (why) {
+      // T391 round 4: this request's own settle, called at most once whatever ends it (response end, upstream error,
+      // redirect, a response cut off), never another request's
+      let settleThis: (u: ProxyUsage) => void = () => undefined;
+      if (billed && gate) {
+        if (gate.prepare) await gate.prepare().catch(() => undefined);
+        const admitted = gate.admit(isModelCall ? body : embedAdmissionBody(body));
+        if (typeof admitted === 'string' && admitted) {
           meter.requests++;
           meter.latenciesMs.push(0);
           res.writeHead(429, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: why, type: 'budget' } }));
+          res.end(JSON.stringify({ error: { message: admitted, type: 'budget' } }));
           return;
         }
+        const call = typeof admitted === 'object' && admitted ? admitted : undefined;
+        let settled = false;
+        settleThis = (u) => {
+          if (settled) return;
+          settled = true;
+          if (call) call.settle(u);
+          else gate.settle?.(u);
+        };
       }
       const started = Date.now();
       // G4: the client's cookies and hop-by-hop headers are dropped; with a gate (team members) its credentials too,
@@ -269,7 +348,7 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
         // G4: never follow (or pass on) a redirect from the upstream
         if ((r.statusCode ?? 0) >= 300 && (r.statusCode ?? 0) < 400) {
           r.resume();
-          if (isModelCall) gate?.settle(undefined);
+          settleThis(undefined);
           res.writeHead(502, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: { message: 'metering proxy: the model endpoint answered with a redirect, which the proxy does not follow' } }));
           return;
@@ -280,28 +359,34 @@ export async function startMeteringProxy(upstreamBase: string, gate?: ProxyGate)
           seen.push(c);
           res.write(c);
         });
+        // a response cut off before its end: what was generated so far is billed (estimated), and the reservation of
+        // this call is released (settleThis is once-only, so a later 'end' or 'error' changes nothing)
+        r.on('close', () => r.complete || settleThis({ prompt: Math.ceil(body.length / 4), completion: isModelCall ? Math.ceil(Buffer.concat(seen).length / 4) : 0, estimated: true }));
         r.on('end', () => {
           res.end();
-          if (!isModelCall) return;
+          if (!billed) return;
           meter.requests++;
           meter.latenciesMs.push(Date.now() - started);
           if ((r.statusCode ?? 500) < 400) meter.ok++;
           const text = Buffer.concat(seen).toString('utf8');
-          const u = usageFrom(text);
+          const got = usageFrom(text);
+          // an embedding or rerank has no output tokens (its response is vectors or scores, not generated text)
+          const u = got && !isModelCall ? { prompt: got.prompt, completion: 0 } : got;
+          const est = { prompt: Math.ceil(body.length / 4), completion: isModelCall ? Math.ceil(text.length / 4) : 0 };
           if (u) {
             meter.promptTokens += u.prompt;
             meter.completionTokens += u.completion;
           } else {
             meter.estimated = true;
-            meter.promptTokens += Math.ceil(body.length / 4);
-            meter.completionTokens += Math.ceil(text.length / 4);
+            meter.promptTokens += est.prompt;
+            meter.completionTokens += est.completion;
           }
-          gate?.settle(u ? { ...u, estimated: false } : { prompt: Math.ceil(body.length / 4), completion: Math.ceil(text.length / 4), estimated: true });
+          settleThis(u ? { ...u, estimated: false } : { ...est, estimated: true });
         });
       });
       out.on('error', (e) => {
-        if (isModelCall) gate?.settle(undefined);
-        if (isModelCall) {
+        settleThis(undefined);
+        if (billed) {
           meter.requests++;
           meter.latenciesMs.push(Date.now() - started);
         }
@@ -385,6 +470,8 @@ function run(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: nu
       kill();
     }, timeoutMs);
     signal?.addEventListener('abort', kill, { once: true });
+    // T392: a signal that fired before the spawn never fires the listener
+    if (signal?.aborted) kill();
     const onData = (d: Buffer) => {
       log?.write(d);
       onOutput?.(d.toString());
@@ -394,10 +481,12 @@ function run(command: string, cwd: string, env: NodeJS.ProcessEnv, timeoutMs: nu
     child.stderr.on('data', onData);
     child.on('error', (e) => {
       clearTimeout(t);
+      (spec as { onExit?: () => void }).onExit?.();
       log?.end();
       resolve({ exitCode: 127, timedOut, output: `failed to start: ${e.message}` });
     });
     child.on('close', (code) => {
+      (spec as { onExit?: () => void }).onExit?.();
       clearTimeout(t);
       log?.end();
       resolve({ exitCode: code, timedOut, output: out });
@@ -425,6 +514,12 @@ export interface ExternalRunOptions {
   /** label for refusals */
   name?: string;
   onOutput?: (chunk: string) => void;
+  /**
+   * v1.8 F028/T391: admission for every model call the agent makes through the metering proxy (the arena's
+   * per-contestant budget, the C7 day/session limits and the usage ledger); a refused call is answered 429.
+   * Default: every call is admitted and nothing is recorded (bench arms, which meter only).
+   */
+  gate?: Pick<ProxyGate, 'admit' | 'settle' | 'prepare'>;
 }
 
 export async function runExternal(o: ExternalRunOptions): Promise<ExternalRunResult> {
@@ -434,7 +529,7 @@ export async function runExternal(o: ExternalRunOptions): Promise<ExternalRunRes
   // real credentials on the way out, so the key is never in its argv, env, state dir, output or workspace.
   const dummyKey = `oh-ext-${crypto.randomBytes(12).toString('hex')}`;
   const realHeaders: Record<string, string> = { ...(o.profile.headers ?? {}), ...(o.profile.apiKey ? { authorization: `Bearer ${o.profile.apiKey}` } : {}) };
-  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: () => undefined, settle: () => undefined });
+  const proxy = await startMeteringProxy(o.profile.baseUrl, { headers: realHeaders, admit: o.gate?.admit ?? (() => undefined), ...(o.gate?.settle ? { settle: o.gate.settle } : {}), ...(o.gate?.prepare ? { prepare: o.gate.prepare } : {}) });
   let bridge: net.Server | undefined;
   try {
     fs.mkdirSync(o.stateDir, { recursive: true, mode: 0o700 });

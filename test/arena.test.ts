@@ -55,7 +55,7 @@ test('H6 AC1: mock models produce different results and the report ranks them (c
   const ws = repo();
   const mock = await startMockServer(script);
   servers.push(mock);
-  const config = testConfig(mock.url, { profiles: { judge: { baseUrl: mock.url, model: 'judge-model', apiKey: 'sk-test-1234567890abcdef' } } });
+  const config = testConfig(mock.url, { experimental: { arena: true }, profiles: { judge: { baseUrl: mock.url, model: 'judge-model', apiKey: 'sk-test-1234567890abcdef' } } });
   const r = await runArena({ config, workspace: ws, models: ['lazy', 'sloppy', 'good'], prompt: 'Fix add() in mathx.py so that add(2, 3) == 5.', check: CHECK, judge: 'judge', mode: 'yolo' });
   const by = Object.fromEntries(r.entries.map((e) => [e.model, e]));
   assert.equal(by.good.outcome, 'pass');
@@ -85,7 +85,7 @@ test('H6 AC2: worktrees are cleaned up (also when a candidate errors), and --dis
   const ws = repo();
   const mock = await startMockServer((body, i) => (body.model === 'broken' ? { status: 500 } : script(body, i)));
   servers.push(mock);
-  const config = testConfig(mock.url, { profiles: { default: { timeoutMs: 3000 } } });
+  const config = testConfig(mock.url, { experimental: { arena: true }, profiles: { default: { timeoutMs: 3000 } } });
   const out: string[] = [];
   const code = await getCliCommand('arena')!.run(['--models', 'good,broken', '--check', CHECK, '--mode', 'yolo', '--discard', '--out', path.join(ws, '..', `arena-${path.basename(ws)}.md`), 'Fix add() in mathx.py'], { config, workspace: ws, write: (t) => out.push(t) });
   assert.equal(code, 0);
@@ -116,7 +116,7 @@ test('H6: rubric scoring (S15) — weighted, floor per criterion, unparseable is
 test('H6: --suite runs an eval suite with one arm per model (multi-task arena through the eval harness)', async () => {
   const mock = await startMockServer(script);
   servers.push(mock);
-  const config = testConfig(mock.url);
+  const config = testConfig(mock.url, { experimental: { arena: true }, experimental: { arena: true } });
   const suite = tmpWorkspace({
     'suite.json': JSON.stringify({ repeats: 1, arms: { ignored: {} } }),
     'tasks/t1/task.json': JSON.stringify({ id: 't1', prompt: 'Fix add() in mathx.py', acceptance: [CHECK] }),
@@ -129,4 +129,15 @@ test('H6: --suite runs an eval suite with one arm per model (multi-task arena th
   assert.match(report, /\| good \| 1 \| 1 \|/);
   assert.match(report, /\| lazy \| 1 \| 0 \|/);
   assert.ok(!/\| ignored \|/.test(report), 'the models replace the suite arms');
+});
+
+test('T197: a null / empty / boolean criterion is an unparseable verdict, not a score of 0', () => {
+  const all4 = { correctness: 4, completeness: 4, quality: 4, focus: 4, verification: 4 };
+  for (const bad of [null, '', true, [], '  ']) assert.deepEqual(scoreVerdict({ ...all4, focus: bad } as any), { score: null, pass: null }, JSON.stringify(bad));
+  assert.equal(scoreVerdict({ ...all4, focus: '3' } as any).score !== null, true, 'a numeric string still counts');
+});
+
+test('T198: a contestant that crashed ranks after one that ran and failed its check', () => {
+  const e = (model: string, outcome: ArenaEntry['outcome'], error?: string): ArenaEntry => ({ model, profile: model, label: 'A', outcome, stopReason: error ? 'error' : 'end_turn', finalText: '', files: 0, added: 0, removed: 0, diff: '', costUsd: 0, tokens: 0, seconds: 0, ...(error ? { error } : {}) });
+  assert.deepEqual(rank([e('crashed', 'unchecked', 'boom'), e('failed', 'fail'), e('unchecked', 'unchecked')]).map((x) => x.model), ['unchecked', 'failed', 'crashed']);
 });

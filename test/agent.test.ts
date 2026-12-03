@@ -39,7 +39,10 @@ test('agent loop: read → edit → verify → answer, with native tool calls ov
   assert.match(res.completion.summary, /`python3 -m pytest -q` passed after the last edit \(run by the harness/);
   assert.equal(res.stats.promptTokens, 100 + 101 + 102 + 103, 'usage from stream_options is metered');
   assert.ok(srv.requests[0].tools.some((t: any) => t.function.name === 'edit_file'), 'native tools sent');
-  assert.equal(srv.requests[1].messages.at(-1).role, 'tool');
+  // the tool result goes back to the model; F012: a repo map that finished building during turn 1 may follow it as a
+  // tagged context message (attached at the turn boundary), so look past that one
+  const sent = srv.requests[1].messages.filter((m: any) => !(m.role === 'user' && /^<repo_map late="true"/.test(String(m.content))));
+  assert.equal(sent.at(-1).role, 'tool');
   assert.ok(events.some((e) => e.type === 'tool_end' && e.name === 'bash' && e.ok));
   assert.ok(agent.journalFile && fs.readFileSync(agent.journalFile, 'utf8').includes('"type":"manifest"'));
   assert.ok(!fs.readFileSync(agent.journalFile!, 'utf8').includes('sk-test-1234567890abcdef'), 'API key never lands in the journal');
@@ -73,6 +76,39 @@ test('thrash ceiling: the same failing command 4 times stops the run (EAG S17)',
   assert.match(String(srv.requests[3].messages.at(-1).content), /failed 3 times in a row/);
 });
 
+test('T003: 12 different failing bash commands (non-throw path) stop the run at the 8-in-a-row ceiling', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const srv = await startMockServer((_b, i) => ({ toolCalls: [{ name: 'bash', arguments: { command: `ls missing-${i}` } }] }));
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo' }), mcp: false });
+  const res = await agent.run('do it');
+  await srv.close();
+  assert.equal(res.stopReason, 'thrashing');
+  assert.equal(res.stats.commandsRun.length, 8);
+});
+
+test('T003: 10 no-match greps do not stop the run, but 8 real failures still do', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  const srv = await startMockServer((_b, i) => (i < 10 ? { toolCalls: [{ name: 'bash', arguments: { command: `grep -c nomatch-${i} a.txt` } }] } : { content: 'nothing found' }));
+  const agent = await Agent.create({ workspace: ws, config: testConfig(srv.url, { permissionMode: 'yolo' }), mcp: false });
+  const res = await agent.run('search');
+  await srv.close();
+  assert.notEqual(res.stopReason, 'thrashing');
+  assert.equal(res.stats.commandsRun.length, 10);
+  const srv2 = await startMockServer((_b, i) => ({ toolCalls: [{ name: 'bash', arguments: { command: `ls missing-${i}` } }] }));
+  const agent2 = await Agent.create({ workspace: ws, config: testConfig(srv2.url, { permissionMode: 'yolo' }), mcp: false });
+  const res2 = await agent2.run('do it');
+  await srv2.close();
+  assert.equal(res2.stopReason, 'thrashing');
+  assert.equal(res2.stats.commandsRun.length, 8);
+});
+
+test('T003: isQueryNoMatch only excuses exit 1 of a lone query command', async () => {
+  const { isQueryNoMatch } = await import('../src/core/tools/shell.js');
+  for (const c of ['grep foo a.txt', 'rg -n "a|b" src', 'cat x | grep y', 'diff a b', 'test -f x', '[ -f x ]', 'git diff --quiet', 'git grep foo', 'LC_ALL=C grep x y']) assert.equal(isQueryNoMatch(c, 1), true, c);
+  for (const c of ['grep foo a.txt && make', 'make; grep x y', 'ls missing', 'git diff', 'grep x y || false']) assert.equal(isQueryNoMatch(c, 1), false, c);
+  assert.equal(isQueryNoMatch('grep foo missing.txt', 2), false);
+});
+
 test('headless run with ask mode denies risky calls instead of hanging', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((b, i) => (i === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'echo hi' } }] } : { content: 'ok' }));
@@ -86,7 +122,7 @@ test('headless run with ask mode denies risky calls instead of hanging', async (
 test('interactive approval: allow-always adds a session rule; deny feedback reaches the model', async () => {
   const ws = tmpWorkspace({});
   const srv = await startMockServer((b, i) => {
-    if (i < 2) return { toolCalls: [{ name: 'bash', arguments: { command: i === 0 ? 'npm --version' : 'npm --version --json' } }] };
+    if (i < 2) return { toolCalls: [{ name: 'bash', arguments: { command: i === 0 ? 'ls -la' : 'ls -a' } }] };
     if (i === 2) return { toolCalls: [{ name: 'write_file', arguments: { path: 'x.txt', content: 'hi' } }] };
     return { content: 'done' };
   });
@@ -97,7 +133,7 @@ test('interactive approval: allow-always adds a session rule; deny feedback reac
   });
   await agent.run('go');
   await srv.close();
-  assert.equal(asked, 2, 'second npm call auto-allowed by the session rule bash(npm --version*)');
+  assert.equal(asked, 2, 'second ls call auto-allowed by the session rule bash(ls*) (npm would get an exact rule, T136)');
   assert.match(lastToolResult(srv.requests[3]), /use notes.md instead/);
 });
 

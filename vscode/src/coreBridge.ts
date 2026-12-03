@@ -5,13 +5,14 @@
  *     through the core's admission point, like every agent call;
  *   - R8: the saved / skipped / failed report of flushForShell and saveDocuments;
  *   - R2: the completion badge for run_end;
+ *   - v1.8 F011: the chat line for the independent reviewer's events;
  *   - R14: the durable session state carried across agent re-creation in a live chat.
  */
 import type { Agent } from '../../src/core/agent/agent.js';
 import type { HarnessConfig } from '../../src/core/config.js';
 import type { CompletionRequest, CompletionResult, LLMClient } from '../../src/core/llm/client.js';
 import type { FlushReport } from '../../src/core/host/workspace.js';
-import type { ChatMessage, CompletionStatus } from '../../src/core/types.js';
+import type { ChatMessage, CompletionStatus, GoalEvent, ReviewEvent, ReviewIssue } from '../../src/core/types.js';
 import type { SessionState } from '../../src/core/context/sessionState.js';
 
 // ------------------------------------------------------------ R4
@@ -107,6 +108,61 @@ export function completionBadge(c: CompletionStatus | undefined): CompletionBadg
             ? 'Automatic checks are off for this workspace; the agent\'s own test runs are not counted.'
             : 'No check ran after the last edit.';
   return { state: c.state, cls: c.state === 'verified' ? 'ok' : c.state === 'failed' ? 'fail' : 'warn', label, title: c.summary, why };
+}
+
+// ------------------------------------------------------------ v1.8 F011: the independent reviewer
+
+export interface ReviewLine {
+  /** css modifier */
+  cls: 'ok' | 'warn' | 'fail' | 'info';
+  /** codicon name */
+  icon: string;
+  /** "Reviewed: passed" | "Reviewer found N issues" | … */
+  label: string;
+  /** one plain line next to the label (round, why it did not run) */
+  detail?: string;
+  /** the issues, shown expandable (strings are rendered as text, never as HTML) */
+  issues?: { where?: string; problem: string; fix?: string }[];
+}
+
+/**
+ * The chat line for a review event (one place for the wording; the webview renders it with textContent-safe escaping and
+ * a native <details> for the issues, so no handler is needed under the strict CSP). Undefined: nothing to show.
+ */
+export function reviewLine(e: ReviewEvent): ReviewLine | undefined {
+  const round = `round ${e.round} of ${e.maxRounds}`;
+  const issues = (list: ReviewIssue[]) => list.map((i) => ({ ...(i.file ? { where: `${i.file}${i.line ? `:${i.line}` : ''}` } : {}), problem: i.problem, ...(i.fix ? { fix: i.fix } : {}) }));
+  const n = (k: number) => `${k} issue${k === 1 ? '' : 's'}`;
+  if (e.phase === 'start') return { cls: 'info', icon: 'eye', label: 'Reviewing the changes', detail: `independent reviewer, ${round}` };
+  if (e.phase === 'verdict') {
+    if (e.verdict === 'pass') return { cls: 'ok', icon: 'pass-filled', label: 'Reviewed: passed', detail: `independent reviewer, ${round}` };
+    return { cls: 'warn', icon: 'warning', label: `Reviewer found ${n(e.issues.length)}`, detail: e.note ? `${round}; ${e.note}` : round, issues: issues(e.issues) };
+  }
+  const o = e.outcome;
+  if (o.status === 'passed' || o.status === 'aborted') return undefined;
+  if (o.status === 'issues_open') return { cls: 'fail', icon: 'error', label: `${n(o.issues.length)} left open after review`, detail: o.reason, issues: issues(o.issues) };
+  return { cls: 'warn', icon: 'circle-slash', label: 'Not reviewed', detail: o.reason };
+}
+
+// ------------------------------------------------------------ v1.8 F029: /goal and its independent verifier
+
+/**
+ * The chat line for a goal event (rendered like a review line: escaped text, a native <details> for the citations).
+ * A goal the verifier decided reads "judged met" and says no harness check decided it; "met" is only a passing check.
+ */
+export function goalLine(e: GoalEvent): ReviewLine | undefined {
+  const it = e.iteration ? `iteration ${e.iteration}` : '';
+  const items = [...(e.citations ?? []).map((c) => ({ where: 'validated', problem: c })), ...(e.dropped ?? []).map((d) => ({ where: 'dropped', problem: `${d.citation}: ${d.why}` }))];
+  const dropped = e.dropped?.length ? `; ${e.dropped.length} citation${e.dropped.length === 1 ? '' : 's'} dropped` : '';
+  if (e.phase === 'start') return { cls: 'info', icon: 'target', label: 'Working toward the goal', detail: e.condition.length > 160 ? `${e.condition.slice(0, 159)}…` : e.condition };
+  if (e.phase === 'iteration') return undefined;
+  if (e.phase === 'verdict') {
+    if (e.status === 'judged_met') return { cls: 'ok', icon: 'pass', label: 'Judged met by the independent verifier', detail: `${it}; ${e.claims ?? 0} claim${e.claims === 1 ? '' : 's'}, citations validated${dropped}`, issues: items };
+    return { cls: 'warn', icon: 'warning', label: 'Verifier: not met yet', detail: `${it}${dropped}`, issues: [...(e.reasons ?? []).map((r) => ({ problem: r })), ...items.filter((x) => x.where === 'dropped')] };
+  }
+  if (e.status === 'met') return { cls: 'ok', icon: 'pass-filled', label: 'Goal met', detail: e.label && e.label !== 'met' ? `${e.label}: the check passed and the verifier judged it met` : 'the check passed (run by the harness)' };
+  if (e.status === 'judged_met') return { cls: 'ok', icon: 'pass', label: 'Goal judged met', detail: 'independent verifier, citations validated; no harness check decided it' };
+  return { cls: e.status === 'impossible' ? 'warn' : 'fail', icon: e.status === 'paused' ? 'debug-pause' : 'error', label: `Goal ${e.status === 'impossible' ? 'impossible' : 'not met'}`, detail: e.status ? `${String(e.status).replace(/_/g, ' ')}${e.label && e.label !== 'not met' ? `; ${e.label}` : ''}` : undefined, ...(e.reasons?.length ? { issues: e.reasons.map((r) => ({ problem: r })) } : {}) };
 }
 
 // ------------------------------------------------------------ R14

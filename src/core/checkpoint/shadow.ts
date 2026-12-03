@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ignoreIndexFor, escapeIgnorePath } from '../permissions/ignore.js';
 import { ALWAYS_EXCLUDE, type CheckpointBackend, type CheckpointKind, type CheckpointMeta, type FileChange, type RestoreResult, type SnapshotInput } from './types.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 
 const REF = 'refs/heads/checkpoints';
 
@@ -68,6 +69,10 @@ export class ShadowGitBackend implements CheckpointBackend {
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
       GIT_OPTIONAL_LOCKS: '0',
+      // T165: git's output is parsed ("adding embedded git repository"); never let the user's locale translate it
+      LC_ALL: 'C',
+      LANG: 'C',
+      LANGUAGE: 'C',
       GIT_AUTHOR_NAME: 'Tugline',
       GIT_AUTHOR_EMAIL: 'checkpoints@tugline.local',
       GIT_COMMITTER_NAME: 'Tugline',
@@ -181,7 +186,9 @@ export class ShadowGitBackend implements CheckpointBackend {
       // An already-tracked file that grew past the cap leaves the index (its old version stays in older checkpoints).
       await this.git(['rm', '--cached', '-q', '--ignore-unmatch', '--', ...big]);
     }
-    const add = await this.git(['add', '-A', '--ignore-errors', '--', '.']);
+    // T382: a placeholder a sandboxed process still has mounted (an empty .mcp.json …) is not a change of the run
+    const ps = placeholderPathspec(this.workspace);
+    const add = await this.git(['add', '-A', '--ignore-errors', ...(ps.length ? ps : ['--', '.'])]);
     const nested = [...add.stderr.matchAll(/adding embedded git repository: (.+)/g)].map((m) => m[1].trim());
     if (nested.length) {
       state.nested = [...new Set([...state.nested, ...nested])];
@@ -259,6 +266,32 @@ export class ShadowGitBackend implements CheckpointBackend {
       });
     }
     return res;
+  }
+
+  /**
+   * T164: drop checkpoints beyond the retention policy. History is cut with a shallow boundary at the oldest kept commit
+   * (ids of the kept checkpoints do not change), reflogs are expired and `git gc --prune=now` frees the old objects.
+   */
+  async prune(policy: { retainCount: number; retainDays: number; gc: boolean }, now = Date.now()): Promise<{ removed: number; kept: number }> {
+    await this.ensure();
+    if (!(await this.head())) return { removed: 0, kept: 0 };
+    const rows = (await this.gitOk(['log', '--format=%H %ct', REF])).split('\n').filter(Boolean).map((l) => {
+      const [h, t] = l.split(' ');
+      return { hash: h!, ts: Number(t) * 1000 };
+    });
+    let keep = rows.length;
+    if (policy.retainCount > 0) keep = Math.min(keep, policy.retainCount);
+    if (policy.retainDays > 0) {
+      const cutoff = now - policy.retainDays * 86_400_000;
+      const fresh = rows.findIndex((r) => r.ts < cutoff);
+      if (fresh >= 0) keep = Math.min(keep, fresh);
+    }
+    keep = Math.max(1, keep);
+    if (keep >= rows.length) return { removed: 0, kept: rows.length };
+    fs.writeFileSync(path.join(this.gitDir, 'shallow'), rows[keep - 1]!.hash + '\n');
+    await this.git(['reflog', 'expire', '--expire=now', '--all']);
+    if (policy.gc) await this.git(['-c', 'gc.auto=1', 'gc', '--prune=now', '-q']);
+    return { removed: rows.length - keep, kept: keep };
   }
 
   private async resolve(id: string): Promise<string> {

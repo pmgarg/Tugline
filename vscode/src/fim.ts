@@ -139,6 +139,11 @@ export async function completeFim(deps: FimDeps, input: FimInput, token: CancelT
   try {
     const body = c.endpoint === 'llama-infill' ? buildInfillBody(input, c.maxTokens) : buildCompletionsBody(c.model, c.template, input, c.maxTokens);
     // the whole request is counted, repo-context blocks included (batch 4 low)
+    // T127: let the admission policy fetch what it needs first (bounded), then admit synchronously
+    if (deps.admit?.prepare) {
+      await deps.admit.prepare();
+      if (token.isCancellationRequested) return '';
+    }
     const ticket = deps.admit?.(requestPromptText(body), c.maxTokens, c.model);
     if (ticket && !ticket.ok) return ''; // budget exhausted: no suggestion, no noise
     admitted = ticket;

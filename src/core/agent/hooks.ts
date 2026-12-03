@@ -8,7 +8,11 @@
  *   {"hookSpecificOutput":{"decision":{"behavior":"allow|deny"}}}  (PermissionRequest)
  *   {"additionalContext":"…"} / {"hookSpecificOutput":{"additionalContext":"…"}}
  * Exit code 2 = block, and stderr is fed back to the model as the reason. Any
- * other exit code is a non-blocking hook error (reported, ignored).
+ * other exit code, a crash or a timeout is a hook error: it is journaled (`hook_error`) and, for a PreToolUse guard
+ * hook, FAILS CLOSED (the call is blocked with a message naming the hook); other events carry on without it.
+ *
+ * The payload carries both Tugline's names (`tool`, `args`) and Claude Code's (`tool_name`, `tool_input`,
+ * `tool_response`, `hook_event_name`), so a hook copied from Claude Code works unchanged.
  *
  * Events (SPEC C6): PreToolUse, PostToolUse, UserPromptSubmit, Stop (run by the
  * agent loop) and SessionStart, SessionEnd, PreCompact, SubagentStart,
@@ -32,6 +36,8 @@ import { platformSpawnArgs } from '../util/procs.js';
 import { registerAgentExtension, type AgentApi } from './extensions.js';
 import { registerSlashCommand } from '../commands.js';
 import { prefilter } from '../approver/prefilter.js';
+import { parsePatch } from '../edit/applyPatch.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SessionEnd', 'PreCompact', 'SubagentStart', 'SubagentStop', 'PermissionRequest', 'Notification', 'PermissionDenied'] as const; // N43: PermissionDenied fires when auto mode blocks a call
 export type HookEvent = (typeof HOOK_EVENTS)[number];
@@ -43,53 +49,186 @@ export interface HookOutcome {
   context?: string;
   /** hookSpecificOutput.permissionDecision (or PermissionRequest decision.behavior) */
   decision?: 'allow' | 'deny' | 'ask';
+  /** Hooks that crashed, exited with a code other than 0/2, or timed out (journal them with journalHookErrors). */
+  errors?: HookError[];
 }
 
-function matches(matcher: string | undefined, tool: string | undefined): boolean {
-  if (!matcher || matcher === '*' || !tool) return true;
-  return matcher.split('|').some((m) => new RegExp('^' + m.trim().replace(/[.+?^${}()[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(tool));
+export interface HookError {
+  event: string;
+  command: string;
+  kind: 'exit' | 'timeout' | 'spawn';
+  code: number | null;
+  message: string;
 }
 
-export async function runHooks(hooks: HookConfig[] | undefined, event: HookEvent | string, payload: Record<string, unknown>, cwd: string): Promise<HookOutcome> {
+/** Write one `hook_error` journal record per failed hook. */
+export function journalHookErrors(write: ((rec: Record<string, unknown>) => void) | undefined, r: HookOutcome): void {
+  for (const e of r.errors ?? []) write?.({ type: 'hook_error', event: e.event, command: e.command.slice(0, 300), kind: e.kind, code: e.code, message: e.message.slice(0, 500) });
+}
+
+/**
+ * T122: Claude Code's names for Tugline's tools, so a copied hook's matcher ("Bash", "Edit|MultiEdit|Write") and its
+ * `tool_name` checks find them. The first name is the one sent as `tool_name`. A tool with several names (apply_patch
+ * edits, creates and deletes files) matches any of them: a guard hook then fires rather than being skipped.
+ */
+export const CLAUDE_CODE_TOOL_NAMES: Record<string, string[]> = {
+  bash: ['Bash'],
+  read_file: ['Read'],
+  edit_file: ['Edit'],
+  multi_edit: ['MultiEdit', 'Edit'],
+  write_file: ['Write'],
+  apply_patch: ['Edit', 'MultiEdit', 'Write'],
+  grep: ['Grep'],
+  glob: ['Glob'],
+  list_dir: ['LS'],
+  web_fetch: ['WebFetch'],
+  web_search: ['WebSearch'],
+  notebook_edit: ['NotebookEdit'],
+  todo_write: ['TodoWrite'],
+  task: ['Task', 'Agent'],
+  ask_user: ['AskUserQuestion'],
+  exit_plan_mode: ['ExitPlanMode'],
+  load_skill: ['Skill'],
+  job_output: ['BashOutput'],
+  job_kill: ['KillShell', 'KillBash'],
+};
+
+/** Does one matcher alternative match one name? Globs (`*`) and, like Claude Code, regular expressions; case-insensitive. */
+function altMatches(m: string, name: string): boolean {
+  const glob = new RegExp('^' + m.replace(/[.+?^${}()[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
+  if (glob.test(name)) return true;
+  if (!/[.+?^${}()[\]\\]/.test(m)) return false;
+  try {
+    return new RegExp(`^(?:${m})$`, 'i').test(name); // Claude Code matchers are regexes ("mcp__.*", "Notebook.*")
+  } catch {
+    return false;
+  }
+}
+
+/** T122: matchers are case-insensitive and see Claude Code's tool names too ("Bash" matches bash, "Edit" edit_file). */
+export function hookMatches(matcher: string | undefined, tool: string | undefined): boolean {
+  if (!matcher || matcher.trim() === '*' || matcher.trim() === '' || !tool) return true;
+  const names = [tool, ...(CLAUDE_CODE_TOOL_NAMES[tool] ?? [])];
+  return matcher.split('|').map((m) => m.trim()).filter(Boolean).some((m) => names.some((n) => altMatches(m, n))) || names.some((n) => altMatches(matcher.trim(), n));
+}
+
+/**
+ * T122: `tool_input` with Claude Code's field names next to Tugline's: `file_path` (absolute, like Claude Code) for
+ * `path`, `notebook_path`/`new_source` for notebook_edit, `timeout` for bash's `timeout_ms`, `-i` for grep's
+ * `ignore_case`. apply_patch gets one variant per file it touches (the hook runs once per file), so a guard that reads
+ * `file_path` sees every file.
+ */
+export function claudeCodeInputs(tool: string | undefined, args: unknown, cwd: string): Record<string, unknown>[] {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return [args as Record<string, unknown>];
+  const a = { ...(args as Record<string, unknown>) };
+  const abs = (p: unknown) => (typeof p === 'string' && p ? path.resolve(cwd, p) : p);
+  if (tool === 'apply_patch') {
+    const { files, parsed } = patchFiles(String(a.input ?? a.patch ?? ''));
+    // unparsed: the guard still runs, with the raw input and `patch_unparsed: true` (the tool itself refuses such a patch)
+    const extra = parsed ? {} : { patch_unparsed: true };
+    return (files.length ? files : ['']).map((f) => ({ ...a, ...extra, ...(f ? { file_path: abs(f), path: f } : {}) }));
+  }
+  if (typeof a.path === 'string' && !('file_path' in a) && ['read_file', 'edit_file', 'multi_edit', 'write_file'].includes(tool ?? '')) a.file_path = abs(a.path);
+  if (tool === 'notebook_edit') {
+    if (typeof a.path === 'string' && !('notebook_path' in a)) a.notebook_path = abs(a.path);
+    if ('source' in a && !('new_source' in a)) a.new_source = a.source;
+    if ('op' in a && !('edit_mode' in a)) a.edit_mode = a.op;
+  }
+  if (tool === 'bash' && 'timeout_ms' in a && !('timeout' in a)) a.timeout = a.timeout_ms;
+  if (tool === 'grep' && 'ignore_case' in a && !('-i' in a)) a['-i'] = a.ignore_case;
+  return [a];
+}
+
+/**
+ * T122 (round 3): the files a V4A patch touches, from the same parser the apply_patch tool uses (parsePatch trims
+ * each line, so an indented header is a header there too). When it cannot parse the patch, the header lines are
+ * looked for leniently (any indentation) and the result is marked unparsed.
+ */
+function patchFiles(patch: string): { files: string[]; parsed: boolean } {
+  try {
+    const out: string[] = [];
+    for (const h of parsePatch(patch)) {
+      for (const p of [h.path, h.kind === 'update' ? h.movePath : undefined]) if (p && !out.includes(p)) out.push(p);
+    }
+    return { files: out, parsed: true };
+  } catch {
+    const out: string[] = [];
+    for (const m of patch.matchAll(/^\s*\*\*\* (?:(?:Add|Update|Delete) File|Move to): *(.+?)\s*$/gm)) if (m[1] && !out.includes(m[1])) out.push(m[1]);
+    return { files: out, parsed: false };
+  }
+}
+
+/** The stdin payload: Tugline's field names plus Claude Code's, so copied Claude Code hooks work. */
+export function hookPayload(event: string, payload: Record<string, unknown>, cwd: string, ccInput?: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { event, hook_event_name: event, cwd, ...payload };
+  if ('tool' in payload && !('tool_name' in payload)) out.tool_name = CLAUDE_CODE_TOOL_NAMES[String(payload.tool)]?.[0] ?? payload.tool;
+  if ('args' in payload && !('tool_input' in payload)) out.tool_input = ccInput ?? claudeCodeInputs(payload.tool as string | undefined, payload.args, cwd)[0];
+  if (event === 'PostToolUse' && 'output' in payload && !('tool_response' in payload)) out.tool_response = { output: payload.output, isError: payload.isError, is_error: payload.isError };
+  out.hook_event_name = event;
+  return out;
+}
+
+/**
+ * Run the hooks of one event. `opts.guard` (default: the PreToolUse event) makes a hook that crashes, exits with a
+ * code other than 0 or 2, or times out BLOCK the call (fail closed): a guard that cannot run must not be skipped.
+ */
+export async function runHooks(hooks: HookConfig[] | undefined, event: HookEvent | string, payload: Record<string, unknown>, cwd: string, opts: { guard?: boolean } = {}): Promise<HookOutcome> {
   const outcome: HookOutcome = { block: false };
+  const guard = opts.guard ?? event === 'PreToolUse';
+  // T122: apply_patch touches several files: the hook runs once per file, each with that file's file_path
+  const inputs = 'args' in payload && !('tool_input' in payload) ? claudeCodeInputs(payload.tool as string | undefined, payload.args, cwd) : [undefined];
   for (const h of hooks ?? []) {
-    if (!matches(h.matcher, (payload.tool ?? payload.agentType) as string | undefined)) continue;
-    const res = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-      const file = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
-      const sp = platformSpawnArgs(file, process.platform === 'win32' ? ['/d', '/s', '/c', h.command] : ['-c', h.command]); // R7: cmd.exe gets the command verbatim
-      const p = spawn(file, sp.args, { cwd, env: { ...scrubbedEnv([]), TUGLINE_HOOK: event }, windowsVerbatimArguments: sp.windowsVerbatimArguments, windowsHide: true });
-      let stdout = '';
-      let stderr = '';
-      const t = setTimeout(() => p.kill('SIGKILL'), h.timeoutMs ?? 60_000);
-      p.stdout.on('data', (d) => (stdout += d));
-      p.stderr.on('data', (d) => (stderr += d));
-      p.stdin.on('error', () => undefined);
-      p.on('error', (e) => {
-        clearTimeout(t);
-        resolve({ code: 1, stdout, stderr: e.message });
+    if (!hookMatches(h.matcher, (payload.tool ?? payload.agentType) as string | undefined)) continue;
+    for (const ccInput of inputs) {
+      const res = await new Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; spawnError?: boolean }>((resolve) => {
+        const file = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+        const sp = platformSpawnArgs(file, process.platform === 'win32' ? ['/d', '/s', '/c', h.command] : ['-c', h.command]); // R7: cmd.exe gets the command verbatim
+        const p = spawn(file, sp.args, { cwd, env: { ...scrubbedEnv([]), TUGLINE_HOOK: event }, windowsVerbatimArguments: sp.windowsVerbatimArguments, windowsHide: true });
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        const t = setTimeout(() => {
+          timedOut = true;
+          p.kill('SIGKILL');
+        }, h.timeoutMs ?? 60_000);
+        p.stdout.on('data', (d) => (stdout += d));
+        p.stderr.on('data', (d) => (stderr += d));
+        p.stdin.on('error', () => undefined);
+        p.on('error', (e) => {
+          clearTimeout(t);
+          resolve({ code: 1, stdout, stderr: e.message, spawnError: true });
+        });
+        p.on('close', (code) => {
+          clearTimeout(t);
+          resolve({ code, stdout, stderr, timedOut });
+        });
+        p.stdin.end(JSON.stringify(hookPayload(event, payload, cwd, ccInput)));
       });
-      p.on('close', (code) => {
-        clearTimeout(t);
-        resolve({ code, stdout, stderr });
-      });
-      p.stdin.end(JSON.stringify({ event, hook_event_name: event, cwd, ...payload }));
-    });
-    if (res.code === 2) return { block: true, decision: 'deny', reason: res.stderr.trim() || `blocked by ${event} hook` };
-    if (res.code === 0 && res.stdout.trim()) {
-      try {
-        const j = JSON.parse(res.stdout);
-        const hso = j.hookSpecificOutput ?? {};
-        const pd = String(hso.permissionDecision ?? hso.decision?.behavior ?? '').toLowerCase();
-        const pdReason = hso.permissionDecisionReason ?? hso.decision?.message ?? j.reason;
-        if (j.decision === 'block' || pd === 'deny') return { block: true, decision: 'deny', reason: pdReason ?? `blocked by ${event} hook` };
-        if (pd === 'allow' || pd === 'ask') {
-          outcome.decision = outcome.decision === 'ask' ? 'ask' : (pd as 'allow' | 'ask');
-          if (pdReason) outcome.reason = pdReason;
+      if (res.timedOut || (res.code !== 0 && res.code !== 2)) {
+        const kind: HookError['kind'] = res.timedOut ? 'timeout' : res.spawnError ? 'spawn' : 'exit';
+        const why = res.timedOut ? `timed out after ${h.timeoutMs ?? 60_000} ms` : res.spawnError ? `could not start (${res.stderr.trim()})` : `exited with code ${res.code}${res.stderr.trim() ? `: ${res.stderr.trim().slice(0, 300)}` : ''}`;
+        const err: HookError = { event, command: h.command, kind, code: res.code, message: why };
+        (outcome.errors ??= []).push(err);
+        if (guard) return { ...outcome, block: true, decision: 'deny', reason: `the ${event} hook "${h.command.slice(0, 120)}" ${why}; the call was blocked because a guard hook that cannot run must not be skipped (fix or remove the hook)` };
+        continue;
+      }
+      if (res.code === 2) return { ...outcome, block: true, decision: 'deny', reason: res.stderr.trim() || `blocked by ${event} hook` };
+      if (res.code === 0 && res.stdout.trim()) {
+        try {
+          const j = JSON.parse(res.stdout);
+          const hso = j.hookSpecificOutput ?? {};
+          const pd = String(hso.permissionDecision ?? hso.decision?.behavior ?? '').toLowerCase();
+          const pdReason = hso.permissionDecisionReason ?? hso.decision?.message ?? j.reason;
+          if (j.decision === 'block' || pd === 'deny') return { ...outcome, block: true, decision: 'deny', reason: pdReason ?? `blocked by ${event} hook` };
+          if (pd === 'allow' || pd === 'ask') {
+            outcome.decision = outcome.decision === 'ask' ? 'ask' : (pd as 'allow' | 'ask');
+            if (pdReason) outcome.reason = pdReason;
+          }
+          const ctx = j.context ?? j.additionalContext ?? hso.additionalContext;
+          if (ctx) outcome.context = [outcome.context, ctx].filter(Boolean).join('\n');
+        } catch {
+          if (event === 'UserPromptSubmit' || event === 'PostToolUse' || event === 'SessionStart') outcome.context = [outcome.context, res.stdout.trim()].filter(Boolean).join('\n');
         }
-        const ctx = j.context ?? j.additionalContext ?? hso.additionalContext;
-        if (ctx) outcome.context = [outcome.context, ctx].filter(Boolean).join('\n');
-      } catch {
-        if (event === 'UserPromptSubmit' || event === 'PostToolUse' || event === 'SessionStart') outcome.context = [outcome.context, res.stdout.trim()].filter(Boolean).join('\n');
       }
     }
   }
@@ -138,7 +277,7 @@ export interface ProjectHook {
 function readHooksFrom(file: string): Record<string, HookConfig[]> {
   try {
     const raw = fs.readFileSync(file, 'utf8');
-    const j = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+    const j = parseJsonc(raw);
     return j && typeof j.hooks === 'object' && j.hooks ? j.hooks : {};
   } catch {
     return {};
@@ -211,6 +350,7 @@ async function fire(a: AgentApi, event: HookEvent, payload: Record<string, unkno
   if (!hooks) return undefined;
   const r = await runHooks(hooks, event, { session_id: a.sessionId, ...payload }, a.workspace);
   a.journal({ type: 'hook', event, block: r.block, decision: r.decision });
+  journalHookErrors((rec) => a.journal(rec), r);
   return r;
 }
 
@@ -221,7 +361,10 @@ registerAgentExtension({
     const pending = pendingProjectHooks(a.config);
     if (pending.length) a.notice('warn', `${pending.length} project hook(s) are not approved and will not run: ${pending.map((p) => `${p.event} "${p.hook.command}"`).join('; ')}. Review them with /hooks, approve with /hooks approve.`);
     const r = await fire(a, 'SessionStart', { source: 'startup' });
-    if (r?.context) a.journal({ type: 'hook_context', event: 'SessionStart', context: r.context });
+    if (r?.context) {
+      a.journal({ type: 'hook_context', event: 'SessionStart', context: r.context });
+      return r.context; // the agent hands it to the model as hook context (T032)
+    }
   },
   async onSessionEnd(a) {
     if (a.depth !== 0) return;

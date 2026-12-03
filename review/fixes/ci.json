@@ -1,0 +1,47 @@
+{
+  "T022": {
+    "status": "fixed",
+    "files": [
+      "scripts/device-checks/v1.2-mac-batch.sh"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T022"
+    ],
+    "note": "set -o pipefail so a failing step is FAIL, and a repeated step id writes docs/evidence/<id>/<date>-macos-N.txt instead of overwriting. Test checks the script text; the Mac run itself needs a Mac."
+  },
+  "T025": {
+    "status": "fixed",
+    "files": [
+      "scripts/bench-publish.sh"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T025"
+    ],
+    "note": "--rerun never evals command.txt: it is parsed (bare safe words and single-quoted strings only, must start with `tug bench`) and run as an argv; anything else is refused. | round 2: the rerun parser now allow-lists `tug bench`'s own options; global flags (--mcp-config, --hooks-dir, --yolo, --base-url, --mode, ...), short flags and options naming a program (--harbor-bin, --agent-args, --pro-harness, --scripts-dir) are refused. | round 3: a re-run also refuses --isolation other than docker, --data outside evals/bench (absolute or .. paths), --agent-version that is not a published version number (paths, URLs) and --image outside python:/tugline/bench-python:/jefzda/sweap-images:; tests for `--isolation host --data ./evil-tasks`, `--harbor --agent-version ./evil.tgz`, `--image attacker/img`, plus an accepted known-good command. | round 4: the re-run now cd-s to the repository root, unsets TUG_BENCH_ISOLATION and always passes --isolation docker when none was given; --data is resolved against the repository through realpath and must stay inside evals/bench (symlinks out refused; the resolved path is what runs); --agent-version must be strict semver (optional tugline@ prefix). Tests: cwd/env/isolation probe, symlink out, 1.6.1-evil and latest refused."
+  },
+  "T058": {
+    "status": "design",
+    "note": "package.json is 1.6.0 and vscode/package.json 1.6.1; versions are not bumped here. The release step sets 1.7.0 in both. release.yml now also fails a tag when vscode/package.json differs from package.json (minus any pre-release suffix)."
+  },
+  "T301": {
+    "status": "design",
+    "note": "macOS and Windows legs stay advisory by default because the suite assumes Linux (bash, bwrap, process groups) and those legs are not known green. A failing advisory leg now raises a warning annotation, and setting the Actions variable TUG_REQUIRE_ALL_OS=1 makes them required without editing the workflow (then add them to branch protection)."
+  },
+  "T302": {
+    "status": "fixed",
+    "files": [
+      ".github/workflows/release.yml"
+    ],
+    "tests": [
+      "test/review-cli.test.ts::T302"
+    ],
+    "note": "New preflight step before any publish: tarball and .vsix exist, npm publish --dry-run, npm token and unused version, vsce/ovsx verify-pat. The publish step runs the three in order and on a failure stops and writes a summary of what was and was not published, with the command for each missing registry. The test reads the workflow text; the registries are not callable here."
+  },
+  "T595": {
+    "status": "fixed",
+    "files": [
+      ".github/workflows/tugline-replay.yml"
+    ],
+    "note": "browser.allowPayments in the replay job's user config, only for the bundled local test site."
+  }
+}

@@ -78,6 +78,11 @@ export interface TriggerEvent {
   scheduleId?: string;
   data?: unknown;
   receivedAt: string;
+  /**
+   * T253: the id was derived from the body (the sender gave no delivery id), so it is only a duplicate within this
+   * window (ms): an identical payload a day later is a new event, not a retry.
+   */
+  dedupeTtlMs?: number;
 }
 
 /** One line of the append-only activity log (feeds the morning report). */

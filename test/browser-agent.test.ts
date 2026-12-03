@@ -36,7 +36,7 @@ after(async () => {
   await site.close();
 });
 
-const BROWSER = (over: any = {}) => ({ permissionMode: 'yolo', web: { searchProvider: 'none', fetchMaxChars: 40000, allowHosts: ['127.0.0.1'] }, browser: { enabled: true, ...over } });
+const BROWSER = (over: any = {}) => ({ permissionMode: 'yolo', web: { searchProvider: 'none', fetchMaxChars: 40000, allowHosts: ['127.0.0.1'] }, browser: { enabled: true, allowPayments: true, ...over } });
 
 function refIn(text: string, re: RegExp): string {
   const line = text.split('\n').find((l) => re.test(l) && /\[ref=/.test(l));
@@ -312,7 +312,7 @@ test('E8 AC2: a submit on a page with card fields returns needs_human unless pay
     if (i === 5) return { toolCalls: [{ name: 'browser_key', arguments: { keys: 'Enter' } }] };
     return { content: 'handed over' };
   };
-  const { srv } = await runAgent(script);
+  const { srv } = await runAgent(script, BROWSER({ allowPayments: false }));
   assert.match(lastToolResult(srv.requests[3]), /Coupon SAVE10 applied/);
   assert.match(lastToolResult(srv.requests[4]), /outcome: refused · path: L2b · error_code: needs_human[\s\S]*payment-card field/);
   assert.match(lastToolResult(srv.requests[5]), /outcome: refused · path: L2b · error_code: needs_human[\s\S]*submits a payment/);
@@ -426,7 +426,7 @@ test('E7 AC3: self-healing replay recovers from a renamed button id (key still u
   fs.writeFileSync(form, fs.readFileSync(form, 'utf8').replace('id="place-order"', 'id="submit-order"'));
   const site2 = await startSiteServer({ root });
   const moved = JSON.parse(JSON.stringify(steps).split(site.url).join(site2.url));
-  const s = new BrowserSession({ sessionId: `heal-${Date.now()}`, workspace: recorded!.ws, config: { ...recorded!.cfg, browser: { enabled: true, record: false } } });
+  const s = new BrowserSession({ sessionId: `heal-${Date.now()}`, workspace: recorded!.ws, config: { ...recorded!.cfg, browser: { enabled: true, record: false, allowPayments: true } } });
   try {
     await s.driver.open(`${site2.url}form.html`);
     assert.equal((await s.driver.refForSelector('#place-order')).count, 0, 'the recorded selector no longer matches');
@@ -812,5 +812,17 @@ test('G4: attached mode checks every request and redirect hop of our tab via CDP
   } finally {
     await user.close();
     await chrome.stop();
+  }
+});
+
+test('T266 round 2: the replay guard does not rate-limit a legitimate replay (scroll steps, more than 60 actions a minute)', async () => {
+  const { BrowserSession } = await import('../src/core/automation/browser/session.js');
+  const cfg = testConfig('http://127.0.0.1:9/v1');
+  const s = new BrowserSession({ sessionId: `rg2-${Date.now()}`, workspace: tmpWorkspace(), config: { ...cfg, browser: { enabled: true, record: false, allowPayments: true } } as any });
+  (s.driver as any).pageFacts = async () => ({ cardFields: false, otpField: false, iframes: [], title: '', text: '', passwords: [] });
+  for (let i = 0; i < 6; i++) assert.equal((await s.replayGuard(undefined, 'act', 'scroll_down')).ok, true, `scroll step ${i}`);
+  for (let i = 0; i < 150; i++) {
+    const v = await s.replayGuard({ ref: `e${i}`, key: { role: 'link', name: `l${i}`, nth: 0 }, node: { role: 'link', name: `l${i}` }, info: {} } as any, 'act', 'click');
+    assert.equal(v.ok, true, `action ${i}: ${JSON.stringify(v)}`);
   }
 });

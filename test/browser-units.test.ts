@@ -12,7 +12,7 @@ import { evalExpect, evalAll, validateExpect } from '../src/core/automation/expe
 import { ActionLimiter, FenceTracker, fenceReason, handoffCheck, destructiveCheck, domainAllowed, killAutomation, resetKillSwitch, assertNotKilled } from '../src/core/automation/policy/index.js';
 import { detectPrecondition } from '../src/core/automation/cascade/preconditions.js';
 import { goalKeywords, isUseful } from '../src/core/automation/cascade/extract.js';
-import { decodePng, encodePng, blank, crop } from '../src/core/automation/perception/png.js';
+import { decodePng, encodePng, blank, crop, crc32 } from '../src/core/automation/perception/png.js';
 import { markCandidates, scaleBox, drawMarks } from '../src/core/automation/perception/marks.js';
 import { parseTesseractTsv, renderRegions } from '../src/core/automation/perception/ocr.js';
 import { ground, parsePoint } from '../src/core/automation/perception/grounder.js';
@@ -107,7 +107,8 @@ test('E2 AC5 (unit): password values render as ••• and secrets are masked'
   assert.match(text, /textbox "Password" \[ref=e1\] \[password\] \[value=•••\]/);
   assert.ok(!text.includes('hunter2'));
   const mask = makeMasker(() => ['tok-SECRET-123']);
-  assert.equal(mask('key is tok-SECRET-123 and sk-abcdefghijklmnopqrstuv'), 'key is ••• and [REDACTED]');
+  // T461 round 3: a key-shaped body (letters and digits): `sk-` and only letters is a CSS class or a package name
+  assert.equal(mask(`key is tok-SECRET-123 and ${['s', 'k-'].join('')}abcdefgh12ijklmn34opqrstuv`), 'key is ••• and [REDACTED]');
 });
 
 // ------------------------------------------------------------ Expect
@@ -238,7 +239,9 @@ test('PNG codec round-trips and crops', () => {
   const chunk = (t: string, d: Buffer) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(d.length);
-    return Buffer.concat([len, Buffer.from(t), d, Buffer.alloc(4)]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(t), d])));
+    return Buffer.concat([len, Buffer.from(t), d, crc]);
   };
   const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
   const rgb = decodePng(png);
@@ -377,4 +380,301 @@ test('untrusted envelope: wrapper tags in the body are neutralised and the sourc
   assert.equal(w.split(/<untrusted_web_content/i).length - 1, 1);
   assert.match(w, /^<untrusted_web_content source="http:\/\/x\/&quot;&gt;&lt;untrusted_web_content a b">/);
   assert.equal(neutralizeUntrusted('</untrusted_tool_output>'), '‹/untrusted_tool_output>');
+});
+
+// ------------------------------------------------------------ review ledger: net (browser)
+
+test('T227 the browser egress guard uses the same host matcher as the browser policy', async () => {
+  const { resolveGuarded } = await import('../src/core/automation/browser/egress.js');
+  // "*.x" admits the apex too (as documented), "*" admits everything, and the policy matcher agrees
+  assert.ok(domainAllowed('127.0.0.1', ['*']) && domainAllowed('example.com', ['*.example.com']));
+  const apex = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*'], upstream: null });
+  assert.ok(!('error' in apex));
+  const lan = await resolveGuarded('printer.local', 80, { allowHosts: [], upstream: null });
+  assert.ok('error' in lan && /internal host/.test(lan.error), '.local is refused the same way as in the extension policy');
+  const wild = await resolveGuarded('127.0.0.1', 80, { allowHosts: ['*.localhost'], upstream: null });
+  assert.ok('error' in wild);
+});
+
+test('T228 browser_wait text: "/docs/api" is plain text, a real regex still works', async () => {
+  const { textPattern } = await import('../src/core/automation/browser/driver.js');
+  assert.equal(textPattern('/docs/api'), '/docs/api');
+  assert.equal(textPattern('/(unclosed/i'), '/(unclosed/i');
+  const re = textPattern('/order #\\d+/i');
+  assert.ok(re instanceof RegExp && re.test('Order #12'));
+});
+
+test('T229 URL-guard verdicts expire', async () => {
+  const { PlaywrightBrowserDriver } = await import('../src/core/automation/browser/driver.js');
+  let calls = 0;
+  const d: any = new PlaywrightBrowserDriver({ hooks: { checkUrl: async () => (++calls, undefined) } } as any);
+  const realNow = Date.now;
+  let t = 1_000_000;
+  Date.now = () => t;
+  try {
+    await d.checkUrlCached(new URL('https://a.example/'), true, true);
+    await d.checkUrlCached(new URL('https://a.example/x'), true, true);
+    assert.equal(calls, 1, 'reused within the window');
+    t += 31_000;
+    await d.checkUrlCached(new URL('https://a.example/'), true, true);
+    assert.equal(calls, 2, 'asked again once the verdict is old');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('T230 a project config cannot loosen the browser settings', async () => {
+  const { clampProjectLayer, defaultConfig } = await import('../src/core/config.js');
+  const clamped: string[] = [];
+  const out = clampProjectLayer({ browser: { enabled: true, profile: 'attached', cdpUrl: 'http://127.0.0.1:9222', attachedAllowDomains: ['*'], executablePath: '/tmp/evil', allowPayments: true, requireExpectForDestructive: false, allowPoint: true, actionsPerMinute: 0, maxActionsPerTurn: 50, snapshotTokens: 3000, headless: true } }, defaultConfig(), 'p', clamped);
+  assert.deepEqual(Object.keys(out.browser).sort(), ['headless', 'snapshotTokens']);
+  assert.ok(clamped.length >= 9, clamped.join('\n'));
+  const tight = clampProjectLayer({ browser: { profile: 'isolated', allowPayments: false, requireExpectForDestructive: true, maxActionsPerTurn: 1, actionsPerMinute: 10, attachedStrictSubresources: true } }, defaultConfig(), 'p', []);
+  assert.equal(Object.keys(tight.browser).length, 6, 'tightening keys pass');
+  // round 2: a persistent profile holds the user's sign-ins: a project cannot switch the isolated user to one
+  for (const prof of ['persistent:work', 'persistent:default', 'persistent:']) {
+    const c2: string[] = [];
+    const o2 = clampProjectLayer({ browser: { profile: prof } }, defaultConfig(), 'p', c2);
+    assert.equal(o2.browser.profile, undefined, prof);
+    assert.match(c2.join('\n'), /browser\.profile/);
+  }
+  // nor from one persistent profile to another; keeping the user's exact value, or isolated, is fine
+  const userPersistent: any = { ...defaultConfig(), browser: { profile: 'persistent:work' } };
+  assert.equal(clampProjectLayer({ browser: { profile: 'persistent:bank' } }, userPersistent, 'p', []).browser.profile, undefined);
+  assert.equal(clampProjectLayer({ browser: { profile: 'persistent:work' } }, userPersistent, 'p', []).browser.profile, 'persistent:work');
+  assert.equal(clampProjectLayer({ browser: { profile: 'isolated' } }, userPersistent, 'p', []).browser.profile, 'isolated');
+  // the user's own setting is what a project may mirror
+  const base: any = { ...defaultConfig(), browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } };
+  const same = clampProjectLayer({ browser: { enabled: true, profile: 'attached', attachedAllowDomains: ['a.example'] } }, base, 'p', []);
+  assert.equal(same.browser.profile, 'attached');
+});
+
+test('T330 browser_open: the model may pick only "isolated" or the configured profile; another profile asks, and is refused with no user', async () => {
+  const { BROWSER_TOOLS } = await import('../src/core/automation/browser/tools.js');
+  const { getBrowserSession, closeBrowserSession } = (await import('../src/core/automation/browser/session.js')) as any;
+  const open = BROWSER_TOOLS.find((t) => t.name === 'browser_open')!;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-t330-'));
+  const config: any = { homeDir: home, browser: { enabled: true, profile: 'isolated' }, web: { allowHosts: [] }, agent: {}, permissions: { protectedPaths: [] } };
+  const mk = (id: string, askUser?: (q: string, o?: string[]) => Promise<string>) => ({ sessionId: id, workspace: home, config, emit: () => {}, askUser, signal: new AbortController().signal }) as any;
+  const opened: string[] = [];
+  const stub = (id: string) => {
+    const s = getBrowserSession({ sessionId: id, workspace: home, config, emit: () => {} });
+    s.driver.open = async (_u: string, o: { profile: string }) => (opened.push(`${id}:${o.profile}`), { blocked: 'stub: no browser in this test' });
+    return s;
+  };
+  try {
+    stub('t330-a');
+    const none = await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, mk('t330-a'));
+    assert.equal(none.isError, true);
+    assert.match(none.output, /needs_human.*persistent:work/);
+    assert.deepEqual(opened, [], 'nothing was opened');
+    // with a user: asked once per profile and session; a denial refuses, an allow is remembered
+    const asks: string[] = [];
+    stub('t330-b');
+    const deny = await open.run({ url: 'https://example.com/', profile: 'persistent:bank' }, mk('t330-b', async (q) => (asks.push(q), 'Deny')));
+    assert.match(deny.output, /policy_denied/);
+    stub('t330-c');
+    const allowCtx = mk('t330-c', async (q) => (asks.push(q), 'Allow for this session'));
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, allowCtx);
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, allowCtx);
+    assert.equal(asks.length, 2, 'one ask for the denied profile, one for the allowed one');
+    assert.match(asks[0]!, /persistent:bank.*sign-ins/);
+    assert.deepEqual(opened, ['t330-c:persistent:work', 't330-c:persistent:work']);
+    // isolated, or no profile (the configured one): no question
+    await open.run({ url: 'https://example.com/', profile: 'isolated' }, mk('t330-a'));
+    await open.run({ url: 'https://example.com/' }, mk('t330-a'));
+    assert.deepEqual(opened.slice(2), ['t330-a:isolated', 't330-a:isolated']);
+    // exactly the configured persistent profile: no question
+    config.browser.profile = 'persistent:work';
+    stub('t330-d');
+    await open.run({ url: 'https://example.com/', profile: 'persistent:work' }, mk('t330-d'));
+    assert.deepEqual(opened.slice(4), ['t330-d:persistent:work']);
+  } finally {
+    for (const id of ['t330-a', 't330-b', 't330-c', 't330-d']) await closeBrowserSession?.(id)?.catch?.(() => {});
+  }
+});
+
+test('T231 persistent profile names cannot leave the profiles folder', async () => {
+  const { profileDir } = await import('../src/core/automation/browser/launch.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-prof-'));
+  for (const bad of ['..', '.', '../x', 'a/b', 'a\\b', '', '.hidden', 'a.b', 'x'.repeat(65)]) assert.throws(() => profileDir(home, bad), /invalid profile name/, JSON.stringify(bad));
+  assert.equal(profileDir(home, 'work_1-b'), path.join(home, 'browser-profiles', 'work_1-b'));
+  // a link planted in the folder that leads out is refused too
+  fs.mkdirSync(path.join(home, 'browser-profiles'), { recursive: true });
+  fs.symlinkSync(home, path.join(home, 'browser-profiles', 'escape'));
+  assert.throws(() => profileDir(home, 'escape'), /leaves/);
+});
+
+test('T232 browser_scroll and browser_dialog go through the policy guard', async () => {
+  const { PlaywrightBrowserDriver } = await import('../src/core/automation/browser/driver.js');
+  const d: any = new PlaywrightBrowserDriver({} as any);
+  const seen: string[] = [];
+  const deny = async (_t: unknown, kind: string, action: string) => (seen.push(`${kind}:${action}`), { ok: false as const, code: 'killed' as const, message: 'stopped' });
+  const s = await d.scroll('down', { guard: deny });
+  assert.equal(s.outcome, 'refused');
+  d.pendingDialog = { dialog: { accept: async () => assert.fail('must not be answered'), dismiss: async () => assert.fail('must not be answered') }, type: 'confirm', message: 'ok?', defaultValue: '' };
+  const r = await d.dialog('accept', undefined, { guard: deny });
+  assert.equal(r.outcome, 'refused');
+  assert.deepEqual(seen, ['scroll:down', 'dialog:accept']);
+  assert.equal(handoffCheck({ kind: 'scroll' }, { cardFields: false, otpField: false, captcha: true }, { allowPayments: false }).ok, false, 'a CAPTCHA page stops scrolling and dialogs too');
+});
+
+test('T233 the kill switch tells the driver once; a replaced extension rejects its pending requests', async () => {
+  const { RelayImpl, ExtensionHub, pairingToken } = await import('../src/core/automation/browser/extension/hub.js');
+  const { EventEmitter } = await import('node:events');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-hub-'));
+  const hub: any = new ExtensionHub(home);
+  const reasons: string[] = [];
+  const relay: any = new RelayImpl(hub, { policy: { coreSites: [], allowHosts: [] }, onDetached: (r: string) => reasons.push(r) });
+  relay.attached.set(1, { tabId: 1, targetId: 't1' });
+  relay.attached.set(2, { tabId: 2, targetId: 't2' });
+  relay.extensionGone('kill switch');
+  assert.deepEqual(reasons, ['kill switch']);
+
+  const fakeWs = () => Object.assign(new EventEmitter(), { readyState: 1, sent: [] as string[], closed: undefined as number | undefined, send(m: string) { this.sent.push(m); }, close(code: number) { this.closed = code; } });
+  const token = pairingToken(home, { create: true })!;
+  const w1: any = fakeWs();
+  hub.onExtension(w1);
+  w1.emit('message', JSON.stringify({ type: 'hello', token }));
+  const pending = hub.request({ type: 'ping-test' }, 60_000);
+  const w2: any = fakeWs();
+  hub.onExtension(w2);
+  w2.emit('message', JSON.stringify({ type: 'hello', token }));
+  await assert.rejects(pending, /replaced by a new connection/);
+  assert.equal(w1.closed, 4000);
+  assert.equal(hub.connected, true);
+});
+
+test('T234 OCR regions are dropped when the browser closes or the session ends', async () => {
+  const { BROWSER_TOOLS } = await import('../src/core/automation/browser/tools.js');
+  const point = BROWSER_TOOLS.find((t) => t.name === 'browser_point')!;
+  const close = BROWSER_TOOLS.find((t) => t.name === 'browser_close')!;
+  assert.ok(point && close);
+  const { lastRegions: __regionsForTest } = await import('../src/core/automation/browser/tools.js');
+  __regionsForTest.set('sess-1', { regions: [], url: 'about:blank' });
+  await close.run({} as any, { sessionId: 'sess-1' } as any);
+  assert.equal(__regionsForTest.has('sess-1'), false);
+});
+
+// ------------------------------------------------------------ review fixes (apps-2)
+
+test('B24-ch02: handoffCheck reads otpField, and a pay/checkout control needs the human even with no card fields', () => {
+  const none = { cardFields: false, otpField: false };
+  const off = { allowPayments: false };
+  assert.equal(handoffCheck({ kind: 'act', name: 'Pay now' }, none, off).code, 'needs_human', 'Pay now with no card fields on the page');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Place order' }, none, off).code, 'needs_human');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Proceed to checkout' }, none, off).code, 'needs_human');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Pay now' }, none, { allowPayments: true }).ok, 'allowed when payments are allowed');
+  assert.ok(handoffCheck({ kind: 'type', name: 'Subscribe to our newsletter' }, none, off).ok, 'typing into a field is not a payment');
+  const otp = { cardFields: false, otpField: true };
+  assert.equal(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, otp, { allowPayments: true }).code, 'needs_human', 'submitting a page that asks for a one-time code');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Continue' }, otp, { allowPayments: true }).code, 'needs_human');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Show help' }, otp, { allowPayments: true }).ok, 'an unrelated control on the same page is fine');
+  assert.ok(handoffCheck({ kind: 'act', name: 'Verify', submit: true }, none, { allowPayments: true }).ok);
+});
+
+test('T281 round 2: purchase intents match by meaning and word order; on an OTP page OK / Done / Enter need the human', async () => {
+  const none = { cardFields: false, otpField: false };
+  const off = { allowPayments: false };
+  for (const name of ['Place your order', 'Submit order', 'Send money', 'Transfer', 'Transfer funds', 'Donate', 'Donate $10', 'Book now', 'Confirm booking', 'Start trial', 'Start your free trial', 'Subscribe', 'Pay', 'Order now', 'Complete your purchase', 'Start for $9.99', 'Get it for €5', 'Join 9.99/mo', 'Only £3', '₹499', 'Renew', 'Upgrade', 'Rent', 'Pledge', 'Enroll', 'Bestellen', 'Zahlungspflichtig bestellen', 'Kasse', 'Comprar', 'Pagar', 'Acheter', 'Payer', 'Commander', 'Acquista', 'Paga', 'Kopen', 'Betalen', 'Купить', 'Оплатить', '購入', '支付', 'खरीदें', 'भुगतान', 'Kaufen', 'Jetzt kaufen', 'Satın al', 'Satın Al', 'Upgrade to Pro', 'Upgrade now', 'Renew subscription', 'Renew plan', 'Renew membership', 'Enroll now', 'Pay 10.50', '10 EUR', 'Rs. 499', 'INR 499', 'USD 20', 'CHF 15', '5 per month', '$5/yr'])
+    assert.equal(handoffCheck({ kind: 'act', name }, none, off).code, 'needs_human', name);
+  for (const name of ['Show help', 'Open the menu', 'Read the book review', 'Download 1.10', 'Version 2.50', 'Python 3.12', 'Install Python 3.12', 'Node 20.11', 'Release 3.14', 'Scale 1.25', 'Section 4.10', 'Meeting at 10.30', 'Rating 4.75', 'Chapter 12,50', 'Upgrade pip', 'Renew certificate', 'Enrollment form', 'Total Commander', 'Transfer files'])
+    assert.ok(handoffCheck({ kind: 'act', name }, none, off).ok, name);
+  assert.equal(handoffCheck({ kind: 'act', name: 'Commander' }, none, off).code, 'needs_human');
+  assert.equal(handoffCheck({ kind: 'act', name: 'Total 12,50' }, { cardFields: true, otpField: false }, off).code, 'needs_human', 'a bare decimal on a card page');
+  const otp = { cardFields: false, otpField: true };
+  for (const name of ['OK', 'Done', 'Continue', 'Verify', 'Proceed', 'Unlock', 'Approve', 'Allow', 'Accept', 'Yes', 'Let me in'])
+    assert.equal(handoffCheck({ kind: 'act', name }, otp, { allowPayments: true }).code, 'needs_human', `OTP page: ${name}`);
+  assert.equal(handoffCheck({ kind: 'key', submit: true }, otp, { allowPayments: true }).code, 'needs_human', 'Enter on an OTP page');
+  const { isSubmitKey } = await import('../src/core/automation/policy/index.js');
+  for (const k of ['Enter', 'Return', 'KP_Enter', '{ENTER}', '~', 'space', ' ']) assert.ok(isSubmitKey(k), k);
+  assert.ok(!isSubmitKey('Tab') && !isSubmitKey('a'));
+});
+
+test('B24-ch02: decodePng caps the inflated size and checks every chunk CRC', () => {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const chunk = (t: string, d: Buffer, goodCrc = true) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(d.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(goodCrc ? crc32(Buffer.concat([Buffer.from(t), d])) : 0);
+    return Buffer.concat([len, Buffer.from(t), d, crc]);
+  };
+  const ihdr = (w: number, h: number) => {
+    const b = Buffer.alloc(13);
+    b.writeUInt32BE(w, 0);
+    b.writeUInt32BE(h, 4);
+    b[8] = 8;
+    b[9] = 2;
+    return b;
+  };
+  // a good 1x1 image
+  const good = Buffer.concat([sig, chunk('IHDR', ihdr(1, 1)), chunk('IDAT', zlib.deflateSync(Buffer.from([0, 9, 9, 9]))), chunk('IEND', Buffer.alloc(0))]);
+  assert.deepEqual([...decodePng(good).data], [9, 9, 9, 255]);
+  // a flipped byte in the pixel data chunk
+  const bad = Buffer.from(good);
+  bad[bad.length - 12 - 6] ^= 0xff;
+  assert.throws(() => decodePng(bad), /checksum|image data/);
+  assert.throws(() => decodePng(Buffer.concat([sig, chunk('IHDR', ihdr(1, 1), false), chunk('IEND', Buffer.alloc(0))])), /bad PNG checksum in IHDR/);
+  // a decompression bomb: a 1x1 header, but a 200 MB inflated stream
+  const bomb = Buffer.concat([sig, chunk('IHDR', ihdr(1, 1)), chunk('IDAT', zlib.deflateSync(Buffer.alloc(200 * 1024 * 1024))), chunk('IEND', Buffer.alloc(0))]);
+  assert.throws(() => decodePng(bomb), /bad PNG image data/);
+  // a header that claims an absurd size
+  assert.throws(() => decodePng(Buffer.concat([sig, chunk('IHDR', ihdr(100_000, 100_000)), chunk('IDAT', zlib.deflateSync(Buffer.from([0]))), chunk('IEND', Buffer.alloc(0))])), /out of range/);
+  // truncated
+  assert.throws(() => decodePng(good.subarray(0, good.length - 20)), /truncated|checksum/);
+});
+
+test('B23-lead: the loop breaker counts identical clicks but not identical typing', () => {
+  const l = new ActionLimiter(0, 3);
+  for (let i = 0; i < 10; i++) assert.ok(l.take('key:7:w', { identicalOk: true }).ok, `typed 7 (${i + 1})`);
+  assert.ok(l.take('act:press:b').ok && l.take('act:press:b').ok && l.take('act:press:b').ok);
+  assert.equal(l.take('act:press:b').code, 'rate_limited');
+});
+
+test('B24-ch02: a half-written last trajectory line does not swallow the next step', async () => {
+  const { TrajectoryRecorder, readTrajectory } = await import('../src/core/automation/recorder/trajectory.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-traj-'));
+  const first = new TrajectoryRecorder(dir, { session: 's', surface: 'browser', versions: {} });
+  first.write({ tool: 'browser_open', args: { url: 'http://x/' } });
+  fs.appendFileSync(first.file, '{"seq":2,"ts":"2026","tool":"browser_act","ar'); // a crash mid-write: no newline
+  const second = new TrajectoryRecorder(dir, { session: 's', surface: 'browser', versions: {} });
+  second.write({ tool: 'browser_act', args: { ref: 'e1' } });
+  const steps = readTrajectory(dir).steps;
+  assert.deepEqual(steps.map((s) => s.tool), ['browser_open', 'browser_act'], 'the new step is kept, the torn one is skipped');
+});
+
+test('B23-lead: replay runs scroll and dialog steps through the guard (and a refusal stops the replay)', async () => {
+  const { replayTrajectory } = await import('../src/core/automation/recorder/replay.js');
+  const root = n('document', undefined, { children: [n('button', 'Next', { ref: 'e1' })] });
+  const calls: string[] = [];
+  const driver: any = {
+    latest: { root },
+    snapshot: async () => undefined,
+    scroll: async () => (calls.push('scroll'), { outcome: 'confirmed' }),
+    dialog: async () => (calls.push('dialog'), { outcome: 'confirmed' }),
+  };
+  const key = semanticKey(root, 'e1')!;
+  const steps: any[] = [
+    { seq: 1, ts: '', tool: 'browser_dialog', args: { action: 'accept' } },
+    { seq: 2, ts: '', tool: 'browser_scroll', args: { direction: 'down', ref: 'e1' }, target: { role: 'button', name: 'Next', key } },
+  ];
+  const seen: string[] = [];
+  const ok = await replayTrajectory(driver, steps, { mode: 'strict', guard: (_t, _k, action) => (seen.push(action), { ok: true }) });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, ['dialog_accept', 'scroll_down']);
+  calls.length = 0;
+  const denied = await replayTrajectory(driver, steps, { mode: 'strict', guard: () => ({ ok: false, code: 'killed', message: 'STOP file exists' }) });
+  assert.equal(denied.ok, false);
+  assert.match(denied.failure ?? '', /killed.*STOP file/);
+  assert.deepEqual(calls, [], 'nothing was done');
+});
+
+test('B23-ch01: the L2b sub-loop accepts a bare click_ref_mark / uncheck / ground reply', async () => {
+  const { parseReply } = await import('../src/core/automation/cascade/controller.js');
+  assert.deepEqual(parseReply('{"click_ref_mark":"e12"}')?.actions, [{ click_ref_mark: 'e12' }]);
+  assert.deepEqual(parseReply('{"uncheck":"e9"}')?.actions, [{ uncheck: 'e9' }]);
+  assert.deepEqual(parseReply('{"ground":"the green button"}')?.actions, [{ ground: 'the green button' }]);
+  assert.deepEqual(parseReply('{"actions":[{"click":"e1"},{"click":"e2"}]}')?.actions?.length, 2);
+  assert.equal(parseReply('{"nothing":1}'), undefined);
 });

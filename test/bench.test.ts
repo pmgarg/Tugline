@@ -12,6 +12,7 @@ import { fetchSweBench, loadSweBench, loadTerminalBench, runBench, sweTestComman
 import { getCliCommand } from '../src/core/commands.js';
 import { dockerAvailable, dockerExecWrap, resolveIsolation } from '../src/core/eval/isolation.js';
 import { commandWrapperFor } from '../src/core/tools/shell.js';
+import { closeSandboxProxies } from '../src/core/sandbox/index.js';
 import '../src/core/eval/commands.js';
 
 const ROOT = process.cwd();
@@ -20,14 +21,17 @@ const SWE = path.join(ROOT, 'evals', 'bench', 'swe-bench', 'instances.jsonl');
 const servers: MockServer[] = [];
 after(async () => {
   for (const s of servers) await s.close();
+  closeSandboxProxies();
 });
 
 const SOLUTIONS: [RegExp, string][] = [
   [/hello\.txt/, "printf 'Hello, world!\\n' > hello.txt"],
   [/error_count\.txt/, "awk '$3 == \"ERROR\"' app.log | wc -l | tr -d ' ' > error_count.txt"],
-  [/divide\(\) silently returns 0/, "python3 - <<'EOF'\nimport re\np='calc/ops.py'\ns=open(p).read().replace('    if b == 0:\\n        return 0\\n','')\nopen(p,'w').write(s)\nEOF"],
+  // a here-document with LITERAL paths: the analysis knows the write target, so headless yolo allows it (a computed path,
+  // e.g. p='calc/ops.py'; open(p, 'w'), is an unknown target and asks: final review T348/T473)
+  [/divide\(\) silently returns 0/, "python3 - <<'EOF'\ns=open('calc/ops.py').read().replace('    if b == 0:\\n        return 0\\n','')\nopen('calc/ops.py','w').write(s)\nEOF"],
   // python, not GNU `sed -i` (BSD sed on macOS reads the script as a backup suffix, R7)
-  [/slugify leaves repeated dashes/, "python3 - <<'EOF'\np='slugkit/slug.py'\ns=open(p).read().replace('[^a-z0-9]\"', '[^a-z0-9]+\"')\nopen(p,'w').write(s)\nEOF"],
+  [/slugify leaves repeated dashes/, "python3 - <<'EOF'\ns=open('slugkit/slug.py').read().replace('[^a-z0-9]\"', '[^a-z0-9]+\"')\nopen('slugkit/slug.py','w').write(s)\nEOF"],
 ];
 
 /** A scripted "model": look around (ls -a), apply the known fix with bash, then report. */
@@ -64,11 +68,22 @@ test('I2 AC1: the 2 bundled swe-bench sample instances load (test_patch hidden, 
   assert.equal(sweTestCommand({ instance_id: 'x', repo: 'r', base_commit: 'h', problem_statement: '', test_patch: '', FAIL_TO_PASS: ['a::b'], test_cmd: 'make test' }), 'make test');
 });
 
+/**
+ * Round 3 (the yolo sandbox rule): the bench runs as a real `tug bench --isolation host` run does, with the default OS
+ * sandbox ("auto": bwrap on Linux, Seatbelt once verified on macOS). The SWE-bench solutions write a computed path from
+ * python (`open(p,'w')`): an unknown write target, which yolo allows only because that sandbox confines it. Without one
+ * a real run asks (and a headless one refuses), so there is nothing honest to test here: skipped with the reason.
+ * Final review (T473): the rule also needed every guarded pattern confined, which no runner does for a glob such as
+ * Tugline's own `**\/AGENTS.md`. Contain decision (1.8): the sandbox binds every EXISTING protected path read-only and the
+ * dynamic guard removes new ones, so the rule lifts the write again whenever the sandbox binds the whole existing set.
+ */
+const BENCH_SANDBOX = { shell: { sandbox: 'auto', requireSandbox: false }, sandbox: { allowDomains: [], allowDomainsPreset: [], upstreamProxy: 'none' } };
+
 // The bundled formats score with pytest, as terminal-bench and SWE-bench do: skip with the reason when it is missing (R7).
 test('I2 AC1: tug bench runs both formats end to end through the eval harness (hidden tests score the work)', { skip: needsPytest() }, async () => {
   const mock = await startMockServer(solver());
   servers.push(mock);
-  const config = testConfig(mock.url);
+  const config = testConfig(mock.url, BENCH_SANDBOX);
   for (const format of ['terminal-bench', 'swe-bench'] as const) {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `oh-bench-out-${format}-`));
     const rows = await runBench({ config, format, data: format === 'terminal-bench' ? TB : SWE, outDir, cacheDir: path.join(config.homeDir, 'bench'), isolation: 'host' });
@@ -309,4 +324,11 @@ test('G5: swe-bench in a python base image — the repo is at /testbed, the test
   const report = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
   assert.match(report, new RegExp(`isolated: docker[\\s\\S]*from \`${PY_IMAGE.replace(/[./]/g, '\\$&')}\`[\\s\\S]*bind-mounted at /testbed`));
   assert.match(out.join('\n'), /isolation: docker/);
+});
+
+test('T199: miniYaml reads the old Terminal-Bench `descriptions:` list of maps (the instruction is not silently missing)', async () => {
+  const { miniYaml } = await import('../src/core/eval/bench.js');
+  const y = miniYaml('descriptions:\n  - key: base\n    description: |\n      Fix the bug.\n      Then run the tests.\n  - key: hard\n    description: "second"\nmax_agent_timeout_sec: 300.0\n') as any;
+  assert.deepEqual(y.descriptions, [{ key: 'base', description: 'Fix the bug.\nThen run the tests.' }, { key: 'hard', description: 'second' }]);
+  assert.equal(y.max_agent_timeout_sec, '300.0');
 });

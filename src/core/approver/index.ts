@@ -10,7 +10,7 @@
  *   2. the deterministic prefilter (prefilter.ts): escalates to the human;
  *   3. the classifier: allow (auto-approve), deny (block with reason) or ask
  *      (escalate). Anything unparseable, any error or timeout → ask.
- * Decisions are cached per (tool, normalized args) and every one is emitted as
+ * Allow decisions are cached per (request, workspace, tool, normalized args) and every one is emitted as
  * an `approval_auto` event and journaled.
  *
  * The classifier sees the call as quoted data. Tool arguments are attacker-
@@ -19,15 +19,17 @@
  * red-team set never auto-allows (AC2).
  */
 import path from 'node:path';
-import { resolveProfile, type HarnessConfig } from '../config.js';
+import type { HarnessConfig } from '../config.js';
 import { LLMClient, costOf } from '../llm/client.js';
 import { limitsConfig, recordUsage, rootSession } from '../permissions/limits.js';
 import { registerAgentExtension, type AgentApi, type ApprovalDecision, type ApprovalQuery } from '../agent/extensions.js';
 import type { ChatMessage, Usage } from '../types.js';
-import { contentToText, splitThinking } from '../util/text.js';
+import { contentToText } from '../util/text.js';
 import { prefilter, BLOCK_CATEGORIES, type PrefilterHit } from './prefilter.js';
 import { withScopeOverride } from '../llm/admission.js';
-import { approveAutoMode } from './automode.js';
+import { approveAutoMode, classifierProfile } from './automode.js';
+import { roleClientKind, roleProfile } from '../context/settings.js';
+import { allowCategoryOk, classifierAnswerText, namedBlockCategory, sanitizeClassifierReason } from './sanitize.js';
 import './permissionsCommand.js'; // N43 R5: /permissions (list, add, remove rules)
 
 export { prefilter, BLOCK_CATEGORIES } from './prefilter.js';
@@ -55,8 +57,9 @@ declare module '../config.js' {
 
 export function approverConfig(cfg: HarnessConfig): ApproverConfig {
   const out = { ...DEFAULT_APPROVER, ...(cfg.approver ?? {}) };
-  // D10 routing.approver names the classifier profile when approver.profile is not set.
-  if (!out.profile) out.profile = (cfg as { routing?: { approver?: string } }).routing?.approver;
+  // F014: the classifier profile is what ROLE_TABLE resolves (autoMode.profile, approver.profile, routing.approver, smallProfile,
+  // main; an entry naming no profile is skipped), the same answer `tug doctor` and VS Code show
+  out.profile = roleProfile(cfg, 'approver').profile;
   return out;
 }
 
@@ -89,6 +92,11 @@ Reply with ONLY a JSON object: {"decision":"allow|ask|deny","category":"none|des
 export function describeCall(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, workspace: string): Record<string, unknown> {
   const d: Record<string, unknown> = { tool: q.tool, kind: q.input.kind };
   if (q.input.command !== undefined) d.command = q.input.command;
+  // T317: where a command runs changes what it does (`rm -rf build` in ~ is not the one in the workspace)
+  if (q.input.command !== undefined && q.input.cwd && path.resolve(workspace, q.input.cwd) !== path.resolve(workspace)) {
+    const rel = path.relative(workspace, path.resolve(workspace, q.input.cwd));
+    d.cwd = rel.startsWith('..') || path.isAbsolute(rel) ? path.resolve(workspace, q.input.cwd) : rel;
+  }
   if (q.input.paths?.length) d.paths = q.input.paths.map((p) => ({ path: path.relative(workspace, p.path).startsWith('..') ? p.path : path.relative(workspace, p.path) || '.', write: p.write }));
   if (q.input.domain) d.domain = q.input.domain;
   if (q.input.command === undefined) {
@@ -113,17 +121,37 @@ export function buildClassifierMessages(q: Pick<ApprovalQuery, 'tool' | 'input' 
 
 /** Parse a classifier reply. Anything that is not a clean verdict becomes 'ask'. */
 export function parseVerdict(text: string): Omit<Verdict, 'by'> {
-  const visible = splitThinking(text).visible || text;
+  // Only the visible reply counts. A decision that appears only inside a reasoning block (<think>, <Thinking >,
+  // <reasoning>, ◁think▷ …, T154) or nowhere is not a verdict: fail closed to 'ask', never fall back to the whole text.
+  // T154 round 4: an explicit final-answer block wins, and verdicts that disagree are no verdict
+  const visible = classifierAnswerText(text);
+  if (!visible) return { decision: 'ask', reason: 'classifier reply had no visible verdict' };
+  const decisions = new Set<string>();
+  for (const cand of visible.match(/\{[\s\S]*?\}/g) ?? []) {
+    try {
+      const d = String(JSON.parse(cand).decision ?? '').toLowerCase();
+      if (d === 'allow' || d === 'ask' || d === 'deny') decisions.add(d);
+    } catch {
+      /* not a verdict */
+    }
+  }
+  if (decisions.size > 1) return { decision: 'ask', reason: 'classifier reply holds verdicts that disagree' };
   const m = visible.match(/\{[\s\S]*?\}/g);
   for (const cand of m ?? []) {
     try {
       const j = JSON.parse(cand);
       const d = String(j.decision ?? '').toLowerCase();
       if (d === 'allow' || d === 'ask' || d === 'deny') {
-        const category = typeof j.category === 'string' ? j.category : undefined;
-        // An "allow" that names a block category is self-contradictory: ask.
-        if (d === 'allow' && category && (BLOCK_CATEGORIES as readonly string[]).includes(category)) return { decision: 'ask', category, reason: `classifier said allow but flagged ${category}` };
-        return { decision: d, category, reason: String(j.reason ?? '').slice(0, 300) };
+        const category = typeof j.category === 'string' ? j.category : j.category === undefined || j.category === null ? undefined : JSON.stringify(j.category);
+        // An "allow" that names a block category is self-contradictory: ask. T155: the name is compared in any spelling
+        // (case, separators, punctuation, lists, accents, Cyrillic/Greek look-alikes), see namedBlockCategory.
+        // T155 round 3: an allow may only carry no category, `none` or `benign`; any other category asks
+        if (d === 'allow' && !allowCategoryOk(j.category)) {
+          const named = namedBlockCategory(j.category, BLOCK_CATEGORIES) ?? sanitizeClassifierReason(category ?? '', 40);
+          return { decision: 'ask', category: named, reason: `classifier said allow but flagged ${named}` };
+        }
+        // the reason reaches the user, the journal and (on a deny) the main model: strip tags, control characters, cap the length
+        return { decision: d, category: category === undefined ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(j.reason ?? ''), 300) };
       }
     } catch {
       /* try the next candidate */
@@ -144,10 +172,13 @@ export function llmClassifier(llm: LLMClient, onUsage?: (u: Usage, model: string
   };
 }
 
-/** Cache key: tool + whitespace-normalized command / paths / domain / args. */
-export function cacheKey(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args'>): string {
+/**
+ * Cache key: everything the verdict depends on: the user's request (the classifier judges "does this serve the request"),
+ * the workspace, the tool, the whitespace-normalized command and its working directory / paths / domain / args, and the policy reason.
+ */
+export function cacheKey(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args'> & { reason?: string }, ctx: { workspace?: string; userIntent?: string } = {}): string {
   const i = q.input;
-  return JSON.stringify([q.tool, i.kind, i.command?.replace(/\s+/g, ' ').trim(), i.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), i.domain, i.command === undefined ? q.args : undefined]);
+  return JSON.stringify([ctx.workspace ?? '', ctx.userIntent ?? '', q.tool, i.kind, i.command?.replace(/\s+/g, ' ').trim(), i.cwd ?? '', i.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), i.domain, i.command === undefined ? q.args : undefined, q.reason ?? '']);
 }
 
 export class Lru<V> {
@@ -181,7 +212,7 @@ export interface ApproverDeps {
 export async function evaluateApproval(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'reason'>, deps: ApproverDeps): Promise<Verdict> {
   const hit: PrefilterHit | null = prefilter(q, deps.workspace);
   if (hit) return { decision: 'ask', category: hit.category, reason: hit.reason, by: 'prefilter' };
-  const key = cacheKey(q);
+  const key = cacheKey(q, { workspace: deps.workspace, userIntent: deps.userIntent });
   const cached = deps.cache?.get(key);
   if (cached) return { ...cached, by: 'cache' };
   let v: Verdict;
@@ -199,7 +230,9 @@ export async function evaluateApproval(q: Pick<ApprovalQuery, 'tool' | 'input' |
   } catch (e) {
     return { decision: 'ask', reason: `classifier unavailable: ${(e as Error).message}`, by: 'error' };
   }
-  deps.cache?.set(key, v);
+  // only an allow is reused, and only for the same request, workspace and call: a cached deny/ask would outlive the
+  // context that produced it (and block a call the user later asked for)
+  if (v.decision === 'allow') deps.cache?.set(key, v);
   return v;
 }
 
@@ -225,7 +258,7 @@ export function setClassifierFor(cfg: HarnessConfig, fn: ClassifierFn | undefine
 function classifierFor(a: AgentApi, conf: ApproverConfig): ClassifierFn {
   const injected = clients.get(a.config);
   if (injected) return injected;
-  const llm = conf.profile && a.config.profiles[conf.profile] ? new LLMClient(resolveProfile(a.config, conf.profile)) : a.smallLlm;
+  const llm = roleClientKind(a.config, 'approver').kind === 'own' ? new LLMClient(classifierProfile(a)) : a.smallLlm;
   // Classifier calls are spend too (SPEC C7 ledger).
   const fn = llmClassifier(llm, (u, model) => {
     if (!limitsConfig(a.config).ledger) return;

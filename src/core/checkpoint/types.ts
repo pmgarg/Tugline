@@ -41,6 +41,8 @@ export interface CheckpointBackend {
   diff(id: string): Promise<{ files: FileChange[]; patch?: string }>;
   /** Make the workspace match checkpoint `id` (ignored and oversized files untouched). */
   restoreFiles(id: string): Promise<RestoreResult>;
+  /** T164: forget the oldest checkpoints beyond the retention policy and reclaim their storage. */
+  prune?(policy: { retainCount: number; retainDays: number; gc: boolean }, now?: number): Promise<{ removed: number; kept: number }>;
 }
 
 export interface CheckpointConfig {
@@ -50,11 +52,17 @@ export interface CheckpointConfig {
   maxFileMB: number;
   /** 'auto' = shadow git when git is installed, else content-addressed copies. */
   backend: 'auto' | 'git' | 'copy';
+  /** T164: keep at most this many checkpoints per workspace (0 = no count limit). Default 500. */
+  retainCount: number;
+  /** T164: drop checkpoints older than this many days (0 = no age limit). Default 30. */
+  retainDays: number;
+  /** T164: run `git gc` on the shadow store after pruning. Default true. */
+  gc: boolean;
   /** If one snapshot takes longer than this, stop snapshotting before shell commands for the session. */
   slowSnapshotMs: number;
 }
 
-export const DEFAULT_CHECKPOINTS: CheckpointConfig = { enabled: true, maxFileMB: 5, backend: 'auto', slowSnapshotMs: 3000 };
+export const DEFAULT_CHECKPOINTS: CheckpointConfig = { enabled: true, maxFileMB: 5, backend: 'auto', slowSnapshotMs: 3000, retainCount: 500, retainDays: 30, gc: true };
 
 /**
  * Always excluded from snapshots (gitignore syntax): the harness's own state

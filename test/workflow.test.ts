@@ -38,12 +38,12 @@ function gitRepo(files: Record<string, string> = { 'README.md': 'hi\n' }): strin
 
 // ------------------------------------------------------------ AC1
 
-test('N18 AC1: a depth-2 chain runs and its stats merge into the root; a call beyond agent.maxDepth is refused with a typed reason (depth_limit)', async () => {
+test('N18 AC1 / F021: a depth-3 chain runs and its stats merge into the root; a call beyond agent.maxSubagentDepth (default 3) is refused with a typed reason (depth_limit)', async () => {
   const ws = tmpWorkspace({ '.tugline/agents/deep.md': '---\nname: deep\ndescription: nests\ntools: task, read_file\n---\nYou delegate.\n' });
   const seen: Record<string, number> = {};
   const srv = await startMockServer((b) => {
     const u = firstUser(b);
-    const level = u.startsWith('LEVEL1') ? 1 : u.startsWith('LEVEL2') ? 2 : u.startsWith('LEVEL3') ? 3 : 0;
+    const level = u.startsWith('LEVEL1') ? 1 : u.startsWith('LEVEL2') ? 2 : u.startsWith('LEVEL3') ? 3 : u.startsWith('LEVEL4') ? 4 : 0;
     seen[level] = (seen[level] ?? 0) + 1;
     if (toolMsgs(b).length) return { content: `level ${level} done: ${String(toolMsgs(b).at(-1).content).slice(0, 200)}` };
     return { toolCalls: [{ name: 'task', arguments: { agent_type: 'deep', description: `go ${level + 1}`, prompt: `LEVEL${level + 1} work` } }] };
@@ -53,12 +53,12 @@ test('N18 AC1: a depth-2 chain runs and its stats merge into the root; a call be
   try {
     const r = await a.run('LEVEL0 start');
     assert.equal(r.stopReason, 'end_turn');
-    // root (0), child (1), grandchild (2) each called the model; depth 3 never ran
-    assert.ok(seen[0] && seen[1] && seen[2], JSON.stringify(seen));
-    assert.equal(seen[3], undefined, 'no agent ran at depth 3');
-    // the grandchild's task call was refused, typed
-    const refusal = srv.requests.find((b) => firstUser(b).startsWith('LEVEL2') && toolMsgs(b).length);
-    assert.match(String(toolMsgs(refusal).at(-1).content), /Refused \(depth_limit\): agent\.maxDepth is 2/);
+    // root (0) and depths 1, 2 and 3 each called the model; depth 4 never ran
+    assert.ok(seen[0] && seen[1] && seen[2] && seen[3], JSON.stringify(seen));
+    assert.equal(seen[4], undefined, 'no agent ran at depth 4');
+    // the depth-3 agent's task call was refused, typed and actionable
+    const refusal = srv.requests.find((b) => firstUser(b).startsWith('LEVEL3') && toolMsgs(b).length);
+    assert.match(String(toolMsgs(refusal).at(-1).content), /Refused \(depth_limit\): agent\.maxSubagentDepth is 3 and this agent is already at depth 3, so it cannot start another agent \(deep: go 4\)\. Do this part of the work yourself/);
     // stats merged into the root: every model call of the chain is counted in the root's run and session totals
     assert.equal(r.stats.llmCalls, srv.requests.length);
     assert.equal(a.totals.llmCalls, srv.requests.length);
@@ -69,9 +69,9 @@ test('N18 AC1: a depth-2 chain runs and its stats merge into the root; a call be
     await a.dispose();
     await srv.close();
   }
-  // agent.maxDepth is bounded to 1..4
+  // agent.maxSubagentDepth is bounded to 1..5 (default 3)
   const { maxDepthOf } = await import('../src/core/agent/workflow/clamp.js');
-  assert.deepEqual([maxDepthOf(undefined), maxDepthOf(9), maxDepthOf(0), maxDepthOf(3)], [2, 4, 1, 3]);
+  assert.deepEqual([maxDepthOf(undefined), maxDepthOf(9), maxDepthOf(0), maxDepthOf(2)], [3, 5, 1, 2]);
 });
 
 // ------------------------------------------------------------ AC2
@@ -106,16 +106,24 @@ test('N18 AC2: the workflow stops when its total budget is hit: no request is se
   const srv = await startMockServer(() => ({ content: 'item done' }));
   const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
   try {
-    // each call reserves ~its prompt + maxOutputTokens (1024): a 6000-token total admits only a few
-    const spec = parseWorkflowSpec({ name: 'capped', items: Array.from({ length: 20 }, (_, i) => i), task: { prompt: 'ITEM {{item}}' }, concurrency: 2, budget: { total: { maxTokens: 6000 } }, retry: 1 });
+    // each call reserves ~its prompt + maxOutputTokens (1024). The prompt includes every tool schema, which the review fixes
+    // (T075's 3.2 chars/token and longer tool descriptions) grew from ~2000 to ~5000 tokens, so a fixed 6000 no longer admits
+    // even one call. Ask the admission module what one call reserves (a 1-token budget refuses it and says so), then size the
+    // total so two concurrent reservations fit but the settled usage of a few items does not leave room for 20.
+    const probe = await runWorkflow(a, parseWorkflowSpec({ name: 'probe', items: [0], task: { prompt: 'ITEM {{item}}' }, concurrency: 1, budget: { total: { maxTokens: 1 } }, retry: 1 }));
+    const est = Number(/up to (\d+) tokens/.exec(probe.items[0]?.text ?? '')?.[1]);
+    assert.ok(est > 1024, `the probe reports what one call reserves (${probe.items[0]?.text})`);
+    const total = 2 * est + 600;
+    const spec = parseWorkflowSpec({ name: 'capped', items: Array.from({ length: 20 }, (_, i) => i), task: { prompt: 'ITEM {{item}}' }, concurrency: 2, budget: { total: { maxTokens: total } }, retry: 1 });
+    const requestsBefore = srv.requests.length;
     const r = await runWorkflow(a, spec);
     assert.equal(r.status, 'stopped');
     assert.match(r.stoppedBy ?? '', /budget/);
     const ok = r.items.filter((i) => i.status === 'ok').length;
     assert.ok(ok >= 1 && ok < 20, `${ok} items ran`);
     assert.ok(r.items.some((i) => i.status === 'skipped'), 'the rest is skipped');
-    assert.ok(r.tokens <= 6000, `spent ${r.tokens} of 6000`);
-    assert.equal(srv.requests.length, ok, 'no model request was sent once the budget refused');
+    assert.ok(r.tokens <= total, `spent ${r.tokens} of ${total}`);
+    assert.equal(srv.requests.length - requestsBefore, ok, 'no model request was sent once the budget refused');
   } finally {
     await a.dispose();
     await srv.close();
@@ -820,4 +828,39 @@ test('N18 RR3: the authority backstop compares out-of-workspace roots by real-pa
   assert.match(broaderThan(auth([other]), parent).join(' '), /additional directories the parent does not have/);
   assert.match(broaderThan(auth([path.join(shared, 'link')]), parent).join(' '), /additional directories the parent does not have/, 'a link inside that leads out is broader');
   assert.match(broaderThan(auth([path.join(shared, 'sub', '..', '..', 'other')]), parent).join(' '), /additional directories/);
+});
+
+test('T038: a child that selects hooks still inherits the parent\'s PreToolUse guard hooks', async () => {
+  const ws = tmpWorkspace({});
+  const srv = await startMockServer((b) => (toolMsgs(b).length ? { content: 'ok' } : { toolCalls: [{ name: 'bash', arguments: { command: 'true' } }] }));
+  const hooks = { PreToolUse: [{ matcher: 'bash', command: 'echo guard >> hooks.log; exit 2' }], PostToolUse: [{ matcher: '*', command: 'echo post >> hooks.log' }] };
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, { ...BASE, hooks }), mcp: false });
+  try {
+    await runWorkflow(a, parseWorkflowSpec({ name: 'hk3', items: [1], task: { prompt: 'ITEM {{item}}', hooks: ['PostToolUse'] } }));
+    const log = fs.existsSync(path.join(ws, 'hooks.log')) ? fs.readFileSync(path.join(ws, 'hooks.log'), 'utf8') : '';
+    assert.match(log, /guard/, 'the parent guard hook ran for the child');
+  } finally {
+    await a.dispose();
+    await srv.close();
+  }
+});
+
+test('T056: a retried item is told why the previous attempt failed', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x\n' });
+  const seen: string[] = [];
+  const srv = await startMockServer((b) => {
+    const u = firstUser(b);
+    seen.push(u);
+    return { content: seen.length === 1 ? 'no json here' : 'ok\n{"answer": "1"}' };
+  });
+  const a = await Agent.create({ workspace: ws, config: testConfig(srv.url, BASE), mcp: false });
+  try {
+    const r = await runWorkflow(a, parseWorkflowSpec({ name: 'why', items: ['x'], task: { prompt: 'ITEM {{item}}', output: { required: ['answer'] } } }));
+    assert.equal(r.items[0]!.status, 'ok');
+    assert.equal(seen.length, 2);
+    assert.ok(!/\[retry\]/.test(seen[0]!), 'the first attempt has no retry note');
+    assert.match(seen[1]!, /\[retry\] Your previous attempt on this item failed: .*not a JSON object/);
+  } finally {
+    await srv.close();
+  }
 });

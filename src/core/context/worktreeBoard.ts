@@ -38,11 +38,15 @@ import type { HarnessConfig } from '../config.js';
 import type { AgentEvent, PermissionAnswer, PermissionRequest } from '../types.js';
 import { policyForConfig } from '../permissions/fromConfig.js';
 import { Journal } from '../agent/journal.js';
+import { askSafely } from '../agent/approval.js';
 import { exportMessages } from '../../cli/sessions.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { commandWrapperFor } from '../tools/shell.js';
 import { wrapUntrusted } from '../util/untrusted.js';
 import { runTreeCheck, type TreeCheckResult } from './worktreeCheck.js';
+import { withMergeLock } from './mergeQueue.js';
+import { makeIsolation, withIsolation } from '../sandbox/isolation.js';
+import { placeholderPathspec } from '../permissions/protect.js';
 import {
   assertContained,
   assertNoLocalProgramConfig,
@@ -156,6 +160,8 @@ export function boardFile(cfg: HarnessConfig, repo: string): string {
 
 export class Board extends EventEmitter {
   private running = new Map<string, { abort: () => void; done: Promise<void> }>();
+  /** T083: cards between the start of `start()` and the point they are in `running` (a slot is taken at once) */
+  private starting = new Set<string>();
   private readonly git: ReturnType<typeof gitFor>;
   readonly root: string;
   readonly file: string;
@@ -374,7 +380,7 @@ export class Board extends EventEmitter {
         fs.copyFileSync(src, dst);
       }
     }
-    await this.git(wt, ['add', '-A']);
+    await this.git(wt, ['add', '-A', ...placeholderPathspec(wt)]);
     await this.git(wt, [...IDENT, 'commit', '--no-verify', '-q', '-m', 'baseline (dirty state overlay)']);
     return (await this.git(wt, ['rev-parse', 'HEAD'])).trim();
   }
@@ -417,7 +423,7 @@ export class Board extends EventEmitter {
   private async treeOf(wt: string): Promise<string> {
     const idx = path.join(os.tmpdir(), `oh-idx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     try {
-      await this.git(wt, ['add', '-A'], { env: { GIT_INDEX_FILE: idx } });
+      await this.git(wt, ['add', '-A', ...placeholderPathspec(wt)], { env: { GIT_INDEX_FILE: idx } });
       return (await this.git(wt, ['write-tree'], { env: { GIT_INDEX_FILE: idx } })).trim();
     } finally {
       fs.rmSync(idx, { force: true });
@@ -428,7 +434,7 @@ export class Board extends EventEmitter {
   async commit(id: string, message?: string): Promise<boolean> {
     const c = this.get(id);
     if (!c.worktree || !fs.existsSync(c.worktree)) return false;
-    await this.git(c.worktree, ['add', '-A']);
+    await this.git(c.worktree, ['add', '-A', ...placeholderPathspec(c.worktree)]);
     if (!(await this.git(c.worktree, ['diff', '--cached', '--name-only'])).trim()) return false;
     await this.git(c.worktree, [...IDENT, 'commit', '--no-verify', '-q', '-m', (message ?? `card ${c.id}: ${c.title}`).slice(0, 200)]);
     return true;
@@ -445,13 +451,26 @@ export class Board extends EventEmitter {
    * `followUp`). Same core as every surface: Agent, permission engine, sandbox, journal.
    */
   async start(id: string, o: { ui?: BoardUI; followUp?: string; maxTurns?: number } = {}): Promise<Card> {
+    // T083: the parallel limit is checked and the slot taken in the same synchronous step, before any await: otherwise
+    // `tug board start a b c d e` sees no card running for all five and starts them all
+    const c0 = this.get(id);
+    if (this.running.has(c0.id) || this.starting.has(c0.id)) throw new Error(`card ${c0.id} is already running`);
+    const active = new Set([...this.running.keys(), ...this.starting]).size;
+    if (active >= worktreeSettings(this.config).maxParallel) throw new Error(`${active} cards are already running (worktree.maxParallel)`);
+    this.starting.add(c0.id);
+    try {
+      return await this.startCard(c0.id, o);
+    } finally {
+      this.starting.delete(c0.id);
+    }
+  }
+
+  private async startCard(id: string, o: { ui?: BoardUI; followUp?: string; maxTurns?: number }): Promise<Card> {
     let c = this.get(id);
     if (this.running.has(c.id)) throw new Error(`card ${c.id} is already running`);
     if (['merged', 'trashed'].includes(c.state)) throw new Error(`card ${c.id} is ${c.state}`);
     const blockers = c.dependsOn.filter((d) => this.get(d).state !== 'merged');
     if (blockers.length && !o.followUp) throw new Error(`card ${c.id} waits for ${blockers.join(', ')} to be merged`);
-    const active = [...this.running.keys()].length;
-    if (active >= worktreeSettings(this.config).maxParallel) throw new Error(`${active} cards are already running (worktree.maxParallel)`);
     c = await this.ensureWorktree(c.id);
     const snap = await this.treeOf(c.worktree!);
     const ws = this.workspaceRel ? path.join(c.worktree!, this.workspaceRel) : c.worktree!;
@@ -460,6 +479,9 @@ export class Board extends EventEmitter {
     const { Journal } = await import('../agent/journal.js');
     let cfg: HarnessConfig = c.profile && this.config.profiles[c.profile] ? { ...this.config, profile: c.profile } : this.config;
     if (o.maxTurns) cfg = { ...cfg, agent: { ...cfg.agent, maxTurns: o.maxTurns } };
+    // v1.8 F024: the card's agent writes only its own worktree and temp directory: the main checkout and the other
+    // cards' worktrees are read-only or hidden in its sandbox, and its policy hard-denies writes there
+    cfg = withIsolation(cfg, makeIsolation({ worktreeRoot: c.worktree!, workspace: ws, repoRoot: this.repo, branch: c.branch, extraReadOnly: [this.root] }));
     let lastActivity = 0;
     let unanswered = 0;
     const agent = await Agent.create({
@@ -603,7 +625,8 @@ export class Board extends EventEmitter {
     for (const c of this.list()) {
       if (c.state !== 'backlog' && c.state !== 'interrupted') continue;
       if (c.dependsOn.some((d) => this.get(d).state !== 'merged')) continue;
-      if (this.running.size + started.length >= worktreeSettings(this.config).maxParallel) break;
+      // start() takes its slot in `starting` synchronously, so the cards started above are already counted here
+      if (new Set([...this.running.keys(), ...this.starting]).size >= worktreeSettings(this.config).maxParallel) break;
       started.push(c.id);
       void this.start(c.id, { ui }).catch((e) => this.patch(c.id, { state: 'failed', error: (e as Error).message }));
     }
@@ -675,7 +698,12 @@ export class Board extends EventEmitter {
    * Land a card. In order: conflict check → dirty-overlap check → permission (D2 ask path) →
    * verify in a scratch worktree at HEAD (harness check) → merge into the user's branch → cleanup.
    */
-  async merge(id: string, o: { ui?: BoardUI; force?: boolean; message?: string } = {}): Promise<MergeOutcome> {
+  async merge(id: string, o: { ui?: BoardUI; force?: boolean; message?: string; signal?: AbortSignal } = {}): Promise<MergeOutcome> {
+    // v1.8 F023: one landing at a time per repository: board merges and the agents' merge queue share one lock
+    return withMergeLock(this.config, this.repo, () => this.mergeLocked(id, o));
+  }
+
+  private async mergeLocked(id: string, o: { ui?: BoardUI; force?: boolean; message?: string; signal?: AbortSignal }): Promise<MergeOutcome> {
     let c = this.get(id);
     if (this.running.has(c.id)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is still running` };
     if (!['review', 'conflict', 'failed', 'interrupted'].includes(c.state)) return { merged: false, reason: 'not-ready', message: `card ${c.id} is ${c.state}` };
@@ -714,7 +742,8 @@ export class Board extends EventEmitter {
       // agent-control files (CI, hooks, agent config) always need a person: not answerable by --yes
       const control = df?.decision === 'ask' && /controls the agent|always need approval/.test(df.reason);
       const req: PermissionRequest = { id: `merge_${c.id}_${Date.now().toString(36)}`, tool: control ? 'worktree_merge_control' : 'worktree_merge', kind: 'execute', title: `Merge card "${c.title}" (${c.branch})`, detail: `${command}\n\n${st.stat}`, reason: d.reason };
-      const ans = await o.ui.requestPermission(req, c.id);
+      // T270/T287: a throwing handler is a denial; an abort (o.signal) ends the wait
+      const ans = await askSafely(o.ui.requestPermission, req, { signal: o.signal, rest: [c.id] });
       const by = (ans as { by?: string }).by ?? 'user';
       decided(ans.decision, by, d.reason);
       if (ans.decision !== 'allow') return { merged: false, reason: 'denied', message: `merge of ${c.branch} declined${ans.decision === 'deny' && ans.feedback ? `: ${ans.feedback}` : ''}` };
@@ -803,7 +832,7 @@ export class Board extends EventEmitter {
       // review F5: the check is planned in the user's tree (not the card's), and a card that changed its inputs is "altered"
       const rel = this.workspaceRel ?? '';
       const inWs = changed?.map((f) => (rel ? (f.startsWith(`${rel}/`) ? f.slice(rel.length + 1) : `../${f}`) : f));
-      return await runTreeCheck(ws, this.config, { ask: ui?.requestPermission ? async (command, reason) => (await ui.requestPermission!({ id: `chk_${c.id}`, tool: 'bash', kind: 'execute', title: `Verify card "${c.title}": ${command}`, detail: command, reason }, c.id)).decision === 'allow' : undefined, ...(changed ? { baseDir: rel ? path.join(this.repo, rel) : this.repo, changed: inWs } : {}) });
+      return await runTreeCheck(ws, this.config, { ask: ui?.requestPermission ? async (command, reason) => (await askSafely(ui.requestPermission!, { id: `chk_${c.id}`, tool: 'bash', kind: 'execute', title: `Verify card "${c.title}": ${command}`, detail: command, reason }, { rest: [c.id] })).decision === 'allow' : undefined, ...(changed ? { baseDir: rel ? path.join(this.repo, rel) : this.repo, changed: inWs } : {}) });
     } finally {
       await this.git(this.repo, ['worktree', 'remove', '--force', dir]).catch(() => undefined);
       if (fs.existsSync(dir)) fs.rmSync(assertContained(this.root, dir), { recursive: true, force: true });
@@ -826,6 +855,7 @@ export class Board extends EventEmitter {
       const real = assertContained(this.root, c.worktree); // never delete outside the root, whatever the board file says
       await this.git(this.repo, ['worktree', 'remove', '--force', real]).catch(() => undefined);
       if (fs.existsSync(real)) fs.rmSync(real, { recursive: true, force: true });
+      if (fs.existsSync(`${real}.tmp`)) fs.rmSync(assertContained(this.root, `${real}.tmp`), { recursive: true, force: true });
     }
     await this.git(this.repo, ['worktree', 'prune']).catch(() => undefined);
     if (!o.keepBranch) await this.git(this.repo, ['branch', '-D', c.branch]).catch(() => undefined);

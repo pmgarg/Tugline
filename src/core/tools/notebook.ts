@@ -9,8 +9,10 @@
  * read_file for .ipynb files.
  */
 import path from 'node:path';
+import { recordRead } from '../edit/state.js';
 import { registerToolProvider } from './registry.js';
 import { ToolError, type ToolDef } from './types.js';
+import { confineAtWrite, lspFileChanged, requireFreshRead, requireFreshReadSync, resolvePath } from './fs.js';
 
 interface Cell {
   cell_type: 'code' | 'markdown' | 'raw';
@@ -184,8 +186,10 @@ export const notebookEditTool: ToolDef<Args> = {
   },
   title: (a) => `Notebook ${a.op} cell ${a.cell_id ?? a.cell_index} in ${a.path}`,
   permissionInput: (a, ctx) => ({ paths: [{ path: path.resolve(ctx.workspace, String(a.path ?? '')), write: true }] }),
-  validate(a) {
+  validate(a, ctx) {
     if (!/\.ipynb$/i.test(String(a.path ?? ''))) throw new ToolError('notebook_edit only edits .ipynb files');
+    // T103: same read-before-edit rule as edit_file (the notebook must have been read, and not changed since).
+    if (ctx) requireFreshReadSync(ctx, resolvePath(ctx, String(a.path)), String(a.path));
   },
   async preview(a, ctx) {
     const abs = path.resolve(ctx.workspace, String(a.path));
@@ -198,9 +202,12 @@ export const notebookEditTool: ToolDef<Args> = {
     const cur = await ctx.host.readText(abs);
     if (!cur) throw new ToolError(`${a.path} does not exist`);
     if (cur.utf8 === false) throw new ToolError(`${a.path} is not valid UTF-8; refusing to rewrite it`);
+    requireFreshRead(ctx, abs, String(a.path), cur.version);
     const after = editNotebook(cur.text, a);
-    await ctx.host.writeText(abs, after, { label: `notebook_edit ${a.op}` });
-    ctx.ledger.forget(abs);
+    confineAtWrite(ctx, abs, 'notebook_edit');
+    const written = await ctx.host.writeText(abs, after, { label: `notebook_edit ${a.op}` });
+    recordRead(ctx.ledger, abs, written.version); // T103: the new version counts as read (like edit_file), so a second edit in a row works
+    lspFileChanged(ctx, abs, after);
     const cells = parseNotebook(after).cells.length;
     return { output: `${a.op === 'delete' ? 'Deleted' : a.op === 'insert' ? 'Inserted' : 'Replaced'} cell ${a.cell_id ?? a.cell_index} in ${a.path} (now ${cells} cell(s)).`, meta: { changedFile: abs, before: cur.text, after } };
   },

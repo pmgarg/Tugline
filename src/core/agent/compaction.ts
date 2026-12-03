@@ -22,7 +22,7 @@
 import crypto from 'node:crypto';
 import type { ChatMessage, TodoItem, Usage } from '../types.js';
 import type { LLMClient } from '../llm/client.js';
-import { contentToText, estimateMessagesTokens, capOutput } from '../util/text.js';
+import { contentToText, estimateMessagesTokens, capOutput, CHARS_PER_TOKEN } from '../util/text.js';
 import { briefFromMessages, renderBrief } from '../context/brief.js';
 
 export const CLEARED_NOTE = '[earlier tool output cleared to save context — re-run the tool if you need it again]';
@@ -42,11 +42,17 @@ export function clearOldToolResults(messages: ChatMessage[], keepRecent = 6, min
   return freed;
 }
 
+/** T073: where the compactable part starts: after the system prompt when there is one, else at the very first message. */
+export function firstCompactable(messages: ChatMessage[]): number {
+  return messages[0]?.role === 'system' ? 1 : 0;
+}
+
 /** Index where the kept tail starts; never splits a tool result from its call. */
 export function findCut(messages: ChatMessage[], tailTokenBudget: number): number {
+  const f = firstCompactable(messages);
   let tokens = 0;
   let cut = messages.length;
-  for (let i = messages.length - 1; i >= 1; i--) {
+  for (let i = messages.length - 1; i >= f; i--) {
     tokens += estimateMessagesTokens([messages[i]]);
     if (tokens > tailTokenBudget) break;
     cut = i;
@@ -54,7 +60,7 @@ export function findCut(messages: ChatMessage[], tailTokenBudget: number): numbe
   // Keep at least the last message, and never start the tail on a tool result:
   // walk BACK to the assistant message that issued the call so the pair stays together.
   cut = Math.min(cut, messages.length - 1);
-  while (cut > 1 && messages[cut].role === 'tool') cut--;
+  while (cut > f && messages[cut].role === 'tool') cut--;
   return cut;
 }
 
@@ -132,7 +138,7 @@ export function spanFingerprint(msgs: ChatMessage[]): string {
  * "the summary already contains the first 200 chars" shortcut: a constraint after that prefix was lost.
  */
 export function assembleCompacted(msgs: ChatMessage[], cut: number, summary: string, brief?: string): ChatMessage[] {
-  const head = msgs.slice(1, cut);
+  const head = msgs.slice(firstCompactable(msgs), cut);
   const briefText = brief ?? renderBrief(briefFromMessages(head)).text;
   const note: ChatMessage = {
     role: 'user',
@@ -145,8 +151,9 @@ export function assembleCompacted(msgs: ChatMessage[], cut: number, summary: str
 
 /** Move a cut back so the kept tail never starts on a tool result (the call stays with its results). */
 export function safeCut(messages: ChatMessage[], cut: number): number {
-  let c = Math.max(1, Math.min(cut, messages.length));
-  while (c > 1 && messages[c]?.role === 'tool') c--;
+  const f = firstCompactable(messages);
+  let c = Math.max(f, Math.min(cut, messages.length));
+  while (c > f && messages[c]?.role === 'tool') c--;
   return c;
 }
 
@@ -167,7 +174,8 @@ export async function compact(opts: {
   const msgs = opts.messages;
   const before = estimateMessagesTokens(msgs);
   if (!opts.force && before <= opts.budgetTokens) return { messages: msgs, before, after: before, strategy: 'none' };
-  if (opts.precomputed && opts.precomputed.cut > 1 && opts.precomputed.cut < msgs.length) {
+  const f = firstCompactable(msgs);
+  if (opts.precomputed && opts.precomputed.cut > f && opts.precomputed.cut < msgs.length) {
     const next = assembleCompacted(msgs, opts.precomputed.cut, opts.precomputed.summary, opts.brief);
     // still too big (a huge tail)? the cheap stage runs on the tail too
     if (estimateMessagesTokens(next) > opts.budgetTokens) clearOldToolResults(next);
@@ -177,8 +185,8 @@ export async function compact(opts: {
   let after = estimateMessagesTokens(msgs);
   if (!opts.force && after <= opts.budgetTokens * 0.85) return { messages: msgs, before, after, strategy: 'clear-tool-results' };
   const cut = findCut(msgs, Math.floor(opts.budgetTokens * 0.35));
-  if (cut <= 1) return { messages: msgs, before, after, strategy: 'clear-tool-results' };
-  const head = msgs.slice(1, cut);
+  if (cut <= f) return { messages: msgs, before, after, strategy: 'clear-tool-results' };
+  const head = msgs.slice(f, cut);
   let summary: string;
   let strategy = 'summarize';
   try {
@@ -189,7 +197,7 @@ export async function compact(opts: {
   }
   const next = assembleCompacted(msgs, cut, summary, opts.brief);
   // If a single huge tool result still overflows, cap it (the call stays; the model can re-run it narrower).
-  const maxChars = Math.floor(opts.budgetTokens * 3.6 * 0.4);
+  const maxChars = Math.floor(opts.budgetTokens * CHARS_PER_TOKEN * 0.4);
   for (const m of next) if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > maxChars) m.content = capOutput(m.content, maxChars);
   after = estimateMessagesTokens(next);
   return { messages: next, before, after, strategy };

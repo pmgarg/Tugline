@@ -4,6 +4,7 @@
  */
 import { cliCommands } from '../core/commands.js';
 import { THEMES } from './theme.js';
+import { PERMISSION_MODES } from '../core/approver/modes.js';
 
 export const BUILTIN_SUBCOMMANDS = ['setup', 'doctor', 'models', 'sessions', 'eval', 'rescore', 'completion', 'config', 'version'];
 
@@ -18,7 +19,10 @@ export const FLAGS: Record<string, string[] | null> = {
   '--profile': null,
   '--base-url': null,
   '--api-key': null,
-  '--mode': ['ask', 'acceptEdits', 'plan', 'auto'],
+  '--mode': [...PERMISSION_MODES],
+  '--auto': null,
+  '--yes': null,
+  '--container': ['docker', 'podman', 'auto'],
   '--plan': null,
   '--yolo': null,
   '--no-sandbox': null,
@@ -54,6 +58,13 @@ export const FLAGS: Record<string, string[] | null> = {
   '--acp': null,
   '--no-mcp': null,
   '--trust': null,
+  '--no-system-ca': null,
+  '--server': null,
+  '--token': null,
+  '--mcp-config': null,
+  '--hooks-dir': null,
+  '--disable-mcp-server': null,
+  '--disabled-slash-commands': null,
   '--help': null,
   '--version': null,
 };

@@ -70,7 +70,7 @@ registerAgentExtension({
       onWait: (l: WorkspaceLease) => a.notice('info', `Waiting for the workspace: ${describeHolder(l)} is writing here (workspaceLease.interactive = wait).`),
     });
     if (r.ok) {
-      held.set(key, { token, reentered: r.reentered, stop: r.reentered ? () => undefined : keepAlive(a.config.homeDir, a.workspace, token, lc.heartbeatMs) });
+      held.set(key, { token, reentered: r.reentered, stop: r.reentered ? () => undefined : keepAlive(a.config.homeDir, a.workspace, token, lc.heartbeatMs, () => a.notice('warn', 'This session lost its workspace lease (it went stale and another writer took over); check `tug lease status`.')) });
       return;
     }
     const who = describeHolder(r.heldBy);

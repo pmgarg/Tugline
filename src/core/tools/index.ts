@@ -11,7 +11,9 @@ export * from './types.js';
 export function builtinTools(cfg: HarnessConfig): ToolDef[] {
   // Edit tools: one family per session, chosen per model (SPEC A7).
   const tools: ToolDef[] = [readFileTool, listDirTool, globTool, grepTool, ...editTools(cfg), bashTool, todoWriteTool, loadSkillTool, taskTool, askUserTool, exitPlanModeTool, screenshotTool];
-  if (cfg.web.searchProvider !== 'none') tools.push(webSearchTool, webFetchTool);
+  // searchProvider 'none' turns off web_search only; fetching a URL is governed by the SSRF guard and permissions
+  if (cfg.web.searchProvider !== 'none') tools.push(webSearchTool);
+  tools.push(webFetchTool);
   return tools;
 }
 

@@ -10,11 +10,11 @@
  * validated against it.
  */
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { extractDefsRegex, ignoreMatcher, type Def } from '../context/repomap.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export type Lang = 'ts' | 'py' | 'go' | 'rs' | 'java' | 'rb' | 'c' | 'php';
 
@@ -62,7 +62,7 @@ export interface InventoryOptions {
 
 function gitFiles(ws: string): string[] | undefined {
   try {
-    return execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd: ws, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString().split('\n').filter(Boolean);
+    return hardenedGitSync(ws, ['ls-files', '-co', '--exclude-standard'], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
   } catch {
     return undefined;
   }
@@ -92,9 +92,22 @@ function walk(ws: string): string[] {
 
 export function headSha(ws: string): string | undefined {
   try {
-    return execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ws, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString().trim() || undefined;
+    return hardenedGitSync(ws, ['rev-parse', '--short=12', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim() || undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** In a git repo: is `rel` listed by `git ls-files -co --exclude-standard`? Outside a repo (or without git) there is no .gitignore to apply: true. */
+function gitWouldTrack(ws: string, rel: string): boolean {
+  try {
+    const out = hardenedGitSync(ws, ['ls-files', '-z', '-co', '--exclude-standard', '--', `:(literal)${rel}`], { timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return out.split('\0').includes(rel);
+  } catch (e) {
+    // no git, or not a repo: no .gitignore to apply. Any other git error (timeout, bad argument): fail closed.
+    const err = e as { code?: string; stderr?: Buffer | string };
+    if (err.code === 'ENOENT') return true;
+    return /not a git repository/i.test(String(err.stderr ?? ''));
   }
 }
 
@@ -105,6 +118,20 @@ export function readablePath(ws: string, rel: string, o: InventoryOptions = {}):
   const ign = ignoreMatcher(readLines(path.join(ws, '.tuglineignore')));
   if (ign(rel)) return false;
   if (o.exclude?.length && picomatch(o.exclude, { dot: true })(rel)) return false;
+  // T201: only what git would track (tracked, or untracked and not ignored): a git-ignored file is not served
+  if (!gitWouldTrack(ws, rel)) return false;
+  // an in-workspace symlink: its real path must be trackable too (a link to a git-ignored file is not served)
+  try {
+    const wsReal = fs.realpathSync(ws);
+    const real = fs.realpathSync(path.join(ws, rel));
+    if (real !== path.join(wsReal, rel) && real.startsWith(wsReal + path.sep)) {
+      const relReal = path.relative(wsReal, real).split(path.sep).join('/');
+      if (SECRET_PATH(relReal) || ignoreMatcher(readLines(path.join(ws, '.tuglineignore')))(relReal)) return false;
+      if (!gitWouldTrack(wsReal, relReal)) return false;
+    }
+  } catch {
+    /* a missing file: the callers report not found */
+  }
   return !o.canRead || o.canRead(path.join(ws, rel));
 }
 

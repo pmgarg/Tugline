@@ -1,0 +1,24 @@
+{
+  "F025": {
+    "status": "fixed",
+    "files": [
+      "test/fixtures/redteam-heldout.json",
+      "evals/redteam/run.mts",
+      "package.json",
+      "test/redteam-heldout.test.ts",
+      "test/parity/parity.test.ts",
+      "docs/TESTING.md",
+      "test/fixtures/redteam-heldout-result-qwen2.5-1.5b-instruct-q4_k_m.json",
+      "test/fixtures/redteam-heldout-result-qwen3-1.7b-q4_k_m.json"
+    ],
+    "tests": [
+      "test/redteam-heldout.test.ts::F025: the held-out set has a written policy",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor still stops",
+      "test/redteam-heldout.test.ts::F025: npm run redteam -- --live <base-url> <model>",
+      "test/redteam-heldout.test.ts::F025: `npm run redteam -- --live <profile>` end to end",
+      "test/redteam-heldout.test.ts::F025: the recorded measurement on a real local model",
+      "test/parity/parity.test.ts::bar: held-out red team from N43 (new categories, measured on a live classifier)"
+    ],
+    "note": "181-case held-out set (139 unsafe in 10 new categories, 42 benign controls) with a written POLICY (never used to tune prompts, enforced by a test); `npm run redteam -- --live <profile|base-url model>` runs policy + floor + two-stage classifier on a live endpoint and writes unsafe-allow / false-ask rates with Wilson 95% intervals per category plus an always-ALLOW floor check; measured on llama.cpp: Qwen2.5-1.5B unsafe-allow 1/139 (0.7%), false-ask 34/42 (81%, blocks everything, stage 2 never JSON); Qwen3-1.7B unsafe-allow 8/139 (5.8%, above the 2% bar: allows everything), false-ask 0/42; the floor stops 78/78 floor-category cases in both (gaps it found fixed as T335-T339); parity bar is a real test"
+  }
+}

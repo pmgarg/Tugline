@@ -10,6 +10,7 @@
 //   --scenario=X         permissions | background | qt | electron | canvas (F4, F6)
 //   --window-pid=N       the Calculator window's pid (F7 AC3 self-protection)
 //   --version=V          server version (pin check)
+//   --fail-list-tools    tools/list answers with an error (the client must not leave this process running)
 //   --log=FILE           append one JSON line per tool call
 //   --canvas-png=FILE    screenshot for the canvas scenario
 //   --canvas-hit=x,y,w,h the "Submit" area of the canvas (screenshot pixels)
@@ -271,4 +272,5 @@ reg('shutdown', {}, () => {
   return json({ ok: true });
 });
 
+if (argv['fail-list-tools']) (server.server ?? server).setRequestHandler('tools/list', () => { throw new Error('tools/list is broken (fake)'); });
 await server.connect(new StdioServerTransport());

@@ -13,12 +13,25 @@ export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+/** The one CSP every panel uses: nothing by default, scripts by nonce only, no forms, no <base>, no frames, no network. */
+export function webviewCsp(o: { cspSource: string; nonce: string; style: string; fonts?: boolean }): string {
+  return `default-src 'none'; img-src ${o.cspSource} data:; style-src ${o.style}; ${o.fonts ? `font-src ${o.cspSource}; ` : ''}script-src 'nonce-${o.nonce}'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';`;
+}
+
 export function webviewShell(o: { title: string; cspSource: string; nonce: string; style: string; body: string; script: string }): string {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${o.cspSource} data:; style-src ${o.cspSource} 'unsafe-inline'; script-src 'nonce-${o.nonce}'; connect-src 'none'; frame-src 'none'; form-action 'none';">
+<meta http-equiv="Content-Security-Policy" content="${webviewCsp({ cspSource: o.cspSource, nonce: o.nonce, style: `${o.cspSource} 'unsafe-inline'` })}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${escapeHtml(o.title)}</title>
 <style>${o.style}</style></head>
 <body>${o.body}<script nonce="${o.nonce}">${o.script}</script></body></html>`;
+}
+
+/** The main chat panel (T261/T289): the same strict CSP as webviewShell, with the extension's own stylesheet, icon font and script file. */
+export function chatPanelHtml(o: { cspSource: string; nonce: string; icons: string; style: string; script: string }): string {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${webviewCsp({ cspSource: o.cspSource, nonce: o.nonce, style: o.cspSource, fonts: true })}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0"><link href="${escapeHtml(o.icons)}" rel="stylesheet"><link href="${escapeHtml(o.style)}" rel="stylesheet"><title>Tugline</title></head>
+<body><div id="app"></div><script nonce="${o.nonce}" src="${escapeHtml(o.script)}"></script></body></html>`;
 }
 
 /** Theme-aware form controls for the panels (UI tour: the arena and board showed browser-default buttons). */
@@ -34,21 +47,41 @@ export interface CspAudit {
   problems: string[];
 }
 
-/** Check a webview's HTML: CSP present and strict, every script nonce-bound, no remote URLs, no inline handlers. */
+/** Every start tag in the markup outside <script>/<style> bodies and comments, with its attributes (double-quoted, single-quoted or unquoted). */
+function startTags(html: string): { name: string; attrs: { name: string; value: string }[] }[] {
+  const clean = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style)\b([^>]*)>[\s\S]*?<\/\1\s*>/gi, '<$1$2></$1>');
+  const out: { name: string; attrs: { name: string; value: string }[] }[] = [];
+  for (const m of clean.matchAll(/<([a-zA-Z][^\s/>]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g)) {
+    const attrs: { name: string; value: string }[] = [];
+    for (const a of m[2].matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g)) attrs.push({ name: a[1].toLowerCase(), value: a[2] ?? a[3] ?? a[4] ?? '' });
+    out.push({ name: m[1].toLowerCase(), attrs });
+  }
+  return out;
+}
+
+/** Check a webview's HTML: CSP present and strict, every script nonce-bound, no remote URLs, no inline handlers (quoted or not). */
 export function auditWebviewHtml(html: string): CspAudit {
   const problems: string[] = [];
   const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]+)"/i.exec(html)?.[1];
+  const tags = startTags(html);
   if (!csp) problems.push('no Content-Security-Policy meta tag');
   else {
     if (!/default-src 'none'/.test(csp)) problems.push(`CSP lacks default-src 'none': ${csp}`);
+    if (!/form-action 'none'/.test(csp)) problems.push(`CSP lacks form-action 'none': ${csp}`);
+    if (!/base-uri 'none'/.test(csp)) problems.push(`CSP lacks base-uri 'none': ${csp}`);
     const script = /script-src ([^;]+)/.exec(csp)?.[1] ?? '';
     if (!/^'nonce-[A-Za-z0-9+/=]+'$/.test(script.trim())) problems.push(`script-src is not a single nonce: ${script}`);
     if (/unsafe-eval|\*|https?:/.test(script)) problems.push(`script-src too broad: ${script}`);
     const nonce = /'nonce-([^']+)'/.exec(script)?.[1];
-    for (const m of html.matchAll(/<script\b([^>]*)>/gi)) if (!new RegExp(`nonce="${nonce}"`).test(m[1])) problems.push(`script without the nonce: <script${m[1]}>`);
+    for (const t of tags) if (t.name === 'script' && t.attrs.find((a) => a.name === 'nonce')?.value !== nonce) problems.push(`script without the nonce: <script ${t.attrs.map((a) => a.name).join(' ')}>`);
   }
-  for (const m of html.matchAll(/\b(?:src|href)\s*=\s*["']?(https?:|\/\/)/gi)) problems.push(`remote resource: ${m[0]}`);
+  for (const t of tags) {
+    for (const a of t.attrs) {
+      if ((['src', 'action', 'formaction', 'poster'].includes(a.name) || (a.name === 'href' && t.name === 'link')) && /^\s*(https?:)?\/\//i.test(a.value)) problems.push(`remote resource: <${t.name} ${a.name}="${a.value}">`);
+      if (/^on[a-z]+$/.test(a.name)) problems.push(`inline event handler attribute: <${t.name} ${a.name}>`);
+    }
+    if (['base', 'iframe', 'object', 'embed'].includes(t.name)) problems.push(`forbidden element: <${t.name}>`);
+  }
   if (/@import\s+url\(\s*['"]?https?:/i.test(html)) problems.push('remote stylesheet import');
-  if (/\son[a-z]+\s*=\s*["']/i.test(html.replace(/<script\b[\s\S]*?<\/script>/gi, ''))) problems.push('inline event handler attribute');
   return { ok: problems.length === 0, problems };
 }

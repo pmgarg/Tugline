@@ -27,6 +27,11 @@ import { ChildRefusal } from './clamp.js';
 import { codeFields, renderCommand, renderTemplate, type WorkflowSpec } from './spec.js';
 import { workflowSettings } from './settings.js';
 
+/** T027: the branch a collected worktree's note reports, only when the item's changes were committed on it. */
+export function committedBranch(note: string): string | undefined {
+  return note.match(/committed on branch (oh\/\S+?)[\s)]/)?.[1];
+}
+
 export type ItemStatus = 'ok' | 'failed' | 'skipped';
 
 export interface ItemResult {
@@ -128,10 +133,16 @@ export function structuredOutput(text: string, required: string[]): { ok: true; 
 async function approveCode(agent: Agent, spec: WorkflowSpec): Promise<void> {
   const code = codeFields(spec);
   if (!code.length) return;
-  const ask = agent.opts.ui?.requestPermission;
+  // T004: a workflow command is a shell command: an agent without bash (--exclude-tools bash, --allowed-tools without
+  // bash, a deny rule, a child given no bash) cannot run one through workflow_run either
+  if (!agent.mayRunShell) {
+    agent.journalWrite({ type: 'refusal', tool: 'workflow_run', code: 'no_shell', name: spec.name, commands: code });
+    throw new ChildRefusal('not_approved', `workflow "${spec.name}" has ${code.length} command(s) (${code.map((c) => c.where).join(', ')}) and this agent may not run shell commands (bash is not one of its tools): nothing ran`);
+  }
   const detail = code.map((c) => `${c.where}: ${c.command}`).join('\n');
   const request: PermissionRequest = { id: shortId('wf_'), tool: 'workflow_run', kind: 'execute', title: `Run workflow "${spec.name}" (${spec.items.length} items, ${code.length} command(s))`, detail, reason: `the workflow runs these commands; approving it approves all of them, once, for this run` };
-  const answer = ask ? await ask(request) : { decision: 'deny' as const, feedback: 'no user is available to approve the workflow commands' };
+  // T270/T287: a throwing handler is a denial; an abort ends the wait
+  const answer = await agent.requestApproval(request, 'no user is available to approve the workflow commands');
   agent.journalWrite({ type: 'workflow_approval', name: spec.name, commands: code, decision: answer.decision });
   agent.emitEvent({ type: 'permission', request, answer, auto: false });
   if (answer.decision !== 'allow') throw new ChildRefusal('not_approved', `workflow "${spec.name}" has ${code.length} command(s) and they were not approved${'feedback' in answer && answer.feedback ? ` (${answer.feedback})` : ''}: nothing ran`);
@@ -139,6 +150,7 @@ async function approveCode(agent: Agent, spec: WorkflowSpec): Promise<void> {
 
 async function runCode(agent: Agent, command: string, cwd: string, signal?: AbortSignal): Promise<{ ok: boolean; out: string }> {
   // the human approved the workflow, but hard denies (protected paths, managed deny rules) still win
+  if (!agent.mayRunShell) return { ok: false, out: 'refused: this agent may not run shell commands (bash is not one of its tools)' };
   const d = agent.policy.check({ tool: 'bash', kind: 'execute', command, cwd });
   if (d.decision === 'deny') {
     agent.journalWrite({ type: 'refusal', tool: 'workflow_run', reason: d.reason, command });
@@ -237,7 +249,9 @@ export async function runWorkflow(agent: Agent, spec: WorkflowSpec, o: WorkflowO
         signal?.addEventListener('abort', onAbort, { once: true });
         let r: RunResult;
         try {
-          r = await c.run(renderTemplate(spec.task.prompt, item, index) + (spec.task.output ? `\n\nEnd your final answer with a JSON object with the keys ${spec.task.output.required.join(', ')}.` : ''));
+          // a retry starts a fresh child: tell it why the last attempt failed (a missing JSON key, a failed check …)
+          const retryNote = attempt > 1 && last.reason ? `\n\n[retry] Your previous attempt on this item failed: ${truncateLine(last.reason, 300)}. Fix that this time.` : '';
+          r = await c.run(renderTemplate(spec.task.prompt, item, index) + retryNote + (spec.task.output ? `\n\nEnd your final answer with a JSON object with the keys ${spec.task.output.required.join(', ')}.` : ''));
         } finally {
           signal?.removeEventListener('abort', onAbort);
         }
@@ -260,7 +274,8 @@ export async function runWorkflow(agent: Agent, spec: WorkflowSpec, o: WorkflowO
         let text = sanitizeText(r.finalText);
         if (spawned.worktree) {
           const note = await agent.collectWorktree(spawned.worktree, `${spec.name} item ${index + 1} (Tugline workflow)`);
-          branch = note.match(/branch (oh\/\S+?)[\s)]/)?.[1];
+          // T027: only a committed branch is reported; for an item with no changes the note says the branch was removed
+          branch = committedBranch(note);
           text += note;
         }
         last = { index, item, status, attempts: attempt, text, reason, stopReason: r.stopReason, output, branch, startedAt, endedAt: Date.now(), tokens };

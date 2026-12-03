@@ -2,10 +2,11 @@
  * System prompt assembly.
  *
  * Structure (stable prefix first so servers with prefix caching — llama.cpp,
- * vLLM, SGLang, OpenAI-style providers — reuse it across turns):
- *   identity + working rules  →  environment  →  project memory (AGENTS.md /
- *   CLAUDE.md / .tugline/MEMORY.md)  →  skills listing  →  subagent types →
- *   mode notes.
+ * vLLM, SGLang, OpenAI-style providers — reuse it across turns). The sections, in the order buildSystemPrompt writes them:
+ *   identity (role)  →  How to work / Rules  →  Environment  →  Model notes (overlay)  →
+ *   Project instructions (user AGENTS.md and MEMORY.md, then the workspace's AGENTS.md / CLAUDE.md / .tugline/MEMORY.md /
+ *   copilot-instructions.md)  →  Untrusted project note  →  imported rules (.cursor/rules, .clinerules, GEMINI.md)  →
+ *   Available skills  →  Custom subagent types  →  Deferred tools  →  output style  →  the permission-mode line (last).
  * Two styles: 'full' and 'compact' (for small local models with short contexts).
  */
 import { NO_ATTR_FILES, repoDriverOverrides } from '../context/worktreeGit.js';
@@ -19,29 +20,52 @@ import type { PermissionMode } from '../types.js';
 import type { AgentDefinition, SkillManager } from '../skills/manager.js';
 import { activeMemoryText } from '../memory/memory.js';
 import { importedRulesSection, styleSection } from '../skills/sections.js'; // WS7 G5/G7
+import { ENV_GIT_BRANCH, ENV_NOT_GIT, envOsDateLine } from '../cache/prefix.js'; // T082: one wording for the volatile lines
 
+/** T129: the share of the instruction budget kept for the MEMORY.md files. */
+const MEMORY_SHARE = 0.3;
 const MEMORY_FILES = ['AGENTS.md', 'CLAUDE.md', '.tugline/MEMORY.md', '.github/copilot-instructions.md'];
 
 export function loadProjectMemory(workspace: string, maxChars = 12_000, homeDir = path.join(os.homedir(), '.tugline')): { file: string; text: string }[] {
-  const out: { file: string; text: string }[] = [];
   const userFile = path.join(homeDir, 'AGENTS.md');
   const userMemory = path.join(homeDir, 'MEMORY.md');
   const candidates = [userFile, userMemory, ...MEMORY_FILES.map((f) => path.join(workspace, f))];
-  let budget = maxChars;
+  const loaded: { f: string; isMemory: boolean; text: string }[] = [];
   for (const f of candidates) {
     try {
       if (!fs.existsSync(f) || !fs.statSync(f).isFile()) continue;
       let text = fs.readFileSync(f, 'utf8').trim();
+      const isMemory = path.basename(f) === 'MEMORY.md';
       // D6: superseded memory records stay in the file for history but are not context.
-      if (path.basename(f) === 'MEMORY.md') text = activeMemoryText(text);
-      if (!text) continue;
-      if (text.length > budget) text = text.slice(0, budget) + '\n…[truncated]';
-      budget -= text.length;
-      out.push({ file: f === userFile ? '~/.tugline/AGENTS.md (user)' : f === userMemory ? '~/.tugline/MEMORY.md (user memory)' : path.relative(workspace, f), text });
-      if (budget <= 0) break;
+      if (isMemory) text = activeMemoryText(text);
+      if (text) loaded.push({ f, isMemory, text });
     } catch {
       /* ignore unreadable */
     }
+  }
+  // T129: the memory files (MEMORY.md) have their own guaranteed share of the budget, so a long AGENTS.md cannot push them out;
+  // what the memory files do not use goes back to the instruction files, and the other way round.
+  const memShare = Math.floor(maxChars * MEMORY_SHARE);
+  const memWant = loaded.filter((l) => l.isMemory).reduce((n, l) => n + Math.min(l.text.length, memShare), 0);
+  const fit = (budget: number, items: typeof loaded): Map<string, string> => {
+    const m = new Map<string, string>();
+    let left = budget;
+    for (const l of items) {
+      if (left <= 0) break;
+      const text = l.text.length > left ? l.text.slice(0, left) + '\n…[truncated]' : l.text;
+      left -= l.text.length > left ? left : l.text.length;
+      m.set(l.f, text);
+    }
+    return m;
+  };
+  const instr = fit(maxChars - Math.min(memWant, memShare), loaded.filter((l) => !l.isMemory));
+  const instrUsed = [...instr.values()].reduce((n, t) => n + t.replace(/\n…\[truncated\]$/, '').length, 0);
+  const mem = fit(maxChars - instrUsed, loaded.filter((l) => l.isMemory));
+  const out: { file: string; text: string }[] = [];
+  for (const l of loaded) {
+    const text = (l.isMemory ? mem : instr).get(l.f);
+    if (text === undefined) continue;
+    out.push({ file: l.f === userFile ? '~/.tugline/AGENTS.md (user)' : l.f === userMemory ? '~/.tugline/MEMORY.md (user memory)' : path.relative(workspace, l.f), text });
   }
   return out;
 }
@@ -55,9 +79,9 @@ function gitSummary(workspace: string): string {
     const branch = execFileSync('git', [...NX, 'rev-parse', '--abbrev-ref', 'HEAD'], opts).toString().trim();
     const status = execFileSync('git', [...NX, 'status', '--porcelain'], opts).toString().trim().split('\n').filter(Boolean);
     const log = execFileSync('git', [...NX, 'log', '--oneline', '-5'], opts).toString().trim();
-    return `git branch: ${branch}; ${status.length} changed file(s)${status.length ? ` (${status.slice(0, 8).join(', ')}${status.length > 8 ? ', …' : ''})` : ''}\nrecent commits:\n${log}`;
+    return `${ENV_GIT_BRANCH} ${branch}; ${status.length} changed file(s)${status.length ? ` (${status.slice(0, 8).join(', ')}${status.length > 8 ? ', …' : ''})` : ''}\nrecent commits:\n${log}`;
   } catch {
-    return 'not a git repository';
+    return ENV_NOT_GIT;
   }
 }
 
@@ -150,7 +174,7 @@ export function buildSystemPrompt(p: PromptInputs): string {
   parts.push(
     `# Environment
 - Workspace (current directory, relative paths resolve here): ${p.workspace}
-- OS: ${os.platform()} ${os.release()} (${os.arch()}); date: ${localIsoDate()}
+${envOsDateLine(`${os.platform()} ${os.release()} (${os.arch()})`, localIsoDate())}
 - Model: ${p.model}
 - ${sh.mode === 'allowlist' ? `Commands run WITHOUT a shell (no pipes, ;, &&, redirects). Allowed programs: ${sh.allowlist.join(', ')}.` : `Commands run in ${process.platform === 'win32' ? 'cmd.exe' : 'bash'}${requestedRunner(p.config) === 'docker' || requestedRunner(p.config) === 'podman' ? ` inside a ${requestedRunner(p.config) === 'docker' ? 'Docker' : 'Podman'} sandbox (image ${sh.dockerImage}, network ${sh.dockerNetwork})` : ''}.`}
 ${p.config.permissions.protectedPaths.length ? `- Protected paths (writes are refused): ${p.config.permissions.protectedPaths.join(', ')}` : ''}

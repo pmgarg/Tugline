@@ -22,3 +22,4 @@ vscode/media/codicons/
 *.vsix
 !test/fixtures/**/*.vsix
 .DS_Store
+sdk/java/target/

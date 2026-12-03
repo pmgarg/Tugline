@@ -79,7 +79,9 @@ registerCliCommand({
     const scope = (flag('scope') ?? 'user') as MemoryScope;
     if (scope !== 'user' && scope !== 'project') throw new Error('--scope must be user or project');
     const file = memoryFile(scope, ctx.workspace, ctx.config.homeDir);
-    const [sub, from] = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && argv[i - 1]!.startsWith('--')));
+    // T020: only flags that take a value swallow the next word (`--json codex` keeps `codex`)
+    const valued = new Set(['--scope', '--source', '--select']);
+    const [sub, from] = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && valued.has(argv[i - 1]!)));
     if (!sub || sub === 'list') {
       const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').map(parseMemoryLine).filter((p) => p && !p.superseded) : [];
       ctx.write(lines.length ? `${file}\n${lines.map((p) => `  [${p!.kind}] ${p!.key}: ${p!.text}`).join('\n')}` : `no ${scope} memory records (${file})`);
@@ -98,15 +100,17 @@ registerCliCommand({
       const chosen = parseSelection(sel, items.length).map((n) => items[n - 1]!);
       const done: string[] = [];
       const refused: string[] = [];
+      const notes: string[] = [];
       for (const it of chosen) {
         try {
-          const r = addMemory(file, { kind: 'fact', key: deriveKey(it.text, it.section ? `${it.section} ${it.n}` : undefined), text: it.text.slice(0, 500) });
+          const r = addMemory(file, { kind: 'fact', key: deriveKey(it.text, it.section ? `${it.section} ${it.n}` : undefined), text: it.text.slice(0, 500), source: 'import' });
           done.push(r.line);
+          if (r.warning) notes.push(`${it.n}: ${r.warning}`); // T310: shown, not refused
         } catch (e) {
           refused.push(`${it.n}: ${(e as Error).message}`);
         }
       }
-      ctx.write(`imported ${done.length} item(s) into ${file}${refused.length ? `\nnot imported:\n  ${refused.join('\n  ')}` : ''}`);
+      ctx.write(`imported ${done.length} item(s) into ${file}${notes.length ? `\nnote:\n  ${notes.join('\n  ')}` : ''}${refused.length ? `\nnot imported:\n  ${refused.join('\n  ')}` : ''}`);
       return refused.length ? 1 : 0;
     }
     ctx.write('usage: tug memory list | tug memory import codex [--source dir] [--select …]');

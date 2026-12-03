@@ -15,7 +15,7 @@ const toolN = (b: any) => b.messages.filter((m: any) => m.role === 'tool').lengt
 test('N34/N35 tug serve: team events stream to the client; /team status and /goal (verifier) run through session/command', async () => {
   const ws = tmpWorkspace({ 'calc.py': 'def add(a, b):\n    return a + b\n' });
   const llm = await startMockServer((b) => {
-    if (sys(b).includes('independent goal verifier')) return { content: JSON.stringify({ met: true, reasons: ['ok'], evidence: [{ file: 'calc.py', line: 2, quote: 'return a + b' }] }) };
+    if (sys(b).includes('independent goal verifier')) return { content: JSON.stringify({ verdict: 'met', claims: [{ claim: 'add sums', evidence: [{ kind: 'file', path: 'calc.py', lines: [2, 2], quote: 'return a + b' }] }], missing: [] }) };
     if (/a member of the agent team/.test(sys(b))) return toolN(b) ? { content: 'ok' } : { toolCalls: [{ name: 'team_send', arguments: { to: 'lead', text: 'hi lead' } }] };
     if (String(b.messages.find((m: any) => m.role === 'user')?.content ?? '').startsWith('[goal]')) return { content: 'done' };
     const steps = [
@@ -41,9 +41,9 @@ test('N34/N35 tug serve: team events stream to the client; /team status and /goa
     const dis = await client.request('session/command', { sessionId: s.sessionId, name: 'team', args: 'disband' });
     assert.match(dis.output, /Team "srv" disbanded/);
     const goal = await client.request('session/command', { sessionId: s.sessionId, name: 'goal', args: 'calc.py adds two numbers --max-turns 2' });
-    assert.match(goal.output, /\[goal\] met after 1 iteration\(s\) — judged met \(independent verifier\)/);
+    assert.match(goal.output, /\[goal\] judged met after 1 iteration\(s\) \(independent verifier, citations validated; no harness check decided it\)/);
     const g = events.filter((e) => e.type === 'goal') as any[];
-    assert.ok(g.some((e) => e.phase === 'end' && e.label === 'judged met (independent verifier)'), 'the goal event with its label reached the client');
+    assert.ok(g.some((e) => e.phase === 'end' && e.status === 'judged_met' && e.label === 'judged met'), 'the goal event with its label reached the client');
   } finally {
     client.close();
     await srv.close();

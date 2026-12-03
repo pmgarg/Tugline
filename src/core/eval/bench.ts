@@ -71,7 +71,8 @@ export const BENCH_ARMS: Record<string, Record<string, unknown>> = {
 /**
  * R18 ablation switches. Each feature maps to what turns it off in this build:
  *  - planner: the planning tools (todo_write, exit_plan_mode) and the D10 planner routing;
- *  - reviewer: the fresh-context validator subagent before finishing (agent.autoValidate);
+ *  - reviewer: the fresh-context validator subagent before finishing (agent.autoValidate) and the v1.8 independent
+ *    reviewer before the final answer (agent.review: "auto" on, "off" off);
  *  - subagents: the task tool;
  *  - codeMode: Code Mode (N21, `codeMode.enabled`). Until N21 is merged the switch is recorded but changes nothing.
  * oh-full has everything on, oh-no-<x> turns one off, oh-simple turns all off (read/edit/bash loop).
@@ -81,7 +82,7 @@ export function ablationArm(off: AblationFeature[]): Record<string, unknown> {
   const on = (f: AblationFeature) => !off.includes(f);
   const without = [...(on('planner') ? [] : ['todo_write', 'exit_plan_mode']), ...(on('subagents') ? [] : ['task'])];
   return {
-    agent: { autoValidate: on('reviewer') },
+    agent: { autoValidate: on('reviewer'), review: on('reviewer') ? 'auto' : 'off' },
     codeMode: { enabled: on('codeMode') },
     ...(on('planner') ? {} : { routing: { planner: '' } }),
     ...(without.length ? { __withoutTools: without } : {}),
@@ -131,22 +132,52 @@ export interface BenchTask {
 export function miniYaml(text: string): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const lines = text.split('\n');
+  const scalar = (v: string) => v.replace(/^["']|["']$/g, '');
+  /** A block scalar (| or >) whose body starts on the line after `i`; returns the text and the index of its last line. */
+  const blockAt = (i: number, style: string, minIndent: number): { text: string; end: number } => {
+    const block: string[] = [];
+    let indent = -1;
+    for (i++; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.trim() && indent < 0) indent = l.length - l.trimStart().length;
+      if (l.trim() && (l.length - l.trimStart().length < indent || l.length - l.trimStart().length <= minIndent)) break;
+      block.push(l.slice(Math.max(indent, 0)));
+    }
+    return { text: style.startsWith('>') ? block.join(' ').replace(/\s+/g, ' ').trim() : block.join('\n').replace(/\n+$/, ''), end: i - 1 };
+  };
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
     if (!m) continue;
     const [, k, v] = m;
     if (/^[|>][-+]?\s*$/.test(v)) {
-      const block: string[] = [];
-      let indent = -1;
-      for (i++; i < lines.length; i++) {
-        const l = lines[i];
-        if (l.trim() && indent < 0) indent = l.length - l.trimStart().length;
-        if (l.trim() && l.length - l.trimStart().length < indent) break;
-        block.push(l.slice(Math.max(indent, 0)));
+      const b = blockAt(i, v, -1);
+      out[k] = b.text;
+      i = b.end;
+    } else if (v === '' && /^\s*-\s/.test(lines[i + 1] ?? '')) {
+      // T199: a list of maps (the old Terminal-Bench `descriptions:\n  - description: ...\n    key: base`)
+      const items: Array<Record<string, string>> = [];
+      let cur: Record<string, string> | undefined;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const l = lines[j];
+        if (l.trim() && !/^\s/.test(l)) break;
+        const it = l.match(/^(\s*)-\s+([A-Za-z_][\w-]*):\s*(.*)$/);
+        const kv = l.match(/^(\s+)([A-Za-z_][\w-]*):\s*(.*)$/);
+        const hit = it ?? kv;
+        if (!hit) continue;
+        if (it) items.push((cur = {}));
+        if (!cur) continue;
+        const key = hit[2]!;
+        const val = hit[3]!;
+        if (/^[|>][-+]?\s*$/.test(val)) {
+          const b = blockAt(j, val, hit[1]!.length + (it ? 1 : 0));
+          cur[key] = b.text;
+          j = b.end;
+        } else cur[key] = scalar(val);
       }
-      i--;
-      out[k] = v.startsWith('>') ? block.join(' ').replace(/\s+/g, ' ').trim() : block.join('\n').replace(/\n+$/, '');
-    } else out[k] = v.replace(/^["']|["']$/g, '');
+      out[k] = items;
+      i = j - 1;
+    } else out[k] = scalar(v);
   }
   return out;
 }

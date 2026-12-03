@@ -13,8 +13,7 @@
  *      as fit the token budget:  path:\n  ⋮ class Bar\n  ⋮   method(a, b)
  * Per-file extraction is cached by mtime + size.
  */
-import { NO_ATTR_FILES, repoDriverOverrides } from './worktreeGit.js';
-import { execFileSync } from 'node:child_process';
+import { lsFilesHardened, lsFilesHardenedAsync } from './worktreeGit.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -22,7 +21,7 @@ import picomatch from 'picomatch';
 import { estimateTokens, redactSecrets } from '../util/text.js';
 import { registerToolProvider } from '../tools/registry.js';
 import type { ToolDef } from '../tools/types.js';
-import { coreSettings } from './settings.js';
+import { coreSettings, DEFAULT_CORE_SETTINGS } from './settings.js';
 import { indexDir } from './index/key.js';
 import type { HarnessConfig } from '../config.js';
 import { grammarFor, parseText, treeSitterAvailable, type TsNode } from '../edit/treesitter.js';
@@ -408,6 +407,7 @@ export function setDefExtractorLoader(loader: (() => Promise<DefExtractor | unde
   extractorLoader = loader ?? defaultTreeSitter;
   extractorPromise = undefined;
   cache.clear();
+  lastRank.clear();
 }
 
 // ------------------------------------------------------------ files + cache
@@ -459,12 +459,22 @@ export function visibleNames(lang: Lang, text: string, defs: Def[]): Set<string>
 
 const cache = new Map<string, Map<string, FileInfo>>();
 
+/**
+ * F013: counters for tests and the latency bench (a spy that needs no mocking): files parsed, scans run, rankings
+ * computed and builds answered from the last ranking because nothing had changed.
+ */
+export const repoMapCounters = { parsed: 0, scans: 0, ranks: 0, memoHits: 0 };
+export function resetRepoMapCounters(): void {
+  repoMapCounters.parsed = repoMapCounters.scans = repoMapCounters.ranks = repoMapCounters.memoHits = 0;
+}
+/** F013: the last ranking per workspace, reused while the scanned files and the options are the same. */
+const lastRank = new Map<string, { key: string; map: RepoMap }>();
+
 /** Source files of the workspace (git ls-files, else a walk), sorted; `max` 0 = all (R15: no fixed cap). */
 export function listSourceFiles(workspace: string, max = 0): string[] {
   let files: string[] = [];
   try {
-    const out = execFileSync('git', ['-c', 'core.fsmonitor=', ...NO_ATTR_FILES, ...repoDriverOverrides(workspace), 'ls-files', '-co', '--exclude-standard'], { cwd: workspace, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).toString();
-    files = out.split('\n').filter(Boolean);
+    files = lsFilesHardened(workspace, 5000);
   } catch {
     const walk = (dir: string, depth: number) => {
       if (depth > 12 || files.length > (max ? max * 2 : WALK_LIMIT)) return;
@@ -484,10 +494,23 @@ export function listSourceFiles(workspace: string, max = 0): string[] {
     };
     walk('', 0);
   }
+  return sourceFilter(files, max);
+}
+
+function sourceFilter(files: string[], max: number): string[] {
   return files
     .filter((f) => LANG_BY_EXT[path.extname(f).toLowerCase()] && !f.split('/').some((p) => SKIP_DIRS.has(p)) && !/\.min\.js$/.test(f))
     .sort()
     .slice(0, max > 0 ? max : undefined);
+}
+
+/** F012: `listSourceFiles` without a blocking git spawn (the map is built in the background while a model request goes out). */
+export async function listSourceFilesAsync(workspace: string, max = 0): Promise<string[]> {
+  try {
+    return sourceFilter(await lsFilesHardenedAsync(workspace, 5000), max);
+  } catch {
+    return listSourceFiles(workspace, max); // not a git repository: the bounded walk
+  }
 }
 
 // ------------------------------------------------------------ persistent cache (R15)
@@ -528,9 +551,11 @@ export interface ScanStats {
   /** files read and parsed in this scan (the rest came from the cache) */
   reparsed: number;
   ms: number;
+  /** F013: the update hit its bounds (maxReparse / deadlineMs); the remaining changes are picked up by the next call */
+  partial?: boolean;
 }
 
-async function scan(workspace: string, include: (rel: string, abs: string) => boolean, o: { cacheDir?: string; maxFiles?: number } = {}): Promise<{ files: FileInfo[]; engine: string; stats: ScanStats }> {
+async function scan(workspace: string, include: (rel: string, abs: string) => boolean, o: { cacheDir?: string; maxFiles?: number; maxReparse?: number; deadlineMs?: number } = {}): Promise<{ files: FileInfo[]; engine: string; stats: ScanStats }> {
   const t0 = Date.now();
   extractorPromise ??= extractorLoader().catch(() => undefined);
   const ts = await extractorPromise;
@@ -542,9 +567,28 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
   const out: FileInfo[] = [];
   const seen = new Set<string>();
   let usedTs = false;
-  for (const rel of listSourceFiles(workspace, o.maxFiles ?? 0)) {
+  let partial = false;
+  repoMapCounters.scans++;
+  // F012: a cold build parses thousands of files in a synchronous loop; yield now and then so the first model request is not held behind it
+  let slice = Date.now();
+  for (const rel of await listSourceFilesAsync(workspace, o.maxFiles ?? 0)) {
+    if (Date.now() - slice > 8) {
+      await new Promise<void>((r) => setImmediate(r));
+      slice = Date.now();
+    }
     const abs = path.join(workspace, rel);
     if (!include(rel, abs)) continue;
+    // F013: out of time for this update: keep the last parse of what is known, the next call carries on
+    if (o.deadlineMs !== undefined && Date.now() - t0 > o.deadlineMs) {
+      partial = true;
+      const known = byRel.get(rel);
+      if (known) {
+        seen.add(rel);
+        out.push(known);
+        if (known.engine === 'tree-sitter') usedTs = true;
+      }
+      continue;
+    }
     let st: fs.Stats;
     try {
       st = fs.statSync(abs);
@@ -575,7 +619,17 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
       dropped++; // metadata changed: persist
       continue;
     }
+    if (o.maxReparse !== undefined && reparsed >= o.maxReparse) {
+      partial = true;
+      if (hit) {
+        seen.add(rel);
+        out.push(hit);
+        if (hit.engine === 'tree-sitter') usedTs = true;
+      } else seen.delete(rel);
+      continue;
+    }
     reparsed++;
+    repoMapCounters.parsed++;
     const lang = LANG_BY_EXT[path.extname(rel).toLowerCase()];
     let defs: Def[] | undefined;
     let engine = 'regex';
@@ -599,13 +653,13 @@ async function scan(workspace: string, include: (rel: string, abs: string) => bo
       dropped++;
     }
   if (o.cacheDir && (reparsed || dropped || !fs.existsSync(cacheFile(o.cacheDir)))) saveDiskCache(o.cacheDir, extractor, byRel);
-  return { files: out, engine: usedTs ? 'tree-sitter' : 'regex', stats: { files: out.length, reparsed, ms: Date.now() - t0 } };
+  return { files: out, engine: usedTs ? 'tree-sitter' : 'regex', stats: { files: out.length, reparsed, ms: Date.now() - t0, ...(partial ? { partial } : {}) } };
 }
 
 // ------------------------------------------------------------ ranking
 
 export interface RepoMapOptions {
-  /** token budget (default 1500) */
+  /** token budget (default DEFAULT_CORE_SETTINGS.repoMapTokens, 1800) */
   tokens?: number;
   /** files to personalise towards (workspace-relative or absolute) */
   focusFiles?: string[];
@@ -623,6 +677,13 @@ export interface RepoMapOptions {
   cacheDir?: string;
   /** R15: max files scanned; 0 / unset = no limit */
   maxFiles?: number;
+  /**
+   * F013: bounds for an incremental update between turns. At most `maxReparse` changed files are parsed per call and the
+   * stat pass stops after `deadlineMs`; what is left keeps its last parse (or joins the map on a later call), so an
+   * update never stalls a turn. Unset = a full, unbounded scan (the first build).
+   */
+  maxReparse?: number;
+  deadlineMs?: number;
 }
 
 export interface RepoMap {
@@ -634,8 +695,43 @@ export interface RepoMap {
   totalFiles: number;
   /** R15: scan statistics (files seen, files reparsed, ms) */
   scan?: ScanStats;
+  /** F013: true when this answer came from the previous ranking because no file changed */
+  unchanged?: boolean;
   /** R15: every file with definitions, best first (the map's file ranking beyond the token budget; localisation evals use it) */
   ranked?: string[];
+}
+
+const FOCUS_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'when', 'then', 'into', 'make', 'add', 'fix', 'use', 'get', 'set', 'not', 'are', 'was', 'should', 'does', 'after', 'before', 'file', 'code', 'bug', 'error', 'please', 'also', 'only', 'now', 'new', 'all', 'any', 'can', 'its', 'has', 'have', 'need', 'want', 'change', 'update', 'test', 'tests', 'function', 'method', 'class']);
+
+/** Words of an identifier or sentence: snake_case, kebab-case and camelCase split, lower-cased, crudely stemmed (receipts, receipted → receipt). */
+export function wordStems(text: string): string[] {
+  const out: string[] = [];
+  for (const w of text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(/[^A-Za-z0-9]+/)) {
+    const l = w.toLowerCase();
+    if (l.length < 3) continue;
+    out.push(l.length > 5 ? l.replace(/(?:ing|ed|es|ion|s)$/, '') : l.replace(/s$/, ''));
+  }
+  return out;
+}
+
+/**
+ * Definition names the prompt talks about without writing them (T119): "receipt email" matches send_receipt and
+ * sendReceiptEmail. A name matches when it shares two word stems with the prompt, or one stem that few names have.
+ */
+export function fuzzyFocusNames(text: string, names: Iterable<string>): Set<string> {
+  const want = new Set(wordStems(text).filter((w) => w.length >= 4 && !FOCUS_STOP.has(w)));
+  const out = new Set<string>();
+  if (!want.size) return out;
+  const hits: { name: string; shared: string[] }[] = [];
+  const stemCount = new Map<string, number>();
+  for (const name of names) {
+    const shared = [...new Set(wordStems(name))].filter((w) => want.has(w));
+    if (!shared.length) continue;
+    hits.push({ name, shared });
+    for (const w of shared) stemCount.set(w, (stemCount.get(w) ?? 0) + 1);
+  }
+  for (const h of hits) if (h.shared.length >= 2 || (stemCount.get(h.shared[0]!) ?? 0) <= 3) out.add(h.name);
+  return out;
 }
 
 function mentionedFiles(text: string, rels: string[]): Set<string> {
@@ -650,13 +746,22 @@ function mentionedFiles(text: string, rels: string[]): Set<string> {
   return out;
 }
 
+const REPOMAP_SELF_WEIGHT = 30; // about three long-identifier references of evidence; see "Evidence-damped transfer"
 export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {}): Promise<RepoMap> {
-  const budget = opts.tokens ?? 1500;
+  const budget = opts.tokens ?? DEFAULT_CORE_SETTINGS.repoMapTokens;
   const ignored = ignoreMatcher([...readLines(path.join(workspace, '.tuglineignore'))]);
   const excluded = picomatch(opts.exclude ?? DEFAULT_REPOMAP_EXCLUDE, { dot: true });
   const include = (rel: string, abs: string) => !SECRET_PATH(rel) && !ignored(rel) && !excluded(rel) && (!opts.canRead || opts.canRead(abs));
-  const scanned = await scan(workspace, include, { cacheDir: opts.cacheDir, maxFiles: opts.maxFiles });
+  const scanned = await scan(workspace, include, { cacheDir: opts.cacheDir, maxFiles: opts.maxFiles, maxReparse: opts.maxReparse, deadlineMs: opts.deadlineMs });
   const engine = scanned.engine;
+  // F012: ranking is CPU work on the agent's own thread; yield every few ms so a model request being sent is never held behind it
+  let sliceAt = Date.now();
+  const tick = async () => {
+    if (Date.now() - sliceAt > 8) {
+      await new Promise<void>((r) => setImmediate(r));
+      sliceAt = Date.now();
+    }
+  };
   // Copies of a file (vendored code, fixtures: repo/ + solution/) are mapped once.
   const seenShape = new Set<string>();
   const files = scanned.files.filter((f) => {
@@ -666,6 +771,17 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
     return true;
   });
   if (!files.length || budget <= 0) return { text: '', files: [], defs: 0, engine, totalFiles: files.length, scan: scanned.stats };
+  // F013: nothing changed since the last ranking with the same options: no new ranking (a build between turns costs a stat pass)
+  const rankKey = crypto
+    .createHash('sha1')
+    .update(JSON.stringify([budget, opts.focusText ?? '', [...(opts.focusFiles ?? [])].sort(), scanned.engine, files.map((f) => `${f.rel}\u0000${f.hash}`)]))
+    .digest('hex');
+  const prev = lastRank.get(workspace);
+  if (prev && prev.key === rankKey) {
+    repoMapCounters.memoHits++;
+    return { ...prev.map, scan: scanned.stats, unchanged: true };
+  }
+  repoMapCounters.ranks++;
   const rels = files.map((f) => f.rel);
   const idx = new Map(rels.map((r, i) => [r, i]));
   const N = files.length;
@@ -691,6 +807,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   for (const r of mentionedFiles(opts.focusText ?? '', rels)) focus.add(idx.get(r)!);
   const focusIdents = new Set<string>();
   for (const m of (opts.focusText ?? '').matchAll(IDENT)) if (m[0].length >= 4 && definers.has(m[0])) focusIdents.add(m[0]);
+  for (const n of fuzzyFocusNames(opts.focusText ?? '', definers.keys())) focusIdents.add(n);
   const pers = new Array(N).fill(1);
   for (const i of focus) pers[i] = 100;
   for (const id of focusIdents) for (const i of definers.get(id)!) pers[i] += 10;
@@ -710,7 +827,8 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   // graph: edges[g] = Map<f, weight>, plus per-identifier contributions
   const edges: Map<number, number>[] = files.map(() => new Map());
   const contrib: { g: number; f: number; name: string; w: number }[] = [];
-  files.forEach((g, gi) => {
+  for (const [gi, g] of files.entries()) {
+    await tick();
     for (const [name, count] of g.idents) {
       const ds = definers.get(name);
       if (!ds) continue;
@@ -725,7 +843,11 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
         if (f === gi || files[f].lang !== g.lang || (files[f].visible && !files[f].visible!.has(name))) return false;
         const parents = memberParents[f].get(name);
         if (!parents) return true;
-        return [...parents].some((p) => g.idents.has(p)) && ![...parents].every((p) => definers.get(p)?.has(gi));
+        if ([...parents].every((p) => definers.get(p)?.has(gi))) return false;
+        if ([...parents].some((p) => g.idents.has(p))) return true;
+        // T118: a call like `obj.sendReceipt()` in a file that never names the class: still an edge when the method name
+        // is specific (a long camelCase / snake_case name defined in at most two files) and the file calls it qualified; weighted lower below
+        return (g.qualified.get(name) ?? 0) > 0 && ds.size <= 2 && name.length >= 8 && (/[a-z][A-Z]/.test(name) || /[a-z]_[a-z]/i.test(name));
       });
       // Ambiguity is judged over what the use can actually resolve to.
       if (!targets.length || targets.length > 12) continue;
@@ -743,36 +865,46 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
           // qualified + class mentioned is as specific as a long identifier
           const q = g.qualified.get(name) ?? 0;
           if (!q) continue;
-          wf = Math.sqrt(q) * 10 * (targets.length > 5 ? 0.1 : 1) * (focusIdents.has(name) ? 10 : 1);
+          const named = [...memberParents[f].get(name)!].some((p) => g.idents.has(p));
+          wf = Math.sqrt(q) * 10 * (targets.length > 5 ? 0.1 : 1) * (focusIdents.has(name) ? 10 : 1) * (named ? 1 : 0.1);
         } else if (name.length <= 4) wf *= 0.3; // short unqualified top-level names (rel, git) collide with locals everywhere
         edges[gi].set(f, (edges[gi].get(f) ?? 0) + wf);
         contrib.push({ g: gi, f, name, w: wf });
       }
     }
-  });
+  }
   const outW = edges.map((e) => [...e.values()].reduce((a, b) => a + b, 0));
+  // Evidence-damped transfer: a file passes on rank in proportion to its outgoing weight over (that weight + SELF_WEIGHT).
+  // Plain PageRank hands ALL of a file's rank to whatever few things it references, so a hub that names one helper once
+  // (an interface field that shares a name with a function, an index that re-exports one symbol) funnels its whole rank into
+  // that helper, which then outranks the entry points the whole product calls. The rest returns to the personalisation vector.
+  const SELF_WEIGHT = REPOMAP_SELF_WEIGHT;
+  const outDen = outW.map((w) => (w ? w + SELF_WEIGHT : 0));
 
   // personalised PageRank
   const d = 0.85;
   let rank = p.slice();
   for (let it = 0; it < 30; it++) {
+    await tick();
     const next = p.map((x) => (1 - d) * x);
     let dangling = 0;
+    let leaked = 0;
     for (let g = 0; g < N; g++) {
       if (!outW[g]) {
         dangling += rank[g];
         continue;
       }
-      for (const [f, w] of edges[g]) next[f] += (d * rank[g] * w) / outW[g];
+      leaked += (d * rank[g] * SELF_WEIGHT) / outDen[g];
+      for (const [f, w] of edges[g]) next[f] += (d * rank[g] * w) / outDen[g];
     }
-    for (let i = 0; i < N; i++) next[i] += d * dangling * p[i];
+    for (let i = 0; i < N; i++) next[i] += (d * dangling + leaked) * p[i];
     rank = next;
   }
 
   // rank definitions by the rank flowing into them
   const defScore = new Map<string, number>();
   const key = (fi: number, name: string) => `${fi}\u0000${name}`;
-  for (const c of contrib) defScore.set(key(c.f, c.name), (defScore.get(key(c.f, c.name)) ?? 0) + (rank[c.g] * c.w) / (outW[c.g] || 1));
+  for (const c of contrib) defScore.set(key(c.f, c.name), (defScore.get(key(c.f, c.name)) ?? 0) + (rank[c.g] * c.w) / (outDen[c.g] || 1));
   // Fan-in breadth: how many distinct non-test files use a definition. PageRank alone lets a definition used by one
   // highly ranked file (a constant table, an alias map) outrank an API the whole product calls (`Agent.run` from
   // every surface); a central API is one that many files use, so breadth lifts it (logarithmically, so a handful of
@@ -843,6 +975,7 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   let hi = items.length;
   let best = { text: '', order: [] as number[] };
   while (lo <= hi) {
+    await tick();
     const mid = Math.floor((lo + hi) / 2);
     const r = render(mid);
     if (estimateTokens(r.text) <= budget) {
@@ -853,7 +986,9 @@ export async function buildRepoMap(workspace: string, opts: RepoMapOptions = {})
   const ranked: string[] = [];
   const seenRank = new Set<number>();
   for (const it of items) if (!seenRank.has(it.fi)) (seenRank.add(it.fi), ranked.push(files[it.fi].rel));
-  return { text: best.text, files: best.order.map((i) => files[i].rel), defs: lo - 1, engine, totalFiles: N, scan: scanned.stats, ranked };
+  const built: RepoMap = { text: best.text, files: best.order.map((i) => files[i].rel), defs: lo - 1, engine, totalFiles: N, scan: scanned.stats, ranked };
+  lastRank.set(workspace, { key: rankKey, map: built });
+  return built;
 }
 
 /**
@@ -869,7 +1004,6 @@ export function renderSignature(d: Pick<Def, 'kind' | 'text'>): string {
   return redactSecrets(t);
 }
 
-/** Clear the per-file cache (tests). */
 /** Secret-file families that are never mapped or indexed (shared with N2 / N3). */
 export function isSecretPath(rel: string): boolean {
   return SECRET_PATH(rel);
@@ -903,8 +1037,10 @@ export async function defsForFile(rel: string, text: string): Promise<{ defs: De
   return { defs: extractDefsRegex(lang, text), engine: 'regex' };
 }
 
+/** Clear the per-file cache (tests). */
 export function clearRepoMapCache(): void {
   cache.clear();
+  lastRank.clear();
 }
 
 // ------------------------------------------------------------ tool
@@ -931,13 +1067,13 @@ export const repoMapTool: ToolDef<{ focus?: string; tokens?: number }> = {
     type: 'object',
     properties: {
       focus: { type: 'string', description: 'e.g. "src/agent.ts, compactNow"' },
-      tokens: { type: 'integer', description: 'Token budget (default: agent.repoMapTokens or 1500, max 8000)' },
+      tokens: { type: 'integer', description: 'Token budget (default: agent.repoMapTokens or 1800, max 8000)' },
     },
   },
   title: (a) => `Repo map${a.focus ? ` (focus: ${a.focus})` : ''}`,
   async run(a, ctx) {
     const focus = String(a.focus ?? '').split(/[,\s]+/).filter(Boolean);
-    const tokens = Math.max(200, Math.min(Number(a.tokens) || coreSettings(ctx.config).repoMapTokens || 1500, 8000));
+    const tokens = Math.max(200, Math.min(Number(a.tokens) || coreSettings(ctx.config).repoMapTokens || DEFAULT_CORE_SETTINGS.repoMapTokens, 8000));
     const m = await buildRepoMap(ctx.workspace, { tokens, focusFiles: focus.filter((f) => /[./]/.test(f)), focusText: focus.join(' '), canRead: readableBy(ctx.policy), exclude: coreSettings(ctx.config).repoMapExclude, cacheDir: repoMapCacheDir(ctx.config)(ctx.workspace), maxFiles: coreSettings(ctx.config).repoMapMaxFiles });
     if (!m.text) return { output: 'No source definitions found in this workspace.' };
     return { output: `Repo map (${m.files.length} of ${m.totalFiles} source files, ${m.engine}; ⋮ = elided code):\n${m.text}` };

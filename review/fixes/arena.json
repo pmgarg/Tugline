@@ -1,0 +1,119 @@
+{
+  "F028": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arenaSpec.ts",
+      "src/core/eval/arenaStats.ts",
+      "src/core/eval/arena.ts",
+      "src/core/eval/arenaCommands.ts",
+      "src/core/eval/compare.ts",
+      "src/core/eval/external.ts",
+      "vscode/src/arenaModel.ts",
+      "vscode/src/arenaView.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/TESTING.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::F028 Wilson 95% interval: known values (0/10, 5/10, 10/10, 81/100) match the closed form",
+      "test/arena-arms.test.ts::F028 significance marking: non-overlapping intervals are significant",
+      "test/arena-arms.test.ts::F028 spec validation: each loosening",
+      "test/arena-arms.test.ts::F028 end to end: a model arm, a Tugline agent arm and an external agent arm, 4 trials each",
+      "test/arena-arms.test.ts::F028 CLI: --contestants and --trials with --json",
+      "test/arena-arms.test.ts::F028 VS Code arena view: the form becomes contestants, trials and agent arms",
+      "test/parity/parity.test.ts::bar: agents (not only models) as arena arms, with Wilson intervals in the arena report",
+      "test/arena-live.test.ts::N47 AC2: an external agent (Cline preset) is an arena contestant, sandboxed and metered",
+      "test/arena-arms.test.ts::F028 an arm whose every trial crashed is 0/4",
+      "test/arena-arms.test.ts::F028 end to end: a contestant that crashes in every trial",
+      "test/verify-function-2-scratch.test.ts::FAILING-PROBE F028"
+    ],
+    "note": "Contestant specs (arenaSpec.ts): {kind:model|agent|external}, validated by allow-list with a reason per refusal: agent arms take an existing profile or a model id plus agent.* behaviour keys (AGENT_ARM_KEYS; review stricter only), routing roles to existing profiles (approver refused), smallProfile, added/disabled skills (managed allowSkills re-applied to added dirs) and a permissionMode no looser than the arena's; permissions, shell, sandbox, hooks, mcpServers, profiles, approver, external, budgets/limits, safety keys and verifyCommands are refused; external arms are presets only (+pin). runArena: models/agents/contestants -> contestants (kinds model/agent/external), --trials 1..50 in trial-major order, each trial its own worktree/session (labels A1..), same mode and budget applied last to every arm, the arena's timeout caps an external arm's; external arms get an admission gate on the metering proxy (admitCall/settleCall, kind arena, --max-turns as a request cap, profile pricing); streams tagged by trial label; stop()/signal mark queued trials; arena journal (arena_start/arena_trial/arena_end). armStats/pairwise: passes/trials, Wilson (compare.wilson now z=1.959964, exact ends, [0,1] at n=0, RangeError for k>n), cost/tokens/time, significant only when 95% intervals do not overlap (conservative, documented as SIGNIFICANCE_RULE). Report section, arenaJson (--json, show --json), VS Code view via arenaModel.ts (planArenaStart re-checks experimental.arena at every start). Entry kind of an external CLI is now 'external' (was 'agent'). Parity bar V6 is a real test. Re-review (F028 weak): a crashed trial kept outcome 'unchecked' and armStats measured per arm, so an arm whose every trial crashed was 'not measured'. Now whether rates are measured is a property of the arena: armStats(entries, {measured}) (runArena passes whether the arena has a check: --check or one planChecks finds in the user's tree, or any decided trial; default: any trial of any arm was decided), every trial is in N and only passes count; and a trial that crashed before the check could judge it gets outcome 'fail' with a checkNote when the arena has a check. 'Not measured' only when the arena has no check at all. Tested by armStats (0/4 vs 4/4 significant, all-crashed 0/N with a check, nothing measured without one) and end to end (an external arm the gate refuses in all 4 trials: 0/4, significantly below a 4/4 model arm)."
+  },
+  "T390": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts",
+      "src/core/eval/arenaSpec.ts",
+      "src/core/eval/arenaCommands.ts",
+      "src/core/eval/runner.ts"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T390 a managed lockedProfile model cannot be bypassed"
+    ],
+    "note": "lockedModelRefusal: a model id that is not a profile and differs from the managed lockedProfile.model is refused (runArena before anything runs, spec validation, the --suite path); profileFor also forces the other locked fields onto the profile it builds; runEval re-applies lockedProfile to every profile after an arm's own overrides (eval/runner.ts, the shared eval harness the arena --suite path uses)."
+  },
+  "T391": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts",
+      "src/core/eval/external.ts",
+      "src/core/llm/admission.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/team/external.ts",
+      "test/arena-arms.test.ts",
+      "test/core-fixes.test.ts",
+      "test/verify-sec3-scratch.test.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T391 an external contestant",
+      "test/arena-arms.test.ts::T462 an external contestant",
+      "test/arena-arms.test.ts::T462 the metering proxy fails closed",
+      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391",
+      "test/arena-arms.test.ts::T391 round 3: an external contestant",
+      "test/core-fixes.test.ts::T391 round 3: the run budget counts what in-flight calls hold",
+      "test/verify-sec3-scratch.test.ts::FIXED T391: an external contestant",
+      "test/arena-arms.test.ts::T391 round 4: an external contestant",
+      "test/arena-arms.test.ts::T391 round 4: the metering proxy settles each request",
+      "test/verify-sec4-scratch.test.ts::FIXED T391"
+    ],
+    "note": "runExternal takes an optional gate (admit/settle/prepare) for its metering proxy; the arena passes externalGate: admitCall under an AdmissionScope (kind arena, role = the contestant, run = the arm's maxTokens/maxCostUsd with its own spend), --max-turns as a cap on admitted model requests, settleCall writes the ledger line; a refused call is a 429 never forwarded and the entry stops with 'budget'. round 2 (v18-security-2): only chat-style paths were admitted, while embeddings, rerank and Ollama's native API were forwarded unmetered; T462 classifies every path and admits every billed one. round 3 (v18-security-3): admitCall checked scope.run against spent() only, which moves at settle, so N concurrent calls were each admitted against the same unspent budget (5 of 5 ~400-token calls under 1000). The run now holds reservations like the pools do: each admitted call's worst case (prompt estimate + output limit) is added to the run's in-flight total (run.held, one stable object per Agent since its scope is rebuilt per call; otherwise a WeakMap on the run object), checked as spent + held + this call, and released in settleCall; the refusal says what calls in flight hold. The metering proxies (arena externalGate, team external member) take the output limit from requestOutputTokens: the request's own max_tokens / max_completion_tokens / max_output_tokens / Ollama options.num_predict (not cut to the profile's: the upstream may honour more), else the profile's maxOutputTokens, else 8192; clamped to [1, 1e6], an unreadable or 'until full' limit counts as the most. End to end: a fake external CLI sends 5 parallel max_tokens-400 calls to a slow endpoint under --budget-tokens 1000: 2 admitted and forwarded, 3 answered 429 (5 of 5 without the run reservation). Known limit: the proxy pairs settles with tickets FIFO, so out-of-order completions swap reservations between in-flight calls (the totals are right once all settle). round 4 (v18-security-4): the known limit was a real overrun. Root cause: the metering proxy's gate interface had no per-call identity (admit returned only a refusal, settle got only usage), so both gates (arena externalGate and the team external member) kept their tickets in an array and settled them first-in-first-out: a small call started after a large one finished first and released the LARGE call's reservation, and a second large call was admitted while the first was in flight (3 calls forwarded, 1870 tokens under a 1000-token budget). ProxyGate.admit now returns the admitted call's own AdmittedCall, whose settle the proxy calls exactly once (once-guard) for THAT request whatever ends it (response end, upstream error, redirect, a response cut off: billed as estimated); both gates close over their own ticket, so no ordering is assumed anywhere. Tests: an arena run with mixed sizes and out-of-order completion (A 700 slow, B and B2 20 that finish first, C 700 refused while A is in flight, ledger lines 20/20/700), and the proxy pairing each settle with its own request when responses end in reverse order."
+  },
+  "T392": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts",
+      "src/core/eval/external.ts"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T392 stopping an arena stops every contestant"
+    ],
+    "note": "The worker checks the signal and the slot's stopped flag before starting a trial (a skipped trial is 'aborted', 'stopped before it started'); control.stop marks every matching slot (queued ones too); a run whose worktree was being made when the stop came never starts the agent; external.ts kills a process whose signal fired before the spawn."
+  },
+  "T393": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T393 an external contestant is priced like the others"
+    ],
+    "note": "The external gate prices every settled call with costOf(usage, profile) (the profile's pricing, as for our agents); entry.costUsd, the record's stats.costUsd and the ledger line use it."
+  },
+  "T394": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T394 an external contestant"
+    ],
+    "note": "The external contestant's mkdtemp state dir is removed in a finally after runExternal returns or throws."
+  },
+  "T462": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/external.ts",
+      "test/arena-arms.test.ts",
+      "test/verify-security-2-scratch.test.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/arena-arms.test.ts::T462 an external contestant",
+      "test/arena-arms.test.ts::T462 the metering proxy fails closed",
+      "test/verify-security-2-scratch.test.ts::FIXED (T462) T391"
+    ],
+    "note": "the metering proxy classifies every forwarded path (proxyCallKind): generate (chat/completions, completions, responses, messages, Ollama /api/chat and /api/generate), embed (embeddings, rerank, Ollama /api/embed and /api/embeddings) and free (the model list and info, /props, /health, the base path); anything else is refused (400), so a path added to MODEL_API_PATHS later fails closed. Generate and embed requests are admitted at the gate (an embedding as its input text with max_tokens 1) and settled to the ledger: an embedding's usage has no output tokens, so it is priced per input token (the profile's input price), else counted; usage is also read from Ollama's prompt_eval_count/eval_count and Cohere-style billed_units. A free request may not carry more than 4 KiB of body. The tests fail on the old code (with a refusing gate /v1/embeddings and /v1/rerank were forwarded with 200; no ledger line)."
+  }
+}

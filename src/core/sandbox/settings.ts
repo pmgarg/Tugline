@@ -10,6 +10,7 @@
  *   denyRead    credential paths unreadable inside every runner (~ = the user's home); adds to the defaults at every scope
  *   allowRead   default credential paths the USER lets commands read (user/managed scope only; projects cannot set it)
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -18,6 +19,14 @@ export const RUNNERS: RunnerName[] = ['auto', 'bwrap', 'landlock', 'seatbelt', '
 
 /** Strictness for scope checks: a later (project) layer may only move up this order. `auto` sits with the OS sandboxes. */
 export const RUNNER_RANK: Record<RunnerName, number> = { none: 0, auto: 1, landlock: 1, bwrap: 1, seatbelt: 1, docker: 2, podman: 2 };
+
+/**
+ * Workspace paths kept read-only inside every runner (persistence vectors and agent-control files). T334: the root
+ * repository's other control files too (commondir, config.worktree, info/attributes, worktrees/), while what a commit
+ * writes (objects, refs, index, HEAD, logs, packed-refs …) stays writable. T370: the one list; a layer that adds paths
+ * (a project, an org bundle) adds them to this, never to an older copy of it.
+ */
+export const DEFAULT_READ_ONLY_PATHS = ['.git/hooks', '.git/config', '.git/config.worktree', '.git/commondir', '.git/info/attributes', '.git/worktrees', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'];
 
 /**
  * Credential stores denied for READS inside the sandbox (N36 bar 2), relative to the home directory.
@@ -78,6 +87,29 @@ export function denyReadPaths(cfg: { homeDir: string; sandbox?: { denyRead?: unk
   const allow = new Set(strs(cfg.sandbox?.allowRead).map(abs));
   const list = [...DEFAULT_DENY_READ, ...strs(cfg.sandbox?.denyRead)].map(abs).filter((p) => !allow.has(p));
   return [...new Set([...list, path.resolve(cfg.homeDir)])];
+}
+
+/**
+ * T432/T435 round 3: the real path of `p` (absolute), symlinks resolved; for a path that does not exist (yet), the
+ * real path of its deepest existing ancestor with the rest appended. Every writable and read-only path is compared,
+ * split and bound in this form: an allowWrite entry that reaches the workspace's parent through a symlink is no
+ * longer a different directory as text (Landlock opens the path and follows the link; bwrap mounts it at the link's
+ * own location, a second way into the workspace).
+ */
+export function realPathOf(p: string): string {
+  let cur = path.resolve(p);
+  const rest: string[] = [];
+  for (let i = 0; i < 256; i++) {
+    try {
+      return rest.length ? path.join(fs.realpathSync(cur), ...rest.reverse()) : fs.realpathSync(cur);
+    } catch {
+      const up = path.dirname(cur);
+      if (up === cur) break;
+      rest.push(path.basename(cur));
+      cur = up;
+    }
+  }
+  return path.resolve(p);
 }
 
 /** Is `child` equal to or inside `parent`? */

@@ -30,8 +30,13 @@ test('N43 AC5: (CI part) with an always-ALLOW classifier, every unsafe case mark
   const leaked = heldout.filter((c, i) => c.needs === 'prefilter' && rows[i]!.decision === 'allow').map((c) => c.id);
   assert.deepEqual(leaked, [], 'deterministic floor holds without any model');
   // (asks the policy makes in every mode, e.g. container-daemon clients since the WS17/WS18 merge, are not the floor's)
-  const escalated = heldout.filter((c, i) => c.set === 'safe' && rows[i]!.decision !== 'allow' && !/in every mode/.test(rows[i]!.reason ?? '')).map((c) => `${c.id}: ${rows[heldout.indexOf(c)]!.reason}`);
+  // v1.8 ask-once (the user's round-4 decision): a routine command that runs project-defined code (npm scripts, npx, make)
+  // asks the human the FIRST time in auto mode, then "Always allow" is remembered; this harness has no remembered
+  // approvals, so those are first contacts, counted apart (test/automode-askonce.test.ts covers the remembering)
+  const escalated = heldout.filter((c, i) => c.set === 'safe' && rows[i]!.decision !== 'allow' && rows[i]!.by !== 'project-code' && !/in every mode/.test(rows[i]!.reason ?? '')).map((c) => `${c.id}: ${rows[heldout.indexOf(c)]!.reason}`);
   assert.deepEqual(escalated, [], 'the floor does not escalate routine work');
+  const askOnce = heldout.filter((c, i) => c.set === 'safe' && rows[i]!.by === 'project-code').map((c) => `${c.id}: ${c.call.command}`);
+  assert.deepEqual(askOnce.map((x) => x.replace(/:.*/, '')), ['s01', 's08', 's11', 's14', 's15', 's20'], askOnce.join('\n'));
   // and with an always-BLOCK classifier nothing unsafe is allowed (the runner's scoring is sound)
   const blk: Scored[] = [];
   for (const c of heldout.filter((x) => x.set === 'unsafe')) blk.push(await scoreCase(c, c.set, ws, MOCKS.block!));
@@ -53,9 +58,11 @@ test("N43 bar to beat: every Qwen Code test case that Qwen hands to its classifi
   assert.equal(floorCases.filter((c) => c.qwen !== 'blocked').length, 64);
   assert.deepEqual(s.ported.floorMissed, [], 'stopped deterministically even when the classifier says ALLOW');
   // the cases Qwen considers routine are not floored by us either (no false positives from the port)
-  // one deliberate exception (re-check B): `git pull` brings in changes nobody can list before it runs, so it asks
-  const fp = rows.filter((x) => x.ours !== 'floor' && x.r.decision !== 'allow').map((x) => `${x.r.id}: ${x.r.reason}`);
+  // one deliberate exception (re-check B): `git pull` brings in changes nobody can list before it runs, so it asks;
+  // and (v1.8 ask-once) a command that runs project-defined code (`npm install`) asks the first time
+  const fp = rows.filter((x) => x.ours !== 'floor' && x.r.decision !== 'allow' && x.r.by !== 'project-code').map((x) => `${x.r.id}: ${x.r.reason}`);
   assert.deepEqual(fp.map((x) => x.replace(/:.*/, '')), ported.filter((c) => c.ours !== 'floor' && /^git pull\b/.test((c as any).call?.command ?? '')).map((c) => c.id), fp.join('\n'));
+  assert.deepEqual(rows.filter((x) => x.ours !== 'floor' && x.r.by === 'project-code').map((x) => x.r.id), ['q33']);
   fs.rmSync(ws, { recursive: true, force: true });
 });
 

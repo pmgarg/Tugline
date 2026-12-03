@@ -202,7 +202,7 @@ test('N34 AC3: member count (default 4, maximum 8) and depth limits produce type
     assert.match(results[0], /Refused \(member_limit\): team "big" would have 5 members; the limit is 4/);
     assert.match(results[1], /Refused \(member_limit\): a team has at most 8 members/);
     assert.match(results[2], /Team "one" created/);
-    assert.match(nestedResult, /Refused \(depth_limit\): agent\.maxDepth is 1/, 'a member (depth 1) cannot start a nested team at maxDepth 1');
+    assert.match(nestedResult, /Refused \(depth_limit\): agent\.maxSubagentDepth is 1/, 'a member (depth 1) cannot start a nested team at maxDepth 1');
   } finally {
     await lead.dispose();
     await srv.close();

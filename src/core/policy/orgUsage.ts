@@ -119,6 +119,31 @@ function refreshIfStale(cfg: HarnessConfig, u: OrgUsagePolicy): void {
   refreshing.set(key, p);
 }
 
+/** How long a call waits for the org answer of a new day before the check fails closed (T127). */
+export const ORG_PREPARE_WAIT_MS = 5000;
+
+/**
+ * T127: awaited before the synchronous per-request check (llm/admission.ts `prepare`). Under `usage.failClosed`, when
+ * the last answer is for an earlier day (the session ran past local midnight) or there is none yet, wait for the
+ * refresh in flight, or start one, bounded by ORG_PREPARE_WAIT_MS, so the first call of the day is not refused only
+ * because the date changed while the server is up. A server that does not answer in time still fails closed.
+ */
+export async function prepareOrgQuota(cfg: HarnessConfig): Promise<void> {
+  const u = orgUsagePolicy(cfg);
+  if (!u?.failClosed) return;
+  const key = `${cfg.homeDir}\0${u.url}`;
+  const st = states.get(key);
+  if (st?.answer && st.answer.date === localDate()) return;
+  let p = refreshing.get(key);
+  if (!p) {
+    p = syncOrgUsage(cfg).finally(() => refreshing.delete(key));
+    refreshing.set(key, p);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([p.catch(() => undefined), new Promise<void>((r) => (timer = setTimeout(r, ORG_PREPARE_WAIT_MS)))]);
+  clearTimeout(timer);
+}
+
 /**
  * The org-quota decision for one call from the last known answer (synchronous, so it can run in the
  * per-request admission point, llm/admission.ts). `held` = what other in-flight calls of this home reserved.
@@ -130,7 +155,8 @@ export function orgQuotaCheck(cfg: HarnessConfig, next: { tokens: number; costUs
   refreshIfStale(cfg, u);
   const st = states.get(`${cfg.homeDir}\0${u.url}`);
   if (!st?.answer || st.answer.date !== localDate()) {
-    if (u.failClosed && st && !st.answer) return `Stopped before ${when}: the company usage server (${u.url}) could not be reached (${st.lastError ?? 'no answer'}) and the managed policy requires it (usage.failClosed).`;
+    // no answer at all, or only an answer for an earlier day (quota figures from yesterday say nothing about today)
+    if (u.failClosed && st) return `Stopped before ${when}: the company usage server (${u.url}) could not be reached (${st.lastError ?? (st.answer ? `its last answer is for ${st.answer.date}` : 'no answer')}) and the managed policy requires it (usage.failClosed).`;
     return undefined;
   }
   const q = st.answer.quota;

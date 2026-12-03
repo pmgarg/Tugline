@@ -198,6 +198,8 @@ class TuglineClient:
         self._t = transport
         self._next = 1
         self._results: Dict[int, Dict[str, Any]] = {}
+        # ids of our own replies to server requests: their responses are dropped, not kept forever
+        self._ignore: set = set()
         self.on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None
         self.on_permission: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
         self.on_ask: Optional[Callable[[str, Optional[List[str]]], str]] = None
@@ -225,10 +227,16 @@ class TuglineClient:
         self._t.send(json.dumps(msg))
         return mid
 
+    def _reply(self, method: str, params: Any) -> None:
+        self._ignore.add(self._send(method, params))
+
     def _dispatch(self, msg: Dict[str, Any]) -> None:
         if "method" not in msg:
             if isinstance(msg.get("id"), int):
-                self._results[msg["id"]] = msg
+                if msg["id"] in self._ignore:
+                    self._ignore.discard(msg["id"])
+                else:
+                    self._results[msg["id"]] = msg
             return
         m, p = msg["method"], msg.get("params") or {}
         if m == "session/event":
@@ -241,7 +249,7 @@ class TuglineClient:
                     answer = self.on_permission(p.get("request")) or answer
                 except Exception as e:  # never approve on error
                     answer = {"decision": "deny", "feedback": f"approval handler failed: {e}"}
-            self._send("session/permissionReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), **answer})
+            self._reply("session/permissionReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), **answer})
         elif m == "session/ask":
             text = ""
             if self.on_ask:
@@ -249,11 +257,11 @@ class TuglineClient:
                     text = self.on_ask(p.get("question"), p.get("options")) or ""
                 except Exception:
                     text = ""
-            self._send("session/askReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "answer": text})
+            self._reply("session/askReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "answer": text})
         elif m == "session/plan":
-            self._send("session/planReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "approved": False})
+            self._reply("session/planReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "approved": False})
         elif m == "session/elicit":
-            self._send("session/elicitReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "action": "decline"})
+            self._reply("session/elicitReply", {"sessionId": p.get("sessionId"), "requestId": p.get("requestId"), "action": "decline"})
 
     def request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
         """Send a request and process notifications until its response arrives."""

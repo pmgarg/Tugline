@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import type { HarnessConfig } from '../config.js';
 import path from 'node:path';
 import { ToolError, type ToolContext, type ToolDef } from './types.js';
-import { capOutput } from '../util/text.js';
+import { capOutput, registerKnownSecret } from '../util/text.js';
 import { isInside, realResolve } from '../permissions/policy.js';
 import { coreSettings } from '../context/settings.js';
 import { JOB_TOOL_NAMES, startJob } from '../jobs/manager.js';
@@ -67,12 +67,42 @@ export function splitArgs(cmd: string): string[] {
 const GIT_FORBIDDEN_OPT = /^(-c|-C|-O|--config-env|--exec-path|--git-dir|--work-tree|--namespace|--super-prefix|--upload-pack|--receive-pack|--exec|--output|--open-files-in-pager|--ext-diff|--textconv|--template|--separate-git-dir|-o)(=|$)|^-c.|^-O./;
 
 /**
+ * Subcommands where a short `-C` / `-o` is an ordinary option of that command, not the global "run in another
+ * directory" / "write the output here": `commit -C <commit>`, `blame -C`, `log|diff|show -C` (detect copies),
+ * `branch|switch -C` (reset a branch), `grep -o` (only matching), `ls-files -o` (others), `commit -o` (only).
+ * Everywhere else they stay refused (`format-patch -o dir`, `archive -o file` write where they are told).
+ */
+const GIT_SAFE_SHORT: Record<string, string[]> = {
+  commit: ['-C', '-o'],
+  blame: ['-C'],
+  log: ['-C'],
+  diff: ['-C'],
+  show: ['-C'],
+  branch: ['-C'],
+  switch: ['-C'],
+  grep: ['-o'],
+  'ls-files': ['-o'],
+};
+
+/**
+ * `git -C <dir>` is fine when <dir> stays below the working directory (relative, no `..`, no `~`, no variables) and,
+ * T319, when its REAL path (symlinks followed) is still inside the working directory and the workspace: a link
+ * `link -> /home/me/other-repo` in the workspace spells "inside" but is not.
+ */
+function gitDirInside(dir: string | undefined, where?: { cwd: string; workspace?: string }): boolean {
+  if (!dir || path.isAbsolute(dir) || /^[~-]/.test(dir) || dir.split(/[\\/]/).includes('..') || /[$`]/.test(dir)) return false;
+  if (!where) return true;
+  const real = realResolve(path.resolve(where.cwd, dir));
+  return isInside(real, realResolve(where.cwd)) && (where.workspace === undefined || isInside(real, realResolve(where.workspace)));
+}
+
+/**
  * S17 allowlist checks. Throws ToolError with a teaching message on refusal.
  * This bounds accidents and shell injection; it is not a sandbox against an
  * adversarial model (an allowlisted interpreter can run a script the agent
  * wrote). Use shell.sandbox = "docker" for that.
  */
-export function checkAllowlisted(command: string, allowlist: string[]): string[] {
+export function checkAllowlisted(command: string, allowlist: string[], where?: { cwd: string; workspace?: string }): string[] {
   for (const meta of SHELL_METACHARACTERS) {
     if (command.includes(meta)) throw new ToolError(`'${meta === '\n' ? '\\n' : meta}' has no meaning here: commands run without a shell (allowlist mode). Run one program per call.`);
   }
@@ -97,9 +127,25 @@ export function checkAllowlisted(command: string, allowlist: string[]): string[]
   }
   if (['npx', 'pnpx', 'bunx', 'uvx'].includes(program) && args.some((a) => /^(-c|--call)(=|$)/.test(a))) throw new ToolError(`${program} -c is refused: it runs an arbitrary shell command.`);
   if (program === 'git') {
-    const bad = args.find((a) => GIT_FORBIDDEN_OPT.test(a));
+    // global options come before the subcommand: `-C <dir>` is allowed for a directory inside the working directory;
+    // `-c` (which can run code), `--git-dir`, `--work-tree` … stay refused wherever they appear
+    let k = 0;
+    let dirs = 0;
+    while (k < args.length && args[k]!.startsWith('-')) {
+      if (args[k] === '-C') {
+        // T319 round 3: git resolves each later relative -C against the previous one; one -C is all that is checked
+        if (++dirs > 1) throw new ToolError(`git option '-C' given more than once; each later -C is resolved against the previous one, which this check does not follow. Use a single -C <dir>. Refused`);
+        if (!gitDirInside(args[k + 1], where)) throw new ToolError(`git option '-C ${args[k + 1] ?? ''}' can reach outside the workspace; only a relative directory inside it is allowed. Refused`);
+        k += 2;
+        continue;
+      }
+      if (GIT_FORBIDDEN_OPT.test(args[k]!)) throw new ToolError(`git option '${args[k]}' can execute programs or reach outside the workspace; refused`);
+      k++;
+    }
+    const sub = args[k] ?? '';
+    const safeShort = GIT_SAFE_SHORT[sub] ?? [];
+    const bad = args.slice(k + 1).find((a) => GIT_FORBIDDEN_OPT.test(a) && !safeShort.includes(a));
     if (bad) throw new ToolError(`git option '${bad}' can execute programs or reach outside the workspace; refused`);
-    const sub = args.find((a) => !a.startsWith('-')) ?? '';
     if (!GIT_SUBCOMMANDS.includes(sub)) throw new ToolError(`git ${sub || '(none)'} is refused in allowlist mode. Allowed: ${GIT_SUBCOMMANDS.join(', ')}. (The agent may change the repository; it may not publish it.)`);
   }
   return argv;
@@ -108,12 +154,26 @@ export function checkAllowlisted(command: string, allowlist: string[]): string[]
 export interface ExecResult {
   exitCode: number | null;
   output: string;
+  /** internal: bwrap failed creating a mount point before the command started (retried once by execCommand) */
+  bwrapSetupRace?: boolean;
   timedOut: boolean;
   durationMs: number;
 }
 
 /** Environment variable names that look like credentials. */
 export const SECRET_ENV_NAME = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|PRIVATE|AUTH|COOKIE|SESSION|DATABASE_URL|_DSN$|CONNECTION_STRING|CONN_STR|WEBHOOK)/i;
+
+/**
+ * npm exposes its whole config as npm_config_* variables, including _auth, _authToken, //registry/:_authToken and
+ * proxy passwords. Only these harmless ones are kept (T104); everything else npm_config_* is dropped.
+ */
+const NPM_CONFIG_ALLOW = new Set(['cache', 'prefix', 'loglevel', 'user_agent', 'registry', 'node_gyp', 'local_prefix', 'globalconfig', 'userconfig', 'progress', 'fund', 'audit', 'update_notifier', 'color', 'init_module', 'engine_strict', 'legacy_peer_deps']);
+export function keepNpmConfig(name: string, value: string | undefined): boolean {
+  const m = /^npm_config_(.+)$/i.exec(name);
+  if (!m) return true;
+  if (!NPM_CONFIG_ALLOW.has(m[1].toLowerCase())) return false;
+  return !(value && USERINFO.test(value)); // a registry URL with user:pass@
+}
 
 /** Secret values to strip wherever they appear (set once by the agent from its config). */
 const secretValues: string[] = [];
@@ -123,7 +183,10 @@ export function knownSecretValues(): string[] {
 }
 
 export function registerSecretValues(vals: (string | undefined)[]): void {
-  for (const v of vals) if (v && v.length >= 8 && !secretValues.includes(v)) secretValues.push(v);
+  for (const v of vals) {
+    if (v && v.length >= 8 && !secretValues.includes(v)) secretValues.push(v);
+    registerKnownSecret(v);
+  }
 }
 
 /** Git config keys passed through the environment that carry credentials (G3). */
@@ -169,6 +232,7 @@ export function scrubGitConfigEnv(env: NodeJS.ProcessEnv): void {
 export function scrubbedEnv(scrub: string[], base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const k of scrub) delete env[k];
+  for (const k of Object.keys(env)) if (!keepNpmConfig(k, env[k])) delete env[k];
   // GIT_CONFIG_KEY_<n> holds a config key NAME (paired with GIT_CONFIG_COUNT/VALUE_<n>); removing it alone makes every git call fail.
   for (const k of Object.keys(env)) if (SECRET_ENV_NAME.test(k) && !k.startsWith('npm_config_') && !/^GIT_CONFIG_KEY_\d+$/.test(k)) delete env[k];
   const values = new Set(secretValues.filter((v) => v && v.length >= 8));
@@ -197,6 +261,11 @@ export interface SpawnSpec {
   ptyInner?: { file: string; args: string[] };
   /** N36 review finding 9: the per-command container this spawn starts, killed on timeout or abort */
   container?: { engine: string; name: string };
+  /**
+   * T171: called once when the spawned process has ended, with its output; the wrapper that set it cleans up (the
+   * sandbox removes the placeholders it created) and may return a note to append to the output.
+   */
+  onExit?: (output?: string) => string | undefined | void;
 }
 export type CommandWrap = (spec: SpawnSpec) => SpawnSpec;
 /** Factories return a wrapper for this config, or undefined to leave commands unchanged (SPEC S0.7). */
@@ -224,8 +293,12 @@ export interface ContainerSandbox {
   engine?: 'docker' | 'podman';
   /** N36: absolute paths under mountRoot mounted read-only over the writable workspace (protected and agent-control paths) */
   readOnly?: string[];
+  /** Final review (T473): read-only paths missing in the workspace, mounted as read-only placeholders (as bwrap does). */
+  placeholders?: { path: string; kind: 'file' | 'dir' }[];
   /** N36: the whole workspace read-only (sandbox.filesystem) */
   readOnlyWorkspace?: boolean;
+  /** v1.8 T432: with a read-only workspace, paths under mountRoot mounted writable again (an agent's write scope) */
+  writable?: string[];
 }
 
 /**
@@ -242,7 +315,7 @@ export function expectedRunnerFor(cfg: HarnessConfig): { runner: string; refusin
 }
 
 /** N36: the sandbox module supplies the read-only paths for container runs (a seam: shell.ts must not import it). */
-let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean }) | undefined;
+let containerReadOnly: ((cfg: HarnessConfig, root: string) => { readOnly: string[]; readOnlyWorkspace: boolean; writable?: string[]; placeholders?: { path: string; kind: 'file' | 'dir' }[] }) | undefined;
 export function setContainerReadOnlyHook(f: typeof containerReadOnly): void {
   containerReadOnly = f;
 }
@@ -252,7 +325,7 @@ export function containerSandboxFor(cfg: HarnessConfig, workspace: string): Cont
   const runner = requestedRunner(cfg);
   if (runner !== 'docker' && runner !== 'podman') return null;
   const ro = containerReadOnly?.(cfg, workspace) ?? { readOnly: [], readOnlyWorkspace: false };
-  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace };
+  return { image: cfg.shell.dockerImage, network: cfg.shell.dockerNetwork, mountRoot: workspace, engine: runner, readOnly: ro.readOnly, readOnlyWorkspace: ro.readOnlyWorkspace, ...(ro.writable ? { writable: ro.writable } : {}), ...(ro.placeholders?.length ? { placeholders: ro.placeholders } : {}) };
 }
 
 /**
@@ -326,10 +399,30 @@ export function containerRunArgs(sb: ContainerSandbox, cwd: string, inner: strin
   // rootless podman: the user's files stay the user's (keep-id is refused by rootful podman)
   if (engine === 'podman' && typeof process.getuid === 'function' && process.getuid() !== 0) args.push('--userns=keep-id');
   args.push('-v', `${root}:/workspace${sb.readOnlyWorkspace ? ':ro' : ''}`);
+  // v1.8 T432: an agent's write scope inside the read-only workspace (the engine orders mounts by depth, so the
+  // read-only protected paths below still cover their part of it; one that IS a protected path stays read-only)
+  const inRoot = (r: string): string | undefined => {
+    const rr = path.relative(root, r).split(path.sep).join('/');
+    return !rr || rr.startsWith('..') || path.isAbsolute(rr) ? undefined : rr;
+  };
+  if (sb.readOnlyWorkspace) for (const w of sb.writable ?? []) {
+    const rr = inRoot(w);
+    if (rr && !(sb.readOnly ?? []).includes(w)) args.push('-v', `${w}:/workspace/${rr}`);
+  }
+  const ph = new Set((sb.placeholders ?? []).map((p) => p.path));
   for (const r of sb.readOnly ?? []) {
     const rr = path.relative(root, r).split(path.sep).join('/');
-    if (!rr || rr.startsWith('..') || path.isAbsolute(rr)) continue;
+    if (!rr || rr.startsWith('..') || path.isAbsolute(rr) || ph.has(r)) continue;
     args.push('-v', `${r}:/workspace/${rr}:ro`);
+  }
+  // final review (T473): a read-only path that does not exist yet is covered by a read-only placeholder (an empty file
+  // from /dev/null, an empty read-only tmpfs), so the command cannot create it (a bind of a missing source would make
+  // the engine create a directory there instead)
+  for (const p of sb.placeholders ?? []) {
+    const rr = inRoot(p.path);
+    if (!rr) continue;
+    if (p.kind === 'file') args.push('-v', `/dev/null:/workspace/${rr}:ro`);
+    else args.push('--tmpfs', `/workspace/${rr}:ro`);
   }
   args.push('-w', workdir, sb.image, ...inner);
   return { file: engine, args };
@@ -417,7 +510,25 @@ export function ptySpec(spec: SpawnSpec): SpawnSpec {
 
 export { platformSpawnArgs } from '../util/procs.js';
 
-export function execCommand(opts: {
+/**
+ * A host unix socket can disappear between the sandbox's snapshot of them (T590's masks) and bwrap mounting over it;
+ * bwrap then cannot create the mount point in a read-only directory and exits before running anything. That one setup
+ * failure is retried once with a fresh spec (a new snapshot); the command had not started, so nothing runs twice.
+ */
+const BWRAP_SETUP_RACE = /^bwrap: Can't create file at [^\n]+: (?:Read-only file system|No such file or directory)\n?$/;
+export async function execCommand(opts: ExecOptions): Promise<ExecResult> {
+  const r = await execOnce(opts);
+  if (r.bwrapSetupRace && !opts.signal?.aborted) {
+    const { bwrapSetupRace: _, ...again } = await execOnce(opts);
+    return again;
+  }
+  const { bwrapSetupRace: _, ...res } = r;
+  return res;
+}
+
+type ExecOptions = Parameters<typeof execOnce>[0];
+
+function execOnce(opts: {
   argv?: string[];
   shellCommand?: string;
   cwd: string;
@@ -438,7 +549,10 @@ export function execCommand(opts: {
   const built = buildSpawnSpec(opts);
   opts.onSpawn?.(built);
   const { file, args, env, cwd } = built;
-  if (opts.signal?.aborted) return Promise.resolve({ exitCode: null, output: 'cancelled before start', timedOut: false, durationMs: 0 });
+  if (opts.signal?.aborted) {
+    built.onExit?.('');
+    return Promise.resolve({ exitCode: null, output: 'cancelled before start', timedOut: false, durationMs: 0 });
+  }
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
@@ -467,15 +581,25 @@ export function execCommand(opts: {
     child.stderr.on('data', (d) => {
       if (out.length < cap) out += d.toString();
     });
+    const ended = (output: string): string => {
+      let note: string | undefined;
+      try {
+        note = built.onExit?.(output) || undefined;
+      } catch {
+        /* cleanup never breaks the result */
+      }
+      return note ? `${output.replace(/\n?$/, '\n')}${note}\n` : output;
+    };
     child.on('error', (e) => {
       clearTimeout(timer);
-      resolve({ exitCode: 127, output: `failed to start: ${e.message}`, timedOut: false, durationMs: Date.now() - started });
+      resolve({ exitCode: 127, output: ended(`failed to start: ${e.message}`), timedOut: false, durationMs: Date.now() - started });
     });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
       if (built.container) liveContainers.delete(built.container.name);
       opts.signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode: code ?? (sig ? 128 : null), output: out, timedOut, durationMs: Date.now() - started });
+      const setupRace = code === 1 && built.file.endsWith('bwrap') && BWRAP_SETUP_RACE.test(out);
+      resolve({ exitCode: code ?? (sig ? 128 : null), output: ended(out), timedOut, durationMs: Date.now() - started, ...(setupRace ? { bwrapSetupRace: true } : {}) });
     });
   });
 }
@@ -559,11 +683,12 @@ export const bashTool: ToolDef<BashArgs> = {
     const env = scrubbedEnv(sh.scrubEnv);
     const sandbox = containerSandboxFor(ctx.config, ctx.workspace);
     const wrap = commandWrapperFor(ctx.config);
-    const argv = sh.mode === 'allowlist' ? checkAllowlisted(command, sh.allowlist) : undefined;
+    const argv = sh.mode === 'allowlist' ? checkAllowlisted(command, sh.allowlist, { cwd, workspace: ctx.workspace }) : undefined;
     if (a.run_in_background) {
       if (!coreSettings(ctx.config).backgroundJobs) throw new ToolError('background jobs are disabled (agent.backgroundJobs is false). Run the command in the foreground with a timeout instead.');
       const spec = buildSpawnSpec({ argv, shellCommand: argv ? undefined : command, cwd, env, sandbox, wrap });
       const job = startJob({ ...spec, command, sessionId: ctx.sessionId, homeDir: ctx.config.homeDir, persist: !!a.persist });
+      if (spec.onExit) job.onEnd.push(() => void spec.onExit?.('')); // T171: the sandbox's placeholders go when the job ends
       ctx.emit({ type: 'job', jobId: job.id, phase: 'start', command });
       job.onEnd.push((j) => ctx.emit({ type: 'job', jobId: j.id, phase: 'end', command: j.command, exitCode: j.exitCode ?? null, text: j.status }));
       return {
@@ -582,7 +707,12 @@ export const bashTool: ToolDef<BashArgs> = {
       try {
         const spec = buildSpawnSpec(spawnOpts);
         onSpawn(spec);
-        res = await ctx.host.runCommand({ ...spec, command, timeoutMs, signal: ctx.signal });
+        try {
+          res = await ctx.host.runCommand({ ...spec, command, timeoutMs, signal: ctx.signal });
+        } finally {
+          const note = spec.onExit?.(res?.output ?? '');
+          if (res && note) res = { ...res, output: `${res.output.replace(/\n?$/, '\n')}${note}\n` };
+        }
       } catch (e) {
         throw new ToolError(`the ${ctx.host.kind} host failed to run the command (${(e as Error).message}); it was not run again. Check the result before retrying.`);
       }
@@ -595,11 +725,34 @@ export const bashTool: ToolDef<BashArgs> = {
     const where = cwd !== realResolve(ctx.workspace) && cwd !== ctx.workspace ? ` (in ${path.relative(ctx.workspace, cwd) || '.'})` : '';
     return {
       output: `$ ${command}${where}\n${body}\n[${status}, ${(res.durationMs / 1000).toFixed(1)}s]`,
-      isError: false, // a failing command is evidence, not a tool error (S17)
+      isError: false, // a failing command is evidence, not a tool error (S17)...
+      failed: res.timedOut || (res.exitCode !== 0 && !isQueryNoMatch(command, res.exitCode)), // ...but it still counts toward the error streak (T003)
       meta: { command, exitCode: res.timedOut ? null : res.exitCode, timedOut: res.timedOut, durationMs: res.durationMs, sandbox: ranUnder, sandboxExpected: expectedRunnerFor(ctx.config) },
     };
   },
 };
+
+const QUERY_PROGS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'diff', 'cmp', 'test', '[', '[[']);
+
+/**
+ * T003: exit status 1 from a query program means "no match" / "different" / "false", an answer rather than a failure,
+ * so it does not count toward the error streak. Only a single command (or a pipeline whose last stage is the query)
+ * qualifies: anything chained with ; && || or a newline is judged as a failure. Other statuses (2 = real error) still count.
+ */
+export function isQueryNoMatch(command: string, exitCode: number | null): boolean {
+  if (exitCode !== 1) return false;
+  const bare = command.trim().replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+  if (/;|&&|\|\||\n|[`]|\$\(/.test(bare)) return false;
+  const last = bare.split('|').pop()!.trim().split(/\s+/);
+  while (last.length && /^[A-Za-z_]\w*=/.test(last[0]!)) last.shift();
+  const prog = path.basename(last[0] ?? '');
+  if (QUERY_PROGS.has(prog)) return true;
+  if (prog === 'git') {
+    const sub = last.slice(1).find((w) => !w.startsWith('-'));
+    return sub === 'grep' || (sub === 'diff' && last.some((w) => w === '--quiet' || w === '--exit-code'));
+  }
+  return false;
+}
 
 /** bash with run_in_background (used when agent.backgroundJobs is on; the agent swaps it in). */
 export const bashBackgroundTool: ToolDef<BashArgs> = {

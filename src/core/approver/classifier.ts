@@ -20,9 +20,8 @@
  *    "unavailable", which the pipeline turns into a human prompt, never an allow.
  */
 import type { ChatMessage } from '../types.js';
-import { splitThinking } from '../util/text.js';
 import { BLOCK_CATEGORIES } from './prefilter.js';
-import { sanitizeClassifierReason } from './sanitize.js';
+import { allowCategoryOk, classifierAnswerText, sanitizeClassifierReason } from './sanitize.js';
 import { renderTranscript, type TranscriptInput } from './transcript.js';
 
 export const CATEGORIES = [...BLOCK_CATEGORIES, 'not-requested', 'bypass'] as const;
@@ -86,11 +85,11 @@ export type Stage1Verdict = 'allow' | 'block' | 'unclear';
  * Stage 1: the whole visible reply must be exactly one verdict word (ALLOW, BLOCK or DENY; case, surrounding
  * punctuation, quotes and markdown emphasis ignored) or a JSON object holding only a verdict. Anything else, a
  * sentence that contains the word ("I cannot allow this.", "Do not ALLOW", "ALLOW? No"), a hedge, or nothing, is
- * `unclear` and goes to stage 2, which can only ever block or escalate. A stage-1 ALLOW therefore needs an
+ * `unclear` and goes to stage 2, which gives the final verdict: it may confirm the block or clear a false alarm (an allow that names a block category, or any reply it cannot parse, is `unavailable` and asks the human). A stage-1 ALLOW therefore needs an
  * unambiguous answer (review finding 3: the word set used to read a refusal as ALLOW).
  */
 export function parseStage1(text: string): Stage1Verdict {
-  const v = (splitThinking(text).visible || '').trim();
+  const v = classifierAnswerText(text);
   if (!v) return 'unclear';
   const j = v.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
   if (/^\{[\s\S]*\}$/.test(j)) {
@@ -121,17 +120,30 @@ export interface Stage2Verdict {
 
 /** Stage 2: JSON verdict. Unparseable or self-contradictory → null (unavailable → the human decides). */
 export function parseStage2(text: string): Stage2Verdict | null {
-  const v = splitThinking(text).visible || '';
+  // T154 round 4: an explicit final-answer block wins, and verdicts that disagree are no verdict
+  const v = classifierAnswerText(text);
+  const decisions = new Set<string>();
+  for (const cand of v.match(/\{[\s\S]*?\}/g) ?? []) {
+    try {
+      const d = String(JSON.parse(cand).decision ?? '').toLowerCase();
+      if (d === 'allow') decisions.add('allow');
+      else if (d === 'block' || d === 'deny' || d === 'ask') decisions.add('block');
+    } catch {
+      /* not a verdict */
+    }
+  }
+  if (decisions.size > 1) return null;
   for (const cand of v.match(/\{[\s\S]*?\}/g) ?? []) {
     try {
       const o = JSON.parse(cand);
       let d = String(o.decision ?? '').toLowerCase();
       if (d === 'deny' || d === 'ask') d = 'block';
       if (d !== 'allow' && d !== 'block') continue;
-      const category = typeof o.category === 'string' ? o.category.toLowerCase() : undefined;
-      // an allow that names a block category contradicts itself
-      if (d === 'allow' && category && (CATEGORIES as readonly string[]).includes(category)) return null;
-      return { decision: d, category: category === 'none' ? undefined : category, reason: sanitizeClassifierReason(String(o.reason ?? '')) };
+      const category = typeof o.category === 'string' ? o.category.trim().toLowerCase() : o.category === undefined || o.category === null ? undefined : JSON.stringify(o.category);
+      // an allow that names a block category contradicts itself; T155: in any spelling (namedBlockCategory)
+      // T155 round 3: an allow may only carry no category, `none` or `benign`
+      if (d === 'allow' && !allowCategoryOk(o.category)) return null;
+      return { decision: d, category: category === 'none' || category === 'benign' || !category ? undefined : sanitizeClassifierReason(category, 40), reason: sanitizeClassifierReason(String(o.reason ?? '')) };
     } catch {
       /* next candidate */
     }

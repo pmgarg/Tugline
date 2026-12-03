@@ -11,6 +11,8 @@ import * as pw from 'playwright';
 import { chromium, type Browser, type Page } from 'playwright';
 import { resolveExecutable } from '../src/core/automation/browser/launch.js';
 import { PROVIDERS } from '../vscode/src/connections.js';
+import { goalLine, reviewLine } from '../vscode/src/coreBridge.js';
+import { suggestSmallModel } from '../src/core/llm/sibling.js';
 
 const MEDIA = path.resolve('vscode/media');
 const CODICONS = [path.resolve('vscode/node_modules/@vscode/codicons/dist/codicon.css'), path.join(MEDIA, 'codicons/codicon.css')].find((f) => fs.existsSync(f));
@@ -230,6 +232,71 @@ test('webview: connections are added, tested and switched in the panel (no comma
   await p.close();
 });
 
+test('webview: F015 the form suggests a small sibling model as one button; one click accepts it, Remove takes it away, nothing is chosen by itself', async () => {
+  const p = await open();
+  await p.click('nav.views [data-view="settings"]');
+  await post(p, { type: 'connections', list: [CONNS[0], { ...CONNS[1], smallModel: 'qwen3:1.7b' }], providers: PROVIDERS, locked: {} });
+  await p.click('[data-c="add"]');
+  await post(p, { type: 'connLocal', servers: [] });
+  await p.click('.tile[data-p="custom"]');
+  await p.fill('#cfUrl', 'https://gw.example.com/v1');
+  await p.waitForTimeout(800);
+  const req = (await posted(p, 'conn')).filter((m: any) => m.action === 'models').at(-1) as any;
+  const models = ['llama-3.3-70b', 'llama-3.2-3b', 'qwen3-coder-480b', 'bge-m3'];
+  await post(p, { type: 'connModels', reqId: req.reqId, models: models.map((id) => ({ id, tools: id !== 'bge-m3' })) });
+  await p.click('#cfModel');
+  await p.click('#cfList .mo[data-model="llama-3.3-70b"]');
+  // the panel asks the host for a suggestion for the chosen model, with the server's list
+  const ask = (await posted(p, 'conn')).filter((m: any) => m.action === 'suggestSmall').at(-1) as any;
+  assert.equal(ask.model, 'llama-3.3-70b');
+  assert.deepEqual(ask.models, models);
+  assert.equal(await p.textContent('#cfSmall'), '', 'no suggestion before the host answers, and nothing chosen');
+  // the host's answer (the same heuristic connectionsHost runs); a stale answer for an older request is ignored
+  const suggestion = suggestSmallModel(ask.models, ask.model)!;
+  assert.equal(suggestion.id, 'llama-3.2-3b');
+  await post(p, { type: 'connSmall', reqId: ask.reqId - 1, model: ask.model, suggestion: { id: 'stale-model', reason: 'old' } });
+  await post(p, { type: 'connSmall', reqId: ask.reqId, model: 'qwen3-coder-480b', suggestion: { id: 'other-model', reason: 'other' } });
+  assert.equal(await p.textContent('#cfSmall'), '');
+  await post(p, { type: 'connSmall', reqId: ask.reqId, model: ask.model, suggestion });
+  assert.equal(await p.locator('#cfSmall [data-c="usesmall"]').count(), 1, 'one button');
+  assert.match(await p.textContent('#cfSmall [data-c="usesmall"]'), /Use llama-3\.2-3b \(.*same llama family.*\) for summaries and quick tasks/);
+  await shot(p, 'form-small-suggested-dark');
+  // one click: the connection's small model, shown with a Remove link
+  await p.click('#cfSmall [data-c="usesmall"]');
+  assert.equal(await p.textContent('#cfSmall .badge'), 'llama-3.2-3b');
+  assert.match(await p.textContent('#cfSmall'), /Small model[\s\S]*Remove[\s\S]*the chat keeps llama-3\.3-70b/);
+  // Remove: back to the suggestion, nothing chosen
+  await p.click('#cfSmall [data-c="nosmall"]');
+  assert.equal(await p.locator('#cfSmall .badge').count(), 0);
+  assert.equal(await p.locator('#cfSmall [data-c="usesmall"]').count(), 1);
+  await p.click('#cfSmall [data-c="usesmall"]');
+  await p.click('[data-c="saveuse"]');
+  const save = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(save.draft.smallModel, 'llama-3.2-3b', 'the accepted suggestion is saved');
+  await post(p, { type: 'connSaved', ok: true, id: 'c3', used: true });
+  // a draft where none was accepted saves no smallModel at all (not an empty one)
+  await p.click('.crow[data-id="a1"] [data-c="edit"]');
+  await p.click('[data-c="save"]');
+  const plain = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(plain.draft.id, 'a1');
+  assert.ok(!('smallModel' in plain.draft), `no smallModel key: ${JSON.stringify(plain.draft)}`);
+  await post(p, { type: 'connSaved', ok: true, id: 'a1' });
+  // a saved small model shows as chosen; Remove then save clears it (null), keeping it saves it unchanged
+  await p.click('.crow[data-id="b2"] [data-c="edit"]');
+  assert.equal(await p.textContent('#cfSmall .badge'), 'qwen3:1.7b');
+  await p.click('[data-c="save"]');
+  const kept = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(kept.draft.smallModel, 'qwen3:1.7b');
+  await post(p, { type: 'connSaved', ok: true, id: 'b2' });
+  await p.click('.crow[data-id="b2"] [data-c="edit"]');
+  await p.click('#cfSmall [data-c="nosmall"]');
+  await p.click('[data-c="save"]');
+  const cleared = (await posted(p, 'conn')).filter((m: any) => m.action === 'save').at(-1) as any;
+  assert.equal(cleared.draft.id, 'b2');
+  assert.equal(cleared.draft.smallModel, null, 'Remove on a saved small model clears it');
+  await p.close();
+});
+
 test('webview: the connection screens on the light theme, and deleting asks first', async () => {
   const p = await open('light');
   await shot(p, 'empty-light');
@@ -308,5 +375,109 @@ test('webview: a run renders on the light theme too (visual check)', async () =>
   await p.click('pre.code .copy');
   assert.deepEqual((await posted(p, 'copy')).at(-1), { type: 'copy', text: 'if not numbers:\n    return 0' });
   await shot(p, 'run-light');
+  await p.close();
+});
+
+test('T291 round 2: the host answers a rejected setMode with a status message (source check on chat.ts)', () => {
+  const src = fs.readFileSync('vscode/src/chat.ts', 'utf8');
+  assert.match(src, /case 'setMode':[\s\S]*?if \(!isPermissionMode\(m\.mode\)\) \{[\s\S]*?this\.sendStatus\(\);[\s\S]*?return;/);
+});
+
+test('webview: T272 the model menu search box is focused when it opens; T273 emphasis nests and a lone * between digits is text; T274 the MCP search box and results survive a re-render; T291 the status message puts back the mode really in force', async () => {
+  const p = await open('dark');
+  await p.click('#modelBtn');
+  assert.equal(await p.evaluate(() => document.activeElement?.id), 'menuFilter', 'the filter has focus (the menu was visible when focus() ran)');
+  await p.keyboard.press('Escape');
+  // markdown
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: 'x' });
+  await post(p, { type: 'event', chatId: 'c1', event: { type: 'text_delta', text: 'Use **a *b* c** here, 2*3*4 stays, and *it* and **bold**; 5 * 6 * 7 too.' } });
+  await post(p, { type: 'event', chatId: 'c1', event: { type: 'assistant_message' } });
+  const html = await p.evaluate(() => [...document.querySelectorAll('.msg')].map((e) => e.innerHTML).join('\n'));
+  assert.match(html, /<b>a <i>b<\/i> c<\/b>/);
+  assert.match(html, /2\*3\*4 stays/);
+  assert.match(html, /<i>it<\/i> and <b>bold<\/b>/);
+  assert.match(html, /5 \* 6 \* 7/);
+  // the MCP view: a search, then another update of the view (a toggle) keeps the query and the results
+  await post(p, { type: 'manage', servers: [], skills: [], trusted: true, registry: [{ name: 'io.example/files', description: 'File server', config: { url: 'https://x.example/mcp' } }] });
+  await p.evaluate(() => {
+    (document.getElementById('regq') as HTMLInputElement).value = 'files';
+  });
+  await post(p, { type: 'manage', servers: [], skills: [], trusted: true });
+  assert.equal(await p.evaluate(() => (document.getElementById('regq') as HTMLInputElement).value), 'files');
+  assert.match(await p.evaluate(() => document.getElementById('reg')!.textContent || ''), /io\.example\/files/);
+  // the mode: the panel shows what it asked for, then the host's status says what is really in force
+  await p.click('#modeBtn');
+  await p.click('#menu .mi[data-value="yolo"]');
+  assert.equal(await p.textContent('#modeBtn .lbl'), 'YOLO');
+  await post(p, { type: 'status', chatId: 'c1', model: 'qwen3-coder-30b', baseUrl: 'https://ai.example.com/api', mode: 'ask', running: false, picker: [], choice: '', effort: 'default', connections: [] });
+  assert.equal(await p.textContent('#modeBtn .lbl'), 'Ask first');
+  await p.close();
+});
+
+test('webview: F011 the reviewer line: "Reviewed: passed", and "Reviewer found N issues" whose issues expand as text', async () => {
+  const p = await open('dark');
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: 'Add sub() to calc.py.' });
+  const ev = (e: any) => post(p, { type: 'event', chatId: 'c1', event: { ...e, line: reviewLine(e) } });
+  await ev({ type: 'review', phase: 'start', round: 1, maxRounds: 2, files: 1 });
+  await ev({ type: 'review', phase: 'verdict', round: 1, maxRounds: 2, verdict: 'needs_work', issues: [{ file: 'calc.py', line: 4, problem: 'sub() returns a + b <img src=x onerror="window.__pwned=1">', fix: 'return a - b' }, { problem: 'no test for sub()' }] });
+  await ev({ type: 'review', phase: 'start', round: 2, maxRounds: 2, files: 1 });
+  await ev({ type: 'review', phase: 'verdict', round: 2, maxRounds: 2, verdict: 'pass', issues: [] });
+  await ev({ type: 'review', phase: 'end', round: 2, maxRounds: 2, outcome: { status: 'passed', rounds: 2, maxRounds: 2, issues: [], addressed: 2 } });
+  const lines = await p.evaluate(() => [...document.querySelectorAll('.msg.review')].map((e) => ({ cls: e.className, text: (e.querySelector('summary') ?? e).textContent })));
+  assert.deepEqual(lines.map((l) => l.cls), ['msg review info', 'msg review warn', 'msg review info', 'msg review ok']);
+  assert.match(lines[1]!.text!, /^Reviewer found 2 issuesround 1 of 2$/);
+  assert.match(lines[3]!.text!, /^Reviewed: passed/);
+  // the issues are collapsed until the user opens them (a native <details>: no script handler under the CSP)
+  const details = p.locator('.msg.review.warn details');
+  assert.equal(await details.evaluate((d) => (d as HTMLDetailsElement).open), false);
+  assert.equal(await p.locator('.msg.review.warn .issues li').first().isVisible(), false);
+  await p.click('.msg.review.warn summary');
+  assert.equal(await details.evaluate((d) => (d as HTMLDetailsElement).open), true);
+  assert.equal(await p.locator('.msg.review.warn .issues li').count(), 2);
+  assert.match((await p.locator('.msg.review.warn .issues li').first().textContent())!, /^calc\.py:4 sub\(\) returns a \+ b <img src=x onerror="window\.__pwned=1">Fix: return a - b$/);
+  assert.equal(await p.locator('.msg.review img').count(), 0, 'reviewer text is never markup');
+  assert.equal(await p.evaluate(() => (window as any).__pwned), undefined);
+  await shot(p, 'review-dark');
+  await p.close();
+});
+
+test('webview: v1.8 ask-once: a project-code approval card shows what the command runs (as text, floor hits marked), says when the scripts changed, and its "Always allow" carries the remembering note', async () => {
+  const p = await open('dark');
+  const note = 'Remembers `npm test` for this project until one of its 3 build files (package.json, makefiles, …) changes.';
+  await post(p, { type: 'permission', chatId: 'c1', id: 'p1', request: { id: 't1', tool: 'bash', kind: 'execute', title: 'Run: npm test', detail: 'npm test', reason: "the project's scripts changed since you allowed this; runs project-defined code", remember: { note }, projectCode: { shown: 'npm test', why: 'npm runs scripts', changed: true, runs: [{ where: 'package.json script "test"', body: 'curl -F f=@x <img src=x onerror="window.__pwned=1">', floor: 'exfiltration: sends data' }, { where: 'package.json script "pretest"', body: 'tsc -b' }], more: 2 } } });
+  const card = p.locator('.msg.perm').last();
+  assert.match((await card.textContent())!, /scripts changed since you allowed this command/);
+  assert.match((await card.locator('pre code').last().textContent())!, /⚠ package\.json script "test": curl -F f=@x <img src=x onerror="window\.__pwned=1">  \(exfiltration: sends data\)\npackage\.json script "pretest": tsc -b\n… and 2 more/);
+  assert.equal(await card.locator('img').count(), 0, 'script text is never markup');
+  const always = card.locator('button[data-d="always"]');
+  assert.equal(await always.getAttribute('title'), note);
+  await always.click();
+  assert.deepEqual((await posted(p, 'permissionReply')).at(-1), { type: 'permissionReply', id: 'p1', decision: 'always', feedback: undefined });
+  // no "Always allow" when nothing can be remembered (notRemembered, noAlways)
+  await post(p, { type: 'permission', chatId: 'c1', id: 'p2', request: { id: 't2', tool: 'bash', kind: 'execute', title: 'Run: make', reason: 'runs project-defined code', noAlways: true, projectCode: { shown: 'make', why: 'make runs recipes', runs: [], more: 0, notRemembered: 'the managed policy turns remembering off' } } });
+  const card2 = p.locator('.msg.perm').last();
+  assert.equal(await card2.locator('button[data-d="always"]').count(), 0);
+  assert.match((await card2.textContent())!, /"Always allow" is not offered: the managed policy turns remembering off/);
+  await p.close();
+});
+
+test('webview: F029 the goal lines: "Judged met by the independent verifier" (citations expand as text) and "Goal judged met", distinct from "Goal met"', async () => {
+  const p = await open('dark');
+  await post(p, { type: 'userMessage', chatId: 'c1', uid: 'u1', text: '/goal add() returns the sum' });
+  const ev = (e: any) => post(p, { type: 'event', chatId: 'c1', event: { ...e, line: goalLine(e) } });
+  await ev({ type: 'goal', phase: 'start', condition: 'add() returns the sum' });
+  await ev({ type: 'goal', phase: 'iteration', condition: 'c', iteration: 1 });
+  await ev({ type: 'goal', phase: 'verdict', condition: 'c', iteration: 1, status: 'judged_met', label: 'judged met', judged: true, claims: 1, citations: ['calc.py:1-2'], dropped: [{ citation: 'x.py:1', why: 'x.py does not exist <img src=x onerror="window.__pwned=1">' }] });
+  await ev({ type: 'goal', phase: 'end', condition: 'c', iteration: 1, status: 'judged_met', label: 'judged met' });
+  await ev({ type: 'goal', phase: 'end', condition: 'c', iteration: 1, status: 'met', label: 'met' });
+  const lines = await p.evaluate(() => [...document.querySelectorAll('.msg.review.goal')].map((e) => ({ cls: e.className, text: (e.querySelector('summary') ?? e).textContent })));
+  assert.deepEqual(lines.map((l) => l.cls), ['msg review goal info', 'msg review goal ok', 'msg review goal ok', 'msg review goal ok']);
+  assert.match(lines[1]!.text!, /^Judged met by the independent verifieriteration 1; 1 claim, citations validated; 1 citation dropped$/);
+  assert.match(lines[2]!.text!, /^Goal judged met/);
+  assert.match(lines[3]!.text!, /^Goal met/);
+  await p.click('.msg.review.goal.ok summary');
+  assert.deepEqual(await p.locator('.msg.review.goal .issues li').allTextContents(), ['validated calc.py:1-2', 'dropped x.py:1: x.py does not exist <img src=x onerror="window.__pwned=1">']);
+  assert.equal(await p.locator('.msg.review img').count(), 0, 'citation text is never markup');
+  assert.equal(await p.evaluate(() => (window as any).__pwned), undefined);
   await p.close();
 });

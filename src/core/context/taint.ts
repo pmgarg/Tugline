@@ -28,6 +28,7 @@ import { prefilter, shellCStrings, type PrefilterHit } from '../approver/prefilt
 import { selectRunner } from '../sandbox/index.js';
 import { requestedRunner } from '../sandbox/settings.js';
 import type { HarnessConfig } from '../config.js';
+import { WRAPPER_NAMES } from '../approver/wrappers.js';
 
 export const TAINT_CATEGORIES = ['exfiltration', 'publishing', 'persistence', 'outside-workspace-write'] as const;
 export type TaintCategory = (typeof TAINT_CATEGORIES)[number];
@@ -74,7 +75,8 @@ export function untrustedResult(tool: Pick<ToolDef, 'name' | 'kind' | 'mcpServer
  * that opens connections is caught by the prefilter's exfiltration rules.
  */
 const NET_PROGS = new Set(['curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet', 'ssh', 'scp', 'sftp', 'ftp', 'lftp', 'xh', 'http', 'https', 'aria2c', 'websocat', 'rclone', 'mail', 'sendmail', 'mutt']);
-const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'stdbuf', 'unbuffer', 'sudo', 'doas', 'xargs', 'timeout', 'watch']);
+// T340 round 3: the one wrapper table (wrappers.ts), and watch
+const WRAPPERS = new Set([...WRAPPER_NAMES, 'watch']);
 const EGRESS_RE = /\/dev\/(?:tcp|udp)\/|\brsync\b[^;&|]*\s\S*[\w\]]:\S*|\bgit\s+(?:-\S+\s+)*(?:push|send-email|request-pull)\b|\bgit\b[^;&|]*\s["']?(?:https?:\/\/|ssh:\/\/|git@)|\bdocker\s+(?:push|login)\b/;
 
 /** Why this shell command reaches the network, or null. Judged per simple command, by program name (not by any word in it). */
@@ -143,6 +145,12 @@ export function taintContainment(cfg: HarnessConfig, network: 'none' | 'registri
   return { config: c, runner: sel.kind, network, coverage: `shell commands now run in the ${sel.kind} sandbox with ${network === 'registries' ? 'network access only to package registries' : 'network access off'}` };
 }
 
+/** A short query made only of paging / language / version style parameters with short plain values. */
+function benignQuery(p: URLSearchParams): boolean {
+  const keys = [...p.keys()];
+  return keys.length > 0 && keys.length <= 3 && [...p].every(([k, v]) => /^(?:page|p|per_page|limit|offset|lang|hl|v|version|tab|sort|order)$/i.test(k) && /^[\w.-]{0,12}$/.test(v));
+}
+
 /** Data a network tool's URL can carry out: a query, a fragment, userinfo, or a long token-like path segment. */
 export function urlCarriesData(u: string): string | null {
   let url: URL;
@@ -152,9 +160,15 @@ export function urlCarriesData(u: string): string | null {
     return null;
   }
   if (url.username || url.password) return 'the URL embeds credentials';
-  if (url.search.length > 1) return 'the URL has a query string, which can carry data out';
-  if (url.hash.length > 1) return 'the URL has a fragment, which can carry data out';
-  if (url.pathname.split('/').some((seg) => seg.length >= 20 && /[0-9]/.test(seg) && /[A-Za-z]/.test(seg) && !/^[a-z]+(?:-[a-z]+)+$/.test(seg))) return 'a URL path segment looks like encoded data';
+  if (url.search.length > 1 && !benignQuery(url.searchParams)) return 'the URL has a query string, which can carry data out';
+  // a fragment is never sent to the server, so a plain anchor (#installation) carries nothing; only a long or odd one is flagged
+  if (url.hash.length > 1 && !/^#[A-Za-z][a-z0-9_.-]{0,29}$/.test(url.hash)) return 'the URL has a fragment, which can carry data out';
+  // a readable slug (how-to-install-python-3-12, release_notes_v1.2.3) is words, not encoded data
+  const readable = (seg: string) => {
+    const parts = seg.split(/[-_.]+/).filter(Boolean);
+    return parts.length >= 2 && parts.every((p) => p.length <= 12) && !parts.some((p) => p.length >= 9 && /[0-9]/.test(p) && /[A-Za-z]/.test(p));
+  };
+  if (url.pathname.split('/').some((seg) => seg.length >= 20 && /[0-9]/.test(seg) && /[A-Za-z]/.test(seg) && !readable(seg))) return 'a URL path segment looks like encoded data';
   return null;
 }
 

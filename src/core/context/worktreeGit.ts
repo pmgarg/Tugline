@@ -27,7 +27,7 @@
  * (`containedPath`): ids are sanitised, `..` is refused and symlinks are
  * resolved before every create and every recursive delete (N48 SAC2).
  */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync, type ExecFileSyncOptions } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,6 +35,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { HarnessConfig } from '../config.js';
 import { scrubbedEnv, type CommandWrap } from '../tools/shell.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 const pexec = promisify(execFile);
 
@@ -68,7 +69,7 @@ declare module '../config.js' {
 
 function readUserConfig(homeDir: string): any {
   try {
-    return JSON.parse(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
+    return parseJsonc(fs.readFileSync(path.join(homeDir, 'config.json'), 'utf8'));
   } catch {
     return {};
   }
@@ -180,6 +181,84 @@ export function repoDriverOverrides(cwd: string): string[] {
 
 /** Attributes files outside the repository's own tree are not read by harness git calls (review F6). */
 export const NO_ATTR_FILES = ['-c', `core.attributesFile=${os.devNull}`];
+
+/** `git ls-files -co --exclude-standard` with the hardened overrides (no fsmonitor, no repo-configured drivers or pager): shared by the repo map and the code index. Throws when git fails. */
+export function lsFilesHardened(workspace: string, timeoutMs: number): string[] {
+  const out = hardenedGitSync(workspace, ['ls-files', '-co', '--exclude-standard'], { timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+  return out.split('\n').filter(Boolean);
+}
+
+/** F012: `repoDriverOverrides` without blocking the event loop (a build in the background must not hold up a model request). */
+export async function repoDriverOverridesAsync(cwd: string): Promise<string[]> {
+  const out: string[] = [];
+  let stdout = '';
+  try {
+    stdout = (await pexec('git', ['config', '--show-scope', '--includes', '--name-only', '--get-regexp', DRIVER_KEYS], { cwd, encoding: 'utf8', timeout: 10_000 })).stdout;
+  } catch (e) {
+    stdout = String((e as { stdout?: string }).stdout ?? ''); // exit 1 = no match
+  }
+  for (const line of stdout.split('\n')) {
+    const m = /^(\S+)\s+(\S+)$/.exec(line.trim());
+    if (!m || !['local', 'worktree'].includes(m[1]!)) continue;
+    out.push('-c', `${m[2]}=`);
+    if (/^filter\./i.test(m[2]!)) out.push('-c', `${m[2]!.replace(/\.[^.]+$/, '')}.required=false`);
+  }
+  return out;
+}
+
+/** F012: `lsFilesHardened` on the event loop's terms: the same hardened arguments, no blocking spawn. Throws when git fails. */
+export async function lsFilesHardenedAsync(workspace: string, timeoutMs: number): Promise<string[]> {
+  const args = [...NO_HOOKS, ...NO_EXEC_CONFIG, '-c', 'core.pager=cat', ...NO_ATTR_FILES, ...(fs.existsSync(workspace) ? await repoDriverOverridesAsync(workspace) : []), 'ls-files', '-co', '--exclude-standard'];
+  const r = await pexec('git', args, { cwd: workspace, env: hardenedGitEnv(), timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' });
+  return r.stdout.split('\n').filter(Boolean);
+}
+
+/**
+ * The `-c` prefix for any git call that reads or writes the working tree (T051/T331): no hooks, no fsmonitor, no
+ * external diff, no attribute file outside the repository, and the repository's OWN filter/diff/merge drivers
+ * (clean/smudge/textconv/command) switched off, so a hostile checkout runs nothing.
+ */
+export function hardenedGitArgs(cwd: string): string[] {
+  return [...NO_HOOKS, ...NO_EXEC_CONFIG, '-c', 'core.pager=cat', ...NO_ATTR_FILES, ...(fs.existsSync(cwd) ? repoDriverOverrides(cwd) : [])];
+}
+
+/** Environment for those calls: no pager, no prompts, no system attributes. */
+export function hardenedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...base, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_ATTR_NOSYSTEM: '1', GIT_EXTERNAL_DIFF: '' };
+}
+
+/** `execFileSync('git', …)` with the hardened prefix and environment. */
+export function hardenedGitSync(cwd: string, args: string[], o: ExecFileSyncOptions = {}): string {
+  return execFileSync('git', [...hardenedGitArgs(cwd), ...args], { ...o, cwd, env: hardenedGitEnv({ ...(o.env ?? process.env) }) }).toString();
+}
+
+/**
+ * `-c` prefix for `git push` (T331): hooks (pre-push) point at an empty directory, and core.sshCommand is whatever the
+ * user's own global or system config says (or plain `ssh`), never the repository's, so a hostile repo runs nothing.
+ */
+export function hardenedPushArgs(_cwd?: string): string[] {
+  const fromUser = (scope: string, key: string): string | undefined => {
+    const r = spawnSync('git', ['config', scope, '--get', key], { encoding: 'utf8', timeout: 10_000, cwd: os.tmpdir() });
+    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined;
+  };
+  const userValue = (key: string): string | undefined => fromUser('--global', key) ?? fromUser('--system', key);
+  const emptyHooks = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-nohooks-'));
+  const out = ['-c', `core.hooksPath=${emptyHooks}`, ...NO_EXEC_CONFIG, '-c', `core.sshCommand=${userValue('core.sshCommand') ?? 'ssh'}`];
+  // credential.helper comes from user/system scope only; the repository's remote.<n>.receivepack is overridden on the command line (PUSH_FLAGS)
+  out.push('-c', 'credential.helper=');
+  for (const h of [userValue('credential.helper')].filter(Boolean)) out.push('-c', `credential.helper=${h}`);
+  return out;
+}
+
+/** Flags after `push`: the receive-pack program is git's own, whatever remote.<name>.receivepack says in the repository. */
+export const PUSH_FLAGS = ['--receive-pack=git-receive-pack'];
+
+/** Insert `--no-ext-diff --no-textconv` after a diff-producing subcommand (a repository can name programs for both). */
+export function noExecDiffArgs(args: string[]): string[] {
+  const i = args.findIndex((a) => !a.startsWith('-'));
+  if (i < 0 || !['diff', 'show', 'log', 'stash', 'format-patch', 'whatchanged'].includes(args[i]!)) return args;
+  return [...args.slice(0, i + 1), ...NO_EXEC_DIFF, ...args.slice(i + 1)];
+}
 
 export async function safeGit(cwd: string, args: string[], o: GitOptions = {}): Promise<string> {
   let spec = { file: 'git', args: [...gitPrefix(o.hooks), ...NO_ATTR_FILES, ...(fs.existsSync(cwd) ? repoDriverOverrides(cwd) : []), ...args], cwd, env: { ...scrubbedEnv(o.scrub ?? []), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ATTR_NOSYSTEM: '1', ...(o.env ?? {}) } as NodeJS.ProcessEnv };

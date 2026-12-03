@@ -35,6 +35,14 @@ function agentDirs(): { bundledSkillsDir?: string; bundledAgentsDir?: string } {
   }
 }
 
+/** server.json holds the token: written to a fresh 0600 file and renamed over the old one, so an existing looser file never keeps its mode. */
+export function writeServerInfo(file: string, info: Record<string, unknown>): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(info, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+}
+
 registerCliCommand({
   name: 'serve',
   description: 'run the agent as a local server (JSON-RPC over WebSocket on 127.0.0.1, or --stdio)',
@@ -45,6 +53,7 @@ registerCliCommand({
       // R16: per-client tokens; each client sees only the sessions it created
       const store = TokenStore.forHome(config.homeDir);
       const [, sub, arg] = argv;
+      try {
       if (sub === 'add') {
         const t = store.issue(arg ?? '');
         ctx.write(`client token ${t.id} (${t.label}):\n${t.token}\nIt is shown once (stored hashed in ${store.file}). The client sees only the sessions it creates.\n`);
@@ -57,8 +66,12 @@ registerCliCommand({
       }
       if (sub === 'revoke' && arg) {
         const ok = store.revoke(arg);
-        ctx.write(ok ? `revoked ${arg} (a running server refuses it at the next auth)\n` : `no client token ${arg}\n`);
+        ctx.write(ok ? `revoked ${arg} (a running server closes its open connections within a second and refuses it at the next auth)\n` : `no client token ${arg}\n`);
         return ok ? 0 : 1;
+      }
+      } catch (e) {
+        ctx.write(`${(e as Error).message}\n`);
+        return 1;
       }
       ctx.write('usage: tug serve tokens add <label> | list | revoke <id|label>\n');
       return 2;
@@ -85,7 +98,7 @@ registerCliCommand({
     const srv = await startServer({ ...base, httpHandlers, port: portArg !== undefined ? Number(portArg) : undefined, token: process.env.TUG_SERVER_TOKEN || undefined, log: (s) => process.stderr.write(s + '\n') });
     const info = path.join(config.homeDir, 'server.json');
     fs.mkdirSync(config.homeDir, { recursive: true });
-    fs.writeFileSync(info, JSON.stringify({ url: srv.url, token: srv.token, pid: process.pid, workspace: ctx.workspace }, null, 2), { mode: 0o600 });
+    writeServerInfo(info, { url: srv.url, token: srv.token, pid: process.pid, workspace: ctx.workspace });
     process.stderr.write(`token: ${srv.token}\n(clients: TUG_SERVER_TOKEN=<token>; also saved in ${info}, mode 0600)\n${config.server?.remote?.enabled ? 'remote runs: enabled\n' : ''}`);
     await new Promise<void>((resolve) => {
       const stop = () => resolve();

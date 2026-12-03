@@ -16,11 +16,13 @@
  * never when the workspace contains a store (workspace = the home directory: review finding 5).
  * It stays best-effort (a command can build a path at run time); the OS sandbox is the control that holds.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import picomatch from 'picomatch';
 import { DAEMON_CLIENT, DAEMON_SOCKET, DEFAULT_DENY_READ, expandTilde, runtimeSocketDirs } from '../sandbox/settings.js';
 import { isInside, realResolve, splitCommandSegments } from './policy.js';
+import { WRAPPER_NAMES } from '../approver/wrappers.js';
 
 export interface CredentialQuery {
   command?: string;
@@ -39,7 +41,8 @@ interface Word {
   glob: boolean;
 }
 
-const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'env', 'xargs', 'sudo', 'doas', 'timeout', 'stdbuf', 'ionice', 'chroot', 'unbuffer']);
+// T340 round 3: the one wrapper table (wrappers.ts)
+const WRAPPERS = WRAPPER_NAMES;
 const MENTION_ONLY = new Set(['echo', 'printf', 'true', ':', 'false']);
 const RECURSIVE_ALWAYS = new Set(['rg', 'ag', 'ack', 'rgrep', 'tar', 'bsdtar', 'zip', '7z', '7za', 'rsync', 'borg', 'restic', 'duplicity', 'zstd', 'cpio']);
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'rgrep']);
@@ -109,12 +112,17 @@ function words(seg: string, vars: Map<string, string>, home: string): Word[] {
     let j = i;
     let s = '';
     while (j < seg.length && !/[\s'"\\<>]/.test(seg[j]!) && !(seg[j] === '$' && seg[j + 1] === "'")) s += seg[j++];
+    // T357 (fuzz): a lone character the run cannot take (a trailing `\`, `$` before a final `'`) is literal; without
+    // this the loop never advanced and `\`x\`` hung the permission check (and so the agent) for ever
+    if (j === i) s = seg[j++]!;
     if (atWordStart && (s === '~' || s.startsWith('~/'))) s = home + s.slice(1);
     else if (atWordStart && /^~[A-Za-z_][A-Za-z0-9_.-]*(\/|$)/.test(s)) {
       // ~user: this user's home when it is the same name, else the sibling directory
       const name = /^~([^/]+)/.exec(s)![1]!;
       s = (name === path.basename(home) ? home : path.join(path.dirname(home), name)) + s.slice(name.length + 1);
     }
+    // `X=~` / `PATH=~/a:~/b`: the shell expands a tilde after `=` and `:` in an assignment word too
+    else if (atWordStart && /^[A-Za-z_][A-Za-z0-9_]*=/.test(s)) s = s.replace(/([=:])~(?=\/|:|$)/g, (_m, sep: string) => sep + home);
     if (/[*?[]/.test(s)) glob = true;
     cur += expandVars(s);
     i = j - 1;
@@ -200,19 +208,29 @@ export function credentialReference(o: CredentialQuery, home = os.homedir()): st
     return list.find((c) => isInside(c, r) && !(wsInsideStore && isInside(c, ws)));
   };
   const globHit = (p: string): string | undefined => list.find((c) => globReaches(p, c));
+  /** a relative word names something inside a store (used when the directory the command runs in is not known) */
+  const relUnderStore = (rel: string): string | undefined =>
+    list.find((c) => {
+      try {
+        return /[*?[]/.test(rel) ? globReaches(path.join(c, rel), c) : fs.existsSync(path.join(c, rel));
+      } catch {
+        return false;
+      }
+    });
 
   for (const p of o.paths ?? []) {
     const c = hit(p);
     if (c) return `reads a credential store (${show(c)})`;
   }
   if (typeof o.command !== 'string' || !o.command) return null;
-  return commandReference(o.command, o.cwd, home, { hit, containsStore, globHit, show }, 0);
+  return commandReference(o.command, o.cwd, home, { hit, containsStore, globHit, relUnderStore, show }, 0);
 }
 
 interface Matchers {
   hit: (p: string) => string | undefined;
   containsStore: (p: string) => string | undefined;
   globHit: (p: string) => string | undefined;
+  relUnderStore: (rel: string) => string | undefined;
   show: (c: string) => string;
 }
 
@@ -237,6 +255,10 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
   }
   const vars = new Map<string, string>();
   let cwd = startCwd;
+  // `cd $X`, `cd -`: where the command runs next is not known, so a bare relative word is checked against every store
+  let cwdKnown = true;
+  // round 4: CDPATH (inline, exported or inherited) or cdable_vars: a relative `cd x` can go anywhere
+  const cdAnywhere = (!!process.env.CDPATH || /(?:^|[\s;&|(])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?CDPATH=/.test(command) || /\bshopt\s+(?:-\w+\s+)*-s\s+(?:\w+\s+)*cdable_vars\b/.test(command));
   let listedStore: string | undefined; // a listing of a directory that contains a store, piped on (`du -a ~ | xargs cat`)
   for (const seg of splitCommandSegments(cmd)) {
     const w = words(seg, vars, home);
@@ -258,12 +280,35 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
     const prog = path.basename(w[i]?.text ?? '');
     const args = w.slice(i + 1);
     if (prog === 'cd' || prog === 'pushd') {
-      const to = args.find((x) => !x.text.startsWith('-'));
-      cwd = !to ? home : path.resolve(cwd, to.text);
+      const to = args.find((x) => !x.text.startsWith('-') || x.text === '-');
+      if (cdAnywhere && to && !path.isAbsolute(to.text) && !/^\.\.?(?:\/|$)/.test(to.text)) {
+        cwdKnown = false;
+        continue;
+      }
+      // T126: `cd ~-` / `cd ~+` (the previous / current directory by name), `pushd` alone (a swap) and `pushd +N` are not followed
+      // round 3: any pushd option (`pushd -n DIR` changes the stack, not the directory) is not modelled either
+      if ((to && (to.text === '-' || /^~[-+]/.test(to.text) || /^[+-]\d+$/.test(to.text) || /\$[{A-Za-z_(]|__OH_SUBST__/.test(to.text))) || (!to && prog === 'pushd') || (prog === 'pushd' && args.some((x) => /^[+-]/.test(x.text)))) cwdKnown = false;
+      else {
+        cwd = !to ? home : path.resolve(cwd, to.text);
+        if (!to || path.isAbsolute(to.text)) cwdKnown = true;
+      }
+      continue;
+    }
+    // popd returns to a directory we do not track
+    if (prog === 'popd') {
+      cwdKnown = false;
       continue;
     }
     if (DAEMON_CLIENT.test(prog) && !readOnlyDaemonCommand(prog, args.map((x) => x.text))) return `the command runs ${prog}, a client of a container or VM daemon, which controls the host`;
     if (MENTION_ONLY.has(prog)) continue;
+    // T316: the command runs INSIDE a credential store (`cd ~/.ssh`, or the call's cwd is there): a read whose target is
+    // only known at run time (`ls | xargs cat`, `cat $(ls)`, `cat $F`, `cat *`) reads the store, whatever the words say
+    const inStore = cwdKnown ? m.hit(cwd) : undefined;
+    if (inStore) {
+      const viaXargs = w.slice(0, i + 1).some((x) => x.text === 'xargs' || path.basename(x.text) === 'xargs');
+      const computed = args.some((x) => x.glob || /__OH_SUBST__|\$[{A-Za-z_(]/.test(x.text));
+      if (viaXargs || computed) return `the command runs inside a credential store (${m.show(inStore)}) and reads files it names only at run time`;
+    }
     if (w.slice(0, i + 1).some((x) => x.text === 'xargs') && listedStore) return `the command reads files listed from a directory that contains a credential store (${m.show(listedStore)})`;
     // commit messages only mention paths (`git commit -m "fix ~/.ssh docs"`)
     const vcs = ['git', 'hg', 'svn', 'jj'].includes(prog);
@@ -290,7 +335,11 @@ function commandReference(command: string, startCwd: string, home: string, m: Ma
       if (!t || t === '-' || /^-[^/]*$/.test(t) && !t.includes('=')) continue;
       const value = /^-[^=]+=/.test(t) || /^[A-Za-z_]+=/.test(t) ? t.slice(t.indexOf('=') + 1) : t;
       if (!value || value === '__OH_SUBST__') continue;
-      if (!(value.includes('/') || value.startsWith('.') || value === home)) continue;
+      // every word counts, not only those with a slash: `cd ~/.ssh && cat id_rsa` names the key by a bare word
+      if (!cwdKnown && !path.isAbsolute(value)) {
+        const u = m.relUnderStore(value);
+        if (u) return `the command reads a credential store (${m.show(u)})`;
+      }
       const c = x.glob ? m.globHit(resolve(value)) : m.hit(resolve(value));
       if (c) return `the command reads a credential store (${m.show(c)})`;
     }

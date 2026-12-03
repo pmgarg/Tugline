@@ -145,7 +145,8 @@
         });
         t = esc(t);
         t = t.replace(/^### (.*)$/gm, '<h4>$1</h4>').replace(/^## (.*)$/gm, '<h3>$1</h3>').replace(/^# (.*)$/gm, '<h3>$1</h3>');
-        t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+        // T273: '**a *b* c**' nests; a lone * between word characters ('2*3*4') is not emphasis
+        t = t.replace(/\*\*(?=\S)((?:[^*\n]|\*(?!\*))+?)(?<=\S)\*\*/g, '<b>$1</b>').replace(/(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])/g, '$1<i>$2</i>');
         t = t.replace(/\[([^\]\u0000]+)\]\((https?:\/\/[^)\s"'<>\u0000]+)\)/g, '<a href="$2">$1</a>');
         // GFM tables (models answer with them often): a header row, a |---| separator, then body rows
         t = t.replace(/(^|\n)(\|[^\n]*\|)[ \t]*\n\|[ \t:|-]*-[ \t:|-]*\|[ \t]*(?:\n|$)((?:\|[^\n]*\|[ \t]*(?:\n|$))*)/g, (m, pre, head, body) => {
@@ -314,7 +315,7 @@
     const act = picker.connections.find((c) => c.active);
     const t = act?.lastTest;
     $('modelBtn').querySelector('.lglyph').className = `lglyph ${!t ? 'idle' : !t.ok ? 'fail' : t.tools === 'text' ? 'warn' : 'ok'}`;
-    $('modelBtn').title = `Model for this chat: ${picker.model || 'none'}${act ? `, on ${act.name}` : picker.baseUrl ? ` at ${picker.baseUrl}` : ''}. Click to switch the model or the connection.`;
+    $('modelBtn').title = `Model for this chat: ${picker.model || 'none'}${act ? `, on ${act.name}` : picker.baseUrl ? ` at ${picker.baseUrl}` : ''}. Click to switch the model or the connection.${picker.roles && picker.roles.length ? `\nAuxiliary models:\n${picker.roles.map((r) => `${r.role}: ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''} via ${r.source}`).join('\n')}` : ''}`;
   }
   function setEffortLabel() {
     const e = EFFORTS.find((x) => x.value === picker.effort) || EFFORTS[0];
@@ -368,8 +369,9 @@
     menu.filter = '';
     menu.items = menuItems(kind);
     menu.sel = Math.max(0, menu.items.findIndex((i) => i.on));
-    renderMenu();
+    // T272: show the menu before rendering it, so the search box's focus() lands on a visible element
     menu.el.classList.remove('hidden');
+    renderMenu();
     anchor.setAttribute('aria-expanded', 'true');
     // above the composer, aligned with the chip (clamped to the panel)
     const r = anchor.getBoundingClientRect();
@@ -667,6 +669,14 @@
     const mono = /[./_\-=]/.test(rest) || name === 'bash';
     return `<div class="head" role="button" tabindex="0" title="${esc(t)}">${ic(icon)}<span class="verb">${esc(verb)}</span>${rest ? `<span class="target${mono ? ' mono' : ''}">${esc(rest)}</span>` : ''}<span class="st"></span><span class="chev">${ic('chevron-right')}</span></div><pre class="out"></pre>`;
   }
+  /** v1.8 F011: a review line: icon, label, detail; with issues, a <details> that lists them (text only, escaped). */
+  function reviewHtml(l) {
+    const head = `${ic(esc(l.icon || 'eye'))}<span class="verdict">${esc(l.label)}</span>${l.detail ? `<span class="why">${esc(l.detail)}</span>` : ''}`;
+    const list = Array.isArray(l.issues) ? l.issues : [];
+    if (!list.length) return head;
+    const items = list.map((i) => `<li>${i.where ? `<span class="where">${esc(i.where)}</span> ` : ''}<span class="problem">${esc(i.problem)}</span>${i.fix ? `<div class="fix">Fix: ${esc(i.fix)}</div>` : ''}</li>`).join('');
+    return `<details><summary>${head}</summary><ol class="issues">${items}</ol></details>`;
+  }
   function lineDelta(before, after) {
     const a = before ? before.split('\n') : [];
     const b = after.split('\n');
@@ -706,8 +716,15 @@
       for (let i = s; i <= eb && lines.length < 120; i++) lines.push(`<div class="ins">+ ${esc(b[i])}</div>`);
       diff = `<div class="diff">${lines.join('')}</div><div class="hint">The full diff is open in the editor.</div>`;
     }
-    const d = add(msg.chatId, 'perm', `<div class="ptitle">${ic('shield')}<span>${esc(r.title)}</span></div><div class="psub">Needs your approval${r.reason ? `: ${esc(r.reason)}` : ''}</div>${r.detail && !r.diff ? `<pre class="code"><code>${esc(r.detail)}</code></pre>` : ''}${diff}
-      <div class="row acts"><button data-d="allow">Allow</button><button class="secondary" data-d="always" title="${esc(r.suggestedRule ? `Adds the rule ${r.suggestedRule}` : 'Allow this from now on')}">Always allow</button><button class="ghost" data-d="deny">Deny</button></div>
+    // v1.8 ask-once: a command that runs project-defined code shows what it runs (floor hits highlighted), why it asks
+    // again after a change, and an "Always allow" that remembers the command (no rule) until the build files change
+    const pc = r.projectCode;
+    const pcHtml = pc
+      ? `<div class="pcode">${pc.changed ? `<div class="hint warn">The project's scripts changed since you allowed this command.</div>` : ''}${pc.runs && pc.runs.length ? `<div class="hint">It runs:</div><pre class="code"><code>${pc.runs.map((x) => `${x.floor ? '⚠ ' : ''}${esc(x.where)}: ${esc(x.body)}${x.floor ? `  (${esc(x.floor)})` : ''}`).join('\n')}${pc.more > 0 ? `\n… and ${pc.more} more` : ''}</code></pre>` : ''}${pc.unknown ? `<div class="hint">Not everything it runs can be told: ${esc(pc.unknown)}</div>` : ''}${pc.notRemembered ? `<div class="hint">"Always allow" is not offered: ${esc(pc.notRemembered)}</div>` : ''}</div>`
+      : '';
+    const alwaysTitle = r.remember ? r.remember.note : r.suggestedRule ? `Adds the rule ${r.suggestedRule}` : '';
+    const d = add(msg.chatId, 'perm', `<div class="ptitle">${ic('shield')}<span>${esc(r.title)}</span></div><div class="psub">Needs your approval${r.reason ? `: ${esc(r.reason)}` : ''}</div>${r.detail && !r.diff ? `<pre class="code"><code>${esc(r.detail)}</code></pre>` : ''}${diff}${pcHtml}
+      <div class="row acts"><button data-d="allow">Allow</button>${r.noAlways || !(r.suggestedRule || r.remember) ? '' : `<button class="secondary" data-d="always" title="${esc(alwaysTitle)}">Always allow</button>`}<button class="ghost" data-d="deny">Deny</button></div>${r.remember && !r.noAlways ? `<div class="hint">${esc(r.remember.note)}</div>` : ''}
       <input class="fb" placeholder="Or tell the agent what to do instead" aria-label="Instructions instead">`);
     d.dataset.pid = msg.id;
     d.querySelectorAll('button').forEach((b) => (b.onclick = () => {
@@ -821,8 +838,14 @@
 
   // ------------------------------------------------------------ MCP & skills (B11)
 
+  // T274: the registry search box and its results survive the re-render that any server toggle or search triggers
+  const regState = { q: '', results: undefined };
   function renderManage(m) {
     const el = $('manage');
+    const live = el.querySelector('#regq');
+    if (live) regState.q = live.value;
+    if (m.registry) regState.results = m.registry;
+    else m = { ...m, registry: regState.results };
     const servers = m.servers
       .map((s) => `<div class="card" data-name="${esc(s.name)}"><div class="row"><b>${esc(s.name)}</b><span class="badge ${esc(s.status)}">${esc(s.status)}${s.status === 'connected' ? ` · ${s.tools} tools` : ''}</span><span class="hint">${esc(s.source)} · ${esc(s.transport)}</span><span class="spacer"></span>
         <label class="chk"><input type="checkbox" data-a="toggleServer" ${s.disabled ? '' : 'checked'}> enabled</label>
@@ -837,11 +860,14 @@
       .map((s) => `<div class="card" data-skill="${esc(s.name)}" data-file="${esc(s.file)}"><div class="row"><b>${esc(s.name)}</b><span class="hint">${esc(s.source)}</span><span class="spacer"></span><label class="chk"><input type="checkbox" data-a="toggleSkill" ${s.enabled ? 'checked' : ''}> enabled</label><a href="#" data-a="openSkill">Open</a></div><div class="hint">${esc(s.description)}</div></div>`)
       .join('');
     el.innerHTML = `<h3>MCP servers</h3>${m.trusted ? '' : '<p class="hint">This workspace is not trusted: project servers (.mcp.json, .tugline/config.json) do not start.</p>'}${servers}
-      <div class="row"><input id="regq" placeholder="search the MCP registry"><button class="secondary" id="regsearch">Search</button></div><div id="reg">${reg}</div>
+      <div class="row"><input id="regq" placeholder="search the MCP registry" value="${esc(regState.q)}"><button class="secondary" id="regsearch">Search</button></div><div id="reg">${reg}</div>
       <details><summary>Add a server by hand</summary><div class="row"><input id="addname" placeholder="name"><input id="addcmd" placeholder="command (stdio) or https:// URL" class="grow"><button id="addsrv">Add</button></div></details>
       <h3>Skills</h3>${skills}<div class="row"><button class="secondary" id="newskill">${ic('add')}New skill</button></div>
       <div class="newskill hidden" id="newskillBox"><label for="newskillText">What should the skill teach the agent?</label><textarea id="newskillText" rows="2" placeholder="For example: how we write database migrations in this project"></textarea><div class="row"><button id="newskillGo">Create the skill</button><button class="secondary" id="newskillCancel">Cancel</button></div></div>`;
-    el.querySelector('#regsearch').onclick = () => vscode.postMessage({ type: 'manage', action: 'searchRegistry', query: el.querySelector('#regq').value });
+    el.querySelector('#regsearch').onclick = () => {
+      regState.q = el.querySelector('#regq').value;
+      vscode.postMessage({ type: 'manage', action: 'searchRegistry', query: regState.q });
+    };
     el.querySelector('#addsrv').onclick = () => {
       const name = el.querySelector('#addname').value.trim();
       const cmd = el.querySelector('#addcmd').value.trim();
@@ -1038,6 +1064,8 @@
       outCustom: '',
       toolMode: c?.toolMode || 'auto',
       vision: !!c?.vision,
+      smallModel: c?.smallModel || '',
+      savedSmall: c?.smallModel || '',
       headers: (c?.headerNames || []).map((n) => ({ name: n, saved: true })),
       headersOpen: !!(c?.headerNames || []).length,
       savedCtx: c?.contextWindow || 0,
@@ -1085,10 +1113,12 @@
       apiKey: d.apiKey || undefined,
       clearKey: d.clearKey || undefined,
       model: d.model.trim(),
-      contextWindow: ctx,
-      maxOutputTokens: out,
+      contextWindow: ctx ?? null,
+      maxOutputTokens: out ?? null,
       toolMode: d.toolMode,
       vision: d.vision,
+      // F015: only a chosen small model is sent; Remove on a saved one sends null (clear); otherwise the key is left out (the saved value stays)
+      smallModel: d.smallModel || (d.savedSmall ? null : undefined),
       headers: d.headers.filter((h) => h.name.trim()).map((h) => (h.value === undefined || (h.saved && h.value === '') ? { name: h.name.trim() } : { name: h.name.trim(), value: h.value })),
     };
     for (const k of Object.keys(dr)) if (dr[k] === undefined) delete dr[k];
@@ -1109,6 +1139,7 @@
         <div class="field"><label for="cfModel">Model</label>
           <div class="combo"><span class="cicon">${ic('search')}</span><input id="cfModel" spellcheck="false" autocomplete="off" role="combobox" aria-expanded="${conn.listOpen}" aria-controls="cfModels" placeholder="${d.baseUrl ? 'Search the server’s models or type a name' : 'Enter the base URL first'}" value="${esc(d.model)}" ${locked.model ? 'disabled' : ''}><button class="ib" data-c="reload" title="Load the models again" aria-label="Load the models again">${ic('refresh')}</button></div>
           <div id="cfModels"></div></div>
+        <div class="field" id="cfSmallField"><div id="cfSmall"></div></div>
         <div class="field"><label>Context window</label><div class="chips2" id="cfCtx"></div><span class="hint" id="cfCtxNote"></span></div>
         <details class="fmore" ${d.moreOpen ? 'open' : ''}><summary>${ic('chevron-right')}More options<span class="hint" id="cfMoreSum"></span></summary>
           <div class="field"><label>Longest reply</label><div class="chips2" id="cfOut"></div><span class="hint">Tokens the model may write in one reply. Larger allows bigger edits.</span></div>
@@ -1127,7 +1158,22 @@
     renderHeaders();
     renderTest();
     renderSuggest();
+    renderSmall();
     renderFormMsg();
+  }
+  /** F015: the small-model suggestion for the chosen model: explicit, one click, never applied by itself. */
+  function askSmall() {
+    if (!conn.d || !conn.d.model || !conn.models.length) return;
+    conn.smallReq = (conn.smallReq || 0) + 1;
+    vscode.postMessage({ type: 'conn', action: 'suggestSmall', reqId: conn.smallReq, model: conn.d.model, models: conn.models.map((x) => x.id) });
+  }
+  function renderSmall() {
+    const el = $('cfSmall');
+    if (!el || !conn.d) return;
+    const d = conn.d;
+    if (d.smallModel) el.innerHTML = `<label>Small model</label><div class="chips2"><span class="badge">${esc(d.smallModel)}</span><button class="linkbtn" data-c="nosmall">Remove</button></div><span class="hint">Summaries, the auto-mode classifier, commit messages and docs use this model; the chat keeps ${esc(d.model || 'its model')}.</span>`;
+    else if (conn.small && conn.small.id && conn.small.id !== d.model) el.innerHTML = `<button class="suggest" data-c="usesmall" data-id="${esc(conn.small.id)}">${ic('lightbulb')}<span>Use <b>${esc(conn.small.id)}</b> (${esc(conn.small.reason || 'a smaller sibling')}) for summaries and quick tasks. Faster and cheaper</span></button>`;
+    else el.innerHTML = '';
   }
 
   function renderSuggest() {
@@ -1378,6 +1424,12 @@
           return renderForm(pane);
         case 'reload':
           return loadModels(true);
+        case 'usesmall':
+          conn.d.smallModel = b.dataset.id || conn.small?.id || '';
+          return renderSmall();
+        case 'nosmall':
+          conn.d.smallModel = '';
+          return renderSmall();
         case 'usesuggest': {
           const u = conn.suggest || conn.test?.suggest;
           if (!u) return;
@@ -1426,6 +1478,9 @@
     renderModelList();
     renderSizes();
     if (!conn.d.name && conn.d.provider === 'custom') $('cfName')?.setAttribute('placeholder', id);
+    conn.small = null;
+    renderSmall();
+    askSmall();
   }
 
   // ---- behaviour and safety
@@ -1527,6 +1582,13 @@
         renderModelList();
         renderSizes();
         renderSuggest();
+        conn.small = null;
+        askSmall();
+        break;
+      case 'connSmall':
+        if (!conn.d || m.model !== conn.d.model || m.reqId !== conn.smallReq) break;
+        conn.small = m.suggestion || null;
+        renderSmall();
         break;
       case 'connTest': {
         const t = conn.test;
@@ -1598,6 +1660,7 @@
         picker.items = m.picker || [];
         picker.effort = m.effort || 'default';
         picker.connections = m.connections || [];
+        picker.roles = m.roles || [];
         setModelLabel();
         renderHero();
         setEffortLabel();
@@ -1763,6 +1826,7 @@
       case 'connections':
       case 'connLocal':
       case 'connModels':
+      case 'connSmall':
       case 'connTest':
       case 'connSaved':
       case 'connError':
@@ -1837,6 +1901,16 @@
         if (state.view === 'checkpoints') vscode.postMessage({ type: 'checkpoints', action: 'list' });
         break;
       case 'diff_pending':
+        break;
+      case 'review':
+        // v1.8 F011: the independent reviewer (line computed by the host: reviewLine). Every string is escaped; the issues
+        // open with a native <details>, so the strict CSP needs no handler.
+        if (e.line) add(cid, `review ${e.line.cls}`, reviewHtml(e.line));
+        break;
+      case 'goal':
+        // v1.8 F029: /goal lines (computed by the host: goalLine). "Judged met" (independent verifier) and "Goal met" (a
+        // passing check) are different lines; the validated and dropped citations open with a native <details>, as text.
+        if (e.line) add(cid, `review goal ${e.line.cls}`, reviewHtml(e.line));
         break;
       case 'approval_auto':
         add(cid, 'notice auto', `${ic(e.decision === 'allow' ? 'shield' : 'circle-slash')}<span>${e.decision === 'allow' ? 'Allowed' : esc(e.decision)} ${esc(e.tool)} automatically (${esc(e.by)}${e.reason ? `: ${esc(e.reason)}` : ''})</span>`);

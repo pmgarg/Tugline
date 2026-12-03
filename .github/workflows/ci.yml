@@ -80,6 +80,15 @@ jobs:
           sudo apt-get update && sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev -- /bin/true
+          # The strict sandbox (remembered project commands) runs a second bwrap inside the first, for its seccomp socket
+          # guard. Ubuntu 24.04's AppArmor profile for bwrap (bwrap-userns-restrict) confines what bwrap starts, so the
+          # nested one fails and Tugline then asks instead of running a remembered command. Show the error, and lift that
+          # profile here so the strict-sandbox tests run (docs/USER_GUIDE.md: the same for users who want strict runs).
+          if ! out=$(bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net -- bwrap --ro-bind / / --dev /dev -- /bin/true 2>&1); then
+            echo "::warning::nested bwrap failed: $out"
+            for p in /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/unprivileged_userns; do [ -f "$p" ] && sudo apparmor_parser -R "$p" || true; done
+            bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net -- bwrap --ro-bind / / --dev /dev -- /bin/true && echo "nested bwrap works after lifting the profile"
+          fi
           echo "TUG_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
 
       - name: VS Code for the vscode-host conformance driver (one download, before the parallel tests)
@@ -92,11 +101,20 @@ jobs:
           npm run build   # built once here; otherwise each parallel test file rebuilt the same dist/ at the same time
 
       - name: Test (parallel group)
-        # The suite drives bash, POSIX tools and Unix process groups, and its sandbox tests assume Linux
-        # (bwrap). On Windows and macOS it runs for information until the platform ports and the macOS
-        # device checks are done (scripts/device-checks), so it does not block the matrix.
-        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+        id: tests
+        # T301: Ubuntu blocks the merge. The suite drives bash, POSIX tools and Unix process groups, and its sandbox
+        # tests assume Linux (bwrap), so on macOS and Windows it is advisory until the platform ports and the macOS
+        # device checks are done (scripts/device-checks): a failure there does not block, but it is never silent (the
+        # next step raises a warning annotation on the run). To make the macOS and Windows legs required, set the
+        # Actions variable TUG_REQUIRE_ALL_OS to 1 (Settings, Secrets and variables, Actions, Variables) and add the
+        # legs to the branch protection's required checks; no edit of this file is needed.
+        continue-on-error: ${{ matrix.os != 'ubuntu-latest' && vars.TUG_REQUIRE_ALL_OS != '1' }}
         run: npm test -- --parallel
+
+      - name: Report an advisory leg that failed
+        if: ${{ always() && steps.tests.outcome == 'failure' && matrix.os != 'ubuntu-latest' && vars.TUG_REQUIRE_ALL_OS != '1' }}
+        shell: bash
+        run: echo "::warning title=advisory leg failed::tests on ${{ matrix.os }} / node ${{ matrix.node }} failed (macOS and Windows are advisory until TUG_REQUIRE_ALL_OS=1)"
 
   docs:
     # WS12: docs-as-code. Broken links/anchors, stale path and symbol references, `tug …` flags that
@@ -114,6 +132,54 @@ jobs:
         run: npm ci
       - name: tug docs check
         run: npx tsx src/cli/main.ts docs check --format github --cli "npx tsx src/cli/main.ts"
+
+  sdk-java:
+    # F030 (N39): the Java SDK (sdk/java). Maven builds it with -Werror and Javadoc doclint, JUnit tests it against an
+    # in-process WebSocket server, and the Node tests drive it through the same cross-SDK contract as the TypeScript
+    # and Python SDKs (the Java run must not skip here: TUG_CONFORMANCE_STRICT).
+    name: java sdk (jdk ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    env:
+      TUG_CONFORMANCE_STRICT: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Build and test the SDK (npm run sdk:java)
+        run: npm run sdk:java
+      - name: Cross-SDK contract (TypeScript, Python and Java give the same decisions) and the real-server tests
+        run: node --import tsx --test --test-name-pattern "V8 parity|F030" test/parity/parity.test.ts test/platform-sdk.test.ts
+      - name: The Java SDK through all ten hostile conformance scenarios
+        run: TUG_CONFORMANCE_DRIVERS=sdk-java node --import tsx --test test/conformance/conformance.test.ts
+
+  review-ledger:
+    # The reviewer: every problem in review/LEDGER.txt must be fixed with a named test that exists (or carry a written
+    # reason) and be confirmed by an independent review. A new ledger line without both fails the build.
+    name: review ledger
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: npm run review -- --final
+        run: node review/check.mjs --final
 
   browser-desktop:
     name: browser + desktop serial group (${{ matrix.os }})
@@ -151,9 +217,15 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y tesseract-ocr xvfb; else brew install tesseract; fi
 
       - name: Serial group (real browsers, desktop, kill switches)
-        # macOS runs for information until the macOS device checks are done
-        continue-on-error: ${{ matrix.os == 'macos-latest' }}
+        id: serial
+        # T301: macOS is advisory until the macOS device checks are done; set the Actions variable
+        # TUG_REQUIRE_ALL_OS to 1 to make it required. A failure is reported by the next step, not hidden.
+        continue-on-error: ${{ matrix.os == 'macos-latest' && vars.TUG_REQUIRE_ALL_OS != '1' }}
         run: npm run test:serial
+
+      - name: Report an advisory leg that failed
+        if: ${{ always() && steps.serial.outcome == 'failure' && matrix.os == 'macos-latest' && vars.TUG_REQUIRE_ALL_OS != '1' }}
+        run: echo "::warning title=advisory leg failed::browser + desktop serial group failed on macOS (advisory until TUG_REQUIRE_ALL_OS=1)"
 
       - name: No test browser left running
         if: always()

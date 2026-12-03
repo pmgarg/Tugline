@@ -9,7 +9,8 @@
 #
 # Each step's transcript goes to docs/evidence/<ID>/<date>-macos.txt. The final table shows PASS or FAIL per step.
 # Usage: bash scripts/device-checks/v1.2-mac-batch.sh [--only N36,N43,...]
-set -u
+# T022: pipefail, so `cmd | tee` reports the command's status, not tee's (a failing step used to be recorded as PASS)
+set -u -o pipefail
 cd "$(dirname "$0")/../.."
 STAMP=$(date +%Y-%m-%d)
 ONLY="${2:-}"; [ "${1:-}" = "--only" ] || ONLY=""
@@ -17,13 +18,17 @@ URL="${TUG_BASE_URL:-http://127.0.0.1:11434/v1}"
 SMALL="${TUG_BATCH_SMALL:-qwen3.5:4b}"; LARGE="${TUG_BATCH_LARGE:-qwen3.5:9b}"
 AUTH=(); [ -n "${TUG_API_KEY:-}" ] && AUTH=(-H "Authorization: Bearer $TUG_API_KEY")
 declare -a RESULTS=()
+SEEN=" "   # step ids already run in this batch (bash 3.2 on macOS has no associative arrays)
 
 want() { [ -z "$ONLY" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 step() { # id, description, command...
   local id=$1 desc=$2; shift 2
   want "$id" || return 0
   mkdir -p "docs/evidence/$id"
-  local out="docs/evidence/$id/$STAMP-macos.txt"
+  # T022: a second step with the same id (the two N43 runs) writes its own transcript instead of overwriting the first
+  local out="docs/evidence/$id/$STAMP-macos.txt" n=2
+  while [[ "$SEEN" == *" $out "* ]]; do out="docs/evidence/$id/$STAMP-macos-$n.txt"; n=$((n + 1)); done
+  SEEN="$SEEN$out "
   echo; echo "=== $id: $desc"; echo "    -> $out"
   { echo "# $id: $desc"; echo "# $(date)  $(uname -a)"; echo "# command: $*"; echo; } > "$out"
   if "$@" 2>&1 | tee -a "$out"; then RESULTS+=("PASS  $id  $desc"); else RESULTS+=("FAIL  $id  $desc"); fi

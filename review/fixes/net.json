@@ -1,0 +1,373 @@
+{
+  "T028": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/workflow/childSandbox.ts",
+      "src/core/agent/team/external.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T028 child sandbox"
+    ],
+    "note": "network 'none' and 'bridge' now differ: both unshare the net namespace, 'bridge' requires bridgeSocket (throws without it) and binds the socket's directory unless already visible; external.ts (team area) passes its socket"
+  },
+  "T066": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T066 web_fetch reports"
+    ],
+    "note": "the redirect loop now throws 'too many redirects' on the 6th redirect instead of ending as an empty 302 success; non-http(s) redirect targets are refused"
+  },
+  "T067": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T067 HTML entities"
+    ],
+    "note": "decodeEntities is one pass over the entities (no &amp;lt; double decode); out-of-range or surrogate numeric references are left as written instead of throwing RangeError"
+  },
+  "T068": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts",
+      "src/core/automation/cascade/extract.ts",
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/security.test.ts::T068 assertPublicUrl fails closed",
+      "test/security.test.ts::T068 fetchText with a pin",
+      "test/security.test.ts::T068 round 2: in a proxy-only network",
+      "test/security.test.ts::T068 round 2: a project config cannot vouch for the proxy"
+    ],
+    "note": "assertPublicUrl refuses a name that does not resolve and returns the checked address; web_fetch (and cascade/extract.ts, one-line change in the automation area) connect to that address via fetchText(pin) keeping Host and TLS server name, re-checking each redirect hop | round 2: a name that does not resolve here (UnresolvedHostError) is handed to the environment proxy for that URL (HTTP(S)_PROXY, not bypassed by NO_PROXY) only when that proxy blocks private addresses itself: the container session (sandbox.containerSession, set in the in-container config) or web.proxyBlocksPrivate (user scope; the project clamp in config.ts drops it). The request is sent explicitly through that proxy (absolute-form for http, CONNECT plus TLS with the host name as SNI for https), never directly; names that resolve are still checked and pinned locally, and connecting directly an unresolvable name is still refused"
+  },
+  "T069": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T069 the SearXNG base path"
+    ],
+    "note": "the SearXNG URL is built relative to the configured base so https://host/searx keeps its path; max_chars that is not a positive number falls back to web.fetchMaxChars instead of 0 returning the whole page"
+  },
+  "T070": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/index.ts",
+      "test/platform-mcp.test.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T070 searchProvider none",
+      "test/platform-mcp.test.ts::G3 AC1",
+      "test/platform-mcp.test.ts::T070 a real session (web_search + web_fetch) with a few MCP tools"
+    ],
+    "note": "searchProvider 'none' now drops web_search only; web_fetch is registered always (tools/index.ts is in the tools area, two-line change). docs sync passes its own tool list so it is unaffected | round 2: the threshold counts every tool the session would send, as documented (\"more than agent.toolSearchThreshold (20) tools\"), so it is correct; G3 AC1 only fitted under it because testConfig's searchProvider \"none\" also removed web_fetch (the T070 bug): a real default session (web_search + web_fetch) with the same MCP server was already over 20 on 1.6.1. G3 AC1 now turns tool search off (it tests resources and prompts), and a new test checks a real session over the threshold: MCP tools are deferred, listed by name, and tool_search loads mcp_resource, which then works"
+  },
+  "T095": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [],
+    "note": "header comment now says auto uses Seatbelt on macOS only once verified (device check or sandbox.macosSeatbelt), matching USER_GUIDE"
+  },
+  "T168": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T168 the refusal message"
+    ],
+    "note": "refusingSpec takes a cause; a runner that was named but is missing now says so (and how to change it) instead of blaming sandbox.require; the required cause keeps the old text"
+  },
+  "T169": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/proxy.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T169 with an upstream proxy"
+    ],
+    "note": "names are resolved and checked locally before an upstream proxy sees them (private result refused); a name that cannot be resolved locally goes upstream only if listed exactly (not via wildcard or '*'); .local/.internal names refused by name; the remaining limit (the corporate proxy resolves again) is documented in the header and USER_GUIDE"
+  },
+  "T170": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [],
+    "note": "the selectRunner doc comment moved onto selectRunner and the seatbeltProfile SBPL comment moved onto seatbeltProfile"
+  },
+  "T171": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "docs/USER_GUIDE.md",
+      "src/core/tools/shell.ts",
+      "src/core/config.ts",
+      "src/core/permissions/protect.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T171 a read-only path that does not exist",
+      "test/safety-sandbox-n36.test.ts::T171 [CI]: under bwrap",
+      "test/safety-sandbox-n36.test.ts::T171 round 2: placeholders are bound for a missing .git too",
+      "test/safety-sandbox-n36.test.ts::T171 round 2 [CI]: placeholders do not break the next session",
+      "test/safety-sandbox-n36.test.ts::T171 round 2: an empty .mcp.json"
+    ],
+    "note": "a missing read-only path whose parent exists is bound to /dev/null (file-like names) or an empty read-only tmpfs (directories) instead of --ro-bind-try, so the command cannot create it; bwrap leaves an empty placeholder in the workspace. A path with a missing parent (.git/hooks before git init) keeps --ro-bind-try so git init works (documented). The live bwrap test skips on machines without bwrap | round 2: (a) built on the integration branch's registry (protect.ts noteSandboxPlaceholder/reapSandboxPlaceholders, also used by the protected-path guard): reaping now asks a busy hook the sandbox sets (setPlaceholderBusyHook, small change in protect.ts, policy area), and the bwrap wrapper counts the commands of this process that use each placeholder; a placeholder is removed when the last command using it ends (SpawnSpec.onExit, called by execCommand, the host runCommand path and background jobs; tools/shell.ts small change), and at process exit: only if still empty and of the kind we made, and never while any process on the machine has a mount on it (/proc/*/mountinfo), because unlinking a mount point detaches it in the other sandbox; an existing path is bound with --ro-bind (not -try) so one that vanishes before the mount fails the command; readJson in config.ts treats an empty file as absent, so a leftover .mcp.json cannot break loadConfig. (b) with no .git in the workspace, .git itself gets a read-only placeholder directory (removed afterwards; an empty .git is ignored by host git discovery), so git init / git config / mkdir .git/hooks in the sandbox fail closed and the output gets a hint to run git init outside the sandbox; documented. Remaining limit: a microseconds window between the mountinfo check and the unlink when another process starts a sandbox on the same placeholder at that instant"
+  },
+  "T172": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/jsonc.ts",
+      "src/core/sandbox/container.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T172 trust-project keeps",
+      "test/safety-sandbox-n36.test.ts::T172 parseJsonc is string-aware"
+    ],
+    "note": "setProjectTrust parses JSONC (comments, trailing commas), keeps the commented original as config.json.bak, and refuses an unparseable or non-object file leaving it untouched; the CLI reports it and returns 1 | round 2: after merging the integration branch, the shared string-aware src/core/util/jsonc.ts (stripJsonc/parseJsonc) is the one implementation (container.ts re-exports it; config.ts uses it); my own second pass was dropped in the merge. The reviewer's case (\"list: a, b, ]\", plus \",}\", \"//\" and \"/* */\" inside strings and an escaped quote) is a regression test through parseJsonc and through setProjectTrust on the user config"
+  },
+  "T173": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/proxy.ts",
+      "src/core/sandbox/containerProxy.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T173 the container proxy log pump"
+    ],
+    "note": "DomainProxy counts decisions in logTotal and offers logSince(); the sidecar pump uses it, so it no longer stops when the 500-entry log stops growing"
+  },
+  "T174": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/container.ts",
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T174 the container sidecar"
+    ],
+    "note": "the sidecar is started with --trusted-private (model endpoint hosts rewritten to the gateway) and --upstream (the host's proxy, loopback rewritten to the gateway); upstreamFor is exported from index.ts"
+  },
+  "T175": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/container.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T175 profiles that share a baseUrl"
+    ],
+    "note": "relay routes are keyed by endpoint plus credentials and mapped per profile name (byProfile), so a profile never sends another profile's API key; innerConfig's relayUrl callback receives the profile name"
+  },
+  "T176": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "src/core/sandbox/container.ts"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T176 the sandbox proxy socket directory"
+    ],
+    "note": "the oh-sbx-* socket directories are removed on process exit and the Podman empty auth file is removed when the session ends"
+  },
+  "T227": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/web.ts",
+      "src/core/automation/browser/egress.ts",
+      "src/core/automation/policy/index.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T227 one host matcher",
+      "test/browser-units.test.ts::T227 the browser egress guard"
+    ],
+    "note": "one hostMatches/isInternalName in tools/web.ts is used by assertPublicUrl, egress.ts and domainAllowed (policy): *.x matches apex and subdomains, '*' matches all, .local is internal everywhere (same list as the extension's policy.js, whose own matcher already agreed)"
+  },
+  "T228": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/driver.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T228 browser_wait"
+    ],
+    "note": "textPattern treats /pattern/flags as a regex only when the flags are valid and the pattern compiles; '/docs/api' is plain text, so the wait no longer throws and reports a false timeout"
+  },
+  "T229": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/driver.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T229 URL-guard verdicts expire"
+    ],
+    "note": "host verdicts are cached with a 30 s lifetime and asked again after it"
+  },
+  "T230": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T230 a project config cannot loosen"
+    ],
+    "note": "verified missing; clampProjectLayer (core area, one block) now lets a project set only tuning/tightening browser keys: it cannot enable the browser, pick attached/extension, set cdpUrl/executablePath/recipesDir, add attachedAllowDomains, allow payments or points, turn off the destructive-action check, or raise rate limits | round 2: a project may set browser.profile only to \"isolated\" or exactly the user's own value; any other persistent:<name> (which holds the user's sign-ins) is dropped and reported"
+  },
+  "T231": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/launch.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T231 persistent profile names"
+    ],
+    "note": "profile names are [A-Za-z0-9_-]{1,64} (no '.'), the folder must be a direct child of <home>/browser-profiles, and a link that leaves it is refused"
+  },
+  "T232": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/driver.ts",
+      "src/core/automation/browser/tools.ts",
+      "src/core/automation/browser/session.ts",
+      "src/core/automation/policy/index.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T232 browser_scroll and browser_dialog"
+    ],
+    "note": "scroll and dialog take the session guard: kill switch, CAPTCHA/payment handoff and the per-minute rate (not the fence rule or the identical-action breaker, so repeated scrolling still works). recorder/replay.ts calls the driver without a guard (replay area, left as is)"
+  },
+  "T233": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/extension/hub.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T233 the kill switch tells the driver once"
+    ],
+    "note": "extensionGone releases tabs quietly and calls onDetached once; replacing the extension connection now rejects the old connection's pending requests, clears tabs and tells the relay"
+  },
+  "T234": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/tools.ts"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T234 OCR regions are dropped"
+    ],
+    "note": "lastRegions is cleared on browser_close, session end and /browser stop, and an entry is ignored once the page URL differs from the one it was read from"
+  },
+  "T263": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/egress.ts",
+      "src/core/sandbox/proxy.ts",
+      "docs/USER_GUIDE.md",
+      "src/core/sandbox/index.ts",
+      "src/core/sandbox/container.ts",
+      "src/core/sandbox/containerProxy.ts",
+      "src/core/automation/browser/session.ts",
+      "docs/DESIGN.md"
+    ],
+    "tests": [
+      "test/safety-sandbox-n36.test.ts::T263 with an upstream HTTPS_PROXY",
+      "test/safety-sandbox-n36.test.ts::T263 round 2: the sandbox proxy sends the checked address upstream",
+      "test/safety-sandbox-n36.test.ts::T263 round 2: the browser egress guard sends the checked address upstream",
+      "test/safety-sandbox-n36.test.ts::T263 round 2: sandbox.upstreamConnect"
+    ],
+    "note": "names were already resolved and checked locally (resolveGuarded) before being sent upstream; what was missing is now in: the shared matcher ('*' honoured, .local refused like the extension policy) and the sandbox proxy's local-first rule for unresolvable names. The remaining limit (the corporate proxy resolves the name again, so rebinding on its side is out of reach) is documented in proxy.ts and USER_GUIDE | round 2: the sandbox proxy, the container sidecar and the browser egress guard now send the upstream proxy the address they checked (CONNECT <ip>:<port>, IPv6 in brackets; plain HTTP as absolute-form http://<ip>:<port>/path with the original Host header), so it cannot resolve the name again; TLS inside the tunnel still uses the host name. sandbox.upstreamConnect: \"name\" (user scope, not in the project sandbox key list) sends the name for proxies that filter by name; that mode leaves the rebinding window on the proxy side (documented in proxy.ts, egress.ts, USER_GUIDE and DESIGN). An exact-listed name that does not resolve here has no address and goes by name, as before"
+  },
+  "T329": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/config.ts",
+      "src/core/permissions/protectFs.ts",
+      "src/core/permissions/protect.ts",
+      "docs/USER_GUIDE.md",
+      "src/core/permissions/nestedGit.ts",
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/safety-protect.test.ts::T329 nested repositories are protected",
+      "test/safety-protect.test.ts::T329 unsandboxed",
+      "test/safety-protect.test.ts::T329 [CI] under bwrap",
+      "test/safety-protect.test.ts::T329 sanitizeGitConfig keeps only an allow-list",
+      "test/safety-protect.test.ts::T329 round 4 / T334 unsandboxed",
+      "test/safety-protect.test.ts::T329 round 4 / T334 [CI] under bwrap",
+      "test/safety-protect.test.ts::T329 round 4: file tools may not write the control files",
+      "test/safety-protect.test.ts::T329 round 4: a gitfile that names an ordinary folder",
+      "test/safety-protect.test.ts::T329 round 5 unsandboxed",
+      "test/safety-protect.test.ts::T329 round 5 [CI] under bwrap",
+      "test/safety-protect.test.ts::T329 round 5: detection is at least as permissive as git",
+      "test/safety-protect.test.ts::T329 round 5 backstop: an ordinary folder"
+    ],
+    "note": "nested repositories below the workspace root. EXISTING ones: */**/.git (dir or gitfile), */**/.git/config, */**/.git/hooks/** and */**/.git/info/attributes are agent-control files (policy.ts NESTED_GIT_CONTROL, so the guard and the OS sandbox always cover them) and default protected paths (config.ts NESTED_GIT_PROTECTED, so file tools hard-deny them): read-only in bwrap, restored by the guard when a command changes them (git -C vendor/lib config core.fsmonitor, a new hook). NEW ones a command creates (clone, init) are KEPT and usable but neutralised after the command, with or without the sandbox (nestedGit.ts, called from protect.ts checkAndRestore, which then accepts the repo's files): config and config.worktree lose core.fsmonitor/hooksPath/sshCommand/pager/editor/askPass/gitProxy, credential helpers, filter/diff/merge drivers and textconv, mergetool/difftool cmd, uploadpack/receivepack, packObjectsHook, include/includeIf paths, sequence.editor, gpg.program, pager.*, web.browser, interactive.diffFilter, sendemail commands, protocol.allow, ext:: insteadOf and any !value (aliases, submodule update), plus unparsable lines; hooks/ keeps only *.sample; info/attributes loses filter/diff/merge driver lines; a gitfile is followed (and its commondir) when inside the workspace, removed when it points outside, and a .git symlink is removed; the guard report lists what was removed. protectFs.ts walks a nested git dir like the root one (config, hooks, info/attributes, never objects). Tested: a nested git init with fsmonitor/include.path/!alias/hook is kept, neutralised and then commits; a clone stays untouched and usable; an existing repo's changed config is restored; a gitfile pointing outside is removed; the root repo still commits; the same under bwrap. Limits (documented): node_modules and the other dependency caches the guard does not walk. Changes in policy.ts/protect.ts/protectFs.ts/nestedGit.ts (policy area) and config.ts (core) are small | round 4 (the class closed by construction): (A) a neutralised config keeps only an ALLOW-LIST of inert keys (core format/filemode/logallrefupdates/ignorecase/precomposeunicode/symlinks/autocrlf/eol, core.bare=true only for a git dir not named .git, remote.*.url/pushurl/fetch/tagopt/prune without ext:: or leading -, branch.*.remote/merge/rebase, user.name/email, init.defaultBranch, pull.rebase/ff, push.default, fetch.prune, merge.ff, extensions.objectFormat/worktreeConfig, gc.*, numeric pack.*, index.version, submodule.*.url/path/active, color.*); include/includeIf, core.worktree and every other key are dropped (gpg.ssh.defaultKeyCommand, commit.gpgsign, trailer.*.command, sendemail.sendmailCmd included); the same for config.worktree and worktrees/*/config.worktree; core.bare=false is dropped silently. (B) protectFs.ts recognises a git dir by layout (HEAD + objects/ + refs/, or HEAD + commondir), so an embedded bare repository or a gitfile store is a git dir: existing ones have their control files (config, config.worktree, commondir, hooks/, info/attributes, worktrees/*/...) guarded and read-only under bwrap, new ones are neutralised. (C) commondir is a protected path everywhere (**/commondir in protectedPaths and agent-control, root .git/commondir and .git/worktrees/*/commondir in GIT_GUARDED); a new git dir keeps its commondir only when it points into the root .git; every gitfile/commondir target inside the workspace is recorded as a git dir (pointed dirs), so a later change to its config is restored; a new gitfile that does not point at a git dir in the workspace is removed; policy.ts refuses file-tool writes to the control files of any layout git dir (isGitControlPath). Tested end to end with a host-git canary (isolated HOME): commondir of an existing nested repo, a gitfile store changed in a later command, an embedded bare repo with core.bare false + core.worktree + core.fsmonitor, the missed keys, unsandboxed and under bwrap; a normal init and a clone stay usable; the root repo still commits | round 5: isGitDirLayout is at least as permissive as git's is_git_directory: a HEAD entry of any kind (file or symlink) with objects and refs of any kind (directories, symlinks, executable regular files), or with a commondir; and as a backstop any HEAD next to a config is a git dir, so such a config is always neutralised (new) or protected (existing). Tested end to end with the host-git canary, unsandboxed and under bwrap: X1 objects/refs as symlinks, X2 objects/refs as executable files, X3 a bare repo with HEAD replaced by a symlink. USER_GUIDE now names the folders the guard does not walk (node_modules, .venv, venv, __pycache__, .mypy_cache, .pytest_cache, .ruff_cache, .tox, .next, .turbo, .cache, .gradle, target). Choice: they stay unwalked: scanning .venv/.cache for git dirs is not cheap (site-packages and caches hold tens of thousands of directories, walked on every command) and a capped partial scan would make the fingerprint unstable; the guide points to safe.bareRepository explicit | round 5b (lead): the HEAD-next-to-config backstop now requires a HEAD git could accept (symlink, ref: refs/\u2026, or an object id), so an ordinary folder with a HEAD file and an INI config is left alone"
+  },
+  "T330": {
+    "status": "fixed",
+    "files": [
+      "src/core/automation/browser/tools.ts",
+      "src/core/automation/browser/session.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/browser-units.test.ts::T330 browser_open"
+    ],
+    "note": "browser_open: a profile argument other than \"isolated\" or exactly the configured browser.profile (attached/extension keep their own consent) asks the user once per profile and session (\"Allow for this session\" / \"Deny\", remembered in BrowserSession.profileConsent); without a user it is refused with needs_human, a denial with policy_denied; nothing is opened in either case"
+  },
+  "T334": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "src/core/permissions/protectFs.ts",
+      "src/core/permissions/protect.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/safety-protect.test.ts::T329 round 4 / T334 unsandboxed",
+      "test/safety-protect.test.ts::T329 round 4 / T334 [CI] under bwrap"
+    ],
+    "note": "the root repository's control files beyond config and hooks are guarded: GIT_GUARDED and the .git walk cover config.worktree, commondir, info/attributes and worktrees/<n>/{commondir,gitdir,config.worktree} (and modules/*/{commondir,config.worktree}); without bwrap the guard restores any change or creation after each command, and a new .git/worktrees/<n> is kept only when its commondir points back into the root .git (its config.worktree is neutralised). Under bwrap sandbox.readOnlyPaths adds .git/config.worktree, .git/commondir, .git/info/attributes and .git/worktrees: existing ones are bound read-only; a missing .git/commondir is bound to a read-only host file holding \".\" (git dies on an empty commondir, in the sandbox and on the host while the command runs; \".\" means the git dir itself, checked with status/commit/log/gc/fsck) that is removed afterwards; a missing .git/worktrees gets an empty read-only directory. objects, refs, index, HEAD, logs and packed-refs stay writable, so commits work. The guard ignores sandbox placeholders that are still mounted (empty, or a \".\" commondir) so it never unlinks one under a running sandbox. USER_GUIDE recommends git config --global safe.bareRepository explicit. Tested from python, with and without bwrap, with a host-git canary"
+  },
+  "T380": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "test/sandbox-placeholders.test.ts"
+    ],
+    "tests": [
+      "test/sandbox-placeholders.test.ts::T380: with a read-only workspace no placeholder mount points are bound",
+      "test/sandbox-placeholders.test.ts::T380 [CI]: under bwrap, sandbox.filesystem \"read-only\" runs commands"
+    ],
+    "note": "bwrapArgs binds placeholders only inside directories the command can write when the workspace is read-only (a member's own worktree and temp, N48); a missing protected path in a read-only workspace cannot be created anyway. The [CI] test failed on the old code with bwrap's \"Can't create file \u2026 Read-only file system\"."
+  },
+  "T382": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/protect.ts",
+      "src/core/context/worktreeBoard.ts",
+      "src/core/context/worktree.ts",
+      "src/core/eval/arena.ts",
+      "src/core/docs/sync.ts",
+      "test/sandbox-placeholders.test.ts",
+      "src/core/checkpoint/shadow.ts",
+      "src/core/context/goalVerifier.ts",
+      "src/server/remote.ts"
+    ],
+    "tests": [
+      "test/sandbox-placeholders.test.ts::T382: placeholders a long-lived sandboxed process still has in place",
+      "test/arena-live.test.ts::N47 AC1: 3 mock models run in parallel worktrees",
+      "test/sandbox-placeholders.test.ts::T382: the run checkpoint (the reviewer"
+    ],
+    "note": "livePlaceholders/placeholderPathspec: the noted placeholders still empty under a root are excluded (pathspec :(exclude,literal)) from git add -A in board baselines, card trees and commits, subagent worktree commits, arena scoring and doc-sync (whose non-doc status check also skips them). A file with content at that path is not a placeholder and is still staged and judged by the protected-path rules. arena-live AC1/SAC2/limits failed on feat/1.8 after the pyright merge and pass now. Also the shadow checkpoint's add (so the reviewer's diff and auto review don't see a placeholder as a change) and the goal verifier's baseline tree."
+  }
+}

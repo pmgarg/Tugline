@@ -1,0 +1,15 @@
+{
+  "T598": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/text.ts",
+      "src/core/tools/shell.ts",
+      "test/units.test.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/units.test.ts::T598: letters-only secrets are redacted in INI sections"
+    ],
+    "note": "A `key = value` line below an INI section header and a header given with -H/--header are literal context (the value is never code), and exact secret values the process knows (registerSecretValues) are redacted in any shape. Code (`password = derivedKey`), prose and ordinary headers stay. Weak keys (token, auth) with one-case letter-only values remain a documented limit."
+  }
+}

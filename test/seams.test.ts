@@ -251,13 +251,20 @@ test('integration: tug serve mounts HTTP routes (H1 webhooks via --with-daemon);
 test('D10 follow-up: routing.editor and routing.approver feed the apply model and the classifier profile', async () => {
   const { editConfig } = await import('../src/core/edit/config.js');
   const { approverConfig } = await import('../src/core/approver/index.js');
-  const cfg: any = { routing: { editor: 'fast', approver: 'tiny' } };
+  // F014: the names must be configured profiles (a name that is no profile is skipped, as `tug doctor` reports it)
+  const profiles = { default: { model: 'm' }, fast: { model: 'f' }, tiny: { model: 't' }, big: { model: 'b' }, x: { model: 'x' } };
+  const cfg: any = { profile: 'default', profiles, routing: { editor: 'fast', approver: 'tiny' } };
   assert.equal(editConfig(cfg).applyModel, 'fast');
   assert.equal(approverConfig(cfg).profile, 'tiny');
   // explicit settings win
   assert.equal(editConfig({ ...cfg, edit: { applyModel: 'big' } }).applyModel, 'big');
   assert.equal(approverConfig({ ...cfg, approver: { profile: 'x' } }).profile, 'x');
   assert.equal(editConfig({} as any).applyModel, undefined, 'still off by default');
+  assert.equal(editConfig({ profile: 'default', profiles } as any).applyModel, undefined, 'still off with profiles but no setting');
+  // a typo falls through to the next setting, never used as a name; with nothing valid left the apply model is off
+  assert.equal(editConfig({ ...cfg, edit: { applyModel: 'typo' } }).applyModel, 'fast');
+  assert.equal(editConfig({ ...cfg, edit: { applyModel: 'typo' }, routing: { editor: 'typo2' } }).applyModel, undefined);
+  assert.equal(approverConfig({ ...cfg, approver: { profile: 'typo' } }).profile, 'tiny');
 });
 
 test('CLI --help lists --max-output, --verbose and --acp; version is package.json\'s', () => {

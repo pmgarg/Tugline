@@ -19,12 +19,19 @@
  * still use the hostname) and plain HTTP keeps the original Host header.
  *
  * When the harness itself sits behind a corporate proxy (HTTPS_PROXY in its own
- * environment), allowed traffic is chained through it.
+ * environment), allowed traffic is chained through it. The name is still resolved and checked here first: a name
+ * that resolves to a private address is refused, and a name that cannot be resolved here is sent upstream only
+ * when it is listed exactly (no wildcard). T263: the upstream gets the checked ADDRESS (`CONNECT 93.184.216.34:443`,
+ * plain HTTP as `GET http://93.184.216.34/…` with the original Host header), so it cannot resolve the name again
+ * and reach another address; TLS inside the tunnel still uses the name (the client's SNI and certificate check).
+ * `sandbox.upstreamConnect: "name"` sends the name instead, for corporate proxies that filter by host name; the
+ * upstream then resolves it again on its side, and a rebinding answer there is out of our reach (documented limit).
+ * A name that cannot be resolved here always goes upstream by name (there is no address to send).
  */
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import net from 'node:net';
-import { isPrivateAddress } from '../tools/web.js';
+import { isInternalName, isPrivateAddress } from '../tools/web.js';
 
 export interface ProxyOptions {
   allowDomains: string[];
@@ -41,6 +48,13 @@ export interface ProxyOptions {
    * as host.docker.internal). Exact names only; everything else keeps the private-address block.
    */
   privateOk?: string[];
+  /** T263: send the name, not the checked address, to the upstream proxy (sandbox.upstreamConnect: "name"). */
+  upstreamByName?: boolean;
+}
+
+/** `host:port` for a CONNECT line or a URL authority (IPv6 in brackets). */
+export function authority(host: string, port: number): string {
+  return `${net.isIPv6(host) ? `[${host}]` : host}:${port}`;
 }
 
 export interface ProxyLogEntry {
@@ -78,6 +92,40 @@ function entryMatches(entry: string, host: string, port?: number): boolean {
   return host === e;
 }
 
+/**
+ * T431/T464 round 3: is the host-list entry `child` covered by one of `parent`'s? Entries are `host`, `host:port`,
+ * `[v6]:port`, `*.domain`, `.domain` (the proxy's "domain and its subdomains") or `*`. `apexWildcard` (web.allowHosts
+ * and browser lists, matched by hostMatches): `*.x` also matches x itself and `.x` is only a literal name; the
+ * proxy's `*.x` does not match x. A parent entry with a port covers only
+ * child entries with that port; one without covers every port.
+ */
+export function hostEntryWithin(child: string, parent: readonly string[], apexWildcard = false): boolean {
+  const split = (entry: string): { h: string; port?: number } => {
+    const t = String(entry).trim().toLowerCase().replace(/\.$/, '');
+    const m = /^\[([^\]]+)\]:(\d+)$/.exec(t) ?? /^([^:\[\]]+):(\d+)$/.exec(t);
+    return m ? { h: m[1]!.replace(/\.$/, ''), port: Number(m[2]) } : { h: t.replace(/^\[|\]$/g, '') };
+  };
+  const c = split(child);
+  if (!c.h) return true; // an empty entry matches nothing
+  // what the child entry admits, as [base, includes the base itself, includes subdomains]
+  const admits = (h: string, apex: boolean): [string, boolean, boolean] =>
+    h === '*' ? ['', true, true] : h.startsWith('*.') ? [h.slice(2), apex, true] : h.startsWith('.') && !apex ? [h.slice(1), true, true] : [h, true, false];
+  const [cb, cSelf, cSubs] = admits(c.h, apexWildcard);
+  return parent.some((pe) => {
+    const p = split(pe);
+    if (!p.h) return false;
+    if (p.port !== undefined && p.port !== c.port) return false;
+    const [pb, pSelf, pSubs] = admits(p.h, apexWildcard);
+    if (p.h === '*') return true;
+    if (c.h === '*') return false;
+    const under = (b: string) => b.endsWith('.' + pb);
+    // every host the child admits must be one the parent admits
+    const selfOk = !cSelf || (cb === pb ? pSelf : pSubs && under(cb));
+    const subsOk = !cSubs || (pSubs && (cb === pb || under(cb)));
+    return selfOk && subsOk;
+  });
+}
+
 /** The allowlist entry that admits `host` (on `port`, for `host:port` entries), if any. */
 export function matchDomain(host: string, allow: string[], port?: number): string | undefined {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -111,6 +159,8 @@ function noProxyMatch(host: string, list: string[]): boolean {
 
 export class DomainProxy {
   readonly log: ProxyLogEntry[] = [];
+  /** Decisions ever recorded (`log` keeps only the last 500, so its length stops growing): lets a reader tell what is new. */
+  logTotal = 0;
   private server: http.Server;
   private listeners: net.Server[] = [];
   private tcpPort?: number;
@@ -128,12 +178,16 @@ export class DomainProxy {
     const isPrivate = this.opts.isPrivate ?? isPrivateAddress;
     const record = (ok: boolean, reason?: string, address?: string): CheckResult => {
       this.log.push({ ts: Date.now(), host, port, allowed: ok, reason, address });
+      this.logTotal++;
       if (this.log.length > 500) this.log.splice(0, this.log.length - 500);
       return { ok, reason, address };
     };
     if (!entry) return record(false, 'not in sandbox.allowDomains');
     const bare = host.replace(/^\[|\]$/g, '');
     if (net.isIP(bare)) return isLiteralEntry(entry, bare) || !isPrivate(bare) ? record(true, undefined, bare) : record(false, 'private address');
+    const privateOk = (this.opts.privateOk ?? []).some((h) => h.toLowerCase() === host.toLowerCase());
+    // internal names (.local, .internal, .localhost, metadata) are refused by name, the same rule as the web and browser guards
+    if (!isLiteralEntry(entry, host) && !privateOk && isInternalName(host)) return record(false, 'internal name');
     let addrs: { address: string; family: number }[] = [];
     try {
       addrs = await (this.opts.lookup ?? ((h: string) => dns.lookup(h, { all: true })))(host);
@@ -141,13 +195,21 @@ export class DomainProxy {
       addrs = [];
     }
     if (!addrs.length) {
-      // Unresolvable here: only an upstream proxy can reach it (it resolves names itself).
-      return this.useUpstream(host) ? record(true) : record(false, 'cannot resolve');
+      // Unresolvable here. Names are checked locally BEFORE they are handed to an upstream proxy; one that cannot be
+      // resolved here goes upstream only when the user listed that exact name (not a wildcard, not "*"): the
+      // upstream resolves it itself and the private-address block then depends on the corporate proxy (documented limit).
+      const exact = !splitEntry(entry).e.includes('*') && !splitEntry(entry).e.startsWith('.');
+      return this.useUpstream(host) && exact ? record(true) : record(false, 'cannot resolve');
     }
-    const privateOk = (this.opts.privateOk ?? []).some((h) => h.toLowerCase() === host.toLowerCase());
     if (!isLiteralEntry(entry, host) && !privateOk && addrs.some((a) => isPrivate(a.address))) return record(false, 'resolves to a private address');
     const pick = addrs.find((a) => a.family === 4) ?? addrs[0]!;
     return record(true, undefined, pick.address);
+  }
+
+  /** The decisions recorded since `seenTotal` (a previous `logTotal`); at most the last 500 when more arrived. */
+  logSince(seenTotal: number): ProxyLogEntry[] {
+    const n = Math.min(this.logTotal - seenTotal, this.log.length);
+    return n > 0 ? this.log.slice(this.log.length - n) : [];
   }
 
   private useUpstream(host: string): boolean {
@@ -155,9 +217,9 @@ export class DomainProxy {
   }
 
   /**
-   * Open a raw TCP tunnel to host:port. Direct connections go to the address
-   * pinned by check(); through an upstream proxy the name is sent (corporate
-   * proxies filter by host name, and resolve it on their side of the network).
+   * Open a raw TCP tunnel to host:port. Direct connections go to the address pinned by check(); through an upstream
+   * proxy the checked address is sent too (T263), unless upstreamByName (or there is no address: an exact-listed
+   * name that does not resolve here).
    */
   private tunnel(host: string, port: number, address?: string): Promise<{ sock: net.Socket; head: Buffer }> {
     if (!this.useUpstream(host)) {
@@ -171,7 +233,8 @@ export class DomainProxy {
     return new Promise((resolve, reject) => {
       const s = net.connect(Number(up.port || 80), up.hostname, () => {
         const auth = up.username ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(up.username)}:${decodeURIComponent(up.password)}`).toString('base64')}\r\n` : '';
-        s.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`);
+        const target = authority(address && !this.opts.upstreamByName ? address : host.replace(/^\[|\]$/g, ''), port);
+        s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
       });
       let buf = Buffer.alloc(0);
       const onData = (d: Buffer) => {
@@ -243,7 +306,7 @@ export class DomainProxy {
     // Direct: connect to the checked address, keep the original Host header.
     headers.host = req.headers.host ?? url.host;
     const fwd = http.request(
-      up ? { host: up.hostname, port: Number(up.port || 80), method: req.method, path: url.href, headers } : { host: v.address, port, method: req.method, path: url.pathname + url.search, headers },
+      up ? { host: up.hostname, port: Number(up.port || 80), method: req.method, path: v.address && !this.opts.upstreamByName ? `http://${authority(v.address, port)}${url.pathname}${url.search}` : url.href, headers } : { host: v.address, port, method: req.method, path: url.pathname + url.search, headers },
       (r) => {
         res.writeHead(r.statusCode ?? 502, r.headers);
         r.pipe(res);

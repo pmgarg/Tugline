@@ -22,10 +22,10 @@ import { registerToolProvider } from '../tools/registry.js';
 import { redactSecrets } from '../util/text.js';
 import { listFiles, visibility } from '../context/index/files.js';
 import { lspConfig, resolvedServers, serverFor } from './config.js';
-import { clientFor, clientForFile } from './servers.js';
+import { clientFor, clientForFile, documentWritten } from './servers.js';
 import { fromUri, toUri, type LspClient } from './lsp.js';
 import './commands.js';
-import { fileSymbols, findReferences, identifierAt, rankDefinitions, searchSymbols, symbolTable, usedQualified, type FileSyms, type ResolvedDef } from './fallback.js';
+import { escapeRe, fileSymbols, findReferences, identifierAt, rankDefinitions, searchSymbols, symbolTable, usedQualified, type FileSyms, type ResolvedDef } from './fallback.js';
 
 interface PosArgs {
   path?: string;
@@ -138,7 +138,11 @@ function lspEdits(res: any): NavEdit[] {
     for (const e of edits ?? []) out.push({ path: fromUri(uri), line: e.range.start.line + 1, col: e.range.start.character + 1, endLine: e.range.end.line + 1, endCol: e.range.end.character + 1, newText: e.newText });
   };
   for (const [uri, edits] of Object.entries(res?.changes ?? {})) add(uri, edits as any[]);
-  for (const dc of res?.documentChanges ?? []) if (dc.textDocument) add(dc.textDocument.uri, dc.edits);
+  for (const dc of res?.documentChanges ?? []) {
+    if (dc.textDocument) add(dc.textDocument.uri, dc.edits);
+    // T116: create/rename/delete operations cannot be previewed or applied here; dropping them would apply the text edits to a wrong layout
+    else if (dc.kind === 'create' || dc.kind === 'rename' || dc.kind === 'delete') throw new Error(`the language server's edit includes a file ${dc.kind} (${fromUri(dc.uri ?? dc.oldUri ?? '')}); that cannot be applied here, so the whole edit was refused`);
+  }
   return out;
 }
 
@@ -266,7 +270,7 @@ async function resolvePos(ctx: ToolContext, a: PosArgs, tool: string): Promise<R
   const text = fs.readFileSync(abs, 'utf8').split('\n')[a.line - 1] ?? '';
   let col = a.col;
   if (col === undefined && sym) {
-    const i = text.search(new RegExp(`(?<![\\w$])${sym.replace(/[$]/g, '\\$')}(?![\\w$])`));
+    const i = text.search(new RegExp(`(?<![\\w$])${escapeRe(sym)}(?![\\w$])`));
     if (i >= 0) col = i + 1;
   }
   const name = sym ?? identifierAt(text, col);
@@ -299,9 +303,13 @@ async function navigate(ctx: ToolContext, req: NavRequest, fallback: () => Promi
     if (r.result?.locations?.length) return { locations: r.result.locations, backend: `lsp: ${r.server}`, notes };
     if (r.server && !r.error) notes.push(`${r.server} returned no results`);
   }
+  // F026: Python without a server says so, in one line, with how to get one
+  if (req.path && /\.pyi?$/i.test(req.path) && !serverFor(ctx.config, req.path, ctx.workspace) && lspConfig(ctx.config).servers.python !== (false as unknown)) notes.push(PY_NOTE);
   const locations = await fallback();
   return { locations, backend: 'name matching (tree-sitter/regex; same-named symbols may be included)', notes };
 }
+
+const PY_NOTE = 'no Python language server found (pyright-langserver is not on PATH and lsp.servers.python is not set); using name matching. Install it with `pip install pyright`.';
 
 function header(what: string, a: Answer, n: number): string {
   return `${what}: ${n} result(s) via ${a.backend}${a.notes.length ? `\n(note: ${a.notes.join(' ')})` : ''}`;
@@ -381,7 +389,7 @@ export const codeReferencesTool: ToolDef<PosArgs> = {
       target = (await fallbackDefs(ctx, r, 'code_references'))[0];
       if (target) {
         const t = target.file.lines[target.def.line - 1] ?? '';
-        const c = t.search(new RegExp(`(?<![\\w$])${target.def.name.replace(/[$]/g, '\\$')}(?![\\w$])`));
+        const c = t.search(new RegExp(`(?<![\\w$])${escapeRe(target.def.name)}(?![\\w$])`));
         pos = { abs: target.file.abs, line: target.def.line, col: c >= 0 ? c + 1 : 1 };
       }
     }
@@ -443,6 +451,7 @@ export const codeRenamePreviewTool: ToolDef<PosArgs & { new_name: string }> = {
   title: (a) => `Rename preview ${a.symbol ?? `${a.path}:${a.line}`} → ${a.new_name}`,
   async run(a, ctx) {
     if (!/^[A-Za-z_$][\w$]*$/.test(a.new_name ?? '')) throw new ToolError('new_name must be an identifier.');
+    lineCache.clear(); // T113: the preview prints current lines, never ones cached by an earlier call
     const r = await resolvePos(ctx, a, 'code_rename_preview');
     const notes: string[] = [];
     let edits: NavEdit[] | undefined;
@@ -713,6 +722,7 @@ export const codeApplyTool: ToolDef<{ id: string }> = {
       written.push(f);
     }
     pending.delete(a.id);
+    for (const f of written) documentWritten({ config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId }, f, fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '');
     // keep the language server in step, then report what is broken now
     const diag: string[] = [];
     const target = { config: ctx.config, workspace: ctx.workspace, sessionId: ctx.sessionId };
@@ -720,7 +730,7 @@ export const codeApplyTool: ToolDef<{ id: string }> = {
       const got = await clientForFile(target, f).catch(() => undefined);
       if (!got) continue;
       const { seq } = got.client.syncInfo(f);
-      const items = (await got.client.waitDiagnostics(f, seq, 5000, 300)) ?? [];
+      const items = (await got.client.waitDiagnostics(f, got.client.awaitingSeq(f) ?? seq, 5000, 300)) ?? [];
       for (const d of items.filter((x) => (x.severity ?? 1) === 1).slice(0, 5)) diag.push(`${relOf(ctx, f)}:${d.range.start.line + 1}: ${d.message.split('\n')[0]}`);
     }
     return {

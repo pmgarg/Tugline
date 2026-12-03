@@ -32,6 +32,7 @@ import { docsConfig } from './config.js';
 import { buildInventory, numbered, type Inventory, type SourceFile } from './inventory.js';
 import { chunkChars, docsModel, type DocsModel } from './llm.js';
 import { mermaidId, mermaidLabel, stripInvalidMermaid } from './mermaid.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface WikiSteering {
   pages?: { title: string; paths: string[]; notes?: string }[];
@@ -44,6 +45,8 @@ interface FileState {
   hash: string;
   /** validated facts, citations in plain `path:a-b` form */
   facts: string;
+  /** the model failed for this file: facts are the outline fallback; summarise again next run */
+  failed?: boolean;
 }
 
 interface ModuleState {
@@ -107,7 +110,7 @@ const sha1 = (s: string) => crypto.createHash('sha1').update(s).digest('hex');
 
 export function readSteering(ws: string): WikiSteering {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(ws, '.tugline', 'wiki.json'), 'utf8'));
+    const j = parseJsonc(fs.readFileSync(path.join(ws, '.tugline', 'wiki.json'), 'utf8'));
     return j && typeof j === 'object' ? j : {};
   } catch {
     return {};
@@ -328,7 +331,7 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
   for (const m of mods) {
     for (const rel of m.files) {
       const f = inv.byRel.get(rel)!;
-      if (state.files[rel]?.hash === f.hash) continue;
+      if (state.files[rel]?.hash === f.hash && !state.files[rel].failed) continue;
       const text = inv.read(rel);
       const lines = text.split('\n');
       const parts: [number, number][] = [];
@@ -344,18 +347,21 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
       }
       parts.push([start, Math.max(start, f.lines)]);
       let facts = '';
+      let failed = false;
       for (const [a, b] of parts) {
         let out = '';
         try {
           out = await model.complete(SYSTEM, mapPrompt(f, text, a, b, modNotes.get(m.slug) ?? steering.notes), 700);
         } catch (e) {
+          failed = true;
           log(`wiki: summarising ${rel} failed: ${(e as Error).message.slice(0, 160)}`);
         }
         const v = validateDocument(bulletsOnly(out), inv, { stats });
         facts += (facts ? '\n' : '') + v.text.trim();
       }
       if (!facts.trim()) facts = outlineFacts(f);
-      state.files[rel] = { hash: f.hash, facts: facts.trim() };
+      // T208: a model failure is not cached under the file's hash: the next run summarises it again
+      state.files[rel] = { hash: f.hash, facts: facts.trim(), ...(failed ? { failed: true } : {}) };
       summarized.push(rel);
       log(`wiki: summarised ${rel}`);
     }
@@ -376,12 +382,14 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
     const users = [...(usedBy.get(m.slug) ?? [])].sort();
     const key = sha1(JSON.stringify([m.title, m.files.map((r) => state.files[r].hash), m.notes ?? '', steering.notes ?? '', deps, users]));
     const prev = state.modules[m.slug];
+    let modFailed = false;
     if (prev && prev.key === key && fs.existsSync(path.join(dir, prev.page))) continue;
     const facts = m.files.map((r) => state.files[r].facts).join('\n');
     let body = '';
     try {
       body = await model.complete(SYSTEM, modulePrompt(m, facts, m.notes ?? steering.notes), 1500);
     } catch (e) {
+      modFailed = true;
       log(`wiki: module ${m.title} failed: ${(e as Error).message.slice(0, 160)}`);
     }
     const mer = stripInvalidMermaid(body);
@@ -405,7 +413,7 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
       notesOut,
     ].filter(Boolean).join('\n\n');
     write(dir, `modules/${m.slug}.md`, page, written);
-    state.modules[m.slug] = { title: m.title, files: m.files, key, purpose: purposeSrc, page: `modules/${m.slug}.md` };
+    state.modules[m.slug] = { title: m.title, files: m.files, key: modFailed ? `failed:${key}` : key, purpose: purposeSrc, page: `modules/${m.slug}.md` };
   }
   for (const slug of Object.keys(state.modules)) {
     if (seen.has(slug)) continue;
@@ -418,9 +426,11 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
   if (state.keys.index !== indexKey || !fs.existsSync(path.join(dir, 'index.md'))) {
     const purposes = mods.map((m) => ({ title: m.title, purpose: state.modules[m.slug].purpose })).filter((p) => p.purpose);
     let ov = '';
+    let ovFailed = false;
     try {
       ov = await model.complete(SYSTEM, overviewPrompt(purposes, steering.notes), 900);
     } catch (e) {
+      ovFailed = true;
       log(`wiki: overview failed: ${(e as Error).message.slice(0, 160)}`);
     }
     const linkBase = relLink(dir, ws);
@@ -440,7 +450,7 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
       `- [Architecture](architecture.md)\n- [Glossary](glossary.md)\n${mods.map((m) => `- [${m.title}](modules/${m.slug}.md) (${m.files.length} files)`).join('\n')}`,
     ].filter(Boolean).join('\n\n');
     write(dir, 'index.md', index, written);
-    state.keys.index = indexKey;
+    state.keys.index = ovFailed ? undefined : indexKey;
   }
 
   // ---- architecture.md: deterministic, from import edges
@@ -475,11 +485,14 @@ export async function buildWiki(o: WikiOptions): Promise<WikiResult> {
     }
   }
   terms.sort((a, b) => a.name.localeCompare(b.name));
-  const gloss = terms.slice(0, 400);
-  const glossKey = sha1(JSON.stringify(gloss.map((t) => [t.name, t.rel, t.line, t.doc, t.mod.slug, state.files[t.rel]?.hash])));
+  const GLOSSARY_MAX = 400;
+  const gloss = terms.slice(0, GLOSSARY_MAX);
+  const glossKey = sha1(JSON.stringify([terms.length, ...gloss.map((t) => [t.name, t.rel, t.line, t.doc, t.mod.slug, state.files[t.rel]?.hash])]));
   if (state.keys.glossary !== glossKey || !fs.existsSync(path.join(dir, 'glossary.md'))) {
     const linkBase = relLink(dir, ws);
     const g = ['# Glossary', `<!-- generated by tug wiki from ${sha ?? 'the working tree'} (definitions; no model) -->`, gloss.length ? '' : 'No exported symbols found.'];
+    // T209: say so when the list is cut
+    if (terms.length > gloss.length) g.push(`> Note: showing the first ${gloss.length} of ${terms.length} exported symbols (alphabetical); the rest are in the module pages.`, '');
     for (const t of gloss) g.push(`- **${t.name}** (${t.kind}, [${t.mod.title}](modules/${t.mod.slug}.md))${t.doc ? `: ${t.doc.replace(/[|]/g, '\\|')}` : ''} ${renderCitation({ path: t.rel, start: t.line, end: t.line }, sha, linkBase)}`);
     write(dir, 'glossary.md', g.join('\n'), written);
     state.keys.glossary = glossKey;

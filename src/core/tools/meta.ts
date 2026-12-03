@@ -138,7 +138,7 @@ export interface BackgroundTask {
 }
 
 /** `task_result`, bound to one agent's background tasks. */
-export function makeTaskResultTool(get: (handle: string) => BackgroundTask | undefined, list: () => BackgroundTask[]): ToolDef<{ handle: string; wait_ms?: number }> {
+export function makeTaskResultTool(get: (handle: string) => BackgroundTask | undefined | Promise<BackgroundTask | undefined>, list: () => BackgroundTask[]): ToolDef<{ handle: string; wait_ms?: number }> {
   return {
     name: 'task_result',
     kind: 'meta',
@@ -151,7 +151,7 @@ export function makeTaskResultTool(get: (handle: string) => BackgroundTask | und
     },
     title: (a) => `Subagent result ${a.handle}`,
     async run(a, ctx) {
-      const t = get(String(a.handle ?? ''));
+      const t = await get(String(a.handle ?? ''));
       if (!t) throw new ToolError(`no background subagent "${a.handle}". Known: ${list().map((x) => `${x.handle} (${x.status})`).join(', ') || '(none)'}`);
       const wait = Math.max(0, Math.min(a.wait_ms === undefined ? 60_000 : Number(a.wait_ms) || 0, 600_000));
       if (t.status === 'running' && wait > 0) {

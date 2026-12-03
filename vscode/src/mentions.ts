@@ -197,7 +197,8 @@ export function fuzzyScore(query: string, candidate: string): number {
   const base = c.slice(c.lastIndexOf('/') + 1);
   if (base.startsWith(q)) score += 10;
   if (base.replace(/\.[^.]*$/, '') === q) score += 5;
-  return score - c.length / 100;
+  // T300: shorter paths rank first, but the penalty stays below 1 so a match is never pushed under the -1 "no match" line
+  return score - c.length / (c.length + 100);
 }
 
 export function rankFiles(query: string, files: string[], limit = 30): string[] {

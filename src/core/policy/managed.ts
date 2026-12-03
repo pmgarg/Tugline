@@ -18,6 +18,10 @@
  *   disableAutoMode  forbids permissionMode "auto" and "yolo" and the classifier approver (N43: both modes
  *                    approve without a human)
  *   disableYoloMode  N43: forbids permissionMode "yolo" (the classifier-less mode) only
+ *   disableRememberedApprovals
+ *                    v1.8 ask-once: auto mode never remembers an "Always allow" for a command that runs project-defined
+ *                    code (npm scripts, make, just, task …), ignores the ones remembered, and no user allow rule lifts
+ *                    that ask: such a command asks every time
  *   maxCostUsdPerDay caps limits.maxCostUsdPerDay (v1.1 R4 semantics: absent = no cap, 0 = exhausted;
  *                    two sources combine to the lower value, so a second file can only tighten)
  *   forceSandbox     true | "auto" | "bwrap" | "seatbelt" | "docker": commands never run unsandboxed
@@ -29,6 +33,8 @@
  *                    reporting and per-user quotas at admission (policy/orgUsage.ts)
  *   audit            N23 / R6: { sink: "<https URL | absolute file>" } forced as `audit.sink`, where
  *                    journal hashes (WS4 R6) and security events (N23) are anchored
+ *   telemetry        F031: the `telemetry` settings (telemetry/settings.ts), winning key by key over the user's;
+ *                    `enabled: false` forces export off, `enabled: true` on, `lock: true` ignores the user's keys
  *
  * `applyGovernance` is the ONE call WS3 adds to loadConfig (SPEC §2). It runs
  * after every other layer (files, env vars, CLI/VS Code overrides), so managed
@@ -52,6 +58,12 @@ import { defaultSkillDirs, parseFrontmatter } from '../skills/manager.js';
 import { compareVersions, loadRemotePolicy, versionRefusal, type RemotePolicyConfig } from './remote.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import { projectAllowProblem } from '../approver/ruleScope.js';
+import { parseJsonc } from '../util/jsonc.js';
+import { validateOrgPolicy, type OrgPolicy } from '../org/policy.js';
+import { applyOrgLayer, loadOrgLayer, type OrgInfo } from '../org/apply.js';
+import { stricterCeiling } from '../org/merge.js';
+import { modeWithin } from '../permissions/authority.js';
+import type { ManagedTelemetry } from '../telemetry/settings.js';
 
 export interface ManagedPolicy {
   lockedProfile?: Partial<ModelProfile>;
@@ -62,6 +74,8 @@ export interface ManagedPolicy {
   disableAutoMode?: boolean;
   /** N43: forbid the classifier-less mode only (auto mode stays available). */
   disableYoloMode?: boolean;
+  /** v1.8 ask-once: no remembered approvals (and no user rule) for commands that run project-defined code in auto mode. */
+  disableRememberedApprovals?: boolean;
   maxCostUsdPerDay?: number;
   forceSandbox?: boolean | 'auto' | 'bwrap' | 'seatbelt' | 'docker';
   /** N22: fetch a signed policy from the company (only honoured in a local managed file or the TUG_MANAGED_POLICY_URL env). */
@@ -73,6 +87,17 @@ export interface ManagedPolicy {
   usage?: OrgUsagePolicy;
   /** N23 / R6: the external anchor every client must use (`audit.sink`: an http(s) URL or an absolute file path). */
   audit?: { sink?: string };
+  /** v1.8 F007: the independent reviewer before the final answer, for every user (replaces agent.review). */
+  review?: 'off' | 'auto' | 'always';
+  /**
+   * v1.8 F032: the loosest permission mode allowed (a ceiling in the partial order plan < ask < acceptEdits | auto <
+   * yolo); a mode outside it becomes "ask" ("plan" under a plan ceiling). An org bundle's permissionMode sets it.
+   */
+  maxPermissionMode?: 'plan' | 'ask' | 'acceptEdits' | 'auto' | 'yolo';
+  /** v1.8 F032: the org remote config (signed bundles, pinned keys, audit endpoint): local managed files only (org/policy.ts). */
+  org?: OrgPolicy;
+  /** v1.8 F031: org telemetry export; read by telemetry/settings.ts (resolveTelemetry), never applied to cfg.telemetry. */
+  telemetry?: ManagedTelemetry;
 }
 
 export interface OrgUsagePolicy {
@@ -87,23 +112,36 @@ export interface OrgUsagePolicy {
   user?: string;
 }
 
-/** This harness's version (package.json when it is found, else the release constant). */
-export const TUGLINE_VERSION: string = (() => {
+declare const __TUGLINE_VERSION__: string | undefined;
+
+function findVersion(): string | undefined {
+  // T153: a bundle (the VS Code extension) can have the version injected at build time
+  try {
+    if (typeof __TUGLINE_VERSION__ === 'string' && /^\d+\.\d+\.\d+/.test(__TUGLINE_VERSION__)) return __TUGLINE_VERSION__;
+  } catch {
+    /* not defined */
+  }
   try {
     let dir = path.dirname(fileURLToPath(import.meta.url));
     for (let i = 0; i < 6; i++) {
       const f = path.join(dir, 'package.json');
       if (fs.existsSync(f)) {
         const pkg = JSON.parse(fs.readFileSync(f, 'utf8'));
-        if (pkg.name === 'tugline' && typeof pkg.version === 'string') return pkg.version as string;
+        // the CLI package, or the VS Code extension that bundles it
+        if ((pkg.name === 'tugline' || pkg.name === 'tugline-agent') && typeof pkg.version === 'string') return pkg.version as string;
       }
       dir = path.dirname(dir);
     }
   } catch {
     /* bundled */
   }
-  return '1.0.0';
-})();
+  return undefined;
+}
+const FOUND_VERSION = findVersion();
+/** False when no version could be found (a bundle without the build-time constant): a version pin cannot be checked. */
+export const TUGLINE_VERSION_KNOWN = FOUND_VERSION !== undefined;
+/** This harness's version (build constant or package.json when found; "0.0.0" when unknown, see TUGLINE_VERSION_KNOWN). */
+export const TUGLINE_VERSION: string = FOUND_VERSION ?? '0.0.0';
 
 export interface ManagedState {
   /** Files the policy came from (empty = no managed policy). */
@@ -113,6 +151,12 @@ export interface ManagedState {
   violations: string[];
   /** N22: the remote policy in use (from the managed file or the environment), for `tug doctor`. */
   remote?: { url: string; highWaterFile?: string };
+  /** v1.8 F032: the org bundle in force and the last fetch / refusal, for `tug doctor`, `tug org status` and VS Code. */
+  org?: OrgInfo;
+  /** v1.8 F032 (not enumerable: never printed): the managed org section, the local floor and the version, for the runtime sync. */
+  orgPolicy?: OrgPolicy;
+  floor?: ManagedPolicy;
+  version?: string;
 }
 
 declare module '../config.js' {
@@ -128,7 +172,7 @@ export function systemManagedPath(platform: NodeJS.Platform = process.platform, 
   return '/etc/tugline/managed.json';
 }
 
-const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', '$schema', 'comment']);
+const KNOWN = new Set(['lockedProfile', 'deny', 'protectedPaths', 'allowMcpServers', 'allowSkills', 'disableAutoMode', 'disableYoloMode', 'disableRememberedApprovals', 'maxCostUsdPerDay', 'forceSandbox', 'remote', 'minVersion', 'maxVersion', 'allowedVersions', 'usage', 'audit', 'review', 'maxPermissionMode', 'org', 'telemetry', '$schema', 'comment']);
 
 function validate(p: any, file: string): ManagedPolicy {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`managed policy ${file}: expected a JSON object`);
@@ -139,6 +183,7 @@ function validate(p: any, file: string): ManagedPolicy {
   };
   for (const k of ['deny', 'protectedPaths', 'allowMcpServers', 'allowSkills']) strArr(k);
   if (p.lockedProfile !== undefined && (typeof p.lockedProfile !== 'object' || Array.isArray(p.lockedProfile))) throw new Error(`managed policy ${file}: lockedProfile must be an object`);
+  if (p.disableRememberedApprovals !== undefined && typeof p.disableRememberedApprovals !== 'boolean') throw new Error(`managed policy ${file}: disableRememberedApprovals must be true or false`);
   if (p.maxCostUsdPerDay !== undefined && !(typeof p.maxCostUsdPerDay === 'number' && p.maxCostUsdPerDay >= 0)) throw new Error(`managed policy ${file}: maxCostUsdPerDay must be a number ≥ 0`);
   if (p.forceSandbox !== undefined && ![true, false, 'auto', 'bwrap', 'seatbelt', 'docker'].includes(p.forceSandbox)) throw new Error(`managed policy ${file}: forceSandbox must be true/false or auto|bwrap|seatbelt|docker`);
   for (const k of ['minVersion', 'maxVersion']) {
@@ -159,6 +204,16 @@ function validate(p: any, file: string): ManagedPolicy {
   url(p, 'usage');
   if (p.audit !== undefined && (typeof p.audit !== 'object' || (p.audit.sink !== undefined && (typeof p.audit.sink !== 'string' || !(/^https?:\/\//.test(p.audit.sink) || path.isAbsolute(p.audit.sink))))))
     throw new Error(`managed policy ${file}: audit.sink must be an http(s) URL or an absolute file path`);
+  if (p.review !== undefined && !['off', 'auto', 'always'].includes(p.review)) throw new Error(`managed policy ${file}: review must be "off", "auto" or "always"`);
+  if (p.maxPermissionMode !== undefined && !['plan', 'ask', 'acceptEdits', 'auto', 'yolo'].includes(p.maxPermissionMode)) throw new Error(`managed policy ${file}: maxPermissionMode must be plan, ask, acceptEdits, auto or yolo`);
+  if (p.org !== undefined) validateOrgPolicy(p.org, file);
+  if (p.telemetry !== undefined) {
+    const t = p.telemetry;
+    if (!t || typeof t !== 'object' || Array.isArray(t)) throw new Error(`managed policy ${file}: telemetry must be an object`);
+    for (const k of ['enabled', 'lock', 'includeContent']) if (t[k] !== undefined && typeof t[k] !== 'boolean') throw new Error(`managed policy ${file}: telemetry.${k} must be true or false`);
+    if (t.endpoint !== undefined && (typeof t.endpoint !== 'string' || !/^https:\/\//.test(t.endpoint))) throw new Error(`managed policy ${file}: telemetry.endpoint must be an https URL`);
+    if (t.headers !== undefined && (!t.headers || typeof t.headers !== 'object' || Array.isArray(t.headers) || Object.values(t.headers).some((v) => typeof v !== 'string'))) throw new Error(`managed policy ${file}: telemetry.headers must map header names to strings`);
+  }
   return p as ManagedPolicy;
 }
 
@@ -175,16 +230,45 @@ export function combinePolicies(a: ManagedPolicy, b: ManagedPolicy): ManagedPoli
     allowSkills: inter(a.allowSkills, b.allowSkills),
     disableAutoMode: a.disableAutoMode || b.disableAutoMode || undefined,
     disableYoloMode: a.disableYoloMode || b.disableYoloMode || undefined,
+    disableRememberedApprovals: a.disableRememberedApprovals || b.disableRememberedApprovals || undefined,
     maxCostUsdPerDay: min(a.maxCostUsdPerDay, b.maxCostUsdPerDay),
-    forceSandbox: a.forceSandbox || b.forceSandbox || undefined,
+    forceSandbox: strictestSandbox(a.forceSandbox, b.forceSandbox),
     // the stricter range of the two
     minVersion: [a.minVersion, b.minVersion].filter((x): x is string => !!x).sort(compareVersions).at(-1),
     maxVersion: [a.maxVersion, b.maxVersion].filter((x): x is string => !!x).sort(compareVersions)[0],
     allowedVersions: inter(a.allowedVersions, b.allowedVersions),
-    remote: a.remote ?? b.remote,
-    usage: a.usage ?? b.usage,
+    // one of each can be fetched, so the first source (the system file) names the server; the flags and limits of both
+    // are combined restrictively (a second source can only tighten: fail closed, shorter refresh, shorter stale window)
+    remote: a.remote && b.remote ? { ...a.remote, failClosed: a.remote.failClosed || b.remote.failClosed || undefined, refreshSeconds: min(a.remote.refreshSeconds, b.remote.refreshSeconds), maxStaleSeconds: min(a.remote.maxStaleSeconds, b.remote.maxStaleSeconds) } : (a.remote ?? b.remote),
+    usage: a.usage && b.usage ? { ...a.usage, failClosed: a.usage.failClosed || b.usage.failClosed || undefined, intervalSeconds: min(a.usage.intervalSeconds, b.usage.intervalSeconds) } : (a.usage ?? b.usage),
     audit: a.audit || b.audit ? { sink: a.audit?.sink ?? b.audit?.sink } : undefined,
+    // v1.8 F007: the stricter review setting (off < auto < always)
+    review: [a.review, b.review].filter((x): x is NonNullable<ManagedPolicy['review']> => !!x).sort((x, y) => REVIEW_ORDER.indexOf(x) - REVIEW_ORDER.indexOf(y)).at(-1),
+    // v1.8 F032: the stricter ceiling; the org section of the first source (the system file) wins whole: a second file
+    // (TUG_MANAGED_POLICY) cannot add a pinned key or move the endpoint of an org the system file names
+    maxPermissionMode: stricterCeiling(a.maxPermissionMode, b.maxPermissionMode),
+    org: a.org ?? b.org,
+    // F031: the first source's keys win; off and content-off from either source stick, and so does a lock
+    telemetry:
+      a.telemetry || b.telemetry
+        ? {
+            ...(b.telemetry ?? {}),
+            ...(a.telemetry ?? {}),
+            ...(a.telemetry?.enabled === false || b.telemetry?.enabled === false ? { enabled: false } : {}),
+            ...(a.telemetry?.includeContent === false || b.telemetry?.includeContent === false ? { includeContent: false } : {}),
+            ...(a.telemetry?.lock || b.telemetry?.lock ? { lock: true } : {}),
+          }
+        : undefined,
   };
+}
+
+const REVIEW_ORDER = ['off', 'auto', 'always'];
+
+/** How strict a `forceSandbox` value is: a named runner (docker) beats a platform runner beats "some sandbox" beats none. */
+const SANDBOX_RANK = (v: ManagedPolicy['forceSandbox']): number => (v === 'docker' ? 3 : v === 'bwrap' || v === 'seatbelt' ? 2 : v === true || v === 'auto' ? 1 : 0);
+function strictestSandbox(x: ManagedPolicy['forceSandbox'], y: ManagedPolicy['forceSandbox']): ManagedPolicy['forceSandbox'] {
+  const pick = SANDBOX_RANK(y) > SANDBOX_RANK(x) ? y : x;
+  return SANDBOX_RANK(pick) > 0 ? pick : undefined;
 }
 
 /** Load the managed policy (system file first, then TUG_MANAGED_POLICY). Throws on an unreadable/invalid file. */
@@ -199,7 +283,7 @@ export function loadManagedPolicy(env: NodeJS.ProcessEnv = process.env, systemPa
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+      parsed = parseJsonc(fs.readFileSync(f, 'utf8'));
     } catch (e) {
       throw new Error(`managed policy ${f} is not valid JSON (${(e as Error).message}); fix it or remove it`);
     }
@@ -250,11 +334,17 @@ function mcpAllowed(name: string, server: { command?: string; args?: string[]; u
   return allow.some((a) => a === name || (server.command && (a === server.command || a === path.basename(server.command) || a === cmd)) || (server.url && a === server.url));
 }
 
-/** N43: the permission modes a managed policy forbids. */
+/** N43: the permission modes a managed policy forbids (v1.8 F032: and every mode outside maxPermissionMode). */
 export function forbiddenModes(policy: ManagedPolicy): string[] {
-  if (policy.disableAutoMode) return ['auto', 'yolo'];
-  if (policy.disableYoloMode) return ['yolo'];
-  return [];
+  const out = new Set<string>(policy.disableAutoMode ? ['auto', 'yolo'] : policy.disableYoloMode ? ['yolo'] : []);
+  const ceiling = policy.maxPermissionMode;
+  if (ceiling) for (const m of ['plan', 'ask', 'acceptEdits', 'auto', 'yolo']) if (!modeWithin(m, ceiling)) out.add(m);
+  return [...out];
+}
+
+/** The mode a forbidden mode is replaced by: "ask", or "plan" when even ask is forbidden (a plan ceiling). */
+export function safeMode(policy: ManagedPolicy): 'ask' | 'plan' {
+  return forbiddenModes(policy).includes('ask') ? 'plan' : 'ask';
 }
 
 /** Apply a policy to a fully merged config. Returns the violations. */
@@ -292,8 +382,8 @@ export function applyManagedPolicy(cfg: HarnessConfig, policy: ManagedPolicy, op
   }
   const forbidden = forbiddenModes(policy);
   if (forbidden.includes(cfg.permissionMode)) {
-    v.push(`permissionMode "${cfg.permissionMode}" is disabled by managed policy; using "ask"`);
-    cfg.permissionMode = 'ask';
+    v.push(`permissionMode "${cfg.permissionMode}" is disabled by managed policy; using "${safeMode(policy)}"`);
+    cfg.permissionMode = safeMode(policy);
   }
   if (policy.disableAutoMode) {
     if (cfg.approver?.enabled) v.push('the classifier approver (auto mode) is disabled by managed policy');
@@ -309,6 +399,12 @@ export function applyManagedPolicy(cfg: HarnessConfig, policy: ManagedPolicy, op
     if (cur !== undefined && !valid) v.push(`limits.maxCostUsdPerDay ${JSON.stringify(cur)} is not a number ≥ 0; replaced by the managed cap ${cap}`);
     else if (valid && cur > cap) v.push(`limits.maxCostUsdPerDay ${cur} lowered to the managed cap ${cap}`);
     if (!valid || (cur as number) > cap) cfg.limits = { ...(cfg.limits ?? {}), maxCostUsdPerDay: cap };
+  }
+  if (policy.review) {
+    // v1.8 F007: the company decides whether runs are reviewed (it beats the user's agent.review)
+    const cur = (cfg.agent as { review?: string }).review;
+    if (cur !== undefined && cur !== policy.review) v.push(`agent.review "${cur}" replaced by the managed setting "${policy.review}"`);
+    (cfg.agent as { review?: string }).review = policy.review;
   }
   if (policy.audit?.sink) {
     // R6/N23: the company's anchor wins over any configured one (read through a cast until WS4's `audit` key lands on main)
@@ -358,7 +454,7 @@ function gateProjectAllowRules(cfg: HarnessConfig, workspace: string, noUserConf
   let userAllow: unknown[] = [];
   if (!noUserConfig) {
     try {
-      const u = JSON.parse(fs.readFileSync(path.join(cfg.homeDir, 'config.json'), 'utf8'));
+      const u = parseJsonc(fs.readFileSync(path.join(cfg.homeDir, 'config.json'), 'utf8'));
       if (Array.isArray(u?.permissions?.allow)) userAllow = u.permissions.allow;
     } catch {
       /* no user config */
@@ -399,15 +495,39 @@ export function applyGovernance(cfg: HarnessConfig, opts: { workspace: string; e
     }
     if (remote) {
       delete remote.remote; // a served policy cannot redirect where policy comes from
+      delete remote.org; // v1.8 F032: nor pin org keys or move the org endpoint
       policy = sources.length ? combinePolicies(policy, remote) : remote;
       sources = [...sources, r.source];
     } else sources = [...sources, `${rc.url} (unavailable)`];
   }
   if (!sources.length) return cfg;
+  // T153: with no known version a pin cannot be compared; say so (never judge a made-up number)
+  const pinned = !!(policy.minVersion || policy.maxVersion || policy.allowedVersions?.length);
+  if (pinned && opts.version === undefined && !TUGLINE_VERSION_KNOWN) throw new Error('the managed policy pins the Tugline version, but this build does not know its own version; install a build that carries its version number');
   const refusal = versionRefusal(opts.version ?? TUGLINE_VERSION, policy);
   if (refusal) throw new Error(refusal);
+  // v1.8 F032/F033: the org bundle is the managed layer on top of the machine's own policy (the floor), tightening only
+  const floor = policy;
+  const orgLayer = policy.org ? loadOrgLayer(policy.org, cfg.homeDir, floor, { now: opts.now, version: opts.version ?? TUGLINE_VERSION }) : undefined;
+  if (orgLayer) {
+    problems.push(...orgLayer.problems);
+    if (orgLayer.bundle && orgLayer.additions) {
+      policy = { ...combinePolicies(policy, orgLayer.additions), org: floor.org };
+      sources = [...sources, `org bundle ${orgLayer.info.org} v${orgLayer.bundle.version}`];
+    }
+  }
   const violations = [...problems, ...applyManagedPolicy(cfg, policy, { workspace: opts.workspace })];
-  cfg.managed = { sources, policy, violations, ...(rc ? { remote: { url: rc.url, highWaterFile: rc.highWaterFile } } : {}) };
+  if (orgLayer?.bundle) {
+    applyOrgLayer(cfg, orgLayer.bundle, orgLayer.info);
+    violations.push(...orgLayer.info.floorClamps.map((c) => `org bundle v${orgLayer.bundle!.version}: ${c}`));
+  }
+  cfg.managed = { sources, policy, violations, ...(rc ? { remote: { url: rc.url, highWaterFile: rc.highWaterFile } } : {}), ...(orgLayer ? { org: orgLayer.info } : {}) };
+  if (orgLayer && floor.org) {
+    // the visible copy of the org section carries no auth headers; the runtime sync reads the non-enumerable one
+    if (floor.org.headers) cfg.managed.policy = { ...policy, org: { ...floor.org, headers: undefined } };
+    // not enumerable: the org section carries the endpoint's auth headers, which `tug config` and journals never print
+    for (const [k, v] of [['orgPolicy', floor.org], ['floor', floor], ['version', opts.version ?? TUGLINE_VERSION]] as const) Object.defineProperty(cfg.managed, k, { value: v, enumerable: false, writable: true, configurable: true });
+  }
   return cfg;
 }
 
@@ -418,7 +538,7 @@ registerAgentExtension({
   onSessionStart(a) {
     const m = a.config.managed;
     if (a.depth !== 0 || !m) return;
-    a.journal({ type: 'managed_policy', sources: m.sources, violations: m.violations });
+    a.journal({ type: 'managed_policy', sources: m.sources, violations: m.violations, ...(m.org?.applied ? { org: { org: m.org.org, version: m.org.applied.version, hash: m.org.applied.hash } } : {}) });
     if (m.violations.length) a.notice('warn', `managed policy (${m.sources.join(', ')}) overrode: ${m.violations.join('; ')}`);
   },
   onModeChange(a, _from, to) {
@@ -426,10 +546,10 @@ registerAgentExtension({
     const m = a.config.managed;
     const agent = a.agent as { setMode?: (x: string) => void };
     if (!m || !forbiddenModes(m.policy).includes(to) || !agent.setMode) return;
-    agent.setMode('ask');
+    agent.setMode(safeMode(m.policy));
     m.violations.push(`runtime switch to permissionMode "${to}" refused`);
     recordSecurityEvent(a, { type: 'policy_violation', category: 'managed', decision: 'override', by: 'managed', reason: `runtime switch to permissionMode "${to}" refused` });
-    a.notice('warn', `managed policy: permission mode "${to}" is disabled; switched to "ask"`);
+    a.notice('warn', `managed policy: permission mode "${to}" is disabled; switched to "${safeMode(m.policy)}"`);
   },
   beforeTurn(a) {
     const m = a.config.managed;
@@ -438,10 +558,10 @@ registerAgentExtension({
     // Modes and profiles can be switched at runtime (/mode, /model, VS Code); re-assert the policy.
     const mode = a.mode;
     if (forbiddenModes(m.policy).includes(mode) && agent.setMode) {
-      agent.setMode('ask');
+      agent.setMode(safeMode(m.policy));
       m.violations.push(`runtime switch to permissionMode "${mode}" refused`);
       recordSecurityEvent(a, { type: 'policy_violation', category: 'managed', decision: 'override', by: 'managed', reason: `runtime switch to permissionMode "${mode}" refused` });
-      a.notice('warn', `managed policy: permission mode "${mode}" is disabled; switched to "ask"`);
+      a.notice('warn', `managed policy: permission mode "${mode}" is disabled; switched to "${safeMode(m.policy)}"`);
     }
     const lp = m.policy.lockedProfile;
     if (lp && agent.setProfileObject) {

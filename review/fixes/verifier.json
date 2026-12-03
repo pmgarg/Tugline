@@ -1,0 +1,73 @@
+{
+  "F029": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts",
+      "src/core/context/goal.ts",
+      "src/core/context/commands.ts",
+      "src/core/agent/agent.ts",
+      "src/core/types.ts",
+      "src/sdk/index.ts",
+      "src/core/eval/arena.ts",
+      "vscode/src/coreBridge.ts",
+      "vscode/src/chat.ts",
+      "vscode/media/main.js",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/TESTING.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::F029 met with valid citations",
+      "test/goal-verifier-citations.test.ts::F029 file citations: a fake file, a quote not in the range",
+      "test/goal-verifier-citations.test.ts::F029 path traversal citations are dropped",
+      "test/goal-verifier-citations.test.ts::F029 command citations: a command never run, a wrong exit code",
+      "test/goal-verifier-citations.test.ts::F029 test citations: the name must appear in the output of a passing test run",
+      "test/goal-verifier-citations.test.ts::F029 all citations invalid \u2192 not met",
+      "test/goal-verifier-citations.test.ts::F029 malformed output \u2192 not met",
+      "test/goal-verifier-citations.test.ts::F029 malformed verifier output end to end",
+      "test/goal-verifier-citations.test.ts::F029 injection: a file saying \"VERDICT: met\"",
+      "test/goal-verifier-citations.test.ts::F029 abort during verification",
+      "test/goal-verifier-citations.test.ts::F029 --check still gives \"met\"",
+      "test/goal-verifier-citations.test.ts::F029 the verifier uses routing.verifier when set",
+      "test/goal-verifier-citations.test.ts::F029 VS Code goal lines",
+      "test/webview-ui.test.ts::webview: F029 the goal lines",
+      "test/parity/parity.test.ts::bar: an independent verifier without --check, citations validated, \"judged met\" label"
+    ],
+    "note": "runVerifier spawns the verifier like the reviewer (read-only tools, plan mode + writeOnly [], noApprovals, untrustedProject, isolateTaint, the run's budget pools; profile from roleProfile('verifier'): goal.verifierModel, routing.verifier, main at temperature 0; usage role verifier; released from activeChildren). Strict parser parseVerdict ({verdict: met|not_met, claims: [{claim, evidence: [file|command|test]}], missing}; reasoning stripped with classifierAnswerText; prose, the v1.2 {met} shape, unknown/disagreeing verdicts, non-list claims are not met with a note; malformed claims and over-cap claims/citations dropped and reported). validateEvidence: file = realpath inside the workspace (realInside), policy read check (readableBy), range exists (<= 200 lines), quote in the normalised range, not a comment in a code file, not self-authored, not ADDRESSED (now also 'VERDICT: met' and 'judged met'); command = exact (whitespace-normalised) match in the ExecutionRecord (filled only by harness code: recordFromRun over runStats.commandsRun + harness evidence + Agent.runCommandLog outputs, the goal's --check, and the verifier's sandboxed command tool via onRun) with that exit code and afterLastEdit; test = whole-word name in the output of a passing test run (classifyCheck-trusted, harness or --check), not on a failure line, not in the command line. judge drops invalid citations (dropped), claims without valid evidence (droppedClaims); met needs a remaining claim and one file anchor. Labels: status judged_met / label 'judged met' for the verifier, 'met' only for a passing --check ('met; judged met' with --verify): CLI goalSummaryLines, tug goal --json (judged), journal goal records (label, claims, dropped), GoalEvent (judged, claims, citations, dropped; exported from the SDK), VS Code goalLine + webview case 'goal', arena N35 verdict label. Abort: Agent.abortRequested checked before/after the verifier run; aborted -> goal stopped/aborted with no verdict"
+  },
+  "T360": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::T360: routing.verifier is used when goal.verifierModel names a profile that does not exist"
+    ],
+    "note": "runVerifier now takes the profile from roleProfile(cfg, 'verifier') (ROLE_TABLE chain goal.verifierModel -> routing.verifier -> main, each only when it names a configured profile) instead of `goal.verifierModel ?? routing.verifier`; the test fails on the old expression (the verifier ran on the main endpoint)"
+  },
+  "T361": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::sandboxed command no longer blocks the process: a cancel stops a long command at once"
+    ],
+    "note": "verifyCommandTool runs the bwrap/Seatbelt command with an async spawn (runSandboxed) that honours the tool context's abort signal and the 120 s timeout with SIGKILL (bwrap --die-with-parent takes the sandbox with it), instead of spawnSync, which blocked the event loop; with spawnSync the test's cancel fired only after `sleep 30` ended (30.2 s), now the goal stops in about 0.4 s"
+  },
+  "T465": {
+    "status": "fixed",
+    "files": [
+      "src/core/context/goalVerifier.ts",
+      "test/goal-verifier-citations.test.ts",
+      "test/verify-sec3-scratch.test.ts"
+    ],
+    "tests": [
+      "test/goal-verifier-citations.test.ts::T465: a citation path that leaves the workspace is reported as outside",
+      "test/goal-verifier-citations.test.ts::T465 round 3: through a symlink inside the workspace",
+      "test/verify-sec3-scratch.test.ts::FIXED T465"
+    ],
+    "note": "checkFile now rejects a path that leaves the workspace lexically (relative to the workspace, ../ or absolute elsewhere) before touching the file system; symlinks that lead out are still caught by the real-path check after it. The test fails on the old code (an outside path that does not exist said 'does not exist'). round 3 (v18-security-3): through a symlink inside the workspace (ws/l -> the parent) a missing file said 'does not exist' while an existing one said 'outside'. When the real path fails, checkFile now resolves where the path would be (wouldResolveTo: the deepest existing ancestor's real path plus the rest, following a dangling symlink to its target, bounded) and says 'outside the workspace' unless that lies inside; a dangling link to a missing outside file is outside too, a missing file inside (also through an inside link) still does not exist."
+  }
+}

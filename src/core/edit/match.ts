@@ -408,12 +408,13 @@ function dominantEol(lines: FileLine[], fallback: Eol): Eol {
 
 // ------------------------------------------------------------ tiers
 
-type TierResult = { tier: MatchTier; spans: EditSpan[] } | { tier: MatchTier; ambiguous: number[] } | null;
+/** `also`: looser normalisations the tier applied on top of its own (the indent tier forgives typographic quotes too) */
+type TierResult = { tier: MatchTier; spans: EditSpan[]; also?: MatchTier[] } | { tier: MatchTier; ambiguous: number[]; also?: MatchTier[] } | null;
 
-function finalize(content: string, tier: MatchTier, raw: { start: number; end: number; replacement: string }[], replaceAll: boolean): TierResult {
+function finalize(content: string, tier: MatchTier, raw: { start: number; end: number; replacement: string }[], replaceAll: boolean, also?: MatchTier[]): TierResult {
   if (!raw.length) return null;
-  if (raw.length > 1 && !replaceAll) return { tier, ambiguous: raw.map((r) => lineOf(content, r.start)) };
-  return { tier, spans: raw.map((r) => ({ ...r, ...spanLines(content, r.start, r.end) })) };
+  if (raw.length > 1 && !replaceAll) return { tier, ambiguous: raw.map((r) => lineOf(content, r.start)), also };
+  return { tier, spans: raw.map((r) => ({ ...r, ...spanLines(content, r.start, r.end) })), also };
 }
 
 type CompareTier = 'exact' | 'eol' | 'unicode' | 'trailing_ws' | 'indent' | 'blank_lines';
@@ -483,6 +484,8 @@ function compareTiers(content: string, oldS: string, newS: string, o: MatchOptio
   const lineTier = (tier: MatchTier, cmp: Comparator, skipBlank: boolean): TierResult => {
     const widths = cmp === 'indent' && (content.includes('\t') || oldLF.includes('\t')) ? tabWidths : [tabWidths[0]];
     const ms = findLineWindows(F, O, cmp, skipBlank, widths);
+    // T121: the line comparison also normalises typographic quotes/dashes; say so when that was needed
+    const usedUnicode = ms.some((m) => O.some((ol, k) => m.map[k] !== undefined && F[m.first + m.map[k]!].text.trim() !== ol.trim() && normalizeUnicode(F[m.first + m.map[k]!].text.trim()) === normalizeUnicode(ol.trim())));
     return finalize(
       content,
       tier,
@@ -497,6 +500,7 @@ function compareTiers(content: string, oldS: string, newS: string, o: MatchOptio
         return { start, end, replacement: lineReplacement(F, m, O, N, includeEol, regionEol, cmp === 'indent') };
       }),
       replaceAll,
+      usedUnicode ? ['unicode'] : undefined,
     );
   };
   if (allowed.has('trailing_ws')) {
@@ -534,7 +538,8 @@ export function findMatch(content: string, oldString: string, newString: string,
   const settle = (r: TierResult, pre: MatchTier | null): MatchOk | MatchFail | null => {
     if (!r) return null;
     const tier = pre ?? r.tier;
-    const tiers: MatchTier[] = pre ? (r.tier === 'exact' ? [pre] : [pre, r.tier]) : [r.tier];
+    const own: MatchTier[] = [...(r.also ?? []), r.tier];
+    const tiers: MatchTier[] = pre ? (r.tier === 'exact' ? [pre] : [pre, ...own]) : own;
     if ('ambiguous' in r) {
       const lines = r.ambiguous;
       return {

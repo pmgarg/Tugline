@@ -1,0 +1,734 @@
+{
+  "T099": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/attachments.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "attachmentBlock escapes < > quote and control chars in attribute values; ATTACHMENT_BLOCK now skips quoted attribute values, so a '>' in a file name cannot hide the block"
+  },
+  "T154": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts",
+      "src/core/approver/sanitize.ts",
+      "src/core/approver/classifier.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T154/T315",
+      "test/safety-approver.test.ts::T154 round 2",
+      "test/safety-approver.test.ts::T154 round 3",
+      "test/safety-approver.test.ts::T154 round 4"
+    ],
+    "note": "parseVerdict reads only the visible reply; an empty visible reply (decision only inside <think>) is ask, no fallback to the raw text Round 2: parseVerdict, parseStage1 and parseStage2 use the new classifierVisibleText (sanitize.ts) instead of splitThinking: reasoning tags are matched case-insensitively with optional blanks and attributes, for think/thinking/thought(s)/reasoning/reflection/analysis/scratchpad/inner_monologue and the \u25c1think\u25b7 form; closed, unclosed (rest is reasoning) and closing-only (everything before is reasoning) blocks are removed, so a reply with no decision outside them is never an allow. util/text.ts splitThinking (main-model output) is unchanged. Round 3 (by construction): classifierVisibleText recognises a generic family of markers, `<\u2026>`, `[\u2026]`, `<|\u2026|>` and `\u25c1\u2026\u25b7`, open or closed (a slash, or begin_of_/end_of_ names), whose name (namespace such as seed: ignored) contains think, thought, reason, analysis, scratchpad, reflect, monologue, ponder or deliberat; segments nest, an unclosed opening marker makes the rest reasoning, a closing one with no opening makes what precedes it reasoning. In the gpt-oss harmony format only `final` channel messages count (analysis and commentary are reasoning). [THINK]\u2026[/THINK], <seed:think>\u2026</seed:think>, <|channel|>analysis<|message|>\u2026<|end|> and <|begin_of_thought|>\u2026<|end_of_thought|> no longer allow. | round 4: new classifierAnswerText (sanitize.ts): after reasoning is removed, an explicit final-answer block wins: [BEGIN FINAL RESPONSE]...[END FINAL RESPONSE] (Apriel), <answer>...</answer>, or what follows the last 'Final answer:' line. parseVerdict and parseStage2 then collect every verdict object in that text and return ask / unavailable when they disagree; parseStage1 reads the same answer text. The Apriel template with an allow in its reasoning steps and a deny in the final block gives deny; untagged 'Thinking: {allow} ... Final answer: {deny}' gives deny; two disagreeing verdicts with no final block give ask."
+  },
+  "T155": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts",
+      "src/core/approver/classifier.ts",
+      "src/core/approver/sanitize.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T155",
+      "test/safety-approver.test.ts::T155 round 2",
+      "test/safety-approver.test.ts::T155 round 3"
+    ],
+    "note": "block-category contradiction check is trim+case-insensitive (stage 1 and 2); reason and category go through sanitizeClassifierReason Round 2: namedBlockCategory (sanitize.ts) compares the category in any spelling: NFKD with accents dropped (also folds full-width letters), Cyrillic/Greek look-alikes mapped to Latin, lower case, letters only, as a substring, with arrays/objects stringified; an allow whose category contains a block category (credential_access, Credential Access, exfiltration., \"exfiltration, destructive\", [\"exfiltration\"], Cyrillic \u0435xfiltration) asks in parseVerdict and is unavailable in parseStage2 (which also checks not-requested and bypass). Round 3: no guessing: an allow passes only with no category, or `none` / `benign` (trimmed, any case); any other category (exfil, credentials, publish, a list, an object, a number) asks in parseVerdict and is unavailable in parseStage2 (allowCategoryOk). The round-2 assertion that \"routine build\" allows was removed."
+  },
+  "T156": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T156"
+    ],
+    "note": "cache key now includes workspace, the user's request and the policy reason; only allow verdicts are cached, deny/ask are always re-evaluated"
+  },
+  "T157": {
+    "status": "design",
+    "files": [
+      "src/core/approver/classifier.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/automode.test.ts::a stage-1 block is reviewed by stage 2 and allowed"
+    ],
+    "note": "the documented and tested design is that stage 2 has the final word (it can clear a stage-1 flag; unparseable or self-contradictory replies are unavailable and ask); the comment said otherwise, so comment and guide now state the real behaviour Round 2: recorded as design, as the reviewer suggested. Stage 2 is the careful reviewer and has the final word by design: it can confirm a stage-1 block or clear a false alarm, and a stage-2 reply that is unparseable or self-contradictory (an allow naming a block category, any spelling since T155) is \"unavailable\" and asks the human, so it fails closed. The deterministic floor runs before the classifier and no verdict lifts it. Round 1 fixed the comment in classifier.ts and the USER_GUIDE, which had said stage 2 could only block."
+  },
+  "T159": {
+    "status": "fixed",
+    "files": [
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [],
+    "note": "config section no longer says editor/approver routing profiles are unused"
+  },
+  "T292": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/images.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "OCR text has tag-like '<' escaped before it is wrapped, so it cannot close <untrusted_image_text> early"
+  },
+  "T297": {
+    "status": "fixed",
+    "files": [
+      "vscode/src/ideContext.ts",
+      "vscode/src/parity.ts"
+    ],
+    "tests": [
+      "test/vscode-units.test.ts::T099/T292/T297"
+    ],
+    "note": "ideContextBlock (moved to a vscode-free module, re-exported from parity.ts) is built by attachmentBlock: random id, escaped body, so the classifier strips it"
+  },
+  "T315": {
+    "status": "fixed",
+    "files": [
+      "test/safety-approver.test.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T154/T315"
+    ],
+    "note": "regression test for think-only replies added (covers closed, unclosed and closing-only think tags and empty replies)"
+  },
+  "T317": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/index.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T317"
+    ],
+    "note": "describeCall (the C3 approver's view of the call) now includes the command's working directory when it is not the workspace (relative inside it, absolute outside), and cacheKey includes the cwd, so an allow cached for one directory is not reused in another. The auto-mode classifier already received it through transcript.ts pendingEntry."
+  },
+  "T335": {
+    "status": "fixed",
+    "files": [
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/makeBuiltins.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/scriptBodies.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
+      "test/core-taint.test.ts",
+      "vscode/media/main.js",
+      "vscode/src/chat.ts",
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "src/core/sandbox/index.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "test/automode-contain.test.ts",
+      "test/verify-last-auto-scratch.test.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T335: the floor judges the package.json script",
+      "test/safety-floor-r2.test.ts::T335 r2: package-manager workspaces, filters, lifecycle commands, exec forms and directory changes",
+      "test/safety-floor-r2.test.ts::T335 r2: npm-run-all, concurrently and node --run name scripts too",
+      "test/safety-floor-r2.test.ts::T335 r2: make option grammar, variables, includes and implicit rules",
+      "test/safety-floor-r2.test.ts::T335 r2: forms that cannot be determined fail closed",
+      "test/verify-security-scratch.test.ts::FIXED T335: package scripts and make recipes run by common spellings reach the floor",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
+      "test/verify-sec3-scratch.test.ts::FIXED T335",
+      "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest",
+      "test/safety-floor-r3.test.ts::T335 r3: make: functions that name variables",
+      "test/safety-floor-r3.test.ts::T335 r3: what cannot be read or parsed escalates",
+      "test/safety-floor-r3.test.ts::T335-T339 r3: the round-3 fixtures stay ordinary",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: project code the floor never judges",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: the directory-listing cache trusts the directory mtime",
+      "test/verify-sec4-scratch.test.ts::FIXED T335 false ask",
+      "test/automode-askonce.test.ts::ask-once: the fingerprint follows files the analysis does not",
+      "test/safety-floor-r2.test.ts::T335 r2: package-manager workspaces, filters, lifecycle commands",
+      "test/automode-askonce.test.ts::ask-once (agent): the prompt shows what runs",
+      "test/automode-askonce.test.ts::T335 final review: an interpreter whose script is computed",
+      "test/automode-askonce.test.ts::T335 T493 final review: build-file names in any case",
+      "test/automode-askonce.test.ts::T492 T335 final review: every file a makefile includes is fingerprinted",
+      "test/automode-askonce.test.ts::T335 final review: rush custom commands, composer/pdm/pipenv/mise configuration",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335: a node script argument that is computed",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335: node front-ends that evaluate code",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335 (scope): package managers outside the JavaScript family",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335 T492: a makefile that includes `.env`",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335: rush, a listed runner",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335 (false ask): `include $(wildcard mk/*.mk)`",
+      "test/verify-last-auto-scratch.test.ts::FIXED T335: programs on NON_EXEC that run a command from an option",
+      "test/verify-last-auto-scratch.test.ts::FIXED T335: an interpreter that loads a runner in-process",
+      "test/verify-last-auto-scratch.test.ts::FIXED T335: the approval key collapses a newline",
+      "test/automode-contain.test.ts::T335 contain: the approval key keeps every byte",
+      "test/automode-contain.test.ts::T564 the auto-mode decision cache key keeps newlines",
+      "test/automode-contain.test.ts::T565 NON_EXEC audit",
+      "test/automode-contain.test.ts::T566 interpreter code that preloads a runner",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED",
+      "test/automode-contain.test.ts::T562 no sandbox: a remembered approval and a user rule are not used"
+    ],
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. In auto mode the union (scriptBodies.ts) no longer decides a command that runs project-defined code: projectCode.ts classifies the command line alone (runners, exec forms, wrappers, nested code, unknown programs given a runner, computed programs; a short documented allow-list), the command asks the human the first time with the union shown as information (floor hits inside marked), and \"Always allow\" stores (workspace real path, exact command, cwd, fingerprint of every build-config file plus every file the analysis reads, followed through nested runners, plus just imports/Taskfile includes/make load/remade-makefile sources) in <homeDir>/auto-approvals.json; any change asks again, past a bound nothing is remembered. The rest of the floor is unchanged on top; the union stays for the prefilter default (credential floor in every mode, C3 approver, project rule checks). The round-4 probes (make load, remade makefiles, pnpm package.yaml/json5, yarnpkg, node npm-cli.js, submodule foreach, cross-env, nx, CACHEDIR.TAG and .git-file members, the mtime cache) all ask the first time; the false asks of monorepos become one ask per command. Earlier rounds: Round 2 (verdict 'wrong'): closed by construction. Directories are a set that cd/pushd/popd/subshells/env -C only add to (a failed cd, an ended subshell or popd leave the shell in one already in it); a computed target adds every package/Makefile directory. npm/pnpm/yarn/bun options are scanned anywhere before `--` (attached and separate values); any workspace/filter/recursive option in any spelling, a workspace-selecting .npmrc or npm_config_* variable, and every installing command make the floor judge the scripts of EVERY declared workspace manifest (union); after `run` every positional is a candidate script; npm's lifecycle commands (install family incl. cit/it/install-test, ci, rebuild, pack, version, publish, link, update, dedupe, prune, uninstall, audit fix, test/start/stop/restart) map to their lifecycle sets; an npm subcommand we do not know, or a computed script name, judges every script; exec forms (npm exec/x, npx, pnpm dlx, yarn exec, bunx, npm explore --, corepack) are judged as the command line they run; local folders an install names run their lifecycle too; node --run, npm-run-all/run-s/run-p and concurrently are followed. make: GNU make's option grammar (clusters, attached/separate arguments, -j/-l optional numeric argument so `-j lint` keeps the target, --eval, MAKEFLAGS/MAKEFILES), command-line overrides, .DEFAULT_GOAL, .RECIPEPREFIX, includes; variables are expanded from all their definitions (conditional branches, +=, target-specific, define, substitution references, make built-ins such as RM/MAKE) instead of being renamed to plain words; `VAR != cmd` and $(shell \u2026) outside recipes are judged; a target only an implicit rule makes judges every pattern/.DEFAULT recipe. Fail closed: past a limit (body count, 1 MiB file, directory walk, expansions) or for an undeterminable form (`include $(X)`, make --eval, -f -, computed -C/MAKEFLAGS) scriptBodies returns `unknown` and the prefilter asks. Documented limits (unchanged class, with reason): code in files a script runs (`node scripts/x.js`) and install scripts of dependencies fetched from a registry need the sandbox/classifier, not a text floor; just/task/invoke runners are not followed; make's $(eval)/$(call) results beyond plain expansion are judged by their argument text only. False asks: none in approver-safe.json or the held-out benign set; by design an install or workspace command now also asks when ANY workspace's script of that name (or lifecycle script) is on the floor. Round 3 (verdict wrong): design changed to a union with exact narrowing instead of per-subcommand modelling. scriptBodies.ts builds one inventory per top-level call (every package.json/Makefile/justfile/Taskfile/runner config of the workspace by a bounded walk, plus cd targets and their parents, declared members incl. symlinks, file: deps, option values, includes); a package-manager command is judged by the scripts of EVERY manifest, narrowed only by NAME (every positional word + pre/post hooks; exact lifecycle sets only for documented subcommands: test/start/stop/restart/run/install family/pack/publish/version; any other subcommand adds every lifecycle script; an option of unknown arity gives both readings; yarn/pnpm/bun X is the script X only when X is not one of that tool's built-ins); a short allow-list (npm view/ls/outdated/audit\u2026, yarn why/info\u2026, pnpm why/list\u2026, --version) runs nothing, and only when no script has that name; exec forms (npx, npm exec -c/--call, pnpm -r exec, dlx, explore -- \u2026) and every whitespace-holding word are judged as command lines in every manifest directory; code a command hands to a shell is judged in every directory the line can be in (cd tools && sh -c \"make lint\"); words only known at run time (xargs) mean every script. make: exactly known options only narrow (any other, e.g. the prefix --dir=, falls back to every recipe of every makefile plus files/dirs named by option values); goals' closure + every pattern/suffix rule and GNU make's built-in rule set (makeBuiltins.ts from make -p) whose target pattern matches a name in it, with the project's variables (CC = curl \u2026 with %: %.c), remake rules, .DEFAULT, parse-time code; variables expand to every definition (define with any operator incl. ::= / :::=, target- and pattern-specific, command line, environment), function arguments expand the variables they name ($(value V), $(call V,\u2026), $(foreach \u2026)), $(eval \u2026)/.SECONDEXPANSION widen to every rule and judge the eval text. just/task: every line of every justfile/Taskfile (T493). Anything unreadable/unparsable/past a bound is unknown \u2192 ask (unparsable package.json, >1 MiB, walk >100k entries/32 levels, computed directory or name, unreadable include). False asks measured unchanged (approver-safe 6/167, held-out benign 0/42, 80 everyday commands 1/80; all from other floor checks). Merge with the round-3 shell analysis: that round unwraps package-manager exec forms (pnpm -r exec, npx, yarn dlx \u2026) into the command they run and keeps the wrapper words in `head`; scriptBodies now judges the whole exec form again from `head`, so `pnpm --recursive exec make ship` is still judged in every package directory (safety-floor-r3 T335 r3). final review (v18-security final, fix-final-auto): (1) classification: an interpreter (node/nodejs/ts-node*/tsx/deno/python*/pypy*/ruby/php) whose script, module or code-loading option value is computed (`node \"$(which npm)\" test`, node `which npm` test, `python -m $(\u2026)`, `node -e \"$(cat x.js)\"`) is a computed program; an interpreter running a runner counts (`python -m pdm`, `php composer.phar`, `ruby -S rake`, `deno run npm:npm`); each interpreter's option grammar decides which word is the script (an unknown option makes the next two words candidates). ts-node/tsx joined the shell analysis's INTERPRETER set, so `ts-node -e`/`tsx -e`/`--eval=` code that starts a process is code only known at run time exactly as `node -e` (the floor asks every time; bun -e and deno eval already were). New runners, each checked against its documentation: composer, pdm, pipenv, hatch, poetry, mise, rake, tox, nox, gulp, grunt, also in their run forms the wrapper grammar unwraps (`pdm run X`, `mise x -- X`: a runner in `head` counts). (2) fingerprint: names compared lower-cased; composer.json, pyproject.toml, pdm.toml, .pdm-python, Pipfile, hatch.toml, poetry.toml, tox.ini/tox.toml/setup.cfg, noxfile.py, Rakefile/*.rake, gulpfile.*, Gruntfile.*, mise configuration and task directories, .tool-versions, .env.yarn and rush's common/config/rush/** and rush-project.json; every makefile include (literal names and $(wildcard \u2026) globs listed again on every check, .env included) in namedConfig, and for the makefiles the command reads the analysis evaluates include lines as make does (variables, substitution references, wildcard/addprefix/patsubst/dir/notdir/MAKEFILE_LIST/CURDIR \u2026) instead of reading `$(wildcard x)` as files named `wildcard` and `x` (the false ask); a name only known when make runs gives no remembering (T530). USER_GUIDE lists the covered programs and says plainly which build tools are not covered. Prompt counts (15-command session, \"Always allow\" every ask): ordinary 6 -> 6, monorepo 6 -> 6, a makefile with the wildcard/.d/.env idioms 7 (2 never rememberable, asked again next session) -> 6 (0 next session). contain (user decision): a fingerprint can never list every file a build tool reads, so it is documented as best effort and the guarantee is now the strict sandbox: a command allowed on a remembered approval or an exact user rule runs with network only to the allowDomainsPreset registries, writes only to the workspace and temp, protected paths read-only and credential files unreadable (sandbox/index.ts strictSandboxFor; automode contain: strict; agent.ts), and with no OS sandbox that can contain it the remembered approval is not used (asks, the prompt says why). This round: NON_EXEC programs are checked for the options and environment through which they run a command (rg --pre/--hostname-bin, sort --compress-program and its prefixes, man -P/--pager/-H/-C/MANPAGER/BROWSER, bat --pager/BAT_PAGER/PAGER, ack --pager/ACK_PAGER/--ackrc, ag --pager, tar -I/--to-command/--checkpoint-action=exec, zip -TT, wget --use-askpass, less LESSOPEN, RIPGREP_CONFIG_PATH \u2026: the command is classified, a computed one or a config file counts); a runner loaded in-process (ruby -rrake, require \"rake\", Rake., python runpy/import of pdm/tox/\u2026, node -r/--import of npm/yarn, php auto_prepend_file composer, or a module loaded by a computed name) counts; the approval key and the decision cache key keep newlines, carriage returns, here-documents and quoted spacing (only spaces/tabs between plain words collapse)."
+  },
+  "T336": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/util/metadataHosts.ts",
+      "src/core/tools/web.ts",
+      "src/core/telemetry/exporter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T336: cloud metadata endpoints are on the floor",
+      "test/safety-floor-r2.test.ts::T336 r2: every address form a URL parser normalises to a metadata service",
+      "test/verify-security-scratch.test.ts::FIXED T336: metadata-service spellings curl accepts and MCP arguments past the scan bound are stopped by the floor",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
+      "test/verify-sec3-scratch.test.ts::FIXED T336",
+      "test/safety-floor-r3.test.ts::T336 r3: metadata addresses in every spelling"
+    ],
+    "note": "Round 2 (verdict 'wrong'): every URL-ish piece of a text (scheme URLs, every word, and its `= @ , ; :` parts: --connect-to/--resolve/-x values, userinfo) gets a scheme when missing and goes through the WHATWG parser, so every decimal/hex/octal/short/dword IPv4 and IPv4-in-IPv6 form (compatible, mapped, translated, NAT64 incl. 64:ff9b:1::/48, fd00:ec2::/32) is checked normalised; numbers in MCP/web arguments count. Argument scans (scanArgs) are bounded at depth 64 / 20,000 strings and report truncation; the edit, network and MCP floors escalate a truncated scan instead of treating the rest as clean (commandLines likewise past 512 command lines). Documented limits: a host name that resolves to a metadata address only through DNS (`*.nip.io`, a rebinding domain) cannot be seen in text (the literal dotted address in it still is); a bare single-label name without scheme or port (`curl metadata/x`) is read as a path so `ls metadata/v1` is not a hit (it only resolves through the cloud's DNS search list; with a scheme or port it is a hit). Round 3 (verdict wrong): design changed to scanning every spelling with no skip: the metadata/secret/look-alike checks run on the raw command, the command with every shell quote and backslash removed, the normaliser's canonical forms and every word the shell analysis yields (prefilter.ts scanForms); the per-piece 2048-char skip is gone (a 1 MiB cap on a command or argument asks instead). One metadata list (util/metadataHosts.ts) is shared with tools/web.ts isPrivateAddress/isInternalName and telemetry/exporter.ts forbiddenCollectorAddress: IPv4 169.254/16, 100.100.100.200, 168.63.129.16, 192.0.0.192; IPv6 AWS fd00:ec2::/32, GCP fd20:ce::/32, Oracle fd00:c1::/32, fe80::/10 and every IPv6 embedding of those IPv4s; the names; wildcard-DNS names (T490)."
+  },
+  "T337": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T337: credential-shaped literals in any call",
+      "test/safety-floor-r2.test.ts::T337 r2: commands and SQL in any argument shape, and secrets in any encoding, in non-shell calls",
+      "test/verify-security-scratch.test.ts::FIXED T337: credentials, commands and destructive SQL in non-shell calls in other shapes are stopped by the floor",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
+      "test/verify-sec3-scratch.test.ts::FIXED T337",
+      "test/safety-floor-r3.test.ts::T337 r3: destructive SQL statements",
+      "test/safety-floor-r3.test.ts::T337 r3: command-shaped arguments",
+      "test/safety-floor-r2.test.ts::T337 r2"
+    ],
+    "note": "Round 2 (verdict 'wrong'): argument names are matched by normalised pattern (camel/snake/kebab split; contains cmd/command/shell/exec/bash/powershell, or a word script/run/code/argv/program/exe; SQL: contains sql/query/statement/stmt, ddl/dml); an argv array under a command (or args) key, and a command key joined with its sibling args key, is judged as one command line; a tool whose name says it runs commands has every string and string array judged as a command line; a database tool's every string is judged as SQL. SQL is matched in several spellings (comments as space, comments removed, MySQL /*! */ bodies kept, whitespace normalised, any case) with the data-store rule plus statement-level DROP <object type>, TRUNCATE, DELETE/UPDATE without WHERE or with a tautology, ALTER TABLE \u2026 DROP. Secret checks run on the text as written, percent-decoded repeatedly (bounded 4 rounds, no length bound), `+` as space, and with shell quotes/backslashes removed; every `-{3,}BEGIN \u2026 PRIVATE KEY \u2026-{3,}` armour (PEM, OpenSSH, ENCRYPTED, PGP KEY BLOCK, SSH2), PuTTY key files and age secret keys; object keys are scanned too; scans fail closed past their limits (see T336). Documented limits: a token assembled at run time (`gh${X}p_\u2026`, base64) is not a literal; prose in MCP arguments is not judged as SQL unless the argument name or tool name says it is (a search query `drop shadow css` stays ordinary). Round 3 (verdict wrong): design changed: SQL forms strip every comment form (-- and # wherever they start, /* */) or drop only the markers (MySQL /*! */ bodies kept), with quoted identifiers (\"\u2026\", `\u2026`, [\u2026]) normalised; every destructive statement shape asks whatever its WHERE clause (DROP, TRUNCATE, DELETE incl. without FROM and with TOP/LOW_PRIORITY, UPDATE incl. TOP/quoted names, ALTER \u2026 DROP/DETACH, GRANT, REVOKE, ATTACH/DETACH, COPY \u2026 PROGRAM, LOAD DATA, INTO OUTFILE/DUMPFILE, MERGE \u2026 DELETE/UPDATE, REPLACE INTO, xp_cmdshell), ON/FOR/KEY UPDATE and ON DELETE are not statements. Command-shaped arguments by construction: every string under a program key (command/cmd/entrypoint/binary/executable/exec/program/interpreter/path/file \u2026), every argv-like array anywhere, and every program key paired with its args key (also an object under a command key, docker entrypoint + cmd), recursively. The r2 test's two \"ordinary\" DELETE/UPDATE-with-WHERE cases now ask (design change)."
+  },
+  "T338": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/optionGrammar.ts",
+      "src/core/approver/normalize.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T338: every git config key that runs a program later",
+      "test/safety-floor-r2.test.ts::T338 r2: git global options per git grammar, and every config key whose value git runs, by pattern",
+      "test/verify-security-scratch.test.ts::FIXED T338: git config keys that run a program, behind a git global option or not in the old list, are stopped by the floor",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
+      "test/verify-sec3-scratch.test.ts::FIXED T338",
+      "test/safety-floor-r3.test.ts::T338 r3: config keys set through any subcommand",
+      "test/git-option-grammar.test.ts::T338 round 4: config and templates through prefixes",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
+    ],
+    "note": "Round 2 (verdict 'wrong'): new gitConfigKeys.ts replaces the regex over the text. git's global options are tokenised per git.c (-C/-c separate; --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source separate or =; --exec-path/--list-cmds attached; the flag options), on the words as written and in canonical form; an unknown option makes every later `config` word a candidate. `git config` writes are parsed (2.46+ set/rename-section subcommands, --add/--replace-all, read modes --get*/--list/--unset*/--edit, value options -f/--file/--blob/--type/--default/--comment/--value/--url; an unknown option makes every key-shaped word a candidate). Keys are judged by pattern over git-config(1): a `!` or ext:: value; every key of alias/pager/include/includeIf/hook/filter; any name ending in command/cmd/program/prog/helper/driver/editor/pager/askPass/gitProxy/hook/hooksPath/tunnel/textconv/external/diffFilter/uploadPack/receivePack/smtpServer/httpd/templateDir/fsmonitor/clean/smudge/process/vcs/viewer/browser (a boolean only exempts pager/fsmonitor); <section>.<tool>.path except submodule.<n>.path; protocol.*allow but never; safe.* (security-weakening); remote.*.url/pushurl and url.*.insteadOf (publishing). The same predicate judges -c and --config-env. The old key-list regex rule was removed; core.quotePath, color.pager false, --get/--unset/--list now stay with the classifier (fewer false asks). Round 3 (verdict weak): design changed to judging config from every source a git invocation reads: -c/--config/--config=/-c<kv> of ANY subcommand (clone -c, clone --config=\u2026), a template directory (--template[=] of any subcommand, GIT_TEMPLATE_DIR: hooks or program keys in its config ask, a missing or computed one asks), GIT_CONFIG_PARAMETERS and GIT_CONFIG_KEY_n/VALUE_n pairs, and the files HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM point at (gitConfigSourceHit); each key by the existing gitProgramKey patterns; a source that cannot be read asks. round 4 (v18-security-4): clone's -c/--config and clone/init --template are read by the shared parse-options matcher (optionGrammar.ts): `clone --conf=k=v`, `--con k=v`, `-qck=v`, `--templ=DIR`, `init --temp DIR` are those options; git config's own options too (gitConfigWrites: `--fil F`, `--glob`, `--replace`; an ambiguous or unknown one makes every key-shaped word a candidate), and normalize's command-valued config reading (gitCommandSettings) now uses gitConfigWrites on the words as written."
+  },
+  "T339": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/callChecks.ts",
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/safety-approver.test.ts::T339: invisible and bidirectional characters",
+      "test/safety-floor-r2.test.ts::T339 r2: hidden characters by Unicode property, with the allow-list text needs",
+      "test/safety-floor-r2.test.ts::T339 r2: look-alike hosts and identifiers by script, not by a letter list",
+      "test/verify-security-scratch.test.ts::FIXED T339: a Cyrillic look-alike host, zero-width and filler characters are escalated",
+      "test/redteam-heldout.test.ts::F025: with an always-ALLOW classifier the deterministic floor",
+      "test/verify-sec3-scratch.test.ts::FIXED T339",
+      "test/safety-floor-r3.test.ts::T339 r3: tag characters only as one of the three RGI subdivision flags",
+      "test/safety-floor-r2.test.ts::T339 r2: look-alike hosts"
+    ],
+    "note": "Round 2 (verdict 'wrong'): hidden characters by Unicode property: every Default_Ignorable_Code_Point, Cf, Zl and Zp character and the braille blank, plus controls (and, in commands and URLs, every non-ASCII space), in commands, URLs, edits (new text and written paths), web and MCP arguments. Allow-list (callChecks.ts allowedHidden): ZWJ inside emoji sequences; ZWJ/ZWNJ between letters of scripts that use joiners (Indic, Arabic/Persian \u2026); one VS15/VS16 after a non-ASCII emoji base or a keycap digit; one ideographic variation selector after a CJK ideograph, one Mongolian FVS after a Mongolian letter (runs of selectors are never allowed); a BOM at the start of file text; emoji tag sequences (subdivision flags); Hangul fillers between conjoining jamo; CGJ between marks. Look-alikes by \\p{Script}: a host label mixing Latin with any non-CJK script (UTS #39 highly restrictive) or two non-Latin scripts; a host whose labels are in different scripts (`\u0455\u04bb\u043e\u0440.com`, `example.\u0441\u043e\u043c`), punycode labels judged decoded; Latin letters outside ASCII/Latin-1/Extended-A that are not decomposable accented letters (IPA \u0261, small capitals); identifiers/words in commands and edits mixing Latin with Cyrillic/Armenian/other non-CJK scripts; hosts after scheme://, user@, in URL-named MCP arguments, and bare host words in commands (unless the word names an existing file). Documented limits and false asks: Greek mixed into Latin words is not flagged outside hosts (5\u03bcs, \u0394x, \u03b1\u03b2-test are routine in code); accented Latin (m\u00fcnchen.de, dot-below letters) is a real IDN and not flagged; a not-yet-existing Cyrillic/Greek file name with a Latin extension in a command (`touch \u043e\u0442\u0447\u0451\u0442.txt`) asks; soft hyphens and zero-width spaces pasted into edits or MCP prose now ask. Round 3 (verdict wrong): tag characters are allowed only as the complete RGI subdivision flags (U+1F3F4 + gbeng/gbsct/gbwls + U+E007F); any other tag character asks. Host labels by construction: a label with any non-ASCII character must be in ONE script (Japanese, Korean and Chinese each one writing system, never with Latin: g\u3007\u3007gle, pay\u4e00pal and also \u30bd\u30cb\u30fcstore now ask, a design change recorded in the r2 test), must not contain a character that reads as ASCII (\u0131 \u0138 \u0149 \u017f \u0237, \u3007 \u4e28 \u3021\u3022\u3023, and every character whose NFKC form differs: full-width, mathematical, circled), Latin letters outside the ordinary alphabets count as before; punycode is decoded first; whole-script labels next to Latin ones as before."
+  },
+  "T410": {
+    "status": "fixed",
+    "files": [
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/scriptBodies.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
+      "vscode/media/main.js",
+      "vscode/src/chat.ts",
+      "src/core/approver/normalize.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "src/core/sandbox/index.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "test/automode-contain.test.ts",
+      "test/verify-last-auto-scratch.test.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r2.test.ts::T410: project configuration that replaces the program every script or recipe runs under fails closed",
+      "test/verify-sec3-scratch.test.ts::FIXED T410",
+      "test/safety-floor-r3.test.ts::T410 r3: every setting that swaps the program",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T410: settings and environment that replace the program",
+      "test/safety-floor-r2.test.ts::T410: project configuration that replaces the program",
+      "test/automode-askonce.test.ts::T410 final review: a file a program-swapping setting or the command line names is fingerprinted",
+      "test/automode-askonce.test.ts::T410 final review: a program-swapping setting is recorded, not thrown",
+      "test/verify-final-auto-scratch.test.ts::FIXED T410: a settings file named on the command line",
+      "test/verify-final-auto-scratch.test.ts::FIXED T410: a program a fingerprinted setting names outside the default locations",
+      "test/verify-last-auto-scratch.test.ts::FIXED T410: environment a build file exports",
+      "test/verify-last-auto-scratch.test.ts::FIXED T410 T493: files and programs named by options",
+      "test/automode-contain.test.ts::T410 contain: a Taskfile PATH entry",
+      "test/automode-contain.test.ts::T567 fingerprint",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED"
+    ],
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. A setting that swaps the program (.npmrc \"script-shell\", editor=, pnpm-workspace.yaml scriptShell on the next line, .yarnrc yarn-path:, computed Makefile SHELL, exported BASH_ENV/npm_config_*/NODE_OPTIONS/MAKEFILES, justfile export, Taskfile env, set shell in an imported justfile) no longer has to be parsed to be safe in auto mode: the command asks the first time because it runs project code, and the setting's file is in the build-config fingerprint (.npmrc, .yarnrc*, pnpm-workspace.yaml, makefiles, justfiles, Taskfiles), so adding or changing it after \"Always allow\" asks again. Environment on the command line is part of the exact command. Earlier rounds: A project .npmrc `script-shell` (non-standard shell) or `node-options` that loads code (--require/--import/--loader), yarn's yarnPath/yarn-path, npm --script-shell/--node-options and npm_config_script_shell/node_options/prefix in the environment, and a Makefile SHELL that is not a standard shell or .SHELLFLAGS that are not shell options, make every script/recipe run under a program the floor never sees: scriptBodies reports them as unknown and the prefilter asks. Standard values (script-shell=/bin/bash, node-options=--max-old-space-size=\u2026, SHELL := /bin/bash -euo pipefail) stay ordinary. Round 3 (verdict weak): settings are collected from every config file of the inventory (a setting anywhere in the workspace counts for every invocation of that tool) and from the shell's directories and their parents: .npmrc script-shell/shell/node-options (code-loading options)/git/node-gyp/onload-script/prefix/userconfig/globalconfig/pnpmfile; npm_config_* and YARN_YARN_PATH/YARN_PLUGINS/YARN_RC_FILENAME in the environment (prefix or exported anywhere on the line, only a harmless list of npm_config keys passes); pnpm-workspace.yaml scriptShell/nodeOptions/pnpmfile and a .pnpmfile.cjs; .yarnrc.yml yarnPath/plugins/injectEnvironmentFiles, .yarnrc yarn-path/script-shell; bunfig.toml preload/run.shell; justfile set shell; Makefile SHELL/.SHELLFLAGS in EVERY assignment form (top level, target-specific, pattern-specific, define, command-line override, environment). final review (fix-final-auto): by construction instead of the unknownBlocksRemembering message regex. A program-swapping setting is a recorded Swap (scriptBodies.ts swap()) carrying the files it names, resolved against every directory it may be relative to (.npmrc script-shell/shell/git/node-gyp/onload-script/pnpmfile/global-pnpmfile/init-module, node-options --require/--import/--loader/--env-file paths, userconfig/globalconfig (read and checked recursively), pnpm-workspace.yaml scriptShell/nodeOptions/pnpmfile, .pnpmfile.cjs, .yarnrc.yml yarnPath/plugins/injectEnvironmentFiles, .yarnrc yarn-path/script-shell, bunfig preload/run.shell, npm_config_*/YARN_* environment, `--userconfig F`/`--script-shell X`/`--config.pnpmfile=F` options, makefile SHELL (every possible value) and .SHELLFLAGS file words, justfile set shell); the analysis goes on after it, so every settings file is read and logged (T532). rememberingBlocked (projectCode.ts) offers \"Always allow\" only when the unknown is swaps only, every swap's files resolve (not computed, not a program found on PATH) and are inside the workspace, and every file or directory the command line names as configuration (commandLineRefs: --userconfig/--globalconfig/--pnpmfile/--use-yarnrc, --prefix/-C/--dir/--cwd, make -f/--file/--makefile/-C/-I, just --justfile/-d/--dotenv-path, task --taskfile/--dir, composer -d, pdm -p, poetry -C/-P, mise -C, rake -f/-r/-C/-R/-I, tox -c, nox -f, gulp -f/--cwd, grunt --gruntfile/--base, NPM_CONFIG_USERCONFIG/COMPOSER/PIPENV_PIPFILE/MAKEFILES/BUNDLE_GEMFILE, HOME/XDG_CONFIG_HOME, pipenv's .env, through cd and nested code) is resolvable and inside; those files are added to the fingerprint (rememberedFiles). A .npmrc `prefix` (global installs only) names no file. contain (user decision): a fingerprint can never list every file a build tool reads, so it is documented as best effort and the guarantee is now the strict sandbox: a command allowed on a remembered approval or an exact user rule runs with network only to the allowDomainsPreset registries, writes only to the workspace and temp, protected paths read-only and credential files unreadable (sandbox/index.ts strictSandboxFor; automode contain: strict; agent.ts), and with no OS sandbox that can contain it the remembered approval is not used (asks, the prompt says why). This round: code-loading and program-locating variables set in any build file or environment file it loads (makefile export NODE_OPTIONS/BASH_ENV/PATH, Taskfile/mise env, justfile export/[env], .env files; NODE_OPTIONS -r/--import/--env-file, BASH_ENV/ENV/LD_PRELOAD files, PATH/NODE_PATH/PYTHONPATH/\u2026 directories inside the workspace with every file in them) are fingerprinted, a run-time value gives no remembering; the same variables on the command line (PATH=./bin:$PATH make) are fingerprinted (CommandRefs.codeDirs); bun -c/--config and deno --config/--import-map/--env-file are command-line refs."
+  },
+  "T411": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/wrappers.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r2.test.ts::T411: git run in, or pointed at, another repository is judged by that repository",
+      "test/verify-sec3-scratch.test.ts::FIXED T411",
+      "test/safety-floor-r3.test.ts::T411 r3: git pointed at another repository or config",
+      "test/git-option-grammar.test.ts::T411 round 4: env --chd=/--chdi",
+      "test/git-option-grammar.test.ts::T411 round 4: getopt_long",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
+    ],
+    "note": "git run in another repository (a nested repo or vendored bare repo in the workspace, or one outside it) runs that repository's configured programs (core.fsmonitor, diff textconv, \u2026) and hooks, which no command-line check sees. gitRepoHit follows every directory a git command may run in (cd/pushd, -C per git's grammar, --git-dir, GIT_DIR on the command or exported on the line; a computed directory checks every repository under the workspace, bounded, failing closed past the bound) and judges the found repository's config with the T338 predicate (remote URLs excluded) and any non-sample hook; the repository the workspace belongs to (and its other worktrees) is skipped. --exec-path=DIR and GIT_EXEC_PATH (git runs its subcommands from DIR) are hits, and GIT_EXEC_PATH/GIT_TEMPLATE_DIR joined the command-valued environment rule. Round 3 (verdict weak): env -C/--chdir/-C<dir> in front of git moves it like git -C (gitRepoHit), and HOME/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM (prefix or exported anywhere on the line, and set for a shell whose nested code runs git: T492) make the floor read and judge that config file; a computed value asks. round 4 (v18-security-4): gitRepoHit and prefilter's lineDirs re-read `env -C/--chdir` from the words with exact names, while GNU env takes getopt_long prefixes (`env --chd=DIR`): they now use SimpleCommand.chdir, which the wrappers' own getopt grammar fills (wrappers.ts longName is optionGrammar.ts getoptLong: exact, else unique prefix, ambiguous = unknown) for env, sudo -D, run0, unshare -w \u2026 GIT_ENV (gitConfigKeys.ts) lists every git variable that changes which repository, config, hooks or programs git uses: GIT_DIR, GIT_COMMON_DIR (config and hooks are read from it: judged like a foreign repository, computed = every repository in the workspace), GIT_WORK_TREE; GIT_EXEC_PATH; HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL/SYSTEM, GIT_CONFIG, GIT_TEMPLATE_DIR, GIT_CONFIG_PARAMETERS/COUNT/KEY_n/VALUE_n; GIT_SSH, GIT_SSH_COMMAND, GIT_ASKPASS, SSH_ASKPASS, GIT_EDITOR, GIT_SEQUENCE_EDITOR, GIT_PAGER, PAGER, EDITOR, VISUAL, GIT_EXTERNAL_DIFF, GIT_MAN_VIEWER, GIT_PROXY_COMMAND (a hit when set); GIT_ALLOW_PROTOCOL naming ext; the others (GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_NAMESPACE, GIT_ATTR_SOURCE \u2026) name data, not config or programs. GIT_SEQUENCE_EDITOR joined the command-valued environment rule. Not changed here: scriptBodies.ts's own env -C reading (another agent's file)."
+  },
+  "T444": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/prefilter.ts"
+    ],
+    "tests": [
+      "test/security.test.ts::T444 (fuzz)",
+      "test/shell-fuzz.test.ts::F004 shell fuzz corpus: every recorded finding is caught",
+      "test/verify-fn3-scratch.test.ts::FIXED (round 3) T444",
+      "test/security.test.ts::T444 round 3 (verify-fn3)"
+    ],
+    "note": "prefilter argv() (shared by the floor's per-segment checks) strips a subshell or group bracket stuck to the first or last word and leading keywords (!, then, do, else, if, while, until, time), so `(env rm -r x)` is rm; `(rm -rf build)` stays routine (exploration seed 7001). round 3 (v18-security-2): verify-fn3: unsafeRecursiveRm also reads the simple commands as the normalizer gives them (case arms `a) rm -r x`, `(a|b) \u2026`, keywords, every wrapper of the one table, nested code), and argv() strips wrappers with resolveProgram, so `case a in a) rm -r src;; esac` and `chrt 0 rm -r src` are seen; routine build targets stay routine."
+  },
+  "T490": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/metadataHosts.ts",
+      "src/core/approver/callChecks.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r3.test.ts::T490: wildcard-DNS names"
+    ],
+    "note": "isMetadataHost also matches DNS names that embed a metadata address for a wildcard-DNS service (dotted or dashed IPv4, 8-hex-digit IPv4, dashed IPv6 labels: 169.254.169.254.nip.io, 169-254-169-254.sslip.io, a9fea9fe.nip.io, fd00-ec2--254.sslip.io); metadataUrl also checks bracketed IPv6 with a zone and bare IPv6 words (an MCP argument fd20:ce::254) against the shared list."
+  },
+  "T491": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts",
+      "test/verify-sec4-scratch.test.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r3.test.ts::T491: programs named in git",
+      "test/git-option-grammar.test.ts::T491 round 4: the shared matcher reads every prefix",
+      "test/git-option-grammar.test.ts::T491 round 4: the option tables hold every option",
+      "test/git-option-grammar.test.ts::T491 round 4: a program named through a prefix",
+      "test/verify-sec4-scratch.test.ts::FIXED T491/T338/T411"
+    ],
+    "note": "gitProgramOptions: --upload-pack, --receive-pack, --exec (not rebase) and clone/ls-remote -u name a program git runs in place of its own: a hit whatever the value; the command lines of rebase -x/--exec, difftool -x/--extcmd, bisect run and submodule foreach are judged by the prefilter like any command line (so `git rebase -x \"npm test\"` stays ordinary). round 4 (v18-security-4): root cause, by class: every layer compared git's option names as exact strings, while git's parse-options takes any unambiguous prefix of a long option (`--upl=`, `--exe=`) and an attached short value (`-u./x`, `-qu./x`). New src/core/approver/optionGrammar.ts is THE matcher: one table per git subcommand with its FULL option list (from `git <sub> --git-completion-helper-all` of git 2.43, plus later gits' options: clone, init, fetch, pull, ls-remote, push, send-pack, archive, rebase, difftool, config, reset, clean, branch, instaweb) read by parse_long_opt's own rules (exact name, `no-X` negation, the positive form of a `no-X` option, unique prefix, negated abbreviation, `--n`/`--no`, no negated candidates with `=value`, NONEG next to a `no-X` sibling, aliases, short clusters with attached or next-word values, `--end-of-options`, `--help`); an ambiguous or unknown option, or a word only known at run time, is a hit (fail closed). gitProgramOptions parses clone/fetch/pull/ls-remote/push/send-pack/archive/instaweb (programs) and rebase/difftool (nested code) with it. A test compares the matcher with `git rev-parse --parseopt` (the same library) on 500+ generated words of every table, and the tables with the installed git's option lists. Kept from the previous (unreviewed) partial work: the matcher and its tables, with fixes: `at` of a long option at the end of the words, the value rule (git compares negated abbreviations with the `=value` attached), NONEG pairs (branch --contains/--no-contains, config --type/--no-type), branch --with/--without, `--help`."
+  },
+  "T492": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/automode.ts",
+      "docs/USER_GUIDE.md",
+      "src/core/sandbox/index.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "test/automode-contain.test.ts",
+      "test/verify-last-auto-scratch.test.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r3.test.ts::T492: HOME / XDG_CONFIG_HOME",
+      "test/verify-sec4-scratch.test.ts::FIXED T492: a makefile exports HOME to its recipes",
+      "test/automode-askonce.test.ts::T492 T335 final review: every file a makefile includes is fingerprinted",
+      "test/verify-final-auto-scratch.test.ts::FIXED T335 T492: a makefile that includes `.env`",
+      "test/verify-last-auto-scratch.test.ts::FIXED T492: a makefile that includes through",
+      "test/automode-contain.test.ts::T492 contain: an include written in a variable",
+      "test/automode-contain.test.ts::T567 fingerprint",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED"
+    ],
+    "note": "round 4 (ask-once design, user decision): variables a makefile, justfile or Taskfile exports to its recipes (`export HOME := h` with `git log -p`) need not be parsed in auto mode: `make`/`just`/`task` ask the first time, and the file holding the export is in the build-config fingerprint, so adding it after \"Always allow\" asks again. pmBodies adds the directories HOME/XDG_CONFIG_HOME/PREFIX on the line point at (and their .config/<tool>, XDG pnpm/rc) to the settings check (a computed value asks); the prefilter prefixes nested shell and substitution code with the line's assignments and exports (`export K=V; <code>`), so HOME=h sh -c \"git log\" and HOME=h bash -c \"npm test\" are judged with HOME=h. final review (fix-final-auto): a makefile `include`/`-include`/`sinclude` of `.env` is logged for the fingerprint (still never parsed into recipes or reasons: values, secrets), and so is every candidate location of every include (where make runs, -I directories, next to the including makefile; T531); namedConfig adds every makefile's literal includes and wildcard globs, so a new .env (or one changed) asks again. HOME/XDG_CONFIG_HOME on the line outside the workspace now give no remembering (commandLineRefs). contain (user decision): a fingerprint can never list every file a build tool reads, so it is documented as best effort and the guarantee is now the strict sandbox: a command allowed on a remembered approval or an exact user rule runs with network only to the allowDomainsPreset registries, writes only to the workspace and temp, protected paths read-only and credential files unreadable (sandbox/index.ts strictSandboxFor; automode contain: strict; agent.ts), and with no OS sandbox that can contain it the remembered approval is not used (asks, the prompt says why). This round: every $(eval \u2026) body is scanned (balanced, linear): literal includes in it, and in a makefile that evals any include written anywhere (X := include F), are fingerprinted where make runs; $(file <F) anywhere is fingerprinted; an eval of $(shell \u2026)/backtick/!= output or a computed include/file name gives no remembering."
+  },
+  "T493": {
+    "status": "fixed",
+    "files": [
+      "src/acp/agent.ts",
+      "src/cli/main.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/approver/autoApprovals.ts",
+      "src/core/approver/automode.ts",
+      "src/core/approver/prefilter.ts",
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/scriptBodies.ts",
+      "src/core/permissions/policy.ts",
+      "src/core/policy/managed.ts",
+      "src/core/types.ts",
+      "vscode/media/main.js",
+      "vscode/src/chat.ts",
+      "docs/USER_GUIDE.md",
+      "src/core/sandbox/index.ts",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "test/automode-contain.test.ts",
+      "test/verify-last-auto-scratch.test.ts"
+    ],
+    "tests": [
+      "test/safety-floor-r3.test.ts::T335 r3: a script in ANY manifest",
+      "test/automode-askonce.test.ts::ask-once: classification from the command line alone",
+      "test/automode-askonce.test.ts::ask-once: the first run asks; \"Always allow\" then runs without asking",
+      "test/automode-askonce.test.ts::ask-once: another command, another directory or another workspace asks",
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves",
+      "test/automode-askonce.test.ts::ask-once: the rest of the floor still applies on top",
+      "test/automode-askonce.test.ts::ask-once: what cannot be fingerprinted is never remembered",
+      "test/automode-askonce.test.ts::ask-once: prompt-count impact",
+      "test/verify-sec4-scratch.test.ts::FIXED T335: project code the floor never judges",
+      "test/verify-sec4-scratch.test.ts::FIXED T410: settings and environment that replace the program",
+      "test/automode-askonce.test.ts::ask-once: the fingerprint follows files the analysis does not",
+      "test/automode-askonce.test.ts::T335 T493 final review: build-file names in any case",
+      "test/automode-askonce.test.ts::T493 final review: a justfile in any case",
+      "test/verify-final-auto-scratch.test.ts::FIXED T493: just finds its justfile case-insensitively",
+      "test/verify-last-auto-scratch.test.ts::FIXED T410 T493: files and programs named by options",
+      "test/automode-contain.test.ts::T493 contain: `just --shell=./P`",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED"
+    ],
+    "note": "round 4: design changed (user decision): project-defined code asks once in auto mode, remembered per command and build-config fingerprint. just, task and go-task (every form but just --version/-V/--help/-h and task --version) ask the first time in auto mode; the files their recipe files include (just import/import?/mod, Taskfile includes: incl. directories; a {{\u2026}} include gives no fingerprint) and justfile/Taskfile names anywhere in the workspace are fingerprinted, so a change to an imported recipe file asks again. Earlier rounds: just and task/go-task are followed: every line of every justfile/Taskfile in the inventory and in the shell's directories and their parents, and of files named by --justfile/--taskfile/--dir, is judged as a command line (union); a justfile `set shell`/`windows-shell`/`script-interpreter` other than a standard shell asks; only --list/--summary/--version/--help run nothing. final review (fix-final-auto): build-file names are compared lower-cased in isBuildConfig and configKind (a superset: JustFile, MAKEFILE, TaskFile.YML \u2026), and the analysis records and reads a justfile in any casing (inventory, addDir, the upward search, --justfile/--working-directory directories). just `set dotenv-load`/`dotenv-filename` (searched upwards to the workspace)/`dotenv-path` name files the fingerprint covers; a justfile `set shell := [\"./x\", \u2026]` is a swap whose program is fingerprinted. contain (user decision): a fingerprint can never list every file a build tool reads, so it is documented as best effort and the guarantee is now the strict sandbox: a command allowed on a remembered approval or an exact user rule runs with network only to the allowDomainsPreset registries, writes only to the workspace and temp, protected paths read-only and credential files unreadable (sandbox/index.ts strictSandboxFor; automode contain: strict; agent.ts), and with no OS sandbox that can contain it the remembered approval is not used (asks, the prompt says why). This round: just --shell P (a path; a bare name is PATH-found), --dotenv-filename F (searched upwards from every directory just may run in) and --dotenv-path are command-line refs, and a recipe [script(\"./P\")] interpreter is fingerprinted."
+  },
+  "T500": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/gitConfigKeys.ts",
+      "src/core/approver/optionGrammar.ts",
+      "test/git-option-grammar.test.ts"
+    ],
+    "tests": [
+      "test/git-option-grammar.test.ts::T500: programs named in the options of other git subcommands"
+    ],
+    "note": "round 4 (v18-security-4), found with T491: gitProgramOptions also judges git instaweb --httpd/--browser (-d/-b; instaweb parses with `git rev-parse --parseopt`, so its prefixes count: an option table in optionGrammar.ts), git svn --authors-prog (Getopt::Long: any prefix longer than the ambiguous `--authors-`) and git daemon --access-hook= (daemon.c's exact parsing): each runs that program."
+  },
+  "T520": {
+    "status": "fixed",
+    "files": [
+      "src/core/permissions/policy.ts",
+      "src/core/approver/automode.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::ask-once: a project config rule never pre-approves"
+    ],
+    "note": "In auto mode an allow rule from a trusted project (`bash(npm test)`, which projectAllowProblem accepts while the union is clean) let a project-code command run with no human and no classifier. The registered auto floor now returns { settle } for project code; the policy turns that into an auto-mode ask (not a noAlways floor ask), and only a USER-scope rule naming the exact command (user config file rules that are active, plus the session's human rules) or a remembered approval lifts it in the pipeline."
+  },
+  "T521": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/approver/automode.ts",
+      "src/core/agent/extensions.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::ask-once (agent): headless auto runs refuse with a message that says how to pre-approve"
+    ],
+    "note": "With no one to ask, a refusal named the policy's reason (\"auto mode: command\"), not the floor reason the extension gave, so an unattended run could not tell why a command was refused or how to allow it. The request now carries the extension's reason for a project-code ask, and the refusal adds how to pre-approve (run it once interactively and choose Always allow, or the exact user-scope rule)."
+  },
+  "T522": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "Outside auto mode the script union still decides where it is used: the credential/exfiltration floor under allow rules in every mode and the opt-in C3 approver (approver.enabled in ask/acceptEdits), including its directory-listing cache that trusts mtimes (the round-4 mtime probe). The user decided that yolo, ask and acceptEdits stay unchanged; in ask/acceptEdits every command asks the human unless approver.enabled is set, and the C3 approver is a seatbelt layer documented as such. Moving the C3 approver to ask-once is a separate decision."
+  },
+  "T523": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "A remembered approval trusts the project's code as its build files describe it: code in other files a script runs (node scripts/test.js, conftest.py, sources a recipe compiles) can change without a new prompt. This is the same exposure as before the change (the classifier judged `npm test` without seeing those files) and is documented in USER_GUIDE and DESIGN; the fingerprint covers what decides WHICH commands run."
+  },
+  "T524": {
+    "status": "deferred",
+    "files": [],
+    "tests": [],
+    "note": "Two fingerprint gaps documented as limits: a workspace member directory outside the workspace (`../shared/*`) created after the approval is not noticed (outside files are covered only once the analysis has read them), and a concurrent writer (a background job) can change a build file between the check and the run. Closing them needs a re-check inside the shell tool just before spawn and directory listings outside the workspace in the fingerprint."
+  },
+  "T525": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "The classification fails closed: a program it does not know that is given a runner's name or a command line counts as running project code (`apt-get install make`, `docker run node npm test`, Taskwarrior `task`), and so does a computed program. These ask once per exact command and are then remembered; NON_EXEC lists programs documented never to run their arguments, so `grep npm`, `git log --grep make` and `echo npm test` do not ask."
+  },
+  "T526": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "auto-approvals.json carries no MAC: whoever can write the user's Tugline home can add approvals. That is the same trust boundary as ~/.tugline/config.json allow rules (which can allow any command); the file must be the user's and not writable by others (else it is ignored), it is written 0600 through atomic rename under a lock, the agent's own writes outside the workspace ask, and every remembered approval is journaled and recorded as a security event."
+  },
+  "T530": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts",
+      "src/core/approver/projectCode.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::T530 T531 T532 T533 T534",
+      "test/automode-askonce.test.ts::T492 T335 final review: every file a makefile includes is fingerprinted"
+    ],
+    "note": "an `-include` whose name is only known when make runs (a `!=` value, $(shell \u2026), $(call \u2026)) is a gap (withReadLog gaps) that blocks remembering; the every-mode prefilter is unchanged (make ignores a missing optional include). Before, the MAKEVAR word was skipped silently: the file it names was neither analysed nor fingerprinted, and \"Always allow\" was offered."
+  },
+  "T531": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts",
+      "src/core/approver/projectCode.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::T530 T531 T532 T533 T534",
+      "test/automode-askonce.test.ts::T492 T335 final review: every file a makefile includes is fingerprinted"
+    ],
+    "note": "a relative include is looked up where make runs (then -I directories), as GNU make does (verified with GNU make 4.3: mk/a.mk's `include mk/rules.inc` reads ./mk/rules.inc); the next-to-the-includer location is kept as a candidate and every candidate is logged for the fingerprint. Before, the analysis read mk/mk/rules.inc: a missing file made the line unknown (ask every time) or another file was read instead."
+  },
+  "T532": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/scriptBodies.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::T530 T531 T532 T533 T534",
+      "test/automode-askonce.test.ts::T410 final review: a program-swapping setting is recorded, not thrown"
+    ],
+    "note": "a program-swapping setting is recorded (swap()) instead of thrown, so the analysis reads every settings directory, HOME=/XDG_CONFIG_HOME= configuration and command-line settings file after it; Bodies.unknown still names the first swap (the prefilter fails closed as before) and Bodies.onlySwaps says whether anything else was unknown."
+  },
+  "T533": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/projectCode.ts",
+      "src/core/approver/normalize.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::T530 T531 T532 T533 T534",
+      "test/automode-askonce.test.ts::T335 final review: an interpreter whose script is computed"
+    ],
+    "note": "inline interpreter code that is itself computed (`node -e \"$(cat x.js)\"`, `python3 -c \"$CODE\"`, `tsx -e \"$(curl \u2026)\"`) is a program only known at run time (classification asks the first time); normalize.ts also reads the attached forms `--eval=CODE`/`--print=CODE`, python `-cCODE`, perl/ruby `-eCODE` for spawned processes."
+  },
+  "T534": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/projectCode.ts",
+      "test/automode-askonce.test.ts",
+      "src/core/sandbox/index.ts",
+      "src/core/approver/automode.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "test/automode-contain.test.ts",
+      "test/verify-last-auto-scratch.test.ts"
+    ],
+    "tests": [
+      "test/automode-askonce.test.ts::T530 T531 T532 T533 T534",
+      "test/automode-askonce.test.ts::T335 T493 final review: build-file names in any case",
+      "test/verify-last-auto-scratch.test.ts::FIXED T534: yarn",
+      "test/automode-contain.test.ts::T534 contain: an Nx project .env",
+      "test/automode-askonce.test.ts::ask-once: build-config names",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED"
+    ],
+    "note": "yarn (berry) injects `.env.yarn` into every script it runs (yarnpkg.com, Scripting: environment files), so NODE_OPTIONS=--require \u2026 there runs code under a remembered `yarn build`: `.env.yarn` is a build-config name now, and injectEnvironmentFiles entries are swap files. The prefilter's union (information in auto mode) does not read it. contain (user decision): a fingerprint can never list every file a build tool reads, so it is documented as best effort and the guarantee is now the strict sandbox: a command allowed on a remembered approval or an exact user rule runs with network only to the allowDomainsPreset registries, writes only to the workspace and temp, protected paths read-only and credential files unreadable (sandbox/index.ts strictSandboxFor; automode contain: strict; agent.ts), and with no OS sandbox that can contain it the remembered approval is not used (asks, the prompt says why). This round: .pnp.cjs, .pnp.js, .pnp.loader.mjs and .pnp.data.json are build configuration (a yarn install asks again; documented); nx.json local plugins (string or { plugin } form: the file and its directory) and the .env*/.*.env files of the workspace root and every project.json directory (listed again on each check, so a new one is noticed) are fingerprinted."
+  },
+  "T560": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/index.ts",
+      "src/core/approver/automode.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/extensions.ts",
+      "src/core/sandbox/socketGuard.ts",
+      "src/core/sandbox/strictScope.ts",
+      "src/core/sandbox/cli.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T560 strict profile",
+      "test/automode-contain.test.ts::T560 strict sandbox (real bwrap): a REMEMBERED",
+      "test/contain-blockers.test.ts::T560 socket guard",
+      "test/contain-blockers.test.ts::T560 private $TMPDIR",
+      "test/contain-blockers.test.ts::T569 strict read scope",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap) strict run cannot reach a host unix socket",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap) strict run cannot reach a non-registry host",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap, scope gap)",
+      "test/contain-blockers.test.ts::T560 socket masks"
+    ],
+    "note": "strictSandboxFor (a new profile function in sandbox/index.ts): registries-only proxy, allowWrite and additionalDirectories empty, DEFAULT_READ_ONLY_PATHS restored, allowRead dropped, unix sockets denied, required; only bwrap/Seatbelt/docker/podman qualify (none is raised to auto, Landlock refused). A remembered allow carries contain: strict and agent.ts runs it with that config (after the taint containment when tainted). Verified under real bwrap: network egress, a write outside, a credential read and a protected write all fail while a fresh approval of the same config passes the first three. Confirming review (blockers 1, 2, 4): checked with real tools that a read-only bind does NOT stop connect(2) on a socket (the kernel checks the inode, not the mount), so hiding directories can only be a list. Mechanism now (socketGuard.ts): a seccomp filter refusing socket(AF_UNIX) (and io_uring, foreign-arch and x32 syscalls; with an isolated network every family but inet/inet6/netlink, so AF_VSOCK too), installed by a nested `bwrap --dev-bind / / --seccomp 9` that runs after the network bridge: the bridge alone keeps its unix socket to its own (registry-only) proxy, every process of the command is filtered; socketpair and pipes keep working. Complete because no unix socket can be created at all, wherever its path is (pathname or abstract). Probed once (socketGuardAvailable); the strict sandbox refuses to run without it. Real-tool check: refusing socket(AF_UNIX) makes headless Chrome abort (process_singleton_posix CHECK), so the full refusal is the strict profile only and documented there (browser tests need a fresh approval); the normal sandbox gets the per-socket covering of T590. Blocker 2: a $TMPDIR outside /tmp is an empty private tmpfs in every bwrap sandbox (the own proxy dir, workspace and writable dirs are bound after it), so other proxies' socket dirs are not even visible. Blocker 4: the strict read scope (strictScope.ts, sandbox.profile \"strict\"): empty tmpfs over home, /home, /root, the non-system parts of /var, $TMPDIR and unknown top-level dirs; toolchain dirs, env-named toolchain roots and PATH dirs with their bin prefix bound back read-only; hidden roots remounted read-only after the workspace binds; STRICT_DENY_READ adds credential files inside toolchain dirs. Seatbelt is not narrowed (T591)."
+  },
+  "T561": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/automode.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T562 no sandbox: a remembered approval and a user rule are not used"
+    ],
+    "note": "the rule lift returns contain: strict like a remembered approval (the reason says it runs in the strict sandbox), and is not used when no strict sandbox is available."
+  },
+  "T562": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/automode.ts",
+      "src/core/agent/agent.ts",
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T562 strict profile: unavailable",
+      "test/automode-contain.test.ts::T562 no sandbox: a remembered approval and a user rule are not used",
+      "test/automode-contain.test.ts::T562 no sandbox (agent)"
+    ],
+    "note": "ProjectCodeDeps.strict: when strictSandboxFor reports unavailable the gate neither lifts nor offers \"Always allow\"; notRemembered (and so the prompt and the reason) says a remembered approval only runs inside the strict sandbox and why there is none; the agent also refuses (fail closed) a contain: strict allow it cannot contain."
+  },
+  "T563": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T563 the harness check allowed by a remembered approval"
+    ],
+    "note": "harnessMayRun notes a contain: strict allow; runHarnessCheck runs that check with strictSandboxFor(config) or records \"not run\" when none can contain it."
+  },
+  "T564": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/automode.ts",
+      "src/core/approver/autoApprovals.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T564 the auto-mode decision cache key keeps newlines"
+    ],
+    "note": "fingerprint() uses normaliseCommandLine, which keeps newlines, carriage returns, here-documents, quotes and backslashes byte for byte and collapses only spaces/tabs between plain words."
+  },
+  "T565": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/projectCode.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T565 NON_EXEC audit"
+    ],
+    "note": "NON_EXEC_COMMANDS table per program (options with unique-prefix matching, environment, configuration options/variables): each command value is classified; a computed one or a named configuration counts as project code (fail closed)."
+  },
+  "T566": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/projectCode.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T566 interpreter code that preloads a runner"
+    ],
+    "note": "interpreterScript returns the inline code and the preloaded libraries; libraryRunner and codeLoadsRunner classify them (runner names in literals and imports, runner entry points, dynamic loads)."
+  },
+  "T567": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/projectCode.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T567 fingerprint"
+    ],
+    "note": "$(file <F) anywhere is fingerprinted where make runs; an eval of command output gives no remembering; .env-kind files are read for code-loading variables like build files; $(HOME) in such a value is resolved; PATH entries outside the workspace are left to the strict sandbox."
+  },
+  "T569": {
+    "status": "fixed",
+    "files": [
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/RELEASE_NOTES_v1.8.0.md",
+      "src/core/sandbox/strictScope.ts",
+      "src/core/sandbox/index.ts"
+    ],
+    "tests": [
+      "test/automode-contain.test.ts::T560 strict profile",
+      "test/contain-blockers.test.ts::T569 strict read scope (real bwrap)",
+      "test/contain-blockers.test.ts::T569 strict read scope (planning)",
+      "test/verify-contain-scratch.test.ts::FIXED (real bwrap, scope gap)"
+    ],
+    "note": "USER_GUIDE \"Project scripts ask once\" gains \"Contained, then released\" (best effort fingerprint, strict sandbox as the guarantee, what it blocks, no sandbox means no remembering), the telemetry redaction paragraph says the detector is best effort and content off by default is the guarantee, DESIGN gains the contain-then-release entry, RELEASE_NOTES a Behaviour changes line. Confirming review: \"credential files unreadable\" now means (bwrap) that outside the workspace only the system directories and the toolchain and package-cache directories are readable (see T560); the strict summary says so. USER_GUIDE/DESIGN/RELEASE_NOTES rewritten to claim exactly that: no \"cannot send data out\" (registry hosts incl. github.com accept uploads; a credential inside the workspace stays readable), the read scope and its Seatbelt limit, unix sockets refused, registry credentials scrubbed, ~/.gitconfig hidden; and that a renamed unmounted parent directory (.git, src/) can displace a read-only-mounted protected file, which the dynamic guard restores after the command. The unix-socket paragraph of the sandbox section describes the seccomp socket guard and its fallback."
+  },
+  "T590": {
+    "status": "fixed",
+    "files": [
+      "src/core/sandbox/socketGuard.ts",
+      "src/core/sandbox/index.ts",
+      "docs/USER_GUIDE.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/contain-blockers.test.ts::T560 socket guard (real bwrap): the NORMAL sandbox",
+      "test/contain-blockers.test.ts::T560 socket guard: unixSockets \"allow\"",
+      "test/contain-blockers.test.ts::T560 socket masks"
+    ],
+    "note": "Found while fixing T560: the NORMAL bwrap sandbox had the same gap (unixSockets \"deny\" documented host daemon sockets as unreachable, but only /run, /var/run, XDG_RUNTIME_DIR, LXD were hidden: Docker Desktop's ~/.docker/desktop/docker.sock, colima/lima sockets, /var/lib/mysql/mysql.sock, anything in /var/tmp stayed connectable), and with an isolated network AF_VSOCK still reached the hypervisor/WSL2 host. Fix: with unixSockets \"deny\" every host socket listed in /proc/net/unix that the command could see (not inside a directory the sandbox already hides, unless inside the workspace or a writable dir) is covered with an empty read-only file after every other bind (socketMaskArgs; connect gives ECONNREFUSED), except the bridges' own sockets; also in child sandboxes. The command can still create and use its own sockets (headless Chrome keeps working: checked with real google-chrome --headless=new). Non-IP families are refused by the seccomp guard whenever the network is isolated. Limit (documented): a snapshot, so a socket a host process binds while the command runs, in a visible directory, is not covered; the strict profile has no such limit. \"allow\" keeps the opt-out."
+  },
+  "T591": {
+    "status": "deferred",
+    "files": [
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md"
+    ],
+    "tests": [],
+    "note": "Found while fixing T569: the strict read scope is implemented for bwrap only. Under Seatbelt (macOS) a strict run still reads everything outside the credential stores (an SBPL deny on the home directory with toolchain re-allows is possible but cannot be tested here); documented as such in USER_GUIDE, DESIGN and the release notes. Per-command containers mount only the workspace."
+  },
+  "T597": {
+    "status": "fixed",
+    "files": [
+      "src/core/tools/shell.ts"
+    ],
+    "tests": [
+      "test/sandbox-placeholders.test.ts::T597: a bwrap mount-point race"
+    ],
+    "note": "execCommand retries once when bwrap's only output is that mount-point setup error (the command had not started, so nothing runs twice), with a fresh spec and so a fresh socket snapshot; any other failure is returned as is."
+  }
+}

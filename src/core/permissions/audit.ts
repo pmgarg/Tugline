@@ -14,8 +14,14 @@
  *
  * Every record goes, content-free unless `securityEvents.includeContent`, to:
  *   - a JSONL audit file `<homeDir>/audit/security-<time>-<pid>.jsonl`, one per
- *     process, hash-chained exactly like the run journal (WS4 R6): each line
- *     carries `_h` = sha256(previous hash + line body), from "genesis";
+ *     process, hash-chained: each line carries `_h` = HMAC-SHA256(per-install key, previous hash + line body), from
+ *     "genesis" (T146/T151: keyed, full-length 64-hex hashes). The key is `<homeDir>/audit.key` (mode 0600). A signed
+ *     tail record `<home>/audit-anchors/<file>.tail` ({lines, last, seq, mac}) is rewritten after every line, so a file with lines cut off the end,
+ *     or rewritten from line 1 without the key, fails verify. A signed index (`audit-anchors/index.json`: a global seq, every
+ *     keyed log's lines/last/seq, and the pre-key logs) catches an older tail restored after a cut, a log deleted with its tail
+ *     and a restored older index. Logs written before the key existed (32-hex, unkeyed) are listed in the index when the key is
+ *     made and stay readable: verify reports them as `legacy`, which can detect an edited line but not a cut-off file; any other
+ *     unkeyed security log, once the key exists, is a downgrade (broken);
  *   - OpenTelemetry, as an `oh.safety_event` span event through WS8's telemetry
  *     module (when tracing is on);
  *   - the shared external anchor `audit.sink` (auditSink.ts), with the line's
@@ -97,41 +103,290 @@ interface Chain {
   prev: string;
   lines: number;
 }
-const chains = new Map<string, Chain>();
+const chains = new Map<string, Chain & { key: Buffer }>();
 
-function chainFor(homeDir: string): Chain {
+const keyFile = (homeDir: string) => path.join(homeDir, 'audit.key');
+
+/** The per-install audit key (created 0600 on first use); undefined if it does not exist and `create` is false. */
+function auditKey(homeDir: string, create: boolean): Buffer | undefined {
+  const f = keyFile(homeDir);
+  try {
+    return Buffer.from(fs.readFileSync(f, 'utf8').trim(), 'hex');
+  } catch {
+    /* none yet */
+  }
+  if (!create) return undefined;
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  let created = false;
+  try {
+    fs.writeFileSync(f, crypto.randomBytes(32).toString('hex') + '\n', { mode: 0o600, flag: 'wx' });
+    created = true;
+  } catch {
+    /* another process created it first */
+  }
+  const key = Buffer.from(fs.readFileSync(f, 'utf8').trim(), 'hex');
+  // T146/T151: the unkeyed logs that exist when the key is made are the only legacy logs there will ever be: list them
+  // (name, line count, last hash) in the signed index, so a log rewritten later in the unkeyed format is not "legacy"
+  if (created)
+    withIndex(homeDir, key, (idx) => {
+      idx.prekey = preKeyLogs(homeDir);
+    });
+  return key;
+}
+
+/** The unkeyed (pre-key) security logs in `homeDir`'s audit dir: what verify will accept as legacy once the key exists. */
+function preKeyLogs(homeDir: string): Record<string, { lines: number; last: string }> {
+  const out: Record<string, { lines: number; last: string }> = {};
+  const dir = auditDir(homeDir);
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => /^security-.*\.jsonl$/.test(n));
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    const r = walkChain(path.join(dir, n));
+    if (!r.broken && !r.keyed && r.lines > 0) out[n] = { lines: r.lines, last: r.last };
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ the signed index (T146/T151)
+
+/**
+ * `<home>/audit-anchors/index.json`: {body, mac}, body = {seq, files, prekey}. `seq` grows with every keyed line written by
+ * any process; `files` holds, per keyed log, its line count, last hash and the seq of its last line (the same seq its signed
+ * tail carries); `prekey` lists the unkeyed logs that existed when the key was made. With it, verify detects what a
+ * per-file tail cannot: an older tail restored after truncating the log (the index has the newer count), a whole log
+ * deleted with its tail (the index still lists it), an index restored from earlier (a tail newer than the index), and an
+ * unkeyed log written after the key (not in `prekey`).
+ */
+interface AuditIndex {
+  seq: number;
+  files: Record<string, { lines: number; last: string; seq: number }>;
+  prekey: Record<string, { lines: number; last: string }>;
+}
+const indexFile = (home: string) => path.join(home, 'audit-anchors', 'index.json');
+
+/** The signed index; undefined if missing, `invalid` if its MAC (or shape) does not check out. */
+function readIndex(home: string, key: Buffer): AuditIndex | 'invalid' | undefined {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(indexFile(home), 'utf8');
+  } catch {
+    return undefined;
+  }
+  try {
+    const o = JSON.parse(raw) as { body?: unknown; mac?: unknown };
+    if (typeof o.body !== 'string' || o.mac !== hmac(key, `index\0${o.body}`)) return 'invalid';
+    const b = JSON.parse(o.body) as AuditIndex;
+    if (typeof b.seq !== 'number' || !b.files || typeof b.files !== 'object' || !b.prekey || typeof b.prekey !== 'object') return 'invalid';
+    return b;
+  } catch {
+    return 'invalid';
+  }
+}
+
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Read-modify-write the index under a lock file (every process appends to its own log but shares the index). A missing
+ * index starts empty; an invalid one (tampered) is kept aside as evidence and the new one starts empty, so the logs it
+ * listed no longer verify: tampering stays visible instead of being laundered.
+ */
+function withIndex(home: string, key: Buffer, change: (idx: AuditIndex) => void): AuditIndex {
+  const dir = path.join(home, 'audit-anchors');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = path.join(dir, 'index.lock');
+  let fd: number | undefined;
+  const deadline = Date.now() + 3000;
+  while (fd === undefined) {
+    try {
+      fd = fs.openSync(lock, 'wx', 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') break;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) fs.rmSync(lock, { force: true }); // a crashed holder
+      } catch {
+        /* released meanwhile */
+      }
+      if (Date.now() > deadline) break; // write unlocked rather than lose the record; a lost update shows up in verify
+      sleepSync(5);
+    }
+  }
+  try {
+    const cur = readIndex(home, key);
+    if (cur === 'invalid') {
+      try {
+        fs.renameSync(indexFile(home), `${indexFile(home)}.invalid-${Date.now()}`);
+      } catch {
+        /* keep going */
+      }
+    }
+    const idx: AuditIndex = cur && cur !== 'invalid' ? cur : { seq: 0, files: {}, prekey: {} };
+    change(idx);
+    const body = JSON.stringify(idx);
+    const tmp = `${indexFile(home)}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ body, mac: hmac(key, `index\0${body}`) }), { mode: 0o600 });
+    fs.renameSync(tmp, indexFile(home));
+    return idx;
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+      fs.rmSync(lock, { force: true });
+    }
+  }
+}
+
+const hmac = (key: Buffer, data: string) => crypto.createHmac('sha256', key).update(data).digest('hex');
+const tailMac = (key: Buffer, lines: number, last: string, seq: number) => hmac(key, `tail\0${lines}\0${last}\0${seq}`);
+/** `<home>/audit-anchors/<audit file>.tail` (outside the audit dir, which holds only the chained logs). */
+const tailFile = (file: string, home: string) => path.join(home, 'audit-anchors', `${path.basename(file)}.tail`);
+/** The home an audit file belongs to: the folder above its `audit/` directory, or the one the caller names. */
+const homeOfAuditFile = (file: string, homeDir?: string) => homeDir ?? (path.basename(path.dirname(path.resolve(file))) === 'audit' ? path.dirname(path.dirname(path.resolve(file))) : undefined);
+
+function chainFor(homeDir: string): Chain & { key: Buffer } {
   let c = chains.get(homeDir);
   if (!c) {
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    c = { file: path.join(auditDir(homeDir), `security-${stamp}-${process.pid}-${crypto.randomBytes(3).toString('hex')}.jsonl`), prev: 'genesis', lines: 0 };
+    c = { file: path.join(auditDir(homeDir), `security-${stamp}-${process.pid}-${crypto.randomBytes(3).toString('hex')}.jsonl`), prev: 'genesis', lines: 0, key: auditKey(homeDir, true)! };
     chains.set(homeDir, c);
   }
   return c;
 }
 
 /** Append one record to the chain. Returns its line number and hash. */
-function appendChained(c: Chain, rec: Record<string, unknown>): { line: number; hash: string } {
+function appendChained(c: Chain & { key: Buffer }, rec: Record<string, unknown>): { line: number; hash: string } {
   const body = JSON.stringify(rec);
-  const hash = crypto.createHash('sha256').update(c.prev + body).digest('hex').slice(0, 32);
+  const hash = hmac(c.key, c.prev + body);
   fs.mkdirSync(path.dirname(c.file), { recursive: true, mode: 0o700 });
   fs.appendFileSync(c.file, `${body.slice(0, -1)},"_h":"${hash}"}\n`, { mode: 0o600 });
   c.prev = hash;
   c.lines++;
+  // the signed index (seq, this log's count and last hash), then the signed tail anchor with the same seq (T146/T151):
+  // a cut-off file fails verify, and so does one cut off with an older tail put back
+  const home = path.dirname(path.dirname(c.file));
+  const name = path.basename(c.file);
+  let seq = 0;
+  withIndex(home, c.key, (idx) => {
+    seq = ++idx.seq;
+    idx.files[name] = { lines: c.lines, last: hash, seq };
+  });
+  const tf = tailFile(c.file, home);
+  fs.mkdirSync(path.dirname(tf), { recursive: true, mode: 0o700 });
+  const tmp = `${tf}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ lines: c.lines, last: hash, seq, mac: tailMac(c.key, c.lines, hash, seq) }), { mode: 0o600 });
+  fs.renameSync(tmp, tf);
   return { line: c.lines, hash };
 }
 
-/** Walk a hash chain (audit file or journal, same format): first broken line (0 = intact), line count, last hash. */
-export function verifyHashChain(file: string): { broken: number; lines: number; last: string } {
+export interface ChainResult {
+  broken: number;
+  lines: number;
+  last: string;
+  /** keyed (HMAC) chain with a signed tail; false for a legacy unkeyed log */
+  keyed?: boolean;
+  /** an unkeyed log written before the audit key existed: edits are detected, a cut-off or rewritten file is not */
+  legacy?: boolean;
+  /** why the chain is broken, when it is */
+  why?: string;
+}
+
+/**
+ * Walk a hash chain (audit file or journal): first broken line (0 = intact), line count, last hash.
+ * 64-hex hashes are keyed (audit key under `homeDir`, default: the home above an `audit/` folder) and checked against the
+ * signed tail; 32-hex hashes are the unkeyed format (journals, and audit logs from before the key): `legacy`.
+ */
+export function verifyHashChain(file: string, opts: { homeDir?: string } = {}): ChainResult {
+  const w = walkChain(file, opts.homeDir);
+  if (w.broken) return w;
+  const { lines, last: prev } = w;
+  const fail = (broken: number, why: string): ChainResult => ({ broken, lines, last: prev, keyed: w.keyed, why });
+  const name = path.basename(file);
+  if (!w.keyed) {
+    // T146/T151: once audit.key exists, an unkeyed security log is legacy only if the signed index lists it as a pre-key
+    // log (same line count and last hash); any other one was written, or rewritten, without the key: a downgrade.
+    const home = /^security-/.test(name) ? homeOfAuditFile(file, opts.homeDir) : undefined;
+    const key = home && lines ? auditKey(home, false) : undefined;
+    if (home && key) {
+      if (fs.existsSync(tailFile(file, home))) return fail(1, 'unkeyed log that has a signed tail record: it was keyed (downgraded or rewritten without the key)');
+      const idx = readIndex(home, key);
+      if (!idx || idx === 'invalid') return fail(1, `unkeyed security log, and the signed audit index is ${idx ? 'invalid' : 'missing'}`);
+      const pre = idx.prekey[name];
+      if (!pre) return fail(1, 'unkeyed security log that is not in the signed list of logs written before the audit key (downgraded or forged)');
+      if (pre.lines !== lines || pre.last !== prev) return fail(Math.min(pre.lines, lines) + 1, `pre-key log changed since the audit key was made: it had ${pre.lines} line(s), now ${lines}`);
+    }
+    // a journal, or a log written before the audit key; an empty file has nothing to anchor
+    return { broken: 0, lines, last: prev, keyed: false, legacy: lines > 0 };
+  }
+  // keyed: the signed tail must agree with the file (a cut-off file, or a rewritten one, does not)
+  const home = homeOfAuditFile(file, opts.homeDir)!;
+  const key = auditKey(home, false)!;
+  let tail: { lines?: number; last?: string; seq?: number; mac?: string } | undefined;
+  try {
+    tail = JSON.parse(fs.readFileSync(tailFile(file, home), 'utf8'));
+  } catch {
+    return fail(lines + 1, 'signed tail record is missing');
+  }
+  if (!tail || typeof tail.lines !== 'number' || typeof tail.last !== 'string' || typeof tail.seq !== 'number' || tail.mac !== tailMac(key, tail.lines, tail.last, tail.seq)) return fail(lines + 1, 'signed tail record is invalid');
+  if (tail.lines !== lines || tail.last !== prev) return fail(Math.min(tail.lines, lines) + 1, `file has ${lines} line(s), the signed tail says ${tail.lines} (truncated or rewritten)`);
+  // and the signed index must agree with the tail: an older tail restored after truncating the log, or an index restored
+  // from before the tail was written, do not
+  const idx = readIndex(home, key);
+  if (!idx || idx === 'invalid') return fail(lines + 1, `the signed audit index is ${idx ? 'invalid' : 'missing'}`);
+  const at = idx.files[name];
+  if (!at) return fail(lines + 1, 'the log is not in the signed audit index');
+  if (tail.seq > idx.seq) return fail(lines + 1, 'the signed tail is newer than the signed audit index (the index was restored from earlier)');
+  if (at.seq !== tail.seq || at.lines !== lines || at.last !== prev) return fail(Math.min(at.lines, lines) + 1, `the signed audit index says ${at.lines} line(s), the file and its tail say ${lines} (truncated, with an older tail restored)`);
+  return { broken: 0, lines, last: prev, keyed: true };
+}
+
+/** Walk the chain itself: the first line whose hash does not match (keyed lines need the audit key under the log's home). */
+function walkChain(file: string, homeDir?: string): ChainResult {
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
   let prev = 'genesis';
+  let key: Buffer | undefined;
+  let keyed = false;
   for (let i = 0; i < lines.length; i++) {
-    const m = /^(.*),"_h":"([0-9a-f]{32})"\}$/.exec(lines[i]!);
-    if (!m) return { broken: i + 1, lines: lines.length, last: prev };
-    const h = crypto.createHash('sha256').update(prev + m[1] + '}').digest('hex').slice(0, 32);
-    if (h !== m[2]) return { broken: i + 1, lines: lines.length, last: prev };
+    const m = /^(.*),"_h":"([0-9a-f]{32}|[0-9a-f]{64})"\}$/.exec(lines[i]!);
+    if (!m) return { broken: i + 1, lines: lines.length, last: prev, keyed, why: 'malformed line' };
+    const isKeyed = m[2]!.length === 64;
+    if (i === 0) keyed = isKeyed;
+    if (isKeyed !== keyed) return { broken: i + 1, lines: lines.length, last: prev, keyed, why: 'chain mixes keyed and unkeyed hashes' };
+    let h: string;
+    if (keyed) {
+      if (!key) {
+        const home = homeOfAuditFile(file, homeDir);
+        key = home ? auditKey(home, false) : undefined;
+        if (!key) return { broken: 1, lines: lines.length, last: prev, keyed, why: 'keyed log but the audit key is not available (audit.key)' };
+      }
+      h = hmac(key, prev + m[1] + '}');
+    } else {
+      h = crypto.createHash('sha256').update(prev + m[1] + '}').digest('hex').slice(0, 32);
+    }
+    if (h !== m[2]) return { broken: i + 1, lines: lines.length, last: prev, keyed, why: 'hash mismatch' };
     prev = h;
   }
-  return { broken: 0, lines: lines.length, last: prev };
+  return { broken: 0, lines: lines.length, last: prev, keyed };
+}
+
+/**
+ * T146/T151: what `audit verify` of the whole dir must also report: logs the signed index lists that are gone (a whole log
+ * deleted together with its tail), and a missing or invalid index while the key exists and logs or tails are there.
+ */
+export function missingAuditLogs(homeDir: string): string[] {
+  const key = auditKey(homeDir, false);
+  if (!key) return [];
+  const idx = readIndex(homeDir, key);
+  const dir = auditDir(homeDir);
+  const present = new Set(fs.existsSync(dir) ? fs.readdirSync(dir) : []);
+  if (idx === 'invalid') return ['the signed audit index (audit-anchors/index.json) is invalid: it was edited'];
+  if (!idx) {
+    const anchors = path.join(homeDir, 'audit-anchors');
+    const tails = fs.existsSync(anchors) ? fs.readdirSync(anchors).filter((f) => f.endsWith('.tail')) : [];
+    return tails.length || [...present].some((f) => /^security-/.test(f)) ? ['the signed audit index (audit-anchors/index.json) is missing although the audit key exists'] : [];
+  }
+  return [...Object.keys(idx.files), ...Object.keys(idx.prekey)].filter((n) => !present.has(n)).map((n) => `${n}: listed in the signed audit index but missing (deleted)`);
 }
 
 // ------------------------------------------------------------ recording
@@ -259,7 +514,7 @@ function fromAgentEvent(a: AgentApi, e: AgentEvent): void {
     case 'refusal':
       // the R1 guard records its own protected_restore event (with the same facts)
       if (/^shell command modified protected path/.test(e.reason)) return;
-      recordSecurityEvent(a, { type: 'refusal', category: refusalCategory(e.reason), decision: 'deny', by: /hook/i.test(e.reason) ? 'hook' : /^(?:blocked by|denied by rule|refusing|plan mode)/.test(e.reason) ? 'policy' : 'human', reason: e.reason, tool: e.tool, content: e.args });
+      recordSecurityEvent(a, { type: 'refusal', category: refusalCategory(e.reason), decision: 'deny', by: /hook/i.test(e.reason) ? 'hook' : refusalCategory(e.reason) === 'no_user' ? 'harness' : /^(?:blocked by|denied by rule|refusing|plan mode)/.test(e.reason) ? 'policy' : 'human', reason: e.reason, tool: e.tool, content: e.args });
       return;
     case 'permission': {
       const by = e.auto ? (AUTO_BY.exec(e.request.reason ?? '')?.[1]?.trim() ?? 'extension') : 'human';
@@ -391,17 +646,29 @@ export function auditCommand(argv: string[], ctx: { config: HarnessConfig; write
     const dir = auditDir(ctx.config.homeDir);
     const list = files.length ? files : fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(dir, f)) : [];
     let bad = 0;
-    for (const f of list) {
-      const r = verifyHashChain(f);
-      if (r.broken) bad++;
-      ctx.write(`${r.broken ? 'BROKEN' : 'ok    '} ${f}  ${r.lines} lines${r.broken ? `, chain breaks at line ${r.broken}` : ''}  last ${r.last}\n`);
+    // T146/T151: a log deleted with its tail (or a tampered index) fails too, when the whole audit dir is verified
+    const gone = files.length ? [] : missingAuditLogs(ctx.config.homeDir);
+    for (const g of gone) {
+      bad++;
+      ctx.write(`BROKEN ${g}\n`);
     }
-    if (!list.length) ctx.write('no audit files\n');
+    for (const f of list) {
+      const r = verifyHashChain(f, { homeDir: ctx.config.homeDir });
+      if (r.broken) bad++;
+      ctx.write(`${r.broken ? 'BROKEN' : r.legacy ? 'legacy' : 'ok    '} ${f}  ${r.lines} lines${r.broken ? `, chain breaks at line ${r.broken}${r.why ? ` (${r.why})` : ''}` : ''}${r.legacy && !r.broken ? ', unkeyed (written before the audit key: a cut-off or rewritten file would not be detected)' : ''}  last ${r.last}\n`);
+    }
+    if (!list.length && !gone.length) ctx.write('no audit files\n');
     return bad ? 1 : 0;
   }
   if (sub === 'export') {
     const format = opt('--format') ?? 'jsonl';
-    const since = parseSince(opt('--since'));
+    let since: string;
+    try {
+      since = parseSince(opt('--since'));
+    } catch (e) {
+      ctx.write(`${(e as Error).message}\n`);
+      return 2;
+    }
     const events = readAuditEvents(ctx.config.homeDir, since).map(({ _file, ...e }) => {
       const { _h, ...clean } = e as SecurityEvent & { _h?: string };
       return clean as SecurityEvent;

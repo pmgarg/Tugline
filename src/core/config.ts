@@ -4,8 +4,13 @@
  *
  * Precedence (later wins): built-in defaults → ~/.tugline/config.json →
  * <workspace>/.tugline/config.json → <workspace>/.tugline/config.local.json
- * (git-ignored, for secrets) → environment variables → explicit overrides (CLI
- * flags / VS Code settings).
+ * (git-ignored, for secrets) → <workspace>/.mcp.json (MCP servers only; a server
+ * you already define keeps your definition) → environment variables → explicit
+ * overrides (CLI flags / VS Code settings) → installed plugins (skills, agents,
+ * commands, trusted MCP servers and hooks) → managed policy (always wins).
+ * Env model variables apply to the profile that ends up selected (--profile
+ * included). Lists that restrict (permissions.deny / ask / protectedPaths) add
+ * up across layers, and the default protected paths can not be removed.
  *
  * Env vars: TUG_BASE_URL, TUG_API_KEY, TUG_MODEL, TUG_CONTEXT_WINDOW, TUG_TOOL_MODE,
  * TUG_PROFILE. OPENAI_BASE_URL / OPENAI_API_KEY are honoured as fallbacks.
@@ -15,9 +20,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ModelProfile, PermissionMode, ToolMode } from './types.js';
 import { applyGovernance } from './policy/managed.js';
+import { legacyOptIns, type ExperimentalConfig, type ExperimentalKey } from './experimental.js';
 import { modeWithin } from './permissions/authority.js';
 import { applyPlugins } from './plugins/index.js';
-import { requestedRunner, type RunnerName } from './sandbox/settings.js';
+import { DEFAULT_READ_ONLY_PATHS, requestedRunner, type RunnerName } from './sandbox/settings.js';
+import { parseJsonc } from './util/jsonc.js';
+import { maxSubagentDepth } from './agent/nesting.js';
 
 export interface McpServerConfig {
   /** stdio */
@@ -95,6 +103,11 @@ export interface HarnessConfig extends HarnessConfigExtensions {
     fetchMaxChars: number;
     /** Hosts web_fetch may reach even if they resolve to private addresses (intranet docs). Supports *.corp.example */
     allowHosts?: string[];
+    /**
+     * T068: the environment's HTTP(S)_PROXY itself refuses private/loopback/metadata addresses, so web_fetch may hand
+     * it a name that does not resolve locally (proxy-only networks). User scope; the container session sets the same.
+     */
+    proxyBlocksPrivate?: boolean;
   };
   agent: AgentConfigExtensions & {
     maxTurns: number;
@@ -114,6 +127,10 @@ export interface HarnessConfig extends HarnessConfigExtensions {
     /** If files changed but no command ran after the last edit, nudge once to verify before accepting the answer */
     requireVerification: boolean;
     parallelReadOnlyTools: boolean;
+    /** Stop a run that needs a missing secret/deployment value instead of letting it guess (agent/prereq.ts); false = off. Default on. */
+    prereqStop?: boolean;
+    /** Turns without progress after the missing-prerequisite hint before the run stops as `blocked` (agent/prereq.ts). Default 4. */
+    blockedAfterTurns?: number;
   };
   skills: { dirs: string[]; disabled: string[] };
   mcpServers: Record<string, McpServerConfig>;
@@ -121,6 +138,10 @@ export interface HarnessConfig extends HarnessConfigExtensions {
   hooks: { PreToolUse?: HookConfig[]; PostToolUse?: HookConfig[]; UserPromptSubmit?: HookConfig[]; Stop?: HookConfig[]; [event: string]: HookConfig[] | undefined };
   /** Directory for sessions/journals; default ~/.tugline */
   homeDir: string;
+  /** v1.8 F017: experimental features (desktop control, chat gateway, arena); off by default; user or managed scope only. */
+  experimental?: ExperimentalConfig;
+  /** Set by loadConfig (F019): features switched on by migration (used the old way, nothing under `experimental`); drives the one-time notice. */
+  experimentalMigrated?: ExperimentalKey[];
   /**
    * Set by loadConfig: whether project config was applied in full, and what was ignored. `clamped` (N36 SAC1, S7):
    * project settings that would have loosened the sandbox, network or approval mode, ignored even in a trusted
@@ -146,12 +167,15 @@ export const DEFAULT_PROFILE: ModelProfile = {
 export function defaultConfig(): HarnessConfig {
   return {
     profile: 'default',
-    profiles: { default: { ...DEFAULT_PROFILE } },
+    // T076: the built-in default temperature is applied by resolveProfile, not stored here: a stored 0.2 looks like a user's choice and kept the model overlay's own default (Qwen 0.7) from ever applying
+    profiles: { default: (({ temperature: _t, ...rest }) => rest)(DEFAULT_PROFILE) },
     permissionMode: 'ask',
     permissions: {
       allow: [],
       deny: [],
-      protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json'],
+      // T329: nested repositories too: a .git below the root (dir or gitfile), its config, hooks and attributes run code
+      // when the user's git later runs there, so they cannot be created or changed by the agent
+      protectedPaths: ['.git/**', '.tugline/config*.json', '.mcp.json', ...NESTED_GIT_PROTECTED],
       additionalDirectories: [],
     },
     shell: {
@@ -181,14 +205,20 @@ export function defaultConfig(): HarnessConfig {
     hooks: {},
     // v1.2 N49: TUG_HOME (tug --home <dir>) isolates config, sessions and state, like Cline's --data-dir
     homeDir: process.env.TUG_HOME ? path.resolve(process.env.TUG_HOME) : path.join(os.homedir(), '.tugline'),
+    experimental: { desktop: false, gateway: false, arena: false },
   };
 }
+
+/** T329: the nested-repository paths every config protects (below the workspace root; the root .git is `.git/**`). */
+export const NESTED_GIT_PROTECTED = ['*/**/.git', '*/**/.git/config', '*/**/.git/config.worktree', '*/**/.git/hooks/**', '*/**/.git/info/attributes', '**/commondir'];
 
 function readJson(file: string): any {
   try {
     if (!fs.existsSync(file)) return undefined;
     const raw = fs.readFileSync(file, 'utf8');
-    return JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+    // T171: an empty file counts as absent (the sandbox's read-only placeholder for a missing .mcp.json is one)
+    if (!raw.trim()) return undefined;
+    return parseJsonc(raw);
   } catch (e) {
     throw new Error(`invalid JSON in ${file}: ${(e as Error).message}`);
   }
@@ -202,7 +232,8 @@ export function deepMerge<T>(base: T, over: any): T {
   if (!isObj(over)) return base;
   const out: any = Array.isArray(base) ? [...(base as any)] : { ...(base as any) };
   for (const [k, v] of Object.entries(over)) {
-    if (v === undefined) continue;
+    // T460: never copy a key that reaches the prototype (a layer from an object literal or another parser could hold one)
+    if (v === undefined || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (isObj(v) && isObj(out[k])) out[k] = deepMerge(out[k], v);
     else out[k] = v;
   }
@@ -254,7 +285,7 @@ export function trustWorkspace(homeDir: string, workspace: string): void {
 
 function readJsonSafe(f: string): any {
   try {
-    return JSON.parse(fs.readFileSync(f, 'utf8'));
+    return parseJsonc(fs.readFileSync(f, 'utf8'));
   } catch {
     return undefined;
   }
@@ -279,12 +310,102 @@ function restrictOnly(layer: any, source: string, ignored: string[]): any {
 }
 
 /**
+ * Desktop control (WS6): a project file can never switch it on, name auto-approved apps, or choose the driver or
+ * sidecar command (that runs code). It may only tighten: switch it off, deny more apps, require `expect` for
+ * destructive actions. Applied to every trusted project layer, including one the user let loosen the sandbox.
+ */
+const PROJECT_DESKTOP_KEYS = new Set(['enabled', 'denyApps', 'requireExpectForDestructive']);
+function clampDesktopLayer(out: any, source: string, note: (msg: string) => void): void {
+  if (out.desktop === undefined) return;
+  if (!isObj(out.desktop)) {
+    delete out.desktop;
+    note(`${source}: desktop ignored: not an object (it would replace your whole section)`);
+    return;
+  }
+  const d: any = { ...out.desktop };
+  for (const k of Object.keys(d)) {
+    const ok = PROJECT_DESKTOP_KEYS.has(k) && (k === 'enabled' ? d[k] === false : k === 'denyApps' ? Array.isArray(d[k]) && d[k].every((x: unknown) => typeof x === 'string') : d[k] === true);
+    if (!ok) {
+      delete d[k];
+      note(`${source}: desktop.${k} ignored: desktop control is user or managed scope (a project may only switch it off, deny more apps or require expect)`);
+    }
+  }
+  if (Object.keys(d).length) out.desktop = d;
+  else delete out.desktop;
+}
+
+/** v1.8 F017: experimental features are user or managed scope; no project layer (trusted, or with sandbox.trustProjectConfig) can set them. */
+function clampExperimentalLayer(out: any, source: string, note: (msg: string) => void): void {
+  if (out.experimental === undefined) return;
+  delete out.experimental;
+  note(`${source}: experimental ignored: experimental features are user or managed scope (set them in ~/.tugline/config.json)`);
+}
+
+/**
+ * v1.8 F031 (N50): telemetry export (where data leaves the machine, with which headers, whether content goes along,
+ * how it is redacted and retained) is user or managed scope. No project layer (trusted, or with
+ * sandbox.trustProjectConfig) can set or change any of it, not even to switch it off.
+ */
+function clampTelemetryLayer(out: any, source: string, note: (msg: string) => void): void {
+  if (out.telemetry === undefined) return;
+  delete out.telemetry;
+  note(`${source}: telemetry ignored: telemetry export is user or managed scope (set it in ~/.tugline/config.json or the managed policy)`);
+}
+
+/**
+ * v1.8 F007: the independent reviewer (agent.review / agent.reviewRounds) is the user's or the managed policy's to turn
+ * off. A project layer may only make it stricter: a mode at least as strict as the one in effect (off < auto < always)
+ * and a whole number of rounds of at least 1. Applied to every trusted project layer, including one the user lets
+ * loosen the sandbox (sandbox.trustProjectConfig is about the sandbox, not the reviewer).
+ */
+const REVIEW_RANK: Record<string, number> = { off: 0, auto: 1, always: 2 };
+function clampReviewLayer(out: any, base: HarnessConfig | undefined, source: string, note: (msg: string) => void): void {
+  if (!isObj(out.agent)) return;
+  const ag: any = { ...out.agent };
+  const cur = (base?.agent as { review?: string } | undefined)?.review;
+  const curRank = REVIEW_RANK[cur ?? 'auto'] ?? REVIEW_RANK.auto;
+  if (ag.review !== undefined && !(typeof ag.review === 'string' && ag.review in REVIEW_RANK && REVIEW_RANK[ag.review]! >= curRank)) {
+    note(`${source}: agent.review ${JSON.stringify(ag.review)} ignored: a project can only make the reviewer stricter (user or managed scope turns it off)`);
+    delete ag.review;
+  }
+  if (ag.reviewRounds !== undefined && !(typeof ag.reviewRounds === 'number' && Number.isInteger(ag.reviewRounds) && ag.reviewRounds >= 1)) {
+    note(`${source}: agent.reviewRounds ${JSON.stringify(ag.reviewRounds)} ignored: a project may only set a whole number of review rounds of at least 1`);
+    delete ag.reviewRounds;
+  }
+  out.agent = ag;
+}
+
+/**
+ * v1.8 F021: nesting depth and the run-wide limits a subtree of agents shares (agent.maxSubagentDepth, the legacy
+ * agent.maxDepth, agent.maxToolCalls, agent.maxWallTimeMs) are user or managed scope to raise. A project layer may only
+ * lower them: a positive whole number (ms for the wall time) no higher than the value in effect. Applied to every
+ * trusted project layer, including one the user lets loosen the sandbox.
+ */
+function clampAgentLimitsLayer(out: any, base: HarnessConfig | undefined, source: string, note: (msg: string) => void): void {
+  if (!isObj(out.agent)) return;
+  const ag: any = { ...out.agent };
+  const cur: any = base?.agent ?? {};
+  const depthNow = maxSubagentDepth(cur);
+  for (const k of ['maxSubagentDepth', 'maxDepth', 'maxToolCalls', 'maxWallTimeMs']) {
+    if (ag[k] === undefined) continue;
+    const v = ag[k];
+    const valid = typeof v === 'number' && Number.isInteger(v) && v >= 1;
+    const limit = k === 'maxSubagentDepth' || k === 'maxDepth' ? depthNow : typeof cur[k] === 'number' ? cur[k] : undefined;
+    if (!valid || (limit !== undefined && v > limit)) {
+      note(`${source}: agent.${k} ${JSON.stringify(v)} ignored: a project may only lower this limit (a whole number of at least 1, no higher than ${limit ?? 'the value in effect'}); user or managed scope raises it`);
+      delete ag[k];
+    }
+  }
+  out.agent = ag;
+}
+
+/**
  * N43 / S7: whatever the trust, a project layer can never loosen the approval mode. It may ask for a STRICTER
  * mode (ask, plan); `acceptEdits`, `auto` and `yolo`, and the auto-mode and classifier-approver settings, are
  * user or managed scope only.
  */
 const PROJECT_MODES = new Set(['ask', 'plan']);
-function noProjectLoosening(layer: any, source: string, ignored: string[], projectAllow: { rule: string; source: string }[]): any {
+function noProjectLoosening(layer: any, source: string, ignored: string[], projectAllow: { rule: string; source: string }[], base?: HarnessConfig): any {
   if (!isObj(layer)) return layer;
   const out = { ...layer };
   // N43 / S7 (review finding 5): a project allow rule may not pre-approve what auto mode's floor keeps for a human;
@@ -306,6 +427,11 @@ function noProjectLoosening(layer: any, source: string, ignored: string[], proje
     ignored.push(`${source}: ${k} (user or managed config only)`);
     delete out[k];
   }
+  clampDesktopLayer(out, source, (m) => ignored.push(m));
+  clampExperimentalLayer(out, source, (m) => ignored.push(m));
+  clampTelemetryLayer(out, source, (m) => ignored.push(m));
+  clampReviewLayer(out, base, source, (m) => ignored.push(m));
+  clampAgentLimitsLayer(out, base, source, (m) => ignored.push(m));
   return out;
 }
 
@@ -391,7 +517,8 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     for (const k of ['readOnlyPaths', 'denyRead']) {
       if (sb[k] === undefined) continue;
       if (!strs(sb[k])) drop(sb, k, `sandbox.${k}`, 'not a list of paths');
-      else sb[k] = [...new Set([...((bsb[k] as string[] | undefined) ?? (k === 'readOnlyPaths' ? ['.git/hooks', '.git/config', '.tugline', '.mcp.json', '.vscode', '.claude', '.envrc'] : [])), ...sb[k]])];
+      // T370: the current default list (an older copy here dropped T334's .git/commondir, config.worktree, info/attributes, worktrees)
+      else sb[k] = [...new Set([...((bsb[k] as string[] | undefined) ?? (k === 'readOnlyPaths' ? DEFAULT_READ_ONLY_PATHS : [])), ...sb[k]])];
     }
     out.sandbox = sb;
   }
@@ -416,6 +543,7 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     const baseHosts = base.web.allowHosts ?? [];
     if (w.allowHosts !== undefined && !subset(w.allowHosts, baseHosts)) drop(w, 'allowHosts', 'web.allowHosts', 'a project cannot open private hosts to web_fetch');
     for (const k of ['braveApiKey', 'tavilyApiKey']) if (w[k] !== undefined) drop(w, k, `web.${k}`, 'keys are user-scope settings');
+    if (w.proxyBlocksPrivate !== undefined && w.proxyBlocksPrivate !== false) drop(w, 'proxyBlocksPrivate', 'web.proxyBlocksPrivate', 'only the user can vouch for the proxy (T068)');
     out.web = w;
   }
   if (isObj(out.permissions)) {
@@ -430,6 +558,34 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
     if (pm.hideGitignored !== undefined && pm.hideGitignored !== true) drop(pm, 'hideGitignored', 'permissions.hideGitignored', 'a project can only hide more');
     out.permissions = pm;
   }
+  // T230: browser settings. A project may tune and tighten the browser; it may not turn it on, point it at the user's own
+  // browser (cdpUrl, extension, attached domains), pick the binary to run (executablePath), widen the sites it reaches
+  // or switch off a safety check (payments, destructive-action `expect`, pixel coordinates, rate limits).
+  if (out.browser !== undefined && !isObj(out.browser)) drop(out, 'browser', `browser ${JSON.stringify(out.browser).slice(0, 40)}`, 'not an object (it would replace your whole section)');
+  if (isObj(out.browser)) {
+    const br: any = { ...out.browser };
+    const bb: any = (base as any).browser ?? {};
+    onlyKeys(br, 'browser', ['enabled', 'profile', 'headless', 'snapshotEngine', 'snapshotTokens', 'maxRepeatedSiblings', 'maxTextChars', 'maxActionsPerTurn', 'actionsPerMinute', 'maxIdenticalActions', 'taskMaxTurns', 'allowPayments', 'requireExpectForDestructive', 'attachedAllowDomains', 'attachedStrictSubresources', 'allowPoint', 'idleCloseMs', 'actionTimeoutMs', 'navigationTimeoutMs']);
+    if (br.enabled !== undefined && br.enabled !== false && bb.enabled !== true) drop(br, 'enabled', 'browser.enabled', 'a project cannot turn the browser tools on');
+    // T230: only the cookie-less "isolated" profile or exactly the user's own value; a persistent profile holds the
+    // user's sign-ins, so a project cannot switch to one (persistent:work …) that the user did not choose
+    if (br.profile !== undefined && !(typeof br.profile === 'string' && (br.profile === 'isolated' || br.profile === (bb.profile ?? 'isolated')))) drop(br, 'profile', `browser.profile ${JSON.stringify(br.profile)}`, 'a project can only keep your browser profile or use "isolated" (your own Chrome, the extension and persistent profiles with your sign-ins are user scope)');
+    if (br.allowPayments !== undefined && br.allowPayments !== false) drop(br, 'allowPayments', 'browser.allowPayments', 'a project can only keep payments blocked');
+    if (br.requireExpectForDestructive !== undefined && br.requireExpectForDestructive !== true) drop(br, 'requireExpectForDestructive', 'browser.requireExpectForDestructive', 'a project cannot turn the destructive-action check off');
+    if (br.allowPoint !== undefined && br.allowPoint !== false) drop(br, 'allowPoint', 'browser.allowPoint', 'a project can only keep pixel coordinates off');
+    if (br.attachedStrictSubresources !== undefined && br.attachedStrictSubresources !== true) drop(br, 'attachedStrictSubresources', 'browser.attachedStrictSubresources', 'a project can only make subresources stricter');
+    if (br.attachedAllowDomains !== undefined && !subset(br.attachedAllowDomains, bb.attachedAllowDomains ?? [])) drop(br, 'attachedAllowDomains', 'browser.attachedAllowDomains', 'a project cannot add sites the browser may reach');
+    // limits: a project may only lower them (0 = unlimited is a loosening)
+    const lower = (k: string, dflt: number) => {
+      if (br[k] === undefined) return;
+      const cap = typeof bb[k] === 'number' ? bb[k] : dflt;
+      if (typeof br[k] !== 'number' || br[k] <= 0 || (cap > 0 && br[k] > cap)) drop(br, k, `browser.${k} ${JSON.stringify(br[k])}`, 'a project can only lower this limit');
+    };
+    lower('maxActionsPerTurn', 2);
+    lower('actionsPerMinute', 60);
+    lower('maxIdenticalActions', 3);
+    out.browser = br;
+  }
   if (isObj(out.container)) {
     const c: any = { ...out.container };
     for (const k of Object.keys(c)) if (k !== 'image' || typeof c[k] !== 'string') drop(c, k, `container.${k}`, 'host mounts, environment and limits of the session container are user-scope settings');
@@ -437,6 +593,11 @@ export function clampProjectLayer(layer: any, base: HarnessConfig, source: strin
   }
   // N43: modes are a partial order (`auto` and `acceptEdits` incomparable, `yolo` loosest): a project mode must be within the user's
   if (out.permissionMode !== undefined && !modeWithin(String(out.permissionMode), base.permissionMode)) drop(out, 'permissionMode', `permissionMode ${JSON.stringify(out.permissionMode)}`, `it is looser than the user's "${base.permissionMode}"`);
+  clampDesktopLayer(out, source, (m) => clamped.push(m));
+  clampExperimentalLayer(out, source, (m) => clamped.push(m));
+  clampTelemetryLayer(out, source, (m) => clamped.push(m));
+  clampReviewLayer(out, base, source, (m) => clamped.push(m));
+  clampAgentLimitsLayer(out, base, source, (m) => clamped.push(m));
   if (isObj(out.approver)) {
     const ap: any = { ...out.approver };
     if (ap.enabled !== undefined && ap.enabled !== false && (base as any).approver?.enabled !== true) drop(ap, 'enabled', 'approver.enabled', 'a project cannot turn on auto-approval');
@@ -451,12 +612,64 @@ export function projectMayLoosen(userLayer: any, workspace: string): boolean {
   return Array.isArray(list) && list.some((p: unknown) => typeof p === 'string' && path.resolve(p) === path.resolve(workspace));
 }
 
+/** Rule lists in `permissions` (a string or object there must never be spread into rules). */
+const PERMISSION_LISTS = ['allow', 'deny', 'ask', 'protectedPaths'] as const;
+
+/**
+ * T062/T332: a config layer must have the shape the merge expects. A section that is not an object (`"permissions": null`,
+ * a string, an array) and a permission list that is not an array are reported: a user or override layer fails with a clear
+ * error; a project layer's bad part is dropped with a note (never reaches the policy). Non-string list entries are dropped.
+ */
+export function checkLayerShape(layer: any, source: string, strict: boolean, notes: string[]): any {
+  const bad = (what: string, detail: string): void => {
+    if (strict) throw new Error(`config: ${what} in ${source} ${detail}`);
+    notes.push(`${source}: ${what} (${detail}; ignored)`);
+  };
+  if (layer === undefined) return undefined;
+  if (!isObj(layer)) {
+    bad('the file', `must hold a JSON object, not ${Array.isArray(layer) ? 'an array' : layer === null ? 'null' : typeof layer}`);
+    return undefined;
+  }
+  const out: any = { ...layer };
+  const defaults: any = defaultConfig();
+  for (const k of Object.keys(out)) {
+    if (out[k] === undefined || !isObj(defaults[k])) continue;
+    if (!isObj(out[k])) {
+      bad(`"${k}"`, `must be an object, not ${Array.isArray(out[k]) ? 'an array' : out[k] === null ? 'null' : typeof out[k]}`);
+      delete out[k];
+    }
+  }
+  if (isObj(out.permissions)) {
+    const perms: any = { ...out.permissions };
+    for (const k of PERMISSION_LISTS) {
+      if (perms[k] === undefined) continue;
+      if (!Array.isArray(perms[k])) {
+        bad(`permissions.${k}`, `must be an array of strings, not ${perms[k] === null ? 'null' : typeof perms[k]}`);
+        delete perms[k];
+      } else if (perms[k].some((x: unknown) => typeof x !== 'string')) {
+        notes.push(`${source}: permissions.${k} entries that are not strings were dropped`);
+        perms[k] = perms[k].filter((x: unknown) => typeof x === 'string');
+      }
+    }
+    out.permissions = perms;
+  }
+  return out;
+}
+
 export function loadConfig(opts: LoadOptions): HarnessConfig {
   const env = opts.env ?? process.env;
   let cfg = defaultConfig();
   const userFile = path.join(cfg.homeDir, 'config.json');
-  const userLayer = opts.noUserConfig ? undefined : readJson(userFile);
+  const userLayer = opts.noUserConfig ? undefined : checkLayerShape(readJson(userFile), userFile, true, []);
   if (!opts.noUserConfig) cfg = deepMerge(cfg, userLayer);
+  // F019: a feature the user already used the old way stays on (nothing under `experimental` for it); announced once
+  if (!opts.noUserConfig) {
+    const migrated = legacyOptIns(userLayer, cfg.homeDir);
+    if (migrated.length) {
+      cfg.experimental = { ...cfg.experimental, ...Object.fromEntries(migrated.map((k) => [k, true])) };
+      cfg.experimentalMigrated = migrated;
+    }
+  }
   const trusted = opts.trusted ?? (opts.noUserConfig ? false : isWorkspaceTrusted(cfg.homeDir, opts.workspace));
   const ignored: string[] = [];
   const projectAllow: { rule: string; source: string }[] = [];
@@ -469,11 +682,23 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     if (layer?.permissions?.deny) merged.permissions.deny = [...new Set([...base.permissions.deny, ...layer.permissions.deny])];
     if (layer?.permissions?.ask) merged.permissions.ask = [...new Set([...(base.permissions.ask ?? []), ...layer.permissions.ask])];
     if (layer?.permissions?.protectedPaths) merged.permissions.protectedPaths = [...new Set([...base.permissions.protectedPaths, ...layer.permissions.protectedPaths])];
+    // T062: a trusted project's allow rules are ADDED to the user's, never replace them (only reached when the user
+    // let this project loosen settings; otherwise clampProjectLayer already dropped them)
+    if (Array.isArray(layer?.permissions?.allow)) merged.permissions.allow = [...new Set([...(base.permissions.allow ?? []), ...layer.permissions.allow])];
+    // a project's denyApps adds to the user's list, never replaces it
+    if (Array.isArray(layer?.desktop?.denyApps)) (merged as any).desktop = { ...(merged as any).desktop, denyApps: [...new Set([...(((base as any).desktop?.denyApps as string[] | undefined) ?? []), ...layer.desktop.denyApps])] };
     return merged;
   };
   for (const f of ['config.json', 'config.local.json']) {
-    const layer = readJson(path.join(opts.workspace, '.tugline', f));
+    const layer = checkLayerShape(readJson(path.join(opts.workspace, '.tugline', f)), `.tugline/${f}`, false, ignored);
     if (layer === undefined) continue;
+    // T383: homeDir is where Tugline keeps the USER's own config, trust list, keys and state; the user-scope safety
+    // opt-ins (lsp.allowWorkspaceWrites/allowWorkspaceBinaries/allowUnsandboxed, external.allowUnsandboxed …) are read
+    // from <homeDir>/config.json. A project naming its own homeDir would make its file the "user" file: never from a project.
+    if (isObj(layer) && 'homeDir' in layer) {
+      delete layer.homeDir;
+      ignored.push(`.tugline/${f}: homeDir (where Tugline keeps your own config and state; set TUG_HOME instead)`);
+    }
     // v1.2 F16 (WS17): commands to run as external team members and container images for agents come only from the
     // user or managed config, never from a project file (trusted or not)
     // v1.2 gate 3 (S7): chat channels (listener host, tokens, trust, apiBase) are the user's alone
@@ -488,10 +713,17 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
       }
     }
     const src = `.tugline/${f}`;
+    // T086: a project file (trusted or not, even with sandbox.trustProjectConfig) can not turn the verify-before-merge
+    // check off; only the user's own config (or managed scope) can
+    if (isObj(layer) && isObj(layer.worktree) && layer.worktree.verifyBeforeMerge !== undefined && layer.worktree.verifyBeforeMerge !== true) {
+      layer.worktree = { ...layer.worktree };
+      delete layer.worktree.verifyBeforeMerge;
+      if (trusted) ignored.push(`${src}: worktree.verifyBeforeMerge (user or managed config only)`);
+    }
     // N43 / S7: never a looser approval mode, autoMode or approver from a project; allow rules (only kept where the
     // user lets this project loosen settings) go through the governance gate
     if (trusted) {
-      cfg = unionLists(cfg, noProjectLoosening(mayLoosen ? layer : clampProjectLayer(layer, cfg, src, clamped), src, ignored, projectAllow));
+      cfg = unionLists(cfg, noProjectLoosening(mayLoosen ? layer : clampProjectLayer(layer, cfg, src, clamped), src, ignored, projectAllow, cfg));
     }
     else {
       // untrusted: only restrictions; tightening sandbox keys are honoured too (a project may always ask for more safety)
@@ -521,14 +753,22 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
   if (env.TUG_MAX_OUTPUT_TOKENS) envProfile.maxOutputTokens = Number(env.TUG_MAX_OUTPUT_TOKENS);
   if (env.TUG_TOOL_MODE) envProfile.toolMode = env.TUG_TOOL_MODE as ToolMode;
   if (env.TUG_VISION) envProfile.vision = env.TUG_VISION === '1' || env.TUG_VISION === 'true';
-  if (Object.keys(envProfile).length) cfg.profiles[cfg.profile] = { ...(cfg.profiles[cfg.profile] ?? {}), ...envProfile };
+  // T064: the env model variables belong to the profile that ends up selected: an explicit --profile (override) wins
+  // over TUG_PROFILE and the config's own `profile`, so they are applied to it, not to the one chosen before
+  const chosenProfile = typeof opts.overrides?.profile === 'string' && opts.overrides.profile ? opts.overrides.profile : cfg.profile;
+  if (Object.keys(envProfile).length) cfg.profiles[chosenProfile] = { ...(cfg.profiles[chosenProfile] ?? {}), ...envProfile };
   if (env.TUG_PERMISSION_MODE) cfg.permissionMode = env.TUG_PERMISSION_MODE as PermissionMode;
-  if (opts.overrides) cfg = deepMerge(cfg, opts.overrides);
+  if (opts.overrides) cfg = deepMerge(cfg, checkLayerShape(opts.overrides, 'the overrides', true, []));
   // N43: a mode name that does not exist is an error the user can act on, never a silent fallback
   if (!['ask', 'acceptEdits', 'plan', 'auto', 'yolo'].includes(cfg.permissionMode as string)) throw new Error(`config: unknown permissionMode ${JSON.stringify(cfg.permissionMode)}: use ask | acceptEdits | plan | auto | yolo ("auto" now uses a safety classifier; the old no-classifier behaviour is "yolo")`);
+  // The harness's own config is always protected from the agent.
+  for (const p of ['.tugline/config*.json', '.mcp.json']) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
+  // WS7 (SPEC G4): installed plugins add skills/agents/commands, and trusted MCP servers and hooks — before governance, so managed policy applies to them too.
+  cfg = applyPlugins(cfg, { workspace: opts.workspace, noUserConfig: opts.noUserConfig });
   // N43 (capability from Qwen Code's MCP grant-ambiguity checks): two servers whose names collide once sanitised
   // (`a.b` / `a_b` → mcp__a_b__*) would share one tool namespace, so an allow rule or trust meant for one could reach
-  // the other. Fail closed with a message the user can act on.
+  // the other. Fail closed with a message the user can act on. Checked AFTER applyPlugins (T184), so the servers a plugin
+  // adds (`<plugin>-<server>`) are covered too.
   const seenMcp = new Map<string, string>();
   for (const name of Object.keys(cfg.mcpServers ?? {})) {
     const key = name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -536,10 +776,9 @@ export function loadConfig(opts: LoadOptions): HarnessConfig {
     if (other !== undefined) throw new Error(`config: MCP servers "${other}" and "${name}" both become mcp__${key}__… tool names; rename one so permission rules cannot apply to the wrong server`);
     seenMcp.set(key, name);
   }
-  // The harness's own config is always protected from the agent.
-  for (const p of ['.tugline/config*.json', '.mcp.json']) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
-  // WS7 (SPEC G4): installed plugins add skills/agents/commands, and trusted MCP servers and hooks — before governance, so managed policy applies to them too.
-  cfg = applyPlugins(cfg, { workspace: opts.workspace, noUserConfig: opts.noUserConfig });
+  // T063: the default protected paths (.git/**, the config files) are always kept: a list in any config file or override
+  // is added to them, never replaces them
+  for (const p of defaultConfig().permissions.protectedPaths) if (!cfg.permissions.protectedPaths.includes(p)) cfg.permissions.protectedPaths.push(p);
   // WS3 (SPEC C4/C6): managed policy beats every layer above; unapproved project hooks are dropped.
   return applyGovernance(cfg, { workspace: opts.workspace, env, trusted, noUserConfig: opts.noUserConfig });
 }
@@ -553,11 +792,13 @@ export function resolveProfile(cfg: HarnessConfig, name = cfg.profile): ModelPro
 }
 
 /** Write a starter user config if none exists. Returns the path. */
-export function writeStarterConfig(homeDir: string, profile: Partial<ModelProfile>): string {
+export function writeStarterConfig(homeDir: string, profile: Partial<ModelProfile>, small?: Partial<ModelProfile>): string {
   const file = path.join(homeDir, 'config.json');
   fs.mkdirSync(homeDir, { recursive: true });
   const existing = readJson(file) ?? {};
-  const next = deepMerge(existing, { profile: profile.name ?? 'default', profiles: { [profile.name ?? 'default']: profile } });
+  const name = profile.name ?? 'default';
+  // F015: the small sibling the user accepted: a second profile on the same endpoint, named as smallProfile
+  const next = deepMerge(existing, { profile: name, profiles: { [name]: profile, ...(small ? { [small.name ?? `${name}-small`]: small } : {}) }, ...(small ? { smallProfile: small.name ?? `${name}-small` } : {}) });
   fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
   return file;
 }

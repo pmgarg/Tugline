@@ -18,18 +18,22 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import '../../src/cli/slash.js';
 import { checkpointsFor } from '../../src/core/checkpoint/index.js';
-import { configFile, readConfigFile } from './configEdit.js';
+import { configFile, readConfigFile, writeConfigFile } from './configEdit.js';
 import { applyAutoApprove, AUTO_APPROVE, MCP_SERVER_NAME, readAutoApprove, readAutoApproveServers } from './autoApprove.js';
 import { ArenaPanel } from './arenaView.js';
+import { experimentalRefusal, migrationNotices, syncExperimentalContext } from './experimentalContext.js';
 import { KanbanPanel } from './kanbanView.js';
 import { auditWebviewHtml } from './webviewHtml.js';
 import type { ChatViewProvider } from './chat.js';
 import type { HistoryProvider } from './historyView.js';
 import type { TerminalOutputTracker } from './terminal.js';
 import { deleteAllSessions, exportMessages, loadSessionMessages, sessionsSize, toggleFavorite, type SessionInfo } from './sessions.js';
-import { gitPrefix } from '../../src/core/context/worktreeGit.js';
+import { ideContextBlock } from './ideContext.js';
+export { ideContextBlock };
+import { hardenedGitArgs, hardenedGitEnv } from '../../src/core/context/worktreeGit.js';
 import { admittedComplete } from './coreBridge.js';
 import { resolveProfile } from '../../src/core/config.js';
+import { roleProfile } from '../../src/core/context/settings.js';
 import { LLMClient } from '../../src/core/llm/client.js';
 import type { PermissionAnswer, PermissionRequest } from '../../src/core/types.js';
 
@@ -42,15 +46,6 @@ export interface ParityDeps {
   terminal: TerminalOutputTracker;
   log: (m: string) => void;
   workspace: () => string | undefined;
-}
-
-/** The IDE context block (Qwen open-files manager): open editors, the active file, cursor and selection. Opt-in. */
-export function ideContextBlock(o: { workspace: string; active?: { path: string; line: number; col: number; selection?: { startLine: number; endLine: number; text: string } }; open: string[] }): string {
-  const rel = (p: string) => (path.relative(o.workspace, p).startsWith('..') ? p : path.relative(o.workspace, p));
-  const lines = [`open editors: ${o.open.map(rel).join(', ') || '(none)'}`];
-  if (o.active) lines.push(`active: ${rel(o.active.path)} line ${o.active.line} col ${o.active.col}`);
-  if (o.active?.selection) lines.push(`selection (lines ${o.active.selection.startLine}-${o.active.selection.endLine}):\n${o.active.selection.text.slice(0, 2000)}`);
-  return `<attached_context source="ide" kind="editor">\n${lines.join('\n')}\n</attached_context>`;
 }
 
 export interface ParityApi {
@@ -92,8 +87,7 @@ export function registerParity(d: ParityDeps): ParityApi {
       const { home, ws } = await homeAndWs();
       const file = configFile('user', home, ws);
       const next = applyAutoApprove(readConfigFile(file), ids, { mcpServers });
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(next, null, 2));
+      writeConfigFile(file, next);
       // an explicit VS Code permissionMode setting would override the config file: keep them in step
       const insp = s().inspect<string>('permissionMode');
       if (insp?.globalValue !== undefined) await s().update('permissionMode', next.permissionMode, vscode.ConfigurationTarget.Global);
@@ -121,6 +115,17 @@ export function registerParity(d: ParityDeps): ParityApi {
         showDiff: (title, patch) => showDoc(`# ${title}\n${patch}`, 'diff'),
       }),
   };
+
+  // v1.8 F017/F019: context keys for the `when` clauses, and the one-time notice for features kept by migration
+  void (async () => {
+    try {
+      const { cfg } = await homeAndWs();
+      syncExperimentalContext(cfg, (k, v) => void vscode.commands.executeCommand('setContext', k, v));
+      for (const n of migrationNotices(cfg)) void vscode.window.showInformationMessage(n);
+    } catch {
+      /* no folder yet: the keys stay unset (falsy), the entries stay hidden */
+    }
+  })();
 
   const prompt = (text: string) => {
     void vscode.commands.executeCommand('tugline.chat.focus');
@@ -158,7 +163,16 @@ export function registerParity(d: ParityDeps): ParityApi {
       }
       await api.setAutoApprove(picks.map((p) => p.id!), servers);
     }),
-    vscode.commands.registerCommand('tugline.arena.open', () => api.arena()),
+    vscode.commands.registerCommand('tugline.arena.open', async () => {
+      // v1.8 F017/F018: the arena is experimental and off by default (hidden by a when-clause; refused here too)
+      const { cfg } = await homeAndWs();
+      const refusal = experimentalRefusal(cfg, 'arena');
+      if (refusal) {
+        void vscode.window.showInformationMessage(refusal);
+        return;
+      }
+      return api.arena();
+    }),
     vscode.commands.registerCommand('tugline.board.open', () => api.kanban()),
     vscode.commands.registerCommand('tugline.history.favorite', async (si?: SessionInfo) => {
       if (!si) return;
@@ -232,12 +246,12 @@ export function registerParity(d: ParityDeps): ParityApi {
     vscode.commands.registerCommand('tugline.generateCommitMessage', async () => {
       const ws = d.workspace();
       if (!ws) return;
-      const git = async (args: string[]) => (await pexec('git', [...gitPrefix(false), ...args], { cwd: ws, maxBuffer: 16 * 1024 * 1024 })).stdout;
+      const git = async (args: string[]) => (await pexec('git', [...hardenedGitArgs(ws), ...args], { cwd: ws, maxBuffer: 16 * 1024 * 1024, env: hardenedGitEnv() })).stdout;
       let diff = await git(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color']).catch(() => '');
       if (!diff.trim()) diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color']).catch(() => '');
       if (!diff.trim()) return void vscode.window.showInformationMessage('No changes to describe.');
       const cfg = await provider.buildConfig(ws);
-      const p = resolveProfile(cfg, cfg.smallProfile && cfg.profiles[cfg.smallProfile] ? cfg.smallProfile : undefined);
+      const p = resolveProfile(cfg, roleProfile(cfg, 'commit').profile); // F014: routing.commit, else smallProfile, else main
       // the diff is data (it may contain anything); the model writes a message, nothing is executed or committed
       const res = await admittedComplete(
         new LLMClient(p),
@@ -249,7 +263,7 @@ export function registerParity(d: ParityDeps): ParityApi {
           temperature: 0.2,
           noStream: true,
         },
-        { config: cfg, kind: 'commit-message', role: 'commit-message' },
+        { config: cfg, kind: 'commit-message', role: 'commit' },
       );
       const msg = String(res.text ?? '').trim().replace(/^```\w*\n?|```$/g, '').trim();
       const gitApi = vscode.extensions.getExtension('vscode.git')?.exports?.getAPI?.(1);

@@ -5,14 +5,15 @@
  * (B2), the checkpoint timeline (C1), MCP/skills manager (B11) and settings
  * (B12). The webview is `media/main.js`; this file is the extension-host side.
  */
-import { makeNonce } from './webviewHtml.js';
+import { chatPanelHtml, makeNonce } from './webviewHtml.js';
+import { resolveInsideWorkspace } from './pathGuard.js';
 import { attachmentBlock } from '../../src/core/util/attachments.js';
 import { invalidModeMessage, isPermissionMode, YOLO_WARNING } from '../../src/core/approver/modes.js';
 import * as vscode from 'vscode';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Agent, type AgentUI } from '../../src/core/agent/agent.js';
-import { loadConfig, resolveProfile, trustWorkspace, type HarnessConfig } from '../../src/core/config.js';
+import { defaultConfig, loadConfig, resolveProfile, trustWorkspace, type HarnessConfig } from '../../src/core/config.js';
 import { probeEndpoint } from '../../src/core/llm/probe.js';
 import { LLMClient, LLMError } from '../../src/core/llm/client.js';
 import type { AgentEvent, ContentPart, PermissionAnswer, PermissionMode, PermissionRequest } from '../../src/core/types.js';
@@ -25,7 +26,7 @@ import { contentToText } from '../../src/core/util/text.js';
 import { SkillManager, defaultSkillDirs } from '../../src/core/skills/manager.js';
 import { ideConfig } from '../../src/core/host/vscode-contract.js';
 import { DiagnosticsWatch, VsCodeBufferHost } from './host.js';
-import { admittedComplete, completionBadge, historyWithState } from './coreBridge.js';
+import { admittedComplete, completionBadge, goalLine, historyWithState, reviewLine } from './coreBridge.js';
 import type { ReviewManager } from './review.js';
 import { resolveMentions, rankFiles, SPECIAL_ITEMS, type MentionDiagnostic, type MentionEnv } from './mentions.js';
 import { buildUserMessage, describePrompt, type ImageText, type PastedImage } from './images.js';
@@ -45,9 +46,13 @@ import { ConnectionsController, SECRET_HEADERS } from './connectionsHost.js';
 import type { ModelInfo } from '../../src/core/llm/modelInfo.js';
 import type { SessionAction } from './agents.js';
 import { sandboxStatus } from '../../src/core/sandbox/index.js';
+import { startupOrgSync } from '../../src/core/org/startup.js';
+import { orgBadge } from './orgStatus.js';
 import { sandboxBadge, type SandboxBadge } from './sandboxBadge.js';
+import { roleLines, roleSummary } from './roleStatus.js';
 import type { Worktree } from './worktreeSession.js';
 import { addMcpServer, applyMcpToggles, configFile, localServerName, MCP_REGISTRY_URL, mcpToggleKey, parseRegistry, readConfigFile, removeMcpServer, rulesFile, setHooks, setMcpToggle, setPermissionMode, setPermissionRules, setProtectedPaths, setSkillEnabled, type ConfigScope } from './configEdit.js';
+import { hardenedGitArgs, hardenedGitEnv, noExecDiffArgs } from '../../src/core/context/worktreeGit.js';
 
 export const SECRET_KEY = 'tugline.apiKey';
 export const PROPOSED_SCHEME = 'tugline-proposed';
@@ -58,6 +63,8 @@ export class ProposedContent implements vscode.TextDocumentContentProvider {
   onDidChange = this.emitter.event;
   set(key: string, content: string): vscode.Uri {
     this.docs.set(key, content);
+    // T265: only the newest few proposals are kept (each permission prompt adds two)
+    while (this.docs.size > 40) this.docs.delete(this.docs.keys().next().value as string);
     const uri = vscode.Uri.parse(`${PROPOSED_SCHEME}:/${key}`);
     this.emitter.fire(uri);
     return uri;
@@ -200,10 +207,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const style = view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     // VS Code's own icon font (bundled from @vscode/codicons), so the panel's icons match the editor's
     const icons = view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'codicons', 'codicon.css'));
-    view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource} data:; style-src ${view.webview.cspSource}; font-src ${view.webview.cspSource}; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width, initial-scale=1.0"><link href="${icons}" rel="stylesheet"><link href="${style}" rel="stylesheet"><title>Tugline</title></head>
-<body><div id="app"></div><script nonce="${nonce}" src="${script}"></script></body></html>`;
+    view.webview.html = chatPanelHtml({ cspSource: view.webview.cspSource, nonce, icons: icons.toString(), style: style.toString(), script: script.toString() });
     view.webview.onDidReceiveMessage((m: any) => this.onMessage(m).catch((e) => this.post({ type: 'error', message: (e as Error).message })));
     if (this.active) this.prewarm(this.active);
   }
@@ -257,6 +261,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (h && typeof h === 'object' && !Array.isArray(h)) secretHeaders = h;
     } catch {
       /* a damaged entry: no custom headers */
+    }
+    // v1.8 F032: bring the org config bundle up to date when it is due (bounded; the session then refreshes it periodically)
+    try {
+      await startupOrgSync({ homeDir: defaultConfig().homeDir });
+    } catch (e) {
+      this.log.appendLine(`[org config] ${(e as Error).message}`);
     }
     // Settings the user set win over config files, and the managed policy wins over both (governance applied last).
     const cfg = governedConfig({ workspace, get: this.settingsGet(), apiKey, secretHeaders, vscodeTrusted: vscode.workspace.isTrusted, ide: this.ideSettings() });
@@ -397,10 +407,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private request<T>(chat: ChatState, type: string, payload: Record<string, unknown>, title: string): Promise<T> {
+  private request<T>(chat: ChatState, type: string, payload: Record<string, unknown>, title: string, o: { noAlways?: boolean } = {}): Promise<T> {
     const id = Math.random().toString(36).slice(2);
     this.notifier.onRequest(chat.title, title);
-    this.sessionHook?.(chat.id, { type: 'blocked', requestId: id, title, kind: type });
+    this.sessionHook?.(chat.id, { type: 'blocked', requestId: id, title, kind: type, ...(o.noAlways ? { noAlways: true } : {}) });
     return new Promise<T>((resolve) => {
       const done = (v: any) => {
         this.sessionHook?.(chat.id, { type: 'answered', requestId: id });
@@ -436,13 +446,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     let reply: { decision: 'allow' | 'always' | 'deny'; feedback?: string };
     try {
-      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title);
+      // T137: no "Always" when no rule can lift the ask (or there is no rule to add)
+      // v1.8 ask-once: "Always allow" is offered for a suggested rule OR a remembered approval (`remember`, no rule added)
+      const noAlways = r.noAlways || !(r.suggestedRule || r.remember);
+      reply = await this.request<{ decision: 'allow' | 'always' | 'deny'; feedback?: string }>(chat, 'permission', { request: { ...r, noAlways: noAlways || undefined, diff: r.diff ? { path: r.diff.path, before: r.diff.before.slice(0, 20000), after: r.diff.after.slice(0, 20000) } : undefined } }, r.title, { noAlways });
     } finally {
       // UI tour: the proposal tab stayed open after it was answered
       if (right) closeDiffTabs(right);
     }
     if (reply.decision === 'deny') return { decision: 'deny', feedback: reply.feedback };
-    return { decision: 'allow', always: reply.decision === 'always' };
+    return { decision: 'allow', always: reply.decision === 'always' && !r.noAlways && !!(r.suggestedRule || r.remember) };
   }
 
   get currentAgent(): Agent | undefined {
@@ -470,7 +483,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (e.type === 'usage' || e.type === 'assistant_message' || e.type === 'run_end' || e.type === 'compaction') this.postMeter(chat);
     if (e.type === 'run_end') this.sessionsChanged.fire();
     // R2: the completion badge is computed here (one place for the wording) and rendered by the webview
-    this.post({ type: 'event', chatId: chat.id, event: e.type === 'run_end' ? { ...e, badge: completionBadge(e.completion) } : e });
+    // v1.8 F011: the reviewer's line likewise ("Reviewed: passed" / "Reviewer found N issues", the issues expandable)
+    // v1.8 F029: the goal's lines ("Judged met by the independent verifier" with the validated and dropped citations)
+    this.post({ type: 'event', chatId: chat.id, event: e.type === 'run_end' ? { ...e, badge: completionBadge(e.completion) } : e.type === 'review' ? { ...e, line: reviewLine(e) } : e.type === 'goal' ? { ...e, line: goalLine(e) } : e });
   }
 
   postMeter(chat: ChatState): void {
@@ -576,7 +591,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const model = a?.llm.profile.model ?? fb.model;
     const baseUrl = a?.llm.profile.baseUrl ?? fb.baseUrl;
     this.status.text = `$(hubot) ${model}`;
-    this.status.tooltip = `Tugline: ${model} @ ${baseUrl} — click to configure`;
+    let roles = '';
+    try {
+      const cfg = a?.config ?? this.lastConfig;
+      if (cfg) roles = `\n\nAuxiliary models (F014):\n${roleSummary(cfg)}`;
+    } catch {
+      /* the roles are a convenience */
+    }
+    this.status.tooltip = `Tugline: ${model} @ ${baseUrl} — click to configure${roles}`;
     this.updateSandboxStatus();
   }
 
@@ -597,9 +619,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const mode = this.active?.agent?.policy.mode ?? cfg.permissionMode;
     const b = sandboxBadge(st, mode);
     this.lastSandbox = { ...b, summary: st.summary };
-    this.sandboxItem.text = b.text;
-    this.sandboxItem.tooltip = b.tooltip;
-    this.sandboxItem.backgroundColor = b.level === 'error' ? new vscode.ThemeColor('statusBarItem.errorBackground') : b.level === 'warn' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    // v1.8 F032: the org config bundle in force, next to the sandbox it governs
+    const org = orgBadge(cfg);
+    this.sandboxItem.text = `${b.text}${org?.suffix ?? ''}`;
+    this.sandboxItem.tooltip = org ? `${b.tooltip}\n\n${org.tooltip}` : b.tooltip;
+    const level = b.level === 'error' ? 'error' : b.level === 'warn' || org?.level === 'warn' ? 'warn' : b.level;
+    this.sandboxItem.backgroundColor = level === 'error' ? new vscode.ThemeColor('statusBarItem.errorBackground') : level === 'warn' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     this.sandboxItem.show();
   }
 
@@ -631,6 +656,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       effort: chat.selection.effort ?? 'default',
       voice: vscode.workspace.getConfiguration('tugline').get<boolean>('voice.enabled', false),
       connections: this.connections.brief(),
+      roles: (() => {
+        try {
+          const cfg = a?.config ?? this.lastConfig;
+          return cfg ? roleLines(cfg) : [];
+        } catch {
+          return [];
+        }
+      })(),
     });
   }
 
@@ -843,7 +876,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       },
       terminalOutput: () => this.terminals.lastOutput(),
       git: async (args) => {
-        const r = await execCommand({ argv: ['git', ...args], cwd: ws, timeoutMs: 15_000, env: scrubbedEnv(agent.config.shell.scrubEnv), wrap: commandWrapperFor(agent.config) });
+        const r = await execCommand({ argv: ['git', ...hardenedGitArgs(ws), ...noExecDiffArgs(args)], cwd: ws, timeoutMs: 15_000, env: hardenedGitEnv(scrubbedEnv(agent.config.shell.scrubEnv)), wrap: commandWrapperFor(agent.config) });
         return { code: r.exitCode, output: r.output };
       },
       fetchUrl: async (url) => {
@@ -1338,7 +1371,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'setMode':
         // N43: the picker offers exactly the core's modes; yolo is loud
-        if (!isPermissionMode(m.mode)) return void vscode.window.showErrorMessage(`Tugline: ${invalidModeMessage(m.mode)}`);
+        if (!isPermissionMode(m.mode)) {
+          // T291: the panel already shows the mode it asked for; tell it the one that is really in force
+          void vscode.window.showErrorMessage(`Tugline: ${invalidModeMessage(m.mode)}`);
+          this.sendStatus();
+          return;
+        }
         if (m.mode === 'yolo') void vscode.window.showWarningMessage(`Tugline: ${YOLO_WARNING}`);
         if (chat.agent) chat.agent.setMode(m.mode);
         await vscode.workspace.getConfiguration('tugline').update('permissionMode', m.mode, vscode.ConfigurationTarget.Global).then(undefined, () => {});
@@ -1368,9 +1406,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.pending.delete(m.id);
         return;
       case 'openFile': {
-        const ws = this.workspaceRoot();
-        const p = path.isAbsolute(m.path) ? m.path : path.join(ws ?? '', m.path);
-        if (fs.existsSync(p)) await vscode.window.showTextDocument(vscode.Uri.file(p), { preview: true });
+        // T264: only files inside a workspace folder (or this chat's own worktree), by real path: no `..`, no escaping symlinks
+        const roots = [chat.worktree?.path, this.workspaceRoot(), ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)].filter((r): r is string => !!r);
+        const p = resolveInsideWorkspace(m.path, roots);
+        if (p && fs.statSync(p).isFile()) await vscode.window.showTextDocument(vscode.Uri.file(p), { preview: true });
+        else this.post({ type: 'notice', chatId: this.activeId, level: 'warn', message: 'Tugline opens only files inside the workspace.' });
         return;
       }
       case 'onboard':

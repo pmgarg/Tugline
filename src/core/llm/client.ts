@@ -17,7 +17,7 @@
  *  - tool-call ids are 9 alphanumeric chars (the strictest common format).
  */
 import { parseModelInfos, type ModelInfo } from './modelInfo.js';
-import { admitCall, settleCall, withAdmissionScope, type AdmissionScope } from './admission.js';
+import { admitCall, prepareAdmission, settleCall, withAdmissionScope, type AdmissionScope } from './admission.js';
 import type { ChatMessage, ModelProfile, ToolSpec, Usage } from '../types.js';
 import { parseJsonLenient } from '../util/json.js';
 import { publishedPricing } from './pricing.js';
@@ -35,6 +35,16 @@ export class LLMError extends Error {
     public readonly suggestedBaseUrl?: string,
   ) {
     super(message);
+  }
+}
+
+/** T008: true for openrouter.ai and its subdomains. */
+export function isOpenRouterHost(baseUrl: string): boolean {
+  try {
+    const h = new URL(baseUrl).hostname.toLowerCase();
+    return h === 'openrouter.ai' || h.endsWith('.openrouter.ai');
+  } catch {
+    return false;
   }
 }
 
@@ -57,8 +67,8 @@ export function notApiMessage(base: string, res: Response, suggestion?: { baseUr
 }
 
 /** Model ids from a /models answer (OpenAI `data[].id` or Ollama-style `models[].name`). */
-function modelIds(j: any): string[] {
-  const ids: unknown[] = Array.isArray(j?.data) ? j.data.map((d: any) => d?.id) : Array.isArray(j?.models) ? j.models.map((m: any) => m?.name ?? m?.id) : [];
+export function modelIds(j: any): string[] {
+  const ids: unknown[] = Array.isArray(j?.data) ? j.data.map((d: any) => d?.id) : Array.isArray(j?.models) ? j.models.map((m: any) => m?.name ?? m?.model ?? m?.id) : [];
   return ids.filter((x): x is string => typeof x === 'string' && x.length > 0).sort();
 }
 
@@ -209,9 +219,11 @@ export class LLMClient {
   private headers(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' };
     if (this.profile.apiKey) h.Authorization = `Bearer ${this.profile.apiKey}`;
-    // OpenRouter attribution headers are harmless elsewhere
-    h['HTTP-Referer'] = 'https://github.com/pmgarg/Tugline';
-    h['X-Title'] = 'Tugline';
+    // T008: OpenRouter attribution headers go to OpenRouter only, never to a company gateway or another server
+    if (isOpenRouterHost(this.profile.baseUrl)) {
+      h['HTTP-Referer'] = 'https://github.com/pmgarg/Tugline';
+      h['X-Title'] = 'Tugline';
+    }
     return { ...h, ...(this.profile.headers ?? {}) };
   }
 
@@ -267,7 +279,7 @@ export class LLMClient {
     if (mode === 'text') messages = renderMessagesForTextMode(normalized, tools);
     else messages = normalized;
     const clean = messages.map((m) => {
-      const o: Record<string, unknown> = { role: m.role, content: m.content ?? (m.role === 'assistant' ? '' : '') };
+      const o: Record<string, unknown> = { role: m.role, content: m.content ?? '' };
       if (m.tool_calls?.length) {
         o.tool_calls = m.tool_calls;
         if (o.content === '') o.content = null;
@@ -289,7 +301,7 @@ export class LLMClient {
     if (mode === 'native' && tools.length) {
       body.tools = tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
     }
-    if (mode === 'text') body.stop = ['<tool_result', '</tool_call>\n\n<tool_result'];
+    if (mode === 'text') body.stop = ['<tool_result'];
     // N10: llama.cpp prompt cache and per-agent slot (user extraBody still wins)
     Object.assign(body, cacheBodyFields(this.profile, this.detectedServer, req.cacheSlot, !!this.heals.noSlot));
     return { ...body, ...(this.profile.extraBody ?? {}) };
@@ -336,6 +348,8 @@ export class LLMClient {
    * actual usage is reconciled afterwards.
    */
   async complete(req: CompletionRequest): Promise<CompletionResult> {
+    // T127: a policy may need to fetch first (the org quota's answer for a new day), bounded
+    await prepareAdmission();
     const ticket = admitCall(this.profile, req, (message) => {
       throw new LLMError(message, 'budget');
     });
@@ -359,9 +373,19 @@ export class LLMClient {
   private async send(req: CompletionRequest): Promise<CompletionResult> {
     const started = Date.now();
     let attempts = 0;
-    let transientRetries = 0;
+    // T088: network errors/timeouts and HTTP 429/5xx have their own retry budgets
+    let netRetries = 0;
+    let httpRetries = 0;
     let attemptStarted = started;
+    // T009: a restarted stream replays what it already showed: the replay is held back so the screen never shows it twice
+    const replay = { text: new ReplayFilter(req.onTextDelta), reasoning: new ReplayFilter(req.onReasoningDelta) };
+    // T110: in text mode the model writes its tool calls as <tool_call> blocks inside the reply; they are not shown while streaming
+    const hold = new CallBlockHider((t) => replay.text.push(t));
+    const sreq: CompletionRequest = { ...req, onTextDelta: req.onTextDelta ? (t) => hold.push(t) : undefined, onReasoningDelta: req.onReasoningDelta ? (t) => replay.reasoning.push(t) : undefined };
     for (;;) {
+      replay.text.restart();
+      replay.reasoning.restart();
+      hold.restart(this.dialect === 'text' && (req.tools?.length ?? 0) > 0);
       attempts++;
       attemptStarted = Date.now();
       const mode = this.dialect;
@@ -377,10 +401,10 @@ export class LLMClient {
         if (req.signal?.aborted) throw new LLMError('aborted', 'aborted');
         const err = e as Error;
         const isTimeout = err.name === 'TimeoutError';
-        if (transientRetries < 3) {
-          transientRetries++;
-          this.log('warn', `LLM ${isTimeout ? 'timeout' : 'network error'} (${err.message}); retry ${transientRetries}/3`);
-          await sleep(backoff(transientRetries), req.signal);
+        if (netRetries < MAX_NET_RETRIES) {
+          netRetries++;
+          this.log('warn', `LLM ${isTimeout ? 'timeout' : 'network error'} (${err.message}); retry ${netRetries}/${MAX_NET_RETRIES}`);
+          await sleep(backoff(netRetries), req.signal);
           continue;
         }
         throw new LLMError(`cannot reach ${this.url()}: ${err.message}`, isTimeout ? 'timeout' : 'network');
@@ -389,11 +413,10 @@ export class LLMClient {
         const text = await res.text().catch(() => '');
         if (res.status === 401 || res.status === 403) throw new LLMError(`authentication failed (${res.status}): ${text.slice(0, 300)}`, 'auth', res.status, text);
         if (res.status === 429 || res.status >= 500) {
-          if (transientRetries < 4) {
-            transientRetries++;
-            const ra = Number(res.headers.get('retry-after'));
-            const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : backoff(transientRetries);
-            this.log('warn', `LLM HTTP ${res.status}; retrying in ${Math.round(wait / 1000)}s (${transientRetries}/4)`);
+          if (httpRetries < MAX_HTTP_RETRIES) {
+            httpRetries++;
+            const wait = retryAfterMs(res.headers.get('retry-after')) ?? backoff(httpRetries);
+            this.log('warn', `LLM HTTP ${res.status}; retrying in ${Math.round(wait / 1000)}s (${httpRetries}/${MAX_HTTP_RETRIES})`);
             await sleep(wait, req.signal);
             continue;
           }
@@ -416,18 +439,19 @@ export class LLMClient {
       const isStream = (res.headers.get('content-type') ?? '').includes('text/event-stream');
       let raw: RawReply;
       try {
-        raw = isStream ? await this.readStream(res, req) : await this.readJson(res, req);
+        raw = isStream ? await this.readStream(res, sreq) : await this.readJson(res, sreq);
       } catch (e) {
         const err = e as LLMError;
-        if (err.kind === 'network' && transientRetries < 3) {
-          transientRetries++;
-          this.log('warn', `${err.message}; retrying the request (${transientRetries}/3)`);
-          await sleep(backoff(transientRetries), req.signal);
+        if ((err.kind === 'network' || err.kind === 'timeout') && netRetries < MAX_NET_RETRIES) {
+          netRetries++;
+          this.log('warn', `${err.message}; retrying the request (${netRetries}/${MAX_NET_RETRIES})`);
+          await sleep(backoff(netRetries), req.signal);
           continue;
         }
         throw e;
       }
       const result = this.finish(raw, req, mode, started, attempts, attemptStarted);
+      hold.end(result.toolCalls.length > 0);
       // Auto mode: first successful native call with leaked text tool-calls → switch.
       if (this.profile.toolMode === 'auto' && this.resolvedMode === null) {
         this.resolvedMode = result.dialect === 'text' && raw.nativeCalls.length === 0 && (req.tools?.length ?? 0) > 0 ? 'text' : raw.nativeCalls.length ? 'native' : null;
@@ -462,6 +486,8 @@ export class LLMClient {
     let content = '';
     let reasoning = '';
     let finishReason = '';
+    /** T322: the server's explicit end-of-stream marker */
+    let sawDone = false;
     let usage: Usage | undefined;
     let timings: any;
     let firstAt: number | undefined;
@@ -499,12 +525,17 @@ export class LLMClient {
         }
       }
     };
+    // T111: no bytes for this long (once the reply has started) cuts the stream; the whole-call timeout still applies
+    const idleMs = this.profile.streamIdleMs ?? DEFAULT_STREAM_IDLE_MS;
+    let gotBytes = false;
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array>;
       try {
-        chunk = await reader.read();
+        chunk = await readWithIdle(reader, gotBytes ? idleMs : 0);
+        gotBytes = true;
       } catch (e) {
         if (req.signal?.aborted) throw new LLMError('aborted', 'aborted');
+        if (e instanceof StreamIdleError) throw new LLMError(`stream stalled: no data for ${Math.round(idleMs / 1000)}s`, 'timeout');
         throw new LLMError(`stream interrupted: ${(e as Error).message}`, 'network');
       }
       const { value, done } = chunk;
@@ -518,7 +549,10 @@ export class LLMClient {
         buf = buf.slice(idx + 1);
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
+        if (data === '[DONE]') {
+          sawDone = true;
+          continue;
+        }
         let j: any;
         try {
           j = JSON.parse(data);
@@ -569,7 +603,14 @@ export class LLMClient {
     }
     if (pendingTag && !inThink) req.onTextDelta?.(pendingTag);
     const nativeCalls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => ({ id: c.id, name: c.name, args: c.args }));
-    return { content, reasoning, nativeCalls, finishReason: finishReason || 'stop', usage, firstAt };
+    // T087: a stream that just ends, with neither a finish_reason nor the [DONE] marker, was cut (dropped connection, proxy
+    // reset); it is not a complete reply. T322: [DONE] is the server saying the stream is complete, so a server that sends it
+    // without a finish_reason (several OpenAI-compatible servers do) ended cleanly: "stop".
+    if (!finishReason) {
+      if (!sawDone) throw new LLMError('stream ended without a finish_reason or [DONE] (the connection was cut before the reply was complete)', 'network');
+      finishReason = 'stop';
+    }
+    return { content, reasoning, nativeCalls, finishReason, usage, firstAt };
   }
 
   private finish(raw: RawReply, req: CompletionRequest, mode: 'native' | 'text', started: number, attempts: number, attemptStarted = started): CompletionResult {
@@ -649,17 +690,139 @@ function partialSuffix(s: string, tag: string): number {
   return 0;
 }
 
+const MAX_NET_RETRIES = 3;
+const MAX_HTTP_RETRIES = 4;
+const DEFAULT_STREAM_IDLE_MS = 90_000;
+
+/** T088: Retry-After as milliseconds: seconds or an HTTP date, capped at 60 s; undefined when absent or unusable. */
+export function retryAfterMs(h: string | null): number | undefined {
+  if (!h) return undefined;
+  const secs = Number(h);
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(h) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 60_000) : undefined;
+}
+
+class StreamIdleError extends Error {}
+
+/** reader.read() that rejects with StreamIdleError (and cancels the stream) when nothing arrives within `ms` (0 = no limit). */
+function readWithIdle(reader: ReadableStreamDefaultReader<Uint8Array>, ms: number): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!ms || ms <= 0) return reader.read();
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      reader.cancel().catch(() => {});
+      reject(new StreamIdleError());
+    }, ms);
+    reader.read().then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+/**
+ * T110: text-mode replies carry tool calls as `<tool_call>` blocks. From the start of the first block on, the streamed text is
+ * held back instead of shown (the finished reply has the blocks removed). If the reply turns out to hold no call, `end()`
+ * shows what was held, so nothing the model said is lost.
+ */
+class CallBlockHider {
+  private active = false;
+  private held = '';
+  private hiding = false;
+  constructor(private readonly out: (t: string) => void) {}
+  restart(active: boolean): void {
+    this.active = active;
+    this.held = '';
+    this.hiding = false;
+  }
+  push(t: string): void {
+    if (!this.active) return this.out(t);
+    if (this.hiding) {
+      this.held += t;
+      return;
+    }
+    const s = this.held + t;
+    const m = /<tool_call>|<function=/.exec(s);
+    if (m) {
+      if (m.index > 0) this.out(s.slice(0, m.index));
+      this.held = s.slice(m.index);
+      this.hiding = true;
+      return;
+    }
+    // a possible start of a marker at the very end waits for the next piece
+    const keep = Math.max(partialSuffix(s, '<tool_call>'), partialSuffix(s, '<function='));
+    if (s.length > keep) this.out(s.slice(0, s.length - keep));
+    this.held = s.slice(s.length - keep);
+  }
+  /** the reply is complete: show what was held unless it was a tool call */
+  end(hadToolCalls: boolean): void {
+    if (this.active && this.held && !hadToolCalls) this.out(this.held);
+    this.held = '';
+    this.hiding = false;
+  }
+}
+
+/**
+ * T009: forwards a delta callback, but after a restart holds back the part of the new stream that repeats what was
+ * already forwarded. If the new stream differs from the old one, from there on everything is forwarded.
+ */
+class ReplayFilter {
+  private shown = '';
+  private pos = 0;
+  private diverged = false;
+  constructor(private readonly out?: (t: string) => void) {}
+  restart(): void {
+    this.pos = 0;
+    this.diverged = false;
+  }
+  push(t: string): void {
+    if (!this.out || !t) return;
+    if (this.diverged || this.pos >= this.shown.length) {
+      this.shown += t;
+      this.pos = this.shown.length;
+      this.out(t);
+      return;
+    }
+    const want = this.shown.slice(this.pos, this.pos + t.length);
+    if (t.startsWith(want)) {
+      this.pos += want.length;
+      const rest = t.slice(want.length);
+      if (rest) {
+        this.shown += rest;
+        this.pos = this.shown.length;
+        this.out(rest);
+      }
+      return;
+    }
+    // the new stream says something else: show the rest of it
+    this.diverged = true;
+    this.shown += t;
+    this.pos = this.shown.length;
+    this.out(t);
+  }
+}
+
 function backoff(n: number): number {
   return Math.min(30_000, 1000 * 2 ** (n - 1)) + Math.floor(Math.random() * 400);
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
+    if (signal?.aborted) return reject(new LLMError('aborted', 'aborted'));
+    const onAbort = () => {
       clearTimeout(t);
       reject(new LLMError('aborted', 'aborted'));
-    }, { once: true });
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -667,5 +830,7 @@ export function costOf(usage: Usage, profile: ModelProfile): number {
   // a configured price wins; otherwise the endpoint's published price (OpenRouter), else unknown (0)
   const pricing = profile.pricing ?? publishedPricing(profile);
   if (!pricing) return 0;
-  return (usage.promptTokens * pricing.inputPerM + usage.completionTokens * pricing.outputPerM) / 1_000_000;
+  // T007: prompt tokens served from the cache are billed at the cached rate when one is known (promptTokens includes them)
+  const cached = pricing.cachedInputPerM !== undefined ? Math.min(Math.max(usage.cachedTokens ?? 0, 0), usage.promptTokens) : 0;
+  return ((usage.promptTokens - cached) * pricing.inputPerM + cached * (pricing.cachedInputPerM ?? 0) + usage.completionTokens * pricing.outputPerM) / 1_000_000;
 }

@@ -18,9 +18,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { PermissionMode } from '../../types.js';
 import { modeWithin } from '../../permissions/authority.js';
-import { matchDomain } from '../../sandbox/proxy.js';
+import { hostEntryWithin } from '../../sandbox/proxy.js';
 import { limitState } from '../../llm/admission.js';
 import { ToolError } from '../../tools/types.js';
+import { maxSubagentDepth } from '../nesting.js';
 
 /** What a child asks for. Every field is optional: absent = inherit the parent's. */
 export interface ChildRequest {
@@ -88,6 +89,8 @@ export function clampChild(req: ChildRequest, parent: ParentAuthority): Granted 
     out.tools = ok;
   }
   if (req.mode !== undefined) {
+    // T029: `default` is Claude Code's name for what Tugline calls `ask`; it is a known mode, not an error
+    if (String(req.mode) === 'default') req = { ...req, mode: 'ask' as PermissionMode };
     const known = ['plan', 'ask', 'acceptEdits', 'auto', 'yolo'].includes(String(req.mode));
     // N43: S2 is a partial order (modeWithin): a child mode must be the parent's or narrower; `auto` and `acceptEdits`
     // are incomparable, so neither can be granted under the other, and `yolo` only under `yolo`
@@ -103,9 +106,9 @@ export function clampChild(req: ChildRequest, parent: ParentAuthority): Granted 
     out.roots = ok;
   }
   if (req.domains) {
-    // a requested domain is kept only when the parent's own allowlist would let that exact host through
-    // (a wildcard request like "*.example.com" needs the same wildcard, or "*", in the parent's list)
-    const ok = req.domains.filter((d) => parent.domains.includes(d) || parent.domains.includes('*') || (!d.includes('*') && !!matchDomain(d, parent.domains)));
+    // a requested domain is kept only when one entry of the parent's own allowlist admits every host and port it
+    // does (T431 round 3: "api.example.org", every port, is not within "api.example.org:443"; "*" only within "*")
+    const ok = req.domains.filter((d) => hostEntryWithin(d, parent.domains));
     const extra = req.domains.filter((d) => !ok.includes(d));
     if (extra.length) clamps.push({ field: 'domains', requested: req.domains, granted: ok, reason: `network domains the parent may not reach were removed: ${extra.join(', ')}` });
     out.domains = ok;
@@ -147,8 +150,7 @@ export class ChildRefusal extends ToolError {
   }
 }
 
-/** v1.2 N18: agent.maxDepth, default 2, clamped to 1..4. */
+/** v1.2 N18 / v1.8 F021: a nesting limit value (agent.maxSubagentDepth, legacy agent.maxDepth): default 3, clamped to 1..5. */
 export function maxDepthOf(v: unknown): number {
-  const n = typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 2;
-  return Math.min(4, Math.max(1, n));
+  return maxSubagentDepth({ maxSubagentDepth: v });
 }

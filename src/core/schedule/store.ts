@@ -4,7 +4,8 @@
  *   schedules.json        the human-written subscriptions (mode 0600)
  *   seen/<xx>/<sha>.json  dedupe ledger: one file per `source/id`, created with O_EXCL,
  *                         so "first one wins" holds across processes. Names are never
- *                         deleted (S16: a two-week-old retry must not redo the job).
+ *                         deleted (S16: a two-week-old retry must not redo the job); the one exception
+ *                         is an id derived from the request body, which expires (see TriggerEvent.dedupeTtlMs).
  *   windows/<id>/<day>.json  window governor counters (runs, cost) per UTC day
  *   activity.jsonl        append-only log: arrived / acted / ignored / refused / parked …
  *   runs/<runId>.json     one record per scheduled run
@@ -36,10 +37,62 @@ export function readJson<T>(file: string, fallback: T): T {
   }
 }
 
+/** A JSON store file exists but cannot be read as JSON. Nothing may overwrite it until it is fixed or moved. */
+export class CorruptStoreError extends Error {
+  constructor(readonly file: string, readonly copy: string | undefined, detail: string) {
+    super(`${file} is not valid JSON (${detail}); ${copy ? `a copy was kept at ${copy}; ` : ''}nothing was changed. Fix the file or move it away, then retry.`);
+    this.name = 'CorruptStoreError';
+  }
+}
+
+/** Keep a `.corrupt-<timestamp>` copy of an unreadable store file (once per distinct content). */
+function keepCorruptCopy(file: string, text: string): string | undefined {
+  try {
+    const dir = path.dirname(file);
+    const base = `${path.basename(file)}.corrupt-`;
+    for (const n of fs.readdirSync(dir)) if (n.startsWith(base) && fs.readFileSync(path.join(dir, n), 'utf8') === text) return path.join(dir, n);
+    const copy = path.join(dir, `${base}${new Date().toISOString().replace(/[:.]/g, '-')}`);
+    fs.writeFileSync(copy, text, { mode: 0o600 });
+    return copy;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Missing file: `fallback`. Unreadable JSON: keep a copy and throw CorruptStoreError (never silently an empty store). */
+export function readJsonStrict<T>(file: string, fallback: T, valid?: (v: unknown) => boolean): T {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return fallback;
+    throw e;
+  }
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (valid && !valid(v)) throw new Error('unexpected shape');
+    return v as T;
+  } catch (e) {
+    throw new CorruptStoreError(file, keepCorruptCopy(file, text), (e as Error).message.slice(0, 120));
+  }
+}
+
+/** Like readJson, but an unreadable (not just missing) file leaves a `.corrupt-<timestamp>` copy before the fallback is used. */
+export function readJsonKeep<T>(file: string, fallback: T): T {
+  try {
+    return readJsonStrict(file, fallback);
+  } catch (e) {
+    if (e instanceof CorruptStoreError) return fallback;
+    return fallback;
+  }
+}
+
 // ------------------------------------------------------------ schedules
 
+/** T211: a corrupt schedules.json throws (CorruptStoreError), so no later add/remove can overwrite it. */
 export function loadSchedules(homeDir: string): Schedule[] {
-  return readJson<{ schedules: Schedule[] }>(path.join(scheduleDir(homeDir), 'schedules.json'), { schedules: [] }).schedules ?? [];
+  const j = readJsonStrict<{ schedules?: Schedule[] } | null>(path.join(scheduleDir(homeDir), 'schedules.json'), { schedules: [] }, (v) => !!v && typeof v === 'object' && Array.isArray((v as { schedules?: unknown }).schedules));
+  return Array.isArray(j?.schedules) ? j!.schedules! : [];
 }
 
 export function saveSchedules(homeDir: string, list: Schedule[]): void {
@@ -82,18 +135,35 @@ function seenFile(homeDir: string, key: string): string {
  * duplicate. Called BEFORE any decision about the event (S16: write it down
  * before you act).
  */
-export function markSeen(homeDir: string, key: string, info: Record<string, unknown> = {}): boolean {
+export function markSeen(homeDir: string, key: string, info: Record<string, unknown> = {}, ttlMs?: number): boolean {
   const f = seenFile(homeDir, key);
   fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
-  try {
-    const fd = fs.openSync(f, 'wx', 0o600);
-    fs.writeSync(fd, JSON.stringify({ key, firstSeen: new Date().toISOString(), ...info }));
-    fs.closeSync(fd);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
-    throw e;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(f, 'wx', 0o600);
+      fs.writeSync(fd, JSON.stringify({ key, firstSeen: new Date().toISOString(), ...info }));
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      // T253: a body-derived id only dedupes within its window. Retire the old entry by renaming it away (only one
+      // process can win that rename), then record this sighting as the first of a new window.
+      if (ttlMs === undefined || attempt > 0) return false;
+      let first = NaN;
+      try {
+        first = Date.parse((JSON.parse(fs.readFileSync(f, 'utf8')) as { firstSeen?: string }).firstSeen ?? '');
+      } catch {
+        /* unreadable entry: keep it as a duplicate marker */
+      }
+      if (!Number.isFinite(first) || Date.now() - first <= ttlMs) return false;
+      try {
+        fs.renameSync(f, `${f}.expired-${crypto.randomBytes(3).toString('hex')}`);
+      } catch {
+        return false;
+      }
+    }
   }
+  return false;
 }
 
 export function wasSeen(homeDir: string, key: string): boolean {
@@ -159,6 +229,33 @@ export function withWindowLock<T>(homeDir: string, scheduleId: string, fn: () =>
         /* released or broken by someone else meanwhile */
       }
       if (i > 2000) throw new Error(`window lock ${lock} is busy`);
+      sleepSync(Math.min(25, 1 + i));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+/** Run `fn` holding an O_EXCL lock file (a lock older than `staleMs` belongs to a dead process and is broken). */
+export function withFileLock<T>(lock: string, fn: () => T, staleMs = 30_000): T {
+  fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
+  for (let i = 0; ; i++) {
+    try {
+      const fd = fs.openSync(lock, 'wx', 0o600);
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+      fs.closeSync(fd);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > staleMs) fs.renameSync(lock, `${lock}.stale-${crypto.randomBytes(3).toString('hex')}`);
+      } catch {
+        /* released or broken by someone else meanwhile */
+      }
+      if (i > 2000) throw new Error(`lock ${lock} is busy`);
       sleepSync(Math.min(25, 1 + i));
     }
   }

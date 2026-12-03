@@ -1,0 +1,98 @@
+{
+  "T259": {
+    "note": "save keeps saved contextWindow/maxOutputTokens/toolMode/vision when the input omits them; null and toolMode auto / vision false clear them; the form sends null. Test fails on 1.6.1 (fields wiped).",
+    "verdict": "confirmed"
+  },
+  "T260": {
+    "note": "Probed 25 forms: unquoted, ODD-case (OnErRoR), <svg/onload>, no space after a quoted value, newline/tab around =, uppercase <SCRIPT>, '>' inside a quoted value: all flagged; text, comments and script bodies no longer false-alarm. Residual (not exploitable, CSP is nonce-only): comments are stripped before script bodies, so a '<!--' string inside a script hides a later handler; srcset and meta refresh URLs are not checked.",
+    "verdict": "confirmed"
+  },
+  "T261": {
+    "note": "chat panel HTML now comes from chatPanelHtml using the shared webviewCsp (default-src none, nonce-only script, connect/frame/form-action/base-uri none, no unsafe-inline) and passes the audit; no CSP literal left in chat.ts. Tests fail on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T262": {
+    "note": "connTest messages are built by connTestMessage (plain data, structuredClone ok); the step closure is no longer spread into the message; host source asserted. Test fails on 1.6.1 (no connTestMessage).",
+    "verdict": "confirmed"
+  },
+  "T264": {
+    "note": "resolveInsideWorkspace probed: .., ..\\, %2e%2e, absolute outside, /etc/passwd, file://, ~/, NUL, symlink file and symlink dir leading out, sibling-prefix dir (ws vs wsX): all refused; in-root files and a root reached through a symlink accepted; chat.ts also requires isFile and posts a notice. Test fails on 1.6.1 (no guard).",
+    "verdict": "confirmed"
+  },
+  "T265": {
+    "note": "apiKey/secrets listener and the unused imports removed (tsc --noEmit -p vscode clean); ProposedContent evicts oldest beyond 40.",
+    "verdict": "confirmed"
+  },
+  "T272": {
+    "note": "openMenu removes 'hidden' before renderMenu; Playwright test checks document.activeElement is the filter (fails on 1.6.1 order).",
+    "verdict": "confirmed"
+  },
+  "T273": {
+    "note": "new bold/italic regexes: '**a *b* c**' nests, '2*3*4' and '5 * 6 * 7' stay text, *it* still italic; covered by the webview test, which the 1.6.1 regex fails.",
+    "verdict": "confirmed"
+  },
+  "T274": {
+    "note": "regState keeps the registry query and results across re-renders of the MCP view; webview test re-renders without registry and finds both (fails on 1.6.1).",
+    "verdict": "confirmed"
+  },
+  "T275": {
+    "note": "dead .msg.perm .rnode rule removed; no rnode left in media/ or src/.",
+    "verdict": "confirmed"
+  },
+  "T278": {
+    "note": "Probed hostile .git: replaced by a directory with core.fsmonitor, replaced by a symlink to an identical gitdir file: diff/commit/merge all refuse, marker never written; embedded repo with its own fsmonitor, .gitattributes filter/diff drivers, a .githooks pre-commit: work commits, nothing runs. git is pinned with --git-dir/--work-tree via safeGit. Test fails on 1.6.1 (verified by running it against the old file).",
+    "verdict": "confirmed"
+  },
+  "T279": {
+    "note": "wiki and preview nonces from makeNonce (crypto.randomBytes); no nonce/Math.random line left in vscode/src; both CSPs gain connect/frame/form-action/base-uri none. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T280": {
+    "note": "the cd prefix is skipped only when shellIntegration.cwd reports the target dir or the terminal is fresh; otherwise every line carries its cd. Test fails on 1.6.1 (verified against the old file).",
+    "verdict": "confirmed"
+  },
+  "T288": {
+    "note": "both comments now say the keyboard wizard is gone and the palette command opens the panel's gallery.",
+    "verdict": "confirmed"
+  },
+  "T289": {
+    "note": "form-action 'none' and base-uri 'none' are in webviewCsp (chat, arena, board), wiki and preview CSPs; audit requires both and runs on the chat panel and wiki page in tests. Residual outside this item: the replay panel (replay.ts sandboxedHtml, scripts disabled) still has no form-action/base-uri, so the note's 'every panel' is not literally true.",
+    "verdict": "confirmed"
+  },
+  "T290": {
+    "note": "DraftTests remembers a draft test with testFingerprint (sha256 of normalised URL, model, key, headers with case-folded names) and save() reuses it only when the saved draft's fingerprint matches; round-2 test covers key change, header change, slash/header-case equivalence and the host wiring (source). Fails on 1.6.1 (no DraftTests).",
+    "verdict": "confirmed"
+  },
+  "T291": {
+    "note": "round 2: 'T291 round 2' asserts the invalid-mode branch of chat.ts's setMode calls sendStatus() before returning; it fails on 1.6.1 (ran it against the old chat.ts). The host change itself was already right.",
+    "verdict": "confirmed"
+  },
+  "T293": {
+    "note": "legacy wildcards are removed only when ide.autoApprove records safeCommands (Bash(...)) or mcp (mcp__*), which 1.2.0-beta.4 already wrote; a hand-written Bash(ls*) without the record stays. Test fails on 1.6.1 (verified against the old file).",
+    "verdict": "confirmed"
+  },
+  "T294": {
+    "note": "round 2: 'T294 round 2' asserts setAutoApprove calls writeConfigFile(file, next) and has no writeFileSync, plus 0600/no-temp on a 0644 file; fails on 1.6.1 (ran against the old parity.ts).",
+    "verdict": "confirmed"
+  },
+  "T295": {
+    "note": "probed JSONC: trailing // after a value, block comment, trailing commas in object and array, '//' inside strings incl. escaped quote: all parse; first write saves the commented original as .bak (0600), a second write keeps it; an unparseable file throws and is untouched. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T296": {
+    "note": "chatter filter now skips tagged <replacement> content and any line present in the selection; untagged 'Here is...' edges still dropped. Test fails on 1.6.1 (verified against the old file).",
+    "verdict": "confirmed"
+  },
+  "T298": {
+    "note": "probed every field (url, ref, role, name, selector, tag, id, testid, classes, style keys/values, source path/line, text) with \\n, \\r\\n, \\u2028/9, \\u0085, \\v: output stays 9 lines, quotes escaped, line coerced to a number. Test fails on 1.6.1 (verified against the old file).",
+    "verdict": "confirmed"
+  },
+  "T299": {
+    "note": "createJobLogPump reads in chunks until caught up, keeps UTF-8 across chunk edges, writes the end line once after the whole log, and no interval is started for a finished job. Test fails on 1.6.1 (no jobLog module).",
+    "verdict": "confirmed"
+  },
+  "T300": {
+    "note": "fuzzyScore's length penalty is bounded below 1, so a match is never pushed under the no-match line. Round 3 test adds mid-word matches on long paths (src/deep/...Widget.tsx, 164 chars; packages/abcdefgh/.../index.ts, 125 chars); it fails on 1.6.1 (ran against the old mentions.ts) and passes now.",
+    "verdict": "confirmed"
+  }
+}

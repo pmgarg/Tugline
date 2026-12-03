@@ -125,13 +125,22 @@ export function setTreeSitterLoader(l: Loader | undefined): void {
 }
 
 async function treeSitter(): Promise<TreeSitterApi | undefined> {
-  if (!loaded) loaded = loader().catch(() => undefined);
-  return loaded;
+  // T078: a load that threw is not remembered (a missing file or a transient error may be gone next time);
+  // a load that answered "not available" is.
+  if (!loaded) {
+    const p = loader();
+    loaded = p;
+    return p.catch(() => {
+      if (loaded === p) loaded = undefined;
+      return undefined;
+    });
+  }
+  return loaded.catch(() => undefined);
 }
 
 // ------------------------------------------------------------ fallbacks
 
-function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; shell?: boolean } = {}): Promise<{ code: number | null; out: string }> {
+function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve) => {
     let out = '';
     let p;
@@ -251,15 +260,22 @@ export function newProblems(before: Problem[], beforeText: string, after: Proble
   return out;
 }
 
-/** New diagnostics: match by message, severity and source (multiset), ignoring line shifts. */
-export function newDiagnostics(pre: Diagnostic[], post: Diagnostic[]): Diagnostic[] {
-  const seen = new Map<string, number>();
-  const key = (d: Diagnostic) => `${d.severity}\u0000${d.source ?? ''}\u0000${d.message}`;
-  for (const d of pre) seen.set(key(d), (seen.get(key(d)) ?? 0) + 1);
+/**
+ * New diagnostics: match by message, severity, source and (when the texts are given) the text of the offending line,
+ * as a multiset, ignoring line shifts. Without the line text a fixed error and a new one with the same message
+ * cancelled each other (T077).
+ */
+export function newDiagnostics(pre: Diagnostic[], post: Diagnostic[], preText?: string, postText?: string): Diagnostic[] {
+  const loose = (d: Diagnostic) => `${d.severity}\u0000${d.source ?? ''}\u0000${d.message}`;
+  const at = (d: Diagnostic, t?: string): string | undefined => (t === undefined ? undefined : d.line >= 1 && d.line <= splitLines(t).length ? lineText(t, d.line) : undefined);
+  const before = pre.map((d) => ({ loose: loose(d), text: at(d, preText), used: false }));
   const out: Diagnostic[] = [];
   for (const d of post) {
-    const n = seen.get(key(d)) ?? 0;
-    if (n > 0) seen.set(key(d), n - 1);
+    const l = loose(d);
+    const text = at(d, postText);
+    // the same message on the same line text is the same problem; a line the host reports outside the text cannot be told apart, so the message decides
+    const hit = before.find((b) => !b.used && b.loose === l && (text === undefined || b.text === undefined || b.text === text));
+    if (hit) hit.used = true;
     else out.push(d);
   }
   return out;
@@ -348,8 +364,10 @@ export async function afterEdit(abs: string, before: string, after: string, host
     } catch {
       post = [];
     }
-    problems = newDiagnostics(opts.preDiagnostics, post).filter((d) => d.severity === 'error' && (!d.path || path.resolve(d.path) === path.resolve(abs)));
-  } else {
+    problems = newDiagnostics(opts.preDiagnostics, post, before, after).filter((d) => d.severity === 'error' && (!d.path || path.resolve(d.path) === path.resolve(abs)));
+  }
+  // T079: a host with no diagnostics for this file (or none new) still gets the syntax check
+  if (!problems.length) {
     const postP = await syntaxProblems(abs, after);
     if (postP.length) {
       const preP = before ? await syntaxProblems(abs, before) : [];

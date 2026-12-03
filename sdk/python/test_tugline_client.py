@@ -31,6 +31,10 @@ class WebSocketClientTest(unittest.TestCase):
             self.assertEqual(r["stopReason"], "end_turn")
             self.assertIn("PY-OK", r["finalText"])
             self.assertEqual(asked, ["bash"])
+            # the responses to our own permission replies are dropped, not kept for ever
+            c.list_sessions()
+            self.assertEqual(c._results, {})
+            self.assertEqual(c._ignore, set())
             for t in ("run_start", "tool_start", "tool_end", "run_end"):
                 self.assertIn(t, events)
             self.assertTrue(os.path.exists(os.path.join(os.environ["TUG_TEST_WORKSPACE"], "py-made.txt")))

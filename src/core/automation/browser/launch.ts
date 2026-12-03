@@ -122,9 +122,23 @@ export interface Launched {
 
 const CONTEXT_OPTS = (o: LaunchOptions) => ({ acceptDownloads: true, viewport: o.viewport ?? { width: 1280, height: 800 }, locale: 'en-US' });
 
+/**
+ * A persistent browser profile's folder. Names are [A-Za-z0-9_-] only: no '.', so `persistent:..` can never make the
+ * Tugline home (settings, vault) the browser profile; and the result must resolve inside <home>/browser-profiles.
+ */
 export function profileDir(homeDir: string, name: string): string {
-  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) throw new BrowserLaunchError(`invalid profile name "${name}" (letters, digits, _ . - only)`);
-  return path.join(homeDir, 'browser-profiles', name);
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) throw new BrowserLaunchError(`invalid profile name "${name}" (letters, digits, _ and - only, up to 64)`);
+  const root = path.resolve(homeDir, 'browser-profiles');
+  const dir = path.resolve(root, name);
+  if (path.dirname(dir) !== root) throw new BrowserLaunchError(`profile "${name}" does not resolve inside ${root}`);
+  // a link planted at the profile name must not lead out of the folder either
+  try {
+    const real = fs.realpathSync(dir);
+    if (path.dirname(real) !== fs.realpathSync(root)) throw new BrowserLaunchError(`profile "${name}" is a link that leaves ${root}`);
+  } catch (e) {
+    if (e instanceof BrowserLaunchError) throw e;
+  }
+  return dir;
 }
 
 export async function launch(o: LaunchOptions): Promise<Launched> {

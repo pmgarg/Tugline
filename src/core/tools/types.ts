@@ -8,6 +8,8 @@ import type { WorkspaceHost } from '../host/workspace.js';
 export interface ToolOutput {
   output: string;
   isError?: boolean;
+  /** The call ran but did not succeed (a non-zero exit): shown to the model as ordinary output, yet counted by the error streak. */
+  failed?: boolean;
   /** Images to show the model (only sent if the profile has vision) */
   images?: { mimeType: string; base64: string }[];
   meta?: Record<string, unknown>;
@@ -54,6 +56,8 @@ export interface ToolContext {
   signal: AbortSignal;
   llm: LLMClient;
   smallLlm: LLMClient;
+  /** F014: the client for an auxiliary role (routing.<role>, else smallProfile, else main) */
+  llmFor?: (role: string) => LLMClient;
   policy: PermissionPolicy;
   skills: SkillManager;
   emit: (e: AgentEvent) => void;

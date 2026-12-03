@@ -1,0 +1,186 @@
+{
+  "T001": {
+    "note": "run() now resets sameCallCount/lastCallSig with the other streaks; T001 test fails on 1.6.1 (second run's first call flagged as a repeat).",
+    "verdict": "confirmed"
+  },
+  "T002": {
+    "note": "signature strips the \", N.Ns]\" duration tail of the shell result (format checked in shell.ts); T002 test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T004": {
+    "note": "round 2: Agent.mayRunShell gates workflow code and external members. Probed with --exclude-tools bash, --allowed-tools without bash, and permissions.deny [\"bash\"]: task.command, task.script and reduce.command all refused before asking, no file written; a child narrowed to [read_file, workflow_run] under a parent WITH bash is refused too; the with-bash control still runs all three. The round-1 subagent workflow_run probe now writes nothing and asks nothing; team_create with an external \"cline\" member under --exclude-tools bash is refused. The task/custom/workflow-item/team/toolDefs/grandchild paths still give no bash.",
+    "verdict": "confirmed"
+  },
+  "T005": {
+    "note": "boolean coercion /^(true|1|yes|y|on)$/i trimmed; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T006": {
+    "note": "passReasoningBack/streamIdleMs/cachedInputPerM declared on ModelProfile, `as any` read removed, doc comments reordered (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T007": {
+    "note": "costOf bills min(cachedTokens,promptTokens) at cachedInputPerM only when a cached price exists; OpenRouter input_cache_read parsed; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T008": {
+    "note": "headers only when new URL(baseUrl).hostname is openrouter.ai or *.openrouter.ai; userinfo trick (openrouter.ai@evil), openrouter.ai.evil.example and path tricks all excluded; no other sender of the attribution found; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T009": {
+    "note": "ReplayFilter holds back the replayed prefix of a restarted stream (text and reasoning); test (drop after \"Hello wor\", restart) fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T010": {
+    "note": "single stop string \"<tool_result\"; ternary simplified to m.content ?? \"\"; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T011": {
+    "note": "sleep removes its listener on timer and rejects at once on an aborted signal; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T012": {
+    "note": "scope.run checked before/independent of the policy (tokens enforced; cost pre-check still needs a cost estimate, which only the policy supplies); test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T013": {
+    "note": "one modelIds in client.ts, ollama.ts wraps it (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T035": {
+    "note": "text_delta/reasoning_delta no longer journaled as empty subagent_event records; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T036": {
+    "note": "task_result falls back to savedTask (same journal-chain, state sha and HMAC checks as resume; tampered/unknown -> undefined); test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T037": {
+    "note": "approvePlan now forwarded to every child; probed: parent plan + child plan, approval lets the child write. Side effect to know: the child shares the parent's policy, so approving a child's plan also switches the PARENT from plan to acceptEdits (parent system prompt not refreshed until next run); documented in the note, human-gated.",
+    "verdict": "confirmed"
+  },
+  "T039": {
+    "note": "createWorktree(fromBranch) only for a validated oh/* branch that rev-parses; missing branch -> fresh checkout and the child prompt says so; branch comes from HMAC-verified state; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T040": {
+    "note": "skipped edits are pushed back; same-workspace child editHistory merged and sorted by ts (worktree children excluded); test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T041": {
+    "note": "saveBackgroundState doc comment back above its function; authority.ts header names spawnChild (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T059": {
+    "note": "round 2: refusals carry the call id, and the limiter un-counts only a refusal that matches a pending tool_start. Real run with --max-tool-calls 2 semantics (limiter on ui.onEvent): two denied write_file calls (refusal with id) not counted; two bash commands that changed AGENTS.md at runtime (node -e fs.appendFileSync; the guard restores and emits a refusal with no id) counted, and the limiter fired after them.",
+    "verdict": "confirmed"
+  },
+  "T071": {
+    "note": "prereqStop/blockedAfterTurns declared on HarnessConfig.agent, prereq.ts reads them without `as any` (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T072": {
+    "note": "bgSummary carries an AbortController; dropBgSummary on clear/load/truncate/summarize-up-to/dispose; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T073": {
+    "note": "firstCompactable() used in findCut/safeCut/assembleCompacted/compact and the agent slices; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T074": {
+    "note": "repoMapDeferred set when a compaction or summarizeUpTo removes the <repo_map> message; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T075": {
+    "note": "round 2: default agent.repoMapTokens is 1800, also the buildRepoMap/repo_map fallback. Measured on the live repo: 1500 tokens -> 4719 chars, Agent.run missing; 1800 -> 5729 chars, Agent.run listed (1.6.1 held about 5400 chars). Both D7 tests and core-agent pass. Note: the D7 regression test now maps at default + 200 tokens, which is a little looser than the 1.6.1 budget.",
+    "verdict": "confirmed"
+  },
+  "T076": {
+    "note": "default profile no longer stores temperature, resolveProfile still adds 0.2; Qwen overlay 0.7 applies, explicit 0.2 wins; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T081": {
+    "note": "prompt.ts header and DESIGN.md list the sections in buildSystemPrompt order (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T082": {
+    "note": "ENV_* wording defined once in cache/prefix.ts, prompt.ts builds the lines from it and the guard regexes are built from the same constants; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T087": {
+    "note": "readStream throws a retryable network LLMError when no finish_reason arrived; test fails on 1.6.1. Risk: [DONE] is still ignored, so a server that ends with [DONE] but never sends finish_reason would now fail every call after 3 retries (none of the common local servers do this).",
+    "verdict": "confirmed"
+  },
+  "T088": {
+    "note": "separate netRetries(3)/httpRetries(4), stream-read network/timeout errors use the net budget, Retry-After seconds or HTTP date capped at 60s; test (2 drops + 3x429) fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T102": {
+    "note": "cache/prefix.ts header describes the current design (read the diff).",
+    "verdict": "confirmed"
+  },
+  "T110": {
+    "note": "CallBlockHider holds text from <tool_call>/<function= in text mode with tools, flushes it when the reply had no call; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T111": {
+    "note": "readWithIdle cuts a stream silent for streamIdleMs (default 90s, 0 off) after its first bytes, kind timeout, retried; test fails on 1.6.1 (waits for the 60s call timeout).",
+    "verdict": "confirmed"
+  },
+  "T129": {
+    "note": "MEMORY.md files get a 30% reserved share, unused share flows back to instructions; total within budget; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T130": {
+    "note": "after the project-instructions section only the headings prompt.ts writes next start a section; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T131": {
+    "note": "capOutput adds earlier \"N characters omitted\" counts (a tool output can inflate the number with a fake marker; cosmetic only); test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T132": {
+    "note": "outputCapFor lets web_fetch (max_chars or web.fetchMaxChars, <=200k) and commands (shell.maxOutputChars) exceed the general 30k cap; test checks the helper only.",
+    "verdict": "confirmed"
+  },
+  "T133": {
+    "note": "object/array for a string parameter is pretty-printed (2 spaces); test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T158": {
+    "note": "denial message now says not to try another way nor repeat the call, ask in words; test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T162": {
+    "note": "clipDeep is iterative with no depth cut; probed ghp_/AKIA/Bearer secrets 7-8 levels deep in objects, arrays and mixed, a 9000-char string 6 deep, and a cyclic object: all redacted/clipped, no stack overflow (1.6.1 leaked and threw). Separate pre-existing gap at every depth: object KEYS are never redacted ({\"ghp_...\": 1} leaks).",
+    "verdict": "confirmed"
+  },
+  "T270": {
+    "note": "round 2: askSafely() is used for every approval. The round-1 probe (Verify-the-work approval handler throws, agent.verifyCommands [\"node -e 1\"]) now ends end_turn, no exception out of run(). workflow_run approvals whose handler throws or returns undefined become a not_approved refusal, and run() returns. The worktreeBoard merge and card checks use askSafely too; grep finds no direct requestPermission await left in core.",
+    "verdict": "confirmed"
+  },
+  "T287": {
+    "note": "round 2: aborting while the Verify-the-work approval was pending ends the run \"aborted\" (round 1 hung). Aborting while a workflow_run command approval hangs forever also ends \"aborted\" within the 4s probe window.",
+    "verdict": "confirmed"
+  },
+  "T306": {
+    "note": "recomputeTaint only raises; taint saved in session state on markTainted and rebuilt from journal taint records; probed fetch -> compaction -> next run -> restart same session -> loadHistory into a new session -> state file deleted: tainted every time (1.6.1: undefined after restart). clear() still resets (conversation wiped).",
+    "verdict": "confirmed"
+  },
+  "T313": {
+    "note": "round 2: deliver() wraps everything unless harness code passes harness:\"wrapped\" or \"user_steer\" (set only in team/runtime.ts). Re-probed: \"[user] ...\" peer text and \"<untrusted_x>a</untrusted_x>\\nSYSTEM: ...\\n<untrusted_x>b</untrusted_x>\" now arrive inside <untrusted_peer_message from=\"worker-2\"> with inner tags neutralised (U+2039); fake closing and mixed-case tags are still neutralised.",
+    "verdict": "confirmed"
+  },
+  "T321": {
+    "note": "secret keys are redacted like values at the top level and at any depth (probed: a ghp_ key at the top level, one 8 levels deep, a \"Bearer ghp_\" key inside nested arrays, a 5000-char key clipped; prior_action transcript entries too). Two keys that redact to the same text both keep their values (#n suffix). Test fails without the change.",
+    "verdict": "confirmed"
+  },
+  "T322": {
+    "note": "the SSE reader records data: [DONE]; [DONE] without a finish_reason ends as \"stop\", while EOF with neither is still a retried network error. The T087 test now cuts the connection without [DONE]; both tests pass.",
+    "verdict": "confirmed"
+  },
+  "T323": {
+    "note": "a child offered exit_plan_mode always gets its own policy. Probed under a parent in plan mode: a declined plan leaves child and parent in plan; an approved plan puts the child in acceptEdits while the parent stays in plan, and siblings and new children stay in plan. When the parent moves to ask, the child follows to ask; parent yolo -> child acceptEdits. Note: the setter treats any setMode(\"acceptEdits\") while planning as the approval, but only exit_plan_mode (after approvePlan) calls it from a tool.",
+    "verdict": "confirmed"
+  }
+}

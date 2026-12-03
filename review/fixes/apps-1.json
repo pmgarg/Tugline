@@ -1,0 +1,372 @@
+{
+  "T192": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/runner.ts"
+    ],
+    "tests": [
+      "test/bench-compare.test.ts::T192/T195"
+    ],
+    "note": "finalDiff runs git add -N first so new untracked (not ignored) files appear in the diff."
+  },
+  "T193": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/runner.ts",
+      "test/bench-compare.test.ts"
+    ],
+    "tests": [
+      "test/bench-compare.test.ts::T193:"
+    ],
+    "note": "runExternal gets the full config (host config without the container override, user homeDir for external.allowUnsandboxed) and the arm name, so the external-agent gate and OS sandbox apply as in normal runs; existing external-arm tests now opt in via user config."
+  },
+  "T194": {
+    "status": "design",
+    "files": [],
+    "tests": [],
+    "note": "An external agent runs its own tools; the harness only meters its model traffic, so commandsRun is not observable and a pass cannot be called verified. unverified_pass is the honest label; compare.ts shows self-verified as n/a for external arms (comment updated under T217)."
+  },
+  "T195": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/runner.ts"
+    ],
+    "tests": [
+      "test/bench-compare.test.ts::T192/T195"
+    ],
+    "note": "harnessVersion is tugline@<TUGLINE_VERSION> read from package.json instead of the hard-coded 0.1.0."
+  },
+  "T196": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/runner.ts"
+    ],
+    "tests": [
+      "test/bench-compare.test.ts::T196"
+    ],
+    "note": "loadSuite treats a missing acceptance as an empty list (marker-only tasks) instead of crashing on .map."
+  },
+  "T197": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts"
+    ],
+    "tests": [
+      "test/arena.test.ts::T197"
+    ],
+    "note": "scoreVerdict only accepts numbers or non-empty numeric strings; null, empty, boolean and arrays make the verdict unparseable (Number(null) was 0)."
+  },
+  "T198": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/arena.ts"
+    ],
+    "tests": [
+      "test/arena.test.ts::T198"
+    ],
+    "note": "rank puts an unchecked entry that has an error (crashed) after one that ran and failed."
+  },
+  "T199": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/bench.ts"
+    ],
+    "tests": [
+      "test/bench.test.ts::T199"
+    ],
+    "note": "miniYaml parses lists of maps (descriptions: - key/description, with block scalars), so old Terminal-Bench task.yaml files load without the yaml package."
+  },
+  "T200": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/contention.ts"
+    ],
+    "tests": [
+      "test/bench-pilot.test.ts::T200"
+    ],
+    "note": "a non-OK response now counts an error and pauses 500 ms like a network error."
+  },
+  "T201": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/inventory.ts",
+      "src/core/docs/render.ts"
+    ],
+    "tests": [
+      "test/docs-wiki.test.ts::T201"
+    ],
+    "note": "readablePath asks git (ls-files -co --exclude-standard, literal pathspec) whether the file is trackable, so git-ignored files are 404; also a malformed %-escape is a 400 and a symlink leading outside the workspace is refused in the wiki server. | round 2: gitWouldTrack now fails closed on any git error except 'not a git repository' (or no git binary); readablePath also checks the realpath of an in-workspace symlink (secret, .tuglineignore, gitWouldTrack), so a link to a git-ignored file is 404."
+  },
+  "T202": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/mermaid.ts"
+    ],
+    "tests": [
+      "test/docs-wiki.test.ts::T202"
+    ],
+    "note": "the removal note only strips the trailing in \"<line>\" part of the error, so the reason (unbalanced \"]\") stays."
+  },
+  "T203": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/check.ts"
+    ],
+    "tests": [
+      "test/docs-check.test.ts::T239"
+    ],
+    "note": "the misnamed known variable is now unknownSub (it meant \"unknown\")."
+  },
+  "T204": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/changelog.ts",
+      "src/core/docs/register.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [
+      "test/docs-changelog.test.ts::T204"
+    ],
+    "note": "link style is chosen by forgeOf (gitlab host, bitbucket, gitea/codeberg, else GitHub) with a new --forge flag for self-hosted forges."
+  },
+  "T205": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/sync.ts"
+    ],
+    "tests": [
+      "test/docs-sync.test.ts::T205"
+    ],
+    "note": "the head of --range base..head is passed on: diff and removed symbols use base...head; because the doc-sync worktree starts at HEAD, a head other than HEAD is refused with a clear message to check it out."
+  },
+  "T206": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/sync.ts"
+    ],
+    "tests": [
+      "test/docs-sync.test.ts::T206"
+    ],
+    "note": "the docs-sync branch is deleted unless a commit was made for a PR (keepBranch), also when --pr produced no edits."
+  },
+  "T207": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/sync.ts"
+    ],
+    "tests": [
+      "test/docs-sync.test.ts::T207"
+    ],
+    "note": "syncCandidates builds a new-path to old-path map from diff --name-status -M and removedSymbols reads the base content under the old path."
+  },
+  "T208": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/wiki.ts"
+    ],
+    "tests": [
+      "test/docs-wiki.test.ts::T208"
+    ],
+    "note": "a failed file summary is stored with failed:true and summarised again next run; a failed module page or overview does not store its cache key."
+  },
+  "T209": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/wiki.ts"
+    ],
+    "tests": [
+      "test/docs-wiki.test.ts::T208"
+    ],
+    "note": "glossary.md says \"showing the first 400 of N exported symbols\" when cut, and the cache key includes the total (same test as T208)."
+  },
+  "T210": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/run.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T210"
+    ],
+    "note": "the GPU-second abort timer is only set for a finite gpuShare > 0 and its delay is clamped to 2^31-1 ms (Infinity became 1 ms)."
+  },
+  "T211": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/store.ts",
+      "src/core/schedule/cli.ts",
+      "src/core/schedule/parked.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T211",
+      "test/schedule.test.ts::T211 round 2"
+    ],
+    "note": "loadSchedules uses readJsonStrict: a corrupt file keeps a .corrupt-<timestamp> copy and throws CorruptStoreError (the CLI prints it, exit 1; the daemon tick records it); nothing overwrites the file. The parked index keeps a copy too (readJsonKeep) and is rebuilt by the scan fallback. Window counters were left as before. | round 2: readJsonStrict takes a shape validator; loadSchedules treats valid JSON without a schedules array ({schedules:{}}, 'x', [], null, {}) as corrupt: .corrupt copy kept, CorruptStoreError, file never overwritten."
+  },
+  "T212": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/webhook.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T212"
+    ],
+    "note": "a malformed %-escape in the hook path answers 404 instead of throwing."
+  },
+  "T213": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/webhook.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T213"
+    ],
+    "note": "secret, signature header and declared length are checked before reading; the HMAC is computed while the body streams with the cap enforced per chunk; 413/400 are sent before the connection is dropped; nothing is parsed or acted on before verification."
+  },
+  "T214": {
+    "status": "deferred",
+    "files": [
+      "src/core/schedule/service.ts",
+      "src/core/schedule/cli.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T214"
+    ],
+    "note": "A real Windows service (sc.exe / a service wrapper such as node-windows or NSSM, install, uninstall, log paths) is feature-sized and cannot be tested here. install-service on Windows now prints a clear unsupported message (Task Scheduler or WSL) and exits 2 instead of writing a systemd unit."
+  },
+  "T215": {
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/otel.ts"
+    ],
+    "tests": [
+      "test/telemetry.test.ts::T215"
+    ],
+    "note": "gen_ai.provider.name comes from providerName(baseUrl): known hosts get their semantic-convention name, ollama for port 11434, openai for any other OpenAI-compatible endpoint."
+  },
+  "T217": {
+    "status": "fixed",
+    "files": [
+      "src/core/eval/compare.ts",
+      "docs/TESTING.md"
+    ],
+    "tests": [],
+    "note": "compare.ts comment now describes self-verified as verified_pass with n/a for external arms; TESTING.md t03 baseline row says the recorded pass would be fail + protected_write today because the scorer restores protected files before acceptance."
+  },
+  "T235": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/cli.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T235"
+    ],
+    "note": "numberFlag validates --max-runs, --budget, --run-budget, token, GPU and --debounce flags (finite, >= 0, whole where needed) and schedule add exits 2 with a message otherwise."
+  },
+  "T236": {
+    "status": "fixed",
+    "files": [
+      "src/core/host/vscode-contract.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T236"
+    ],
+    "note": "ideConfig drops undefined values of each layer before merging with the defaults."
+  },
+  "T237": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/parked.ts",
+      "src/core/schedule/store.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T237"
+    ],
+    "note": "park updates the index under a file lock (new withFileLock); permanent claims, confirmClaim and cancelWait remove the handle from the index."
+  },
+  "T238": {
+    "status": "fixed",
+    "files": [
+      "src/core/jobs/manager.ts",
+      "src/core/jobs/tools.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T238"
+    ],
+    "note": "monitorJob reports reason killed for a killed job and the tool text says the job was killed."
+  },
+  "T239": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/check.ts"
+    ],
+    "tests": [
+      "test/docs-check.test.ts::T239"
+    ],
+    "note": "an unknown subcommand (not in the CLI help, built-ins help/version excepted) is now reported as a cli-command finding."
+  },
+  "T240": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/check.ts"
+    ],
+    "tests": [
+      "test/docs-check.test.ts::T240"
+    ],
+    "note": "when the CLI cannot be started and the docs use it, one cli-command finding (fails the check) is added next to the warning."
+  },
+  "T241": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/check.ts"
+    ],
+    "tests": [
+      "test/docs-check.test.ts::T241"
+    ],
+    "note": "identifierSet strips comments (stripComments) before collecting names, so a symbol only named in a comment is stale."
+  },
+  "T242": {
+    "status": "fixed",
+    "files": [
+      "src/core/docs/register.ts",
+      "docs/USER_GUIDE.md"
+    ],
+    "tests": [],
+    "note": "usage and USER_GUIDE both show [--base main | --range base..head] (both flags are supported)."
+  },
+  "T252": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/daemon.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T252"
+    ],
+    "note": "tick remembers the last handled minute; when the gap is over one minute it writes a skipped / daemon_stalled activity record for each cron minute it missed (policy as for a down daemon: not made up, but recorded); ticks run inside safeTick so a failure is recorded instead of crashing the daemon."
+  },
+  "T253": {
+    "status": "fixed",
+    "files": [
+      "src/core/schedule/webhook.ts",
+      "src/core/schedule/store.ts",
+      "src/core/schedule/intake.ts",
+      "src/core/schedule/types.ts"
+    ],
+    "tests": [
+      "test/schedule.test.ts::T253"
+    ],
+    "note": "events whose id comes from the body hash carry dedupeTtlMs (24 h); markSeen retires an older ledger entry (atomic rename) after the window; sender delivery ids stay duplicates forever."
+  },
+  "T254": {
+    "status": "fixed",
+    "files": [
+      "src/core/telemetry/metrics.ts",
+      "src/core/telemetry/otlp.ts",
+      "src/core/telemetry/exporter.ts",
+      "src/core/telemetry/otel.ts"
+    ],
+    "tests": [
+      "test/telemetry-export.test.ts::T254 metrics: token and cost counters by role/model"
+    ],
+    "note": "v1.8 F031: metrics are exported over OTLP/HTTP JSON (/v1/metrics) by the built-in exporter, no MeterProvider dependency: cumulative sums tugline.token.usage and tugline.cost (role, model), tugline.model.calls, tugline.tool.calls (tool, outcome), tugline.permission.decisions (decision, by), tugline.runs/reviews/goals, tugline.telemetry.dropped; histograms tugline.model.latency and tugline.tool.duration (ms); gauge tugline.telemetry.queue.depth. Attribute values pass the telemetry redactor; series per metric capped (overflow series). The test reconciles tokens and cost with the C7 ledger."
+  }
+}

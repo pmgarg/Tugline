@@ -56,6 +56,9 @@ jobs:
           want="${GITHUB_REF_NAME#v}"
           have="$(node -p "require('./package.json').version")"
           [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME but package.json says $have"; exit 1; }
+          # T058: the extension and the CLI ship from one release: the extension's plain x.y.z must be the CLI's version without a pre-release suffix
+          ext="$(node -p "require('./vscode/package.json').version")"
+          [ "${have%%-*}" = "$ext" ] || { echo "package.json is $have but vscode/package.json is $ext (they release together)"; exit 1; }
       - name: Typecheck and test
         run: |
           npm run typecheck
@@ -75,28 +78,74 @@ jobs:
           ls -la ../out
       - name: VS Code E2E (packaged build)
         run: cd vscode && xvfb-run -a node test/runTest.mjs
-      - name: Publish to the VS Code Marketplace
+      - name: Preflight every registry (nothing is published unless all of them pass)
+        # T302: three registries cannot be published atomically, so before the first publish every artefact is checked
+        # against every registry: the tokens work, this version is not already taken, and npm accepts the tarball
+        # (`npm publish --dry-run`). A failure here stops the release with nothing published. In a dry run only the
+        # checks that need no secret run.
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -u
+          fail=0
+          bad() { echo "::error title=preflight::$1"; fail=1; }
+          tag="latest"; case "${GITHUB_REF_NAME}" in *-*) tag="beta";; esac
+          cli_version="$(node -p "require('./package.json').version")"
+          ext_version="$(node -p "require('./vscode/package.json').version")"
+          ls out/tugline-*.tgz >/dev/null 2>&1 || bad "no npm tarball in out/"
+          ls out/*.vsix >/dev/null 2>&1 || bad "no .vsix in out/"
+          npm publish ./out/tugline-*.tgz --access public --tag "$tag" --dry-run || bad "npm rejects the tarball (npm publish --dry-run)"
+          if [ "$DRY_RUN" != 'true' ]; then
+            npm whoami >/dev/null 2>&1 || bad "NPM_TOKEN does not authenticate to npm"
+            if npm view "tugline@${cli_version}" version >/dev/null 2>&1; then bad "tugline@${cli_version} is already on npm"; fi
+            npx --yes @vscode/vsce@3 verify-pat tugline -p "$VSCE_PAT" || bad "VSCE_PAT is not valid for the Marketplace publisher tugline"
+            npx --yes ovsx@0 verify-pat tugline -p "$OVSX_PAT" || bad "OVSX_PAT is not valid for the Open VSX namespace tugline"
+          fi
+          echo "CLI ${cli_version}, extension ${ext_version}, npm tag ${tag}"
+          [ "$fail" -eq 0 ] || { echo "Preflight failed: nothing was published."; exit 1; }
+      - name: Publish (VS Code Marketplace, Open VSX, npm), stopping with a clear summary if one fails
         if: env.DRY_RUN != 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          pre=""; case "${GITHUB_REF_NAME}" in *-*) pre="--pre-release";; esac
-          npx --yes @vscode/vsce@3 publish $pre --packagePath out/*.vsix
-      - name: Publish to Open VSX
-        if: env.DRY_RUN != 'true'
-        env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: |
-          pre=""; case "${GITHUB_REF_NAME}" in *-*) pre="--pre-release";; esac
-          npx --yes ovsx@0 publish out/*.vsix $pre -p "$OVSX_PAT"
-      - name: Publish the CLI to npm
-        if: env.DRY_RUN != 'true'
-        env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -u
+          pre=""; case "${GITHUB_REF_NAME}" in *-*) pre="--pre-release";; esac
           tag="latest"; case "${GITHUB_REF_NAME}" in *-*) tag="beta";; esac
+          published=""; remaining="marketplace openvsx npm"
+          summary() {
+            {
+              echo "### Release ${GITHUB_REF_NAME}: publish summary"
+              echo "- published: ${published:-nothing}"
+              echo "- NOT published: ${remaining:-nothing}"
+              if [ -n "$remaining" ]; then
+                echo
+                echo "A registry cannot be rolled back from here. Fix the cause, then publish only what is missing from out/ of this run, for example:"
+                echo '- marketplace: `npx @vscode/vsce@3 publish --packagePath out/*.vsix`'
+                echo '- openvsx: `npx ovsx@0 publish out/*.vsix -p $OVSX_PAT`'
+                echo '- npm: `npm publish ./out/tugline-*.tgz --access public --provenance --tag '"$tag"'`'
+              fi
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          step() { # name, command...
+            name=$1; shift
+            if "$@"; then
+              published="${published:+$published }$name"
+              remaining=" $remaining "; remaining="${remaining/ $name / }"; remaining="$(echo $remaining)"
+            else
+              echo "::error title=publish::publishing to $name failed; already published: ${published:-nothing}"
+              summary
+              exit 1
+            fi
+          }
+          step marketplace npx --yes @vscode/vsce@3 publish $pre --packagePath out/*.vsix
+          step openvsx npx --yes ovsx@0 publish out/*.vsix $pre -p "$OVSX_PAT"
           # "./" matters: without it npm reads "out/tugline-….tgz" as a GitHub repo (owner "out")
-          npm publish ./out/tugline-*.tgz --access public --provenance --tag "$tag"
+          step npm npm publish ./out/tugline-*.tgz --access public --provenance --tag "$tag"
+          summary
       - name: GitHub release
         if: env.DRY_RUN != 'true' && startsWith(github.ref, 'refs/tags/v')
         env:

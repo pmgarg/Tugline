@@ -156,7 +156,20 @@ export class ExtensionHub extends EventEmitter {
         authed = true;
         clearTimeout(authTimer);
         // One extension at a time: a new pairing replaces the old connection.
-        if (this.ext && this.ext.ws !== ws) this.ext.ws.close(4000, 'replaced by a new connection');
+        if (this.ext && this.ext.ws !== ws) {
+          // T233: the old connection's close event is ignored once `ext` points at the new one, so its pending requests
+          // (which can never be answered) would wait for their timeout: reject them now, and drop its tabs and relay
+          const old = this.ext.ws;
+          this.ext = undefined;
+          this.tabs = [];
+          for (const [, p] of this.pending) {
+            clearTimeout(p.timer);
+            p.reject(new Error('the Tugline extension was replaced by a new connection'));
+          }
+          this.pending.clear();
+          this.relay?.extensionGone('the Tugline extension was replaced by a new connection');
+          old.close(4000, 'replaced by a new connection');
+        }
         this.ext = { ws, userAgent: String(m.userAgent ?? ''), version: String(m.version ?? '') };
         this.send({ type: 'welcome' });
         if (this.ping) clearInterval(this.ping);
@@ -285,7 +298,8 @@ export class ExtensionHub extends EventEmitter {
 
 // ------------------------------------------------------------ the CDP relay (Playwright side)
 
-class RelayImpl {
+/** @internal exported for tests */
+export class RelayImpl {
   endpoint = '';
   private server = http.createServer((_req, res) => res.writeHead(404).end());
   private wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 * 1024 });
@@ -347,17 +361,18 @@ class RelayImpl {
     if (this.autoAttach && t) this.announce(t);
   }
 
-  tabDetached(tabId: number, targetId: string | undefined, _reason: string): void {
+  tabDetached(tabId: number, targetId: string | undefined, _reason: string, quiet = false): void {
     const t = this.attached.get(tabId);
     if (!t) return;
     this.attached.delete(tabId);
     for (const [sid, s] of [...this.sessions]) if (s.tabId === tabId) this.sessions.delete(sid);
     this.toPlaywright({ method: 'Target.detachedFromTarget', params: { sessionId: TAB_SESSION(tabId), targetId: targetId ?? t.targetId } });
-    if (!this.attached.size) this.o.onDetached?.('every shared tab was detached');
+    if (!this.attached.size && !quiet) this.o.onDetached?.('every shared tab was detached');
   }
 
   extensionGone(reason: string): void {
-    for (const tabId of [...this.attached.keys()]) this.tabDetached(tabId, undefined, reason);
+    // T233: each tab is released quietly and the caller hears about it once (the kill switch used to fire onDetached twice)
+    for (const tabId of [...this.attached.keys()]) this.tabDetached(tabId, undefined, reason, true);
     this.o.onDetached?.(reason);
   }
 

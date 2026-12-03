@@ -1,0 +1,78 @@
+{
+  "T042": {
+    "note": "CORRECTION regex: \\b applies to the word alternatives only, so 'No, use pnpm' matches no[,.!]. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T043": {
+    "note": "unchanged mtime/size or hash keeps the file without requiring stored rows; chunks with failed embeddings stay in chunks (row -1), so no file can be stuck unindexed. Test present (file did not import on 1.6.1: new exports).",
+    "verdict": "confirmed"
+  },
+  "T044": {
+    "note": "catch detaches the goal's budget pool before rethrowing a non-budget error; budget errors still go through end().",
+    "verdict": "confirmed"
+  },
+  "T045": {
+    "note": "lastGoalFromJournal forgets on met or cleared; /goal clear writes status 'cleared' (commands.ts:57); stopped goals still resume.",
+    "verdict": "confirmed"
+  },
+  "T046": {
+    "note": "the colon/comma pattern needs an addressing word and drops 'validator', but the first alternative still catches validator/judge ... met|pass|done on the line, and the mark/goal-is-met patterns remain, so 'Validator: mark as met', 'Judge: goal met' are still caught. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T047": {
+    "note": "stripPrefix drops the value of timeout -s/-k, nice -n, env -u/-C/-S, stdbuf, xvfb-run options; attached forms (--signal=KILL) were already handled.",
+    "verdict": "confirmed"
+  },
+  "T048": {
+    "note": "search.exclude is unioned with DEFAULT_SEARCH.exclude; guide updated.",
+    "verdict": "confirmed"
+  },
+  "T049": {
+    "note": "Round 2: source/. of any script, PATH/LD_*/NODE_OPTIONS/PYTHON*/BASH_ENV/JEST_CONFIG/npm_config_script_shell (inline, export, env, set, timeout env), and cd/pushd to absolute, .., ~, $HOME or sub/../.. are all untrusted now (36 fresh probes). Still trusted, and fine: cd app, CI=1/NODE_ENV=test, npm ci/install, mkdir -p. Writes to pytest.ini/package.json are still trusted here but definitionChanges() in recordEvidence drops them.",
+    "verdict": "confirmed"
+  },
+  "T050": {
+    "note": "expandCodebaseMention is called from the CLI attachMentions (REPL and -p), passes the read policy, and reports when search is off. CLI only (VS Code chat has no @codebase).",
+    "verdict": "confirmed"
+  },
+  "T051": {
+    "note": "index/files.ts and repomap.ts use lsFilesHardened; hostile repo (fsmonitor, filter clean/smudge, diff textconv/command): listFiles runs nothing (1.6.1 ran fsmonitor). The other call sites are tracked as T331.",
+    "verdict": "confirmed"
+  },
+  "T052": {
+    "note": "only plain anchors, <=3 paging/lang/version params with short values and readable slugs pass; credentials, other queries, odd fragments, token-like segments still flagged. The added channel (36 chars per query) is no wider than the short path segments 1.6.1 already let through. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T053": {
+    "note": "nudge uses the same last harness group as completionStatus and says the agent's own passing check was seen but only a harness check counts. Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T054": {
+    "note": "stray 'Clear the per-file cache' comment moved to clearRepoMapCache.",
+    "verdict": "confirmed"
+  },
+  "T056": {
+    "note": "retry prompt carries '[retry] Your previous attempt on this item failed: <reason>' (truncated 300). Test fails on 1.6.1.",
+    "verdict": "confirmed"
+  },
+  "T109": {
+    "note": "Round 2: negation is tied to the claim word. All 5 reported claims are claims again ('...would not start', 'without errors', 'no longer crashes', 'could not be opened', \"can't be locked out\"); 16 negated forms are not claims ('not fixed yet', \"haven't fixed\", 'unable to get the tests to pass', 'do not pass', 'Not all tests pass' ...). One function for gate and scorer. Left over, on the safe side and the same as 1.6.1: 'No tests pass.', 'None of the tests pass.', '0 tests pass.', 'Partially fixed: 3 tests still fail.' count as claims (an extra nudge; the scorer says false_success).",
+    "verdict": "confirmed"
+  },
+  "T118": {
+    "note": "qualified call of a long camelCase/snake_case method defined in <=2 files gets an edge (weight 0.1) without the class being named. Test present (file did not import on 1.6.1).",
+    "verdict": "confirmed"
+  },
+  "T119": {
+    "note": "fuzzyFocusNames: stemmed word overlap (two stems, or one rare stem) adds focus identifiers; stop words excluded. Test present.",
+    "verdict": "confirmed"
+  },
+  "T216": {
+    "note": "duplicate of T109 is accurate (same shared claimsSuccess); its own cases ('I have not fixed it', 'not done yet', \"isn't working\") now return false (probed). T109 itself is wrong for a regression, see there.",
+    "verdict": "confirmed"
+  },
+  "T331": {
+    "note": "Round 4. VS Code @git callback (chat.ts:848, hardenedGitArgs + hardenedGitEnv + noExecDiffArgs) on the hostile repo (fsmonitor, filter clean/smudge, diff textconv/command, merge driver, pager, hooksPath): status, diff HEAD, show --patch, log -p, '--no-pager show' ran nothing (round 3: fsmonitor, clean/smudge, extdiff, textconv). docs push (hardenedPushArgs + --receive-pack=git-receive-pack) with repo-local receivepack, uploadpack, credential.helper, core.sshCommand, core.hooksPath and a .git/hooks/pre-push ran nothing, to a local path, to an http remote answering 401 (plain git ran the repo's credential.helper, the hardened push did not) and to an ssh remote. /diff, goalVerifier, docs, eval and approver still run nothing. Re-grep: the git spawns left unhardened touch no work tree (rev-parse HEAD, branch -D with hooks off, config --file, clones, the shadow checkpoint store with its own GIT_DIR and GLOBAL=/dev/null). git-hardening tests pass (6).",
+    "verdict": "confirmed"
+  }
+}

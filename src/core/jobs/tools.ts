@@ -81,7 +81,8 @@ export const monitorTool: ToolDef<{ job_id: string; pattern: string; timeout_ms?
     const r = await monitorJob(j, re, { timeoutMs, since: a.since, signal: ctx.signal });
     if (r.matched) return { output: `Matched /${a.pattern}/ in ${j.id}:\n${r.lines.join('\n')}\n[next: ${r.next}]` };
     const tail = readJobLog(j, { tail: 15 }).text.trimEnd();
-    const why = r.reason === 'exited' ? `the job exited (code ${j.exitCode ?? '?'}) before /${a.pattern}/ appeared` : r.reason === 'aborted' ? 'cancelled' : `/${a.pattern}/ did not appear within ${timeoutMs} ms (job still ${j.status})`;
+    const ended = j.status === 'killed' ? 'the job was killed' : j.status === 'failed' ? 'the job failed' : 'the job exited';
+    const why = r.reason === 'exited' || r.reason === 'killed' ? `${ended} (code ${j.exitCode ?? '?'}) before /${a.pattern}/ appeared` : r.reason === 'aborted' ? 'cancelled' : `/${a.pattern}/ did not appear within ${timeoutMs} ms (job still ${j.status})`;
     return { output: `No match: ${why}.\nLast output:\n${tail || '(none)'}\n[next: ${r.next}]` };
   },
 };

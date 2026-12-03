@@ -402,7 +402,8 @@ exports.run = async function () {
     assert(P.posted.some((m) => m.type === 'queued' && m.uid === 'uSecond'), 'the second message was queued');
     assert(chat.agent.queued === 1, 'one prompt in the agent queue');
     await firstDone;
-    const users = chat.agent.messages.filter((m) => m.role === 'user').map(e2eMsgText);
+    // (v1.8: the repo map can arrive late as its own harness message between the user's turns)
+    const users = chat.agent.messages.filter((m) => m.role === 'user').map(e2eMsgText).filter((t) => !t.startsWith('<repo_map'));
     assert(users[0].startsWith('FIRST') && users[1].startsWith('SECOND'), `AC1: order ${JSON.stringify(users)}`);
     const firstEnd = mock.recent.findIndex((b) => lastMsg(b).role === 'tool');
     const secondStart = mock.recent.findIndex((b) => e2eMsgText(lastMsg(b)).startsWith('SECOND'));
@@ -455,6 +456,8 @@ exports.run = async function () {
     const rcMarker = path.join(home, '.rc-was-sourced');
     fs.writeFileSync(path.join(home, '.bashrc'), `export TUG_FAKE_RC_SECRET=sk-from-bashrc-0123456789\ntouch '${rcMarker}'\n`);
     try {
+      const closed = [];
+      const closeSub = vscode.window.onDidCloseTerminal((t) => closed.push([t.name, t.exitStatus]));
       const chat = await freshChat('yolo');
       // review B10: no fixed delay. A first command creates the terminal; wait for ITS shell-integration event (it can
       // take longer than the runner's own wait on a loaded machine, and then that first command ran hidden), then assert.
@@ -472,7 +475,12 @@ exports.run = async function () {
         return;
       }
       const ohTerm = () => vscode.window.terminals.find((t) => t.name.startsWith('Tugline') && t.exitStatus === undefined);
-      await waitFor(() => ohTerm(), 60000, 'the Tugline terminal');
+      // the terminal's closing reason (a shell that exited by itself, or one the extension disposed) for a failure here
+      await waitFor(() => ohTerm(), 60000, 'the Tugline terminal')
+        .catch((e) => {
+          throw new Error(`${e.message}; closed terminals: ${JSON.stringify(closed)}`);
+        })
+        .finally(() => closeSub.dispose());
       if (!ohTerm().shellIntegration)
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => (sub.dispose(), reject(new Error('no shell-integration event for the Tugline terminal in 120 s'))), 120000);
@@ -1108,7 +1116,7 @@ exports.run = async function () {
         mock.set(scriptedReplies({ calls: [tc('bash', { command: 'git status --short' })] }, { calls: [tc('bash', { command: 'find . -name n45-none -exec true {} +' })] }, { calls: [tc('bash', { command: 'rm -rf build-n45' })] }, { content: 'done' }));
         await P.sendPrompt('status then clean');
         const tr = mock.recent.map(toolResults).flat();
-        assert(!asked.some((a) => /git status/.test(a)), `git status ran without asking: ${asked}`);
+        assert(!asked.some((a) => /git status/.test(a)), `git status asked (it should run without asking): ${asked}; policy says ${JSON.stringify(agent.policy.check({ tool: 'bash', kind: 'execute', command: 'git status --short', cwd: ws }))}`);
         assert(asked.some((a) => /rm -rf build-n45/.test(a)), `rm asked: ${asked}`);
         assert(asked.some((a) => /find \. -name n45-none -exec/.test(a)), `find -exec asked (review F1): ${asked}`);
         assert(tr.some((t) => /denied/i.test(t)), 'the denial came back to the model');
@@ -1146,14 +1154,29 @@ exports.run = async function () {
     X.approve = async () => ({ decision: 'allow' });
     const arena = X.arena();
     arena.posted.length = 0;
-    await arena.onMessage({ type: 'start', prompt: 'Fix add() in arena_math.py', models: 'good,other-model', agents: '', check: 'python3 -c "import arena_math; assert arena_math.add(2, 3) == 5"' });
+    const startMsg = { type: 'start', prompt: 'Fix add() in arena_math.py', models: 'good,other-model', agents: '', check: 'python3 -c "import arena_math; assert arena_math.add(2, 3) == 5"' };
+    // v1.8 F017/F028: while the arena is off, a start from the open panel is refused too (one line, nothing runs)
+    const userFile = path.join(home, '.tugline', 'config.json');
+    fs.mkdirSync(path.dirname(userFile), { recursive: true });
+    const priorUser = fs.existsSync(userFile) ? fs.readFileSync(userFile, 'utf8') : undefined;
+    const priorJson = priorUser ? JSON.parse(priorUser) : {};
+    fs.writeFileSync(userFile, JSON.stringify({ ...priorJson, experimental: { ...(priorJson.experimental || {}), arena: false } }, null, 2));
+    await arena.onMessage(startMsg);
+    assert((await arena.running) === undefined && arena.posted.some((m) => m.type === 'error' && /The arena is experimental and off/.test(m.message)), `refused while off: ${JSON.stringify(arena.posted)}`);
+    fs.writeFileSync(userFile, JSON.stringify({ ...priorJson, experimental: { ...(priorJson.experimental || {}), arena: true } }, null, 2));
+    arena.posted.length = 0;
+    await arena.onMessage(startMsg);
     const r = await arena.running;
+    if (priorUser === undefined) fs.rmSync(userFile, { force: true });
+    else fs.writeFileSync(userFile, priorUser);
     assert(r, `arena finished: ${JSON.stringify(arena.posted.filter((m) => m.type === 'error'))}`);
     const streams = arena.posted.filter((m) => m.type === 'stream');
     assert(streams.some((m) => m.label === 'A' && /Reading the file/.test(m.text)) && streams.some((m) => m.label === 'B' && /Writing a note/.test(m.text)), 'both contestants streamed');
     assert(arena.posted.some((m) => m.type === 'status' && m.label === 'A' && /running/.test(m.text)), 'live status');
     const res = arena.posted.find((m) => m.type === 'result');
     assert(res && res.entries.find((e) => e.label === 'A').outcome === 'pass' && res.entries.find((e) => e.label === 'B').outcome === 'fail', `results: ${JSON.stringify(res)}`);
+    // F028: pass rates with 95% Wilson intervals per arm, and the pairwise verdict (1 trial each: not significant)
+    assert(res.arms.find((a) => a.label === 'A').ci === '21%–100%' && res.arms.find((a) => a.label === 'B').ci === '0%–79%' && res.pairs.length === 1 && res.pairs[0].significant === false, `arms: ${JSON.stringify(res.arms)} ${JSON.stringify(res.pairs)}`);
     X.approve = async () => ({ decision: 'allow' });
     await arena.onMessage({ type: 'pick', label: 'A' });
     const picked = arena.posted.find((m) => m.type === 'picked');
@@ -1333,7 +1356,7 @@ exports.run = async function () {
       mock.set(() => ({ content: 'seen' }));
       await P.sendPrompt('what is selected?');
       const sent = userTextsOf(mock.recent.at(-1)).join('\n');
-      assert(/<attached_context source="ide" kind="editor">[\s\S]*active: calc\.py line \d+[\s\S]*selection \(lines 2-3\):\n\s+"""Mean of a list/.test(sent), `IDE context: ${mock.recent.length} request(s); last user texts: ${JSON.stringify(userTextsOf(mock.recent.at(-1)).map((t) => t.slice(0, 80) + ' … ' + t.slice(-300)))}`);
+      assert(/<attached_context source="ide" kind="editor"[^>]*>[\s\S]*active: calc\.py line \d+[\s\S]*selection \(lines 2-3\):\n\s+"""Mean of a list/.test(sent), `IDE context: ${mock.recent.length} request(s); last user texts: ${JSON.stringify(userTextsOf(mock.recent.at(-1)).map((t) => t.slice(0, 80) + ' … ' + t.slice(-300)))}`);
     } finally {
       await cfg.update('ideContext', undefined, vscode.ConfigurationTarget.Global);
     }

@@ -42,7 +42,7 @@ function cleanPrompt(text: string): string {
     .trim();
 }
 
-const CORRECTION = /^(?:no[,.!]|nope|actually|wait|instead|correction|don'?t|do not|stop|not that|rather|i meant|scratch that|undo)\b/i;
+const CORRECTION = /^(?:(?:no|nope|actually|wait|instead|correction|don'?t|do not|stop|not that|rather|i meant|scratch that|undo)\b|no[,.!])/i;
 
 export function briefKind(text: string, first: boolean, steer: boolean): BriefKind {
   if (first) return 'original';

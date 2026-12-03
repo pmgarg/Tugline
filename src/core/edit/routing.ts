@@ -24,7 +24,7 @@ export type ResolvedEditFormat = Exclude<EditFormat, 'auto'>;
 /** Static routing table for `auto`. */
 export function autoEditFormat(model: string): 'replace' | 'apply_patch' {
   const m = model.toLowerCase();
-  if (/gpt-oss|codex|(^|[/:])gpt-/.test(m)) return 'apply_patch';
+  if (/gpt-oss|codex|(^|[/:])gpt-(?!2\b)\d/.test(m)) return 'apply_patch';
   return 'replace';
 }
 

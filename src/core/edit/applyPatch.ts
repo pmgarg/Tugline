@@ -362,7 +362,9 @@ export function applyChunks(original: string, chunks: UpdateChunk[], displayPath
       lineIndex = s.index + 1;
     }
     if (!chunk.oldLines.length) {
-      reps.push([lines.length, 0, [...chunk.newLines]]);
+      // add-only hunk: after its "@@ anchor" line when it has one (T089), else at the end of the file
+      const at = chunk.changeContext !== undefined ? lineIndex : lines.length;
+      reps.push([at, 0, [...chunk.newLines]]);
       continue;
     }
     let pattern = chunk.oldLines;

@@ -47,8 +47,10 @@ export function promptCacheSettings(cfg: HarnessConfig | undefined): Required<Pr
   const c = (cfg?.promptCache ?? {}) as PromptCacheConfig;
   const out = { ...DEFAULT_PROMPT_CACHE };
   for (const k of Object.keys(out) as (keyof PromptCacheConfig)[]) if (c[k] !== undefined && c[k] !== null) (out as any)[k] = c[k];
-  out.idleCompactMs = Math.max(0, Number(out.idleCompactMs) || 0);
-  out.idleCompactAt = Math.min(1, Math.max(0, Number(out.idleCompactAt) || 0));
+  // T101: a non-numeric value falls back to the default (it used to become 0, the most eager setting); an explicit 0 stays 0
+  const num = (v: unknown, dflt: number): number => (typeof v === 'string' && v.trim() === '' ? dflt : Number.isFinite(Number(v)) ? Number(v) : dflt);
+  out.idleCompactMs = Math.max(0, num(out.idleCompactMs, DEFAULT_PROMPT_CACHE.idleCompactMs));
+  out.idleCompactAt = Math.min(1, Math.max(0, num(out.idleCompactAt, DEFAULT_PROMPT_CACHE.idleCompactAt)));
   return out;
 }
 

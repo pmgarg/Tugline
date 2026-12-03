@@ -61,8 +61,11 @@ jobs:
 
       - name: Browser config for replay
         run: |
+          # The sample ends with "Place order" on the bundled local test site (no real payment). Checkout steps stop
+          # for a human by default; only user config can opt in, so a replayed checkout needs allowPayments here.
+          # Leave it out if your recorded runs touch a real shop.
           mkdir -p ~/.tugline
-          echo '{"browser":{"enabled":true},"web":{"allowHosts":["127.0.0.1","localhost"]}}' > ~/.tugline/config.json
+          echo '{"browser":{"enabled":true,"allowPayments":true},"web":{"allowHosts":["127.0.0.1","localhost"]}}' > ~/.tugline/config.json
 
       - name: Start the site under test
         run: |

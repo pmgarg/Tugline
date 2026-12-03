@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Agent } from '../src/core/agent/agent.js';
 import { getSlashCommand } from '../src/core/commands.js';
@@ -232,4 +233,96 @@ test('C1: /undo is implemented on checkpoints and also reverts shell changes', a
   assert.equal(read(ws, 'a.txt'), 'alpha\n');
   assert.equal(read(ws, 'b.txt'), 'beta\n', 'in-place shell change reverted (the v0.1 undo could not)');
   assert.equal(fs.existsSync(path.join(ws, 'c.txt')), false);
+});
+
+// ---- memory-area review fixes: retention (T164), locale (T165), /clear guard (T166), per-session disable (T167)
+
+for (const backend of ['git', 'copy'] as const) {
+  test(`T164 (${backend}): old checkpoints are pruned by count and age, kept ones still restore, and the store shrinks`, async () => {
+    const ws = tmpWorkspace({ 'a.txt': 'v0\n' });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-cp-prune-'));
+    const m = new CheckpointManager(ws, home, { ...DEFAULT_CHECKPOINTS, backend, retainCount: 3, retainDays: 0 });
+    const ids: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      fs.writeFileSync(path.join(ws, 'a.txt'), `v${i}\n${'x'.repeat(2000 * i)}\n`);
+      ids.push((await m.snapshot({ label: `s${i}`, kind: 'turn', sessionId: 's' }))!.id);
+    }
+    assert.equal((await m.list(50)).length, 6);
+    const r = await m.prune(true);
+    assert.deepEqual(r, { removed: 3, kept: 3 });
+    const left = await m.list(50);
+    assert.deepEqual(left.map((c) => c.label), ['s6', 's5', 's4']);
+    // a kept checkpoint still restores
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'changed\n');
+    await m.restore(ids[3]!, { files: true });
+    assert.match(fs.readFileSync(path.join(ws, 'a.txt'), 'utf8'), /^v4\n/);
+    if (backend === 'git') {
+      const gitDir = path.join(m.storeDir, '.git');
+      const has = (id: string) => {
+        try {
+          execFileSync('git', ['--git-dir', gitDir, 'cat-file', '-e', `${id}^{commit}`], { stdio: 'ignore' });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.equal(has(ids[0]!), false, 'the oldest commit object was collected');
+      assert.equal(has(ids[5]!), true);
+    } else {
+      assert.equal(fs.readdirSync(path.join(m.storeDir, 'copy', 'manifests')).length, 4, 'three kept manifests plus the pre-restore one');
+    }
+  });
+}
+
+test('T164: age-based retention keeps only checkpoints newer than retainDays', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'v0\n' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-cp-age-'));
+  const m = new CheckpointManager(ws, home, { ...DEFAULT_CHECKPOINTS, backend: 'copy', retainCount: 0, retainDays: 1 });
+  for (let i = 1; i <= 3; i++) {
+    fs.writeFileSync(path.join(ws, 'a.txt'), `v${i}\n`);
+    await m.snapshot({ label: `s${i}`, kind: 'turn' });
+  }
+  const b = await m.backend();
+  const r = await b.prune!({ retainCount: 0, retainDays: 1, gc: false }, Date.now() + 3 * 86_400_000);
+  assert.equal(r.kept, 1, 'everything is older than a day; the newest one is always kept');
+});
+
+test('T165: git is run with a fixed C locale (its warnings are parsed)', async () => {
+  const { ShadowGitBackend } = await import('../src/core/checkpoint/shadow.js');
+  const b = new ShadowGitBackend('/tmp', '/tmp/x', 1000) as any;
+  const saved = process.env.LC_ALL;
+  process.env.LC_ALL = 'de_DE.UTF-8';
+  try {
+    const env = b.env();
+    assert.equal(env.LC_ALL, 'C');
+    assert.equal(env.LANGUAGE, 'C');
+  } finally {
+    if (saved === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = saved;
+  }
+});
+
+test('T166: /clear moves the chat-rewind guard (a pre-clear checkpoint no longer truncates the new conversation)', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'alpha\n', 'b.txt': 'beta\n' });
+  const { agent } = await editingRun(ws);
+  const m = checkpointsFor(agent.config, ws);
+  const t2 = (await m.turns(agent.sessionId)).find((c) => c.turn === 2)!;
+  agent.clear();
+  const before = agent.messages.length;
+  const out = await slash('rewind', agent, `${t2.id} chat`);
+  assert.match(out, /conversation not changed: the conversation was compacted or reloaded/);
+  assert.equal(agent.messages.length, before);
+});
+
+test('T167: three snapshot failures turn checkpoints off for that session only, not for the whole process', async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'alpha\n', 'b.txt': 'beta\n' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-cp-fail-'));
+  const m = checkpointsFor({ homeDir: home } as any, ws);
+  (m as any).backendP = Promise.resolve({ kind: 'copy', snapshot: async () => { throw new Error('disk full'); }, list: async () => [], diff: async () => ({ files: [] }), restoreFiles: async () => ({ restored: [], removed: [] }) });
+  const r1 = await editingRun(ws, { homeDir: home });
+  assert.ok(m.disabledSessions.has(r1.agent.sessionId), 'first session is disabled');
+  assert.equal(m.disabledReason, undefined, 'the manager itself stays usable');
+  const r2 = await editingRun(ws, { homeDir: home });
+  assert.ok(m.disabledSessions.has(r2.agent.sessionId), 'a second session tried again and was disabled on its own failures');
+  assert.equal(m.disabledSessions.size, 2);
 });

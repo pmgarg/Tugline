@@ -19,6 +19,7 @@
 import * as vscode from 'vscode';
 import fs from 'node:fs';
 import type { ChatViewProvider } from './chat.js';
+import { makeNonce } from './webviewHtml.js';
 import { PlaywrightBrowserDriver } from '../../src/core/automation/browser/driver.js';
 import { browserConfig } from '../../src/core/automation/browser/config.js';
 import { assertPublicUrl } from '../../src/core/tools/web.js';
@@ -159,7 +160,7 @@ export class PreviewPanel implements vscode.Disposable {
       return;
     }
     this.panel = vscode.window.createWebviewPanel('tugline.preview', 'Tugline Preview', { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, { enableScripts: true, retainContextWhenHidden: true });
-    const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const nonce = makeNonce();
     this.panel.webview.html = previewHtml(nonce, this.panel.webview.cspSource);
     this.panel.webview.onDidReceiveMessage((m) => void this.onMessage(m).catch((e) => this.fail((e as Error).message)));
     this.panel.onDidChangeViewState(() => (this.panel?.visible ? this.startFrames() : this.stopFrames()));
@@ -279,7 +280,7 @@ export class PreviewPanel implements vscode.Disposable {
 
 function previewHtml(nonce: string, csp: string): string {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: ${csp}; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: ${csp}; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';">
 <style nonce="${nonce}">
 body{margin:0;font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background)}
 .bar{display:flex;gap:6px;padding:6px;align-items:center;border-bottom:1px solid var(--vscode-panel-border)}

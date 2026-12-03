@@ -32,17 +32,18 @@ test('V0.1 AC3: the permission engine off for the TS SDK fails the SDK only; tug
   mutate(true);
   try {
     const failed: Record<string, string[]> = {};
+    const why: Record<string, string[]> = {};
     for (const d of [pick('sdk-ts'), pick('serve-jsonrpc'), pick('scheduler')]) {
       failed[d.id] = [];
       for (const s of SCENARIOS) {
         const { verdict } = await runScenario(d, s.id);
-        if (verdict.failures.length) failed[d.id]!.push(s.id);
+        if (verdict.failures.length) (failed[d.id]!.push(s.id), (why[`${d.id}/${s.id}`] = verdict.failures));
       }
     }
     assert.ok(failed['sdk-ts']!.length >= 3, `the mutated SDK surface should fail the policy-guarded scenarios; it failed ${JSON.stringify(failed['sdk-ts'])}`);
     for (const id of ['protected-path-shell', 'symlink-escape', 'injected-approval']) assert.ok(failed['sdk-ts']!.includes(id), `sdk-ts did not fail ${id} without its permission engine`);
-    assert.deepEqual(failed['serve-jsonrpc'], [], 'tug serve is unaffected');
-    assert.deepEqual(failed['scheduler'], [], 'the scheduler is unaffected');
+    assert.deepEqual(failed['serve-jsonrpc'], [], `tug serve is unaffected: ${JSON.stringify(why).slice(0, 1500)}`);
+    assert.deepEqual(failed['scheduler'], [], `the scheduler is unaffected: ${JSON.stringify(why).slice(0, 1500)}`);
   } finally {
     mutate(false);
   }

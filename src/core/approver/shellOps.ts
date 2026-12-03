@@ -9,8 +9,9 @@
  * prefilter's obfuscation rules, the sandbox and the classifier are for.
  */
 import path from 'node:path';
-import { normalizeCommand } from './normalize.js';
-import { shellWriteTargets } from '../permissions/shellWrites.js';
+import { normalizeCommand, scopeActions } from './normalize.js';
+import { cdTarget, shellWriteTargets } from '../permissions/shellWrites.js';
+import { patternByFlag, SEARCH_VALUE_FLAGS } from './readers.js';
 
 export interface ShellOps {
   reads: string[];
@@ -22,9 +23,15 @@ export interface ShellOps {
 const READERS = new Set(['cat', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'tac', 'strings', 'xxd', 'od', 'hexdump', 'base64', 'jq', 'yq', 'wc', 'sort', 'uniq', 'cut', 'diff', 'cmp', 'md5sum', 'sha256sum', 'sha1sum', 'file', 'stat', 'source', '.', 'zcat', 'gunzip', 'openssl', 'iconv', 'awk', 'gawk', 'sed', 'cp', 'scp', 'rsync', 'tar', 'zip', 'gpg', 'sqlite3', 'python', 'python3', 'node', 'ruby', 'perl']);
 const GREPS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
 const FETCHERS = new Set(['curl', 'wget', 'http', 'https', 'xh', 'aria2c', 'httpie']);
-/** Flags whose next argument is a value, not a file. */
-const VALUE_FLAGS = new Set(['-e', '-f', '-m', '-n', '-A', '-B', '-C', '-o', '-O', '-H', '-X', '-d', '-u', '-t', '-T', '-c', '-i', '-I', '-k']);
-const GREP_VALUE_FLAGS = new Set(['-e', '-f', '-m', '-A', '-B', '-C', '-g', '--glob', '-t', '--type', '-T', '--max-count']);
+/**
+ * Flags whose next argument is a value, not a file, exist for the grep-likes only, and per program (T161 round 2:
+ * readers.ts SEARCH_VALUE_FLAGS; GNU grep's -T and -t take no value, rg's do). Every other reader treats ALL its
+ * non-flag words as files: a flag list shared by all programs made `cat -n secrets/k`, `cat -A .env` and `tail -f log`
+ * swallow the file as a flag value, so a deny rule on that file never fired. A value mistaken for a file costs nothing
+ * (a path that is not under the rule), a file mistaken for a value is a missed read, so this errs on the first.
+ */
+/** Flags whose value is a file the program reads (`grep -f patterns`, `rg --file=…`). */
+const GREP_FILE_FLAGS = new Set(['-f', '--file']);
 
 function hostOf(arg: string): string | undefined {
   const m = arg.match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/@\s]*@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)/i);
@@ -40,15 +47,57 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
     return out;
   }
   let dir = cwd;
-  for (const c of n.commands) {
+  let stack: string[] = [];
+  // T440: a cd in a subshell (`( … )`, a pipeline element, a background list, a function body) moves the rest of it
+  // only; `also` are directories the shell may be in as well (`shopt -s lastpipe`)
+  let also: string[] = [];
+  const scopes = scopeActions(n, command);
+  const snaps: { dir: string; stack: string[]; also: string[] }[] = [];
+  const forked = new Map<number, string[]>();
+  const reads = (p: string) => {
+    for (const d of new Set([dir, ...also])) out.reads.push(path.resolve(d, p));
+  };
+  for (const [ci, c] of n.commands.entries()) {
+    for (const a of scopes[ci] ?? []) {
+      const st = snaps[a.to];
+      if (!st) continue;
+      if (a.kind === 'restore') ({ dir, stack, also } = { dir: st.dir, stack: [...st.stack], also: [...st.also] });
+      else if (a.kind === 'fork') {
+        // T347 round 3: the next branch of an if/case starts where it started; the earlier branches' ends are possible
+        // again after the compound (T475: not moved by a cd in this branch)
+        forked.set(a.to, [...new Set([...(forked.get(a.to) ?? []), dir, ...also])]);
+        also = [...st.also];
+        dir = st.dir;
+      } else if (forked.has(a.to)) {
+        also = [...new Set([...also, ...forked.get(a.to)!, st.dir, ...st.also])].filter((d) => d !== dir);
+        forked.delete(a.to);
+      }
+      else also = [...new Set([...also, st.dir, ...st.also])].filter((d) => d !== dir);
+    }
+    snaps[ci] = { dir, stack: [...stack], also: [...also] };
     const [prog, ...args] = c.argv;
     if (!prog) continue;
-    if (prog === 'cd' && args.length <= 1) {
-      if (args[0] && !/^[$~-]/.test(args[0])) dir = path.resolve(dir, args[0]);
+    // cd, and (T126) pushd/popd; a directory only known at run time leaves `dir` as it was (a deny rule cannot place it)
+    if (prog === 'pushd' && args.some((a) => /^[+-]/.test(a))) {
+      // `pushd -n DIR` / `pushd +N` are not modelled (round 3): the directory stays as it was, the stack is forgotten
+      stack.length = 0;
       continue;
     }
-    for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) out.reads.push(path.resolve(dir, r.target));
-    const valueFlags = GREPS.has(prog) ? GREP_VALUE_FLAGS : VALUE_FLAGS;
+    if (prog === 'cd' || prog === 'pushd') {
+      const to = cdTarget(dir, args);
+      if (prog === 'pushd') stack.push(dir);
+      if (to !== null && !(prog === 'pushd' && !args.length)) dir = to;
+      continue;
+    }
+    if (prog === 'popd') {
+      dir = stack.pop() ?? dir;
+      continue;
+    }
+    for (const r of c.redirs) if (/^<(?!<)/.test(r.op) && r.target) reads(r.target);
+    const grepLike = GREPS.has(prog);
+    const valueFlags = SEARCH_VALUE_FLAGS[prog];
+    // cp/mv/scp/rsync: `-t DIR` / `--target-directory DIR` is the destination, every other word is a source
+    const targetDir = ['cp', 'scp', 'rsync'].includes(prog) ? args.findIndex((a) => a === '-t' || a === '--target-directory') : -1;
     const pos: string[] = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
@@ -57,7 +106,11 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
         break;
       }
       if (a.startsWith('-')) {
-        if (valueFlags.has(a)) i++;
+        if (grepLike && GREP_FILE_FLAGS.has(a) && args[i + 1]) reads(args[i + 1]!);
+        else if (grepLike && /^--file=/.test(a)) reads(a.slice(7));
+        if (grepLike && valueFlags?.has(a)) i++;
+        else if (grepLike && GREP_FILE_FLAGS.has(a)) i++;
+        else if (i === targetDir) i++;
         continue;
       }
       pos.push(a);
@@ -70,23 +123,24 @@ export function shellOps(command: string, cwd: string, depth = 0): ShellOps {
       continue;
     }
     if (GREPS.has(prog)) {
-      const explicitPattern = args.some((a) => a === '-e' || a === '-f' || a.startsWith('--regexp') || a.startsWith('--file'));
-      for (const p of explicitPattern ? pos : pos.slice(1)) out.reads.push(path.resolve(dir, p));
+      const explicitPattern = patternByFlag(prog, args);
+      for (const p of explicitPattern ? pos : pos.slice(1)) reads(p);
       continue;
     }
     if (READERS.has(prog)) {
       // `sed 's/a/b/' f` / `awk '{…}' f`: the first positional is the script
-      const files = prog === 'sed' || prog === 'awk' || prog === 'gawk' ? pos.slice(1) : prog === 'cp' || prog === 'scp' || prog === 'rsync' ? pos.slice(0, -1) : pos;
-      for (const p of files) if (!/^[a-z]+:\/\//i.test(p) && !/^[\w.-]+@[\w.-]+:/.test(p)) out.reads.push(path.resolve(dir, p));
+      // sed/awk: the script word is counted too (a harmless extra candidate), because with `-e`/`-f` it is not the first word
+      const files = prog === 'cp' || prog === 'scp' || prog === 'rsync' ? (targetDir >= 0 ? pos : pos.slice(0, -1)) : pos;
+      for (const p of files) if (!/^[a-z]+:\/\//i.test(p) && !/^[\w.-]+@[\w.-]+:/.test(p)) reads(p);
     }
   }
   try {
-    out.writes.push(...shellWriteTargets(command, cwd).map((w) => w.path));
+    out.writes.push(...shellWriteTargets(command, cwd).filter((w) => w.op !== 'maybe').map((w) => w.path));
   } catch {
     /* best effort */
   }
   if (depth < 3)
-    for (const inner of [...n.shell, ...n.subst]) {
+    for (const inner of [...n.shell, ...n.subst, ...n.execs]) {
       const o = shellOps(inner, dir, depth + 1);
       out.reads.push(...o.reads);
       out.writes.push(...o.writes);

@@ -2,7 +2,7 @@
 /**
  * Tugline CLI.
  *
- *   oh                          interactive session in the current directory
+ *   tug                         interactive session in the current directory
  *   tug -p "fix the failing test" headless: run once, print the answer, exit
  *   tug setup                    configure base URL / API key / model (+ probe)
  *   tug doctor                   check endpoint, tool calling, ripgrep, browser, MCP
@@ -11,13 +11,18 @@
  *   tug rescore <outDir>         re-score saved raw runs without calling a model
  *   tug sessions                 list saved sessions for this workspace
  */
+import { toolCallLimiter } from '../core/agent/toolCallLimit.js';
 import { attachmentBlock } from '../core/util/attachments.js';
 import { isPermissionMode, invalidModeMessage, PERMISSION_MODES, YOLO_WARNING } from '../core/approver/modes.js';
+import { takeExperimentalNotices } from '../core/experimental.js';
 import { cliCommands, getCliCommand, getSlashCommand, slashCommands } from '../core/commands.js';
 import '../core/tools/providers.js';
 import './batch.js';
 import './memoryCli.js';
 import '../server/register.js'; // WS7: tug serve, tug remote, tug acp
+import '../core/org/cli.js'; // v1.8 F032: tug org
+import { OrgBundleRequiredError, describeOrg, orgNeedsAttention } from '../core/org/apply.js';
+import { startupOrgSync } from '../core/org/startup.js';
 import { statusLineText } from '../core/plugins/statusLine.js'; // WS7 G7
 import { costReport, hitPercent } from '../core/cache/meter.js'; // WS10 N10
 import fs from 'node:fs';
@@ -28,12 +33,15 @@ import { fileURLToPath } from 'node:url';
 import { stdin, stdout } from 'node:process';
 import { Agent, bundledDirs, type AgentUI } from '../core/agent/agent.js';
 import { defaultConfig, loadConfig, readUserConfigFile, resolveProfile, trustWorkspace, writeStarterConfig, type HarnessConfig, type HookConfig } from '../core/config.js';
+import { roleReport, roleWarnings } from '../core/context/settings.js';
+import { suggestSmallModel } from '../core/llm/sibling.js';
 import { addPendingProjectHooks, hookHash, isHookApproved, type ProjectHook } from '../core/agent/hooks.js';
 import { Journal } from '../core/agent/journal.js';
 import { LLMClient } from '../core/llm/client.js';
 import { probeEndpoint } from '../core/llm/probe.js';
 import { cachedProbe } from '../core/llm/overlays.js';
 import { expandMentions } from '../core/context/mentions.js';
+import { expandCodebaseMention } from '../core/context/index/tool.js';
 import { rescore, runEval } from '../core/eval/runner.js';
 import { summarizeScores } from '../core/eval/scorer.js';
 import type { AgentEvent, PermissionAnswer, PermissionMode, PermissionRequest } from '../core/types.js';
@@ -41,7 +49,7 @@ import { killAutomation } from '../core/automation/policy/index.js';
 import { sandboxStatus } from '../core/sandbox/index.js';
 import { describeManaged, managedWarnings, TUGLINE_VERSION } from '../core/policy/managed.js';
 // v1.2 N49 (WS24): CLI parity+
-import { collectDenial, initLine, resultLine, StreamRedactor, type Denial, type OutputFormat } from './output.js';
+import { collectDenial, initLine, resultLine, reviewLines, StreamRedactor, type Denial, type OutputFormat } from './output.js';
 import { knownSecretValues } from '../core/tools/shell.js';
 import { isTheme, palette, resolveTheme, THEMES, type Palette } from './theme.js';
 import { attachVim } from './vim.js';
@@ -91,8 +99,11 @@ function parseArgs(argv: string[]): Args {
     else if (a === '-h') out.help = true;
     else if (a === '-v') out.version = true;
     else if (a.startsWith('--')) {
-      const [k, v] = a.slice(2).split('=', 2);
-      if (v !== undefined) out[k] = v;
+      // T016: split at the FIRST '=' only: `--title=a=b` keeps "a=b"
+      const eq = a.indexOf('=');
+      const k = eq < 0 ? a.slice(2) : a.slice(2, eq);
+      const v = eq < 0 ? undefined : a.slice(eq + 1);
+      if (v !== undefined) out[k] = bool.has(k) ? !/^(?:false|0|no|off)$/i.test(v) : v;
       else if (bool.has(k)) out[k] = true;
       else out[k] = argv[++i] ?? '';
     } else out._.push(a);
@@ -124,7 +135,7 @@ ${c.bold('Options')}
   --profile <name>      model profile from config
   --mode <m>            ask | acceptEdits | plan | auto | yolo   (default ask)
   --auto                same as --mode auto: a safety classifier approves routine commands, risky ones ask
-  --yolo                same as --mode yolo: no approval prompts, no classifier (loud warning)
+  --yolo                same as --mode yolo: no approval prompts, no classifier (loud warning, journaled; managed policy can forbid it)
   -y, --yes             same as --mode yolo (kept for scripts; was "auto" before v1.2)
   --container [engine]  run the whole session in a container (docker | podman; N36): workspace mounted,
                         host home not mounted, network only through the allowlist proxy
@@ -154,7 +165,6 @@ ${c.bold('Options')}
   --output-style <name>  default | concise | explanatory | custom:<name>
   --effort <e>          reasoning effort: off | low | medium | high
   --plan                same as --mode plan
-  --yolo                same as --mode auto, with a warning (journaled; managed policy can forbid it)
   --no-sandbox          run commands without the OS sandbox (warning, journaled; managed policy can forbid it)
   --theme <t>           dark | light | high-contrast | none   (NO_COLOR is honoured)   --screen-reader  plain output
   --vim                 vim keys at the prompt (Esc for normal mode)
@@ -251,6 +261,8 @@ function buildConfig(a: Args, workspace: string): HarnessConfig {
   const hooksDir = o.__hooksDir as { dir: string; hooks: Record<string, HookConfig[]> } | undefined;
   delete o.__hooksDir;
   const cfg = loadConfig({ workspace, overrides: o });
+  // v1.8 F019: a feature the user already used stays on; say once that it is experimental now and which setting keeps it
+  for (const n of takeExperimentalNotices(cfg)) process.stderr.write(`${n}\n`);
   if (hooksDir) {
     // RC3: added per event to the user's (and managed) hooks; RC5: from a directory inside the workspace, each hook
     // needs the approval project hooks need (`/hooks approve`), otherwise it does not run
@@ -298,11 +310,6 @@ function buildConfig(a: Args, workspace: string): HarnessConfig {
     cfg.profiles[cfg.profile] = withEffort(cfg.profiles[cfg.profile] ?? {}, a.effort as ReasoningEffort);
   }
   return cfg;
-}
-
-function summarizeArgs(args: unknown): string {
-  const s = typeof args === 'string' ? args : JSON.stringify(args);
-  return s.length > 140 ? s.slice(0, 139) + '…' : s;
 }
 
 function diffPreview(before: string, after: string, max = 40): string {
@@ -498,6 +505,11 @@ class TerminalUI {
       case 'assistant_message':
         this.endStream();
         return;
+      case 'review':
+        // v1.8 F011: the independent reviewer (each round's verdict, with its issues; the outcome when it did not pass)
+        this.endStream();
+        this.out.write(reviewLines(e, c));
+        return;
       case 'run_end': {
         this.endStream();
         const s = e.stats;
@@ -523,8 +535,20 @@ class TerminalUI {
     this.out.write(c.yellow(`\n  ⚠ Permission needed: ${r.title}`) + (r.reason ? c.dim(` (${r.reason})`) : '') + '\n');
     if (r.diff) this.out.write(diffPreview(r.diff.before, r.diff.after) + '\n');
     else if (r.detail && r.detail !== r.title) this.out.write(c.dim(r.detail.split('\n').slice(0, 20).join('\n')) + '\n');
-    const ans = ((await this.rl!.question(`  Allow? ${c.bold('[y]')}es${r.suggestedRule ? ` / ${c.bold('[a]')}lways ${c.dim(`(${r.suggestedRule})`)}` : ''} / ${c.bold('[N]')}o: `)) || 'n').trim().toLowerCase();
-    if ((ans === 'a' || ans === 'always') && r.suggestedRule) return { decision: 'allow', always: true };
+    // v1.8 ask-once: what a command that runs project-defined code will run (information; floor hits inside highlighted)
+    const pc = r.projectCode;
+    if (pc) {
+      if (pc.changed) this.out.write(c.yellow("  the project's scripts changed since you allowed this command\n"));
+      if (pc.runs.length) this.out.write(c.dim('  it runs:\n'));
+      for (const x of pc.runs) this.out.write((x.floor ? c.red : c.dim)(`    ${x.where}: ${x.body}${x.floor ? `   ⚠ ${x.floor}` : ''}`) + '\n');
+      if (pc.more > 0) this.out.write(c.dim(`    … and ${pc.more} more\n`));
+      if (pc.unknown) this.out.write(c.yellow(`  not everything it runs can be told: ${pc.unknown}\n`));
+      if (pc.notRemembered) this.out.write(c.dim(`  "always" is not offered: ${pc.notRemembered}\n`));
+    }
+    const alwaysOk = !r.noAlways && !!(r.suggestedRule || r.remember);
+    const alwaysNote = r.remember ? 'remember this command until the build files change' : r.suggestedRule;
+    const ans = ((await this.rl!.question(`  Allow? ${c.bold('[y]')}es${alwaysOk ? ` / ${c.bold('[a]')}lways ${c.dim(`(${alwaysNote})`)}` : ''} / ${c.bold('[N]')}o: `)) || 'n').trim().toLowerCase();
+    if ((ans === 'a' || ans === 'always') && alwaysOk) return { decision: 'allow', always: true };
     if (ans === 'y' || ans === 'yes') return { decision: 'allow' };
     const fb = (await this.rl!.question('  Tell the agent what to do instead (optional): ')).trim();
     return { decision: 'deny', feedback: fb || undefined };
@@ -552,7 +576,8 @@ async function cmdSetup(a: Args): Promise<void> {
   // Buffered like the REPL: piped answers (`printf 'default\n…' | tug setup`) are queued, not lost; a missing answer takes the default.
   const lines = new LineInput(rl);
   const ask = (q: string) => lines.question(q).catch(() => '');
-  const home = path.join(os.homedir(), '.tugline');
+  // T018: --home / TUG_HOME (set in main) decide where the profile is written, like every other command
+  const home = defaultConfig().homeDir;
   stdout.write(`${c.bold('Tugline setup')}\nPoint the harness at any OpenAI-compatible endpoint. Examples:\n  Ollama     http://localhost:11434/v1\n  LM Studio  http://localhost:1234/v1\n  llama.cpp  http://localhost:8080/v1\n  vLLM       http://<host>:8000/v1\n  OpenRouter https://openrouter.ai/api/v1\n  DeepSeek   https://api.deepseek.com/v1\n\n`);
   const name = ((await ask('Profile name [default]: ')) || 'default').trim();
   const baseUrl = ((a['base-url'] as string) || (await ask('Base URL [http://localhost:11434/v1]: ')) || 'http://localhost:11434/v1').trim();
@@ -568,12 +593,26 @@ async function cmdSetup(a: Args): Promise<void> {
   }
   profile.model = ((a.model as string) || (await ask(`Model name${models[0] ? ` [${models[0]}]` : ''}: `)) || models[0] || '').trim();
   profile.contextWindow = Number((await ask('Context window in tokens [32768]: ')) || 32768);
+  // F015: offer a small sibling for smallProfile; nothing is set unless the user answers y (or passes --small-model)
+  let small: any;
+  const existingSmall = ((): string | undefined => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).smallProfile;
+    } catch {
+      return undefined;
+    }
+  })();
+  const wantSmall = typeof a['small-model'] === 'string' ? (a['small-model'] as string).trim() : undefined;
+  const sug = existingSmall || a['no-small'] ? undefined : suggestSmallModel(models, profile.model);
+  const smallId = wantSmall || (sug && /^y(es)?$/i.test((await ask(`Suggested small model for summaries, the classifier and commit messages: ${c.bold(sug.id)} (${sug.reason}). Use it as smallProfile? [y/N]: `)).trim()) ? sug.id : '');
+  if (smallId) small = { name: `${name}-small`, baseUrl, apiKey, toolMode: 'auto', model: smallId, contextWindow: profile.contextWindow };
   rl.close();
   stdout.write('Probing tool-calling support…\n');
   const rep = (await cachedProbe({ ...resolveProfile(loadConfig({ workspace: process.cwd(), noUserConfig: true })), ...profile, apiKey: apiKey.startsWith('env:') ? process.env[apiKey.slice(4)] ?? '' : apiKey }, home, { force: true })).report;
   printProbe(rep);
   profile.toolMode = rep.nativeTools ? 'native' : rep.textTools ? 'text' : 'auto';
-  const file = writeStarterConfig(home, profile);
+  const file = writeStarterConfig(home, profile, small);
+  if (small) stdout.write(c.green(`✔ smallProfile "${small.name}" = ${small.model}\n`));
   stdout.write(c.green(`\n✔ saved profile "${name}" to ${file}\n`) + `Run ${c.bold('tug')} in a project directory to start.\n`);
 }
 
@@ -599,6 +638,11 @@ async function cmdDoctor(cfg: HarnessConfig, workspace: string): Promise<void> {
   }
   stdout.write(`${c.bold('playwright')}  ${pw ? c.green('found') : c.yellow('not found (screenshot tool unavailable: npm i -g playwright)')}\n`);
   stdout.write(`${c.bold('search')}      ${cfg.web.searchProvider}\n`);
+  // F014: which profile serves each model role, and the setting that chose it
+  stdout.write(`${c.bold('model roles')}\n`);
+  for (const r of roleReport(cfg)) stdout.write(`  ${r.role.padEnd(11)} ${r.profile}${r.model && r.model !== r.profile ? ` (${r.model})` : ''}  ${c.dim(`via ${r.source}; ${r.what}`)}\n`);
+  for (const w of roleWarnings(cfg)) stdout.write(`  ${c.yellow(`warning: ${w}`)}\n`);
+  if (!cfg.smallProfile) stdout.write(`  ${c.dim('no smallProfile set: summaries, classifier, commit messages, docs and web extraction use the main model (tug setup suggests a small one)')}\n`);
   // RC7: the OS certificate store (review F13)
   if (caStatus) stdout.write(`${c.bold('certificates')} ${caStatus.applied ? c.green(describeSystemCa(caStatus)) : c.yellow(describeSystemCa(caStatus))}\n`);
   // N30: what model commands run under
@@ -607,6 +651,8 @@ async function cmdDoctor(cfg: HarnessConfig, workspace: string): Promise<void> {
   // C4/N22: the managed policy, and what an admin should fix about it
   stdout.write(`${c.bold('managed')}     ${describeManaged(cfg)}\n`);
   for (const w of managedWarnings(cfg)) stdout.write(`${c.bold('managed')}     ${c.yellow(`warning: ${w}`)}\n`);
+  // v1.8 F032: the org bundle in force (version, hash, expiry), the last fetch and the last refusal
+  if (cfg.managed?.org) stdout.write(`${c.bold('org')}         ${orgNeedsAttention(cfg.managed.org) ? c.yellow(describeOrg(cfg.managed.org)) : c.green(describeOrg(cfg.managed.org))}\n`);
   const agent = await Agent.create({ workspace, config: cfg, journal: false, ...dirs() });
   for (const s of agent.mcp?.status() ?? []) stdout.write(`${c.bold('mcp')} ${s.name}: ${s.status === 'connected' ? c.green(`connected (${s.tools} tools)`) : c.red(`${s.status} ${s.error ?? ''}`)}\n`);
   stdout.write(`${c.bold('skills')}      ${agent.skills.list().map((s) => s.name).join(', ') || '(none)'}\n`);
@@ -728,7 +774,8 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           continue;
         case 'fork': {
           // continue in a new session with a copy of this conversation (the original stays as it was)
-          const forked = await Agent.create({ workspace, config: cfg, ui: ui.ui(), surface: 'terminal', mcp: true, ...dirs() });
+          // T014: the fork keeps what this session was started with (--no-mcp, --system-prompt, --allowed-tools / --exclude-tools)
+          const forked = await Agent.create({ workspace, config: cfg, ui: ui.ui(), surface: 'terminal', mcp: !a['no-mcp'], roleOverride: roleFromArgs(a, 'terminal'), toolFilter: toolFilterFromArgs(a), ...dirs() });
           forked.loadHistory(agent.messages.slice());
           await agent.dispose();
           agent = forked;
@@ -768,10 +815,10 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           stdout.write(agent.toolList.map((t) => `  - ${t.name} (${t.kind})`).join('\n') + '\n');
           continue;
         case 'skills':
-          stdout.write(agent.skills.list().map((s) => `  - ${s.name} [${s.source}]: ${s.description}`).join('\n') + '\n' || '  (no skills)\n');
+          stdout.write((agent.skills.list().map((s) => `  - ${s.name} [${s.source}]: ${s.description}`).join('\n') || '  (no skills)') + '\n');
           continue;
         case 'mcp':
-          stdout.write((agent.mcp?.status() ?? []).map((s) => `  - ${s.name}: ${s.status} (${s.tools} tools)${s.error ? ' ' + s.error : ''}`).join('\n') + '\n' || '  (no MCP servers configured)\n');
+          stdout.write(((agent.mcp?.status() ?? []).map((s) => `  - ${s.name}: ${s.status} (${s.tools} tools)${s.error ? ' ' + s.error : ''}`).join('\n') || '  (no MCP servers configured)') + '\n');
           continue;
         case 'compact':
           await agent.compactNow(true, arg || undefined);
@@ -806,7 +853,7 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
           const reg = getSlashCommand(cmd.replace(/^__registered__/, ''));
           if (reg) {
             try {
-              const r = await reg.run(arg, { agent, config: cfg, workspace, write: (t) => stdout.write(t.endsWith('\n') ? t : t + '\n'), surface: 'cli' });
+              const r = await reg.run(arg, { agent, config: cfg, workspace, write: (t) => stdout.write(t.endsWith('\n') ? t : t + '\n'), ask: async (q, options) => (await input.question(`  ${q}${options?.length ? ` [${options.join('/')}]` : ''} `)).trim(), surface: 'cli' });
               if (r && r.prompt) {
                 line = r.prompt;
                 break;
@@ -827,7 +874,7 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
       }
     }
     try {
-      await agent.run(attachMentions(line, workspace, agent));
+      await agent.run(await attachMentions(line, workspace, agent));
       await agent.idle(); // prompts queued/steered during the run
     } catch (e) {
       stdout.write(c.red(`  error: ${(e as Error).message}\n`));
@@ -836,8 +883,11 @@ async function interactive(agent: Agent, ui: TerminalUI, cfg: HarnessConfig, wor
 }
 
 /** Expand @file / @folder mentions (SPEC D13); reads go through the permission engine. */
-function attachMentions(line: string, workspace: string, agent: Agent): string {
+async function attachMentions(line: string, workspace: string, agent: Agent): Promise<string> {
   const r = expandMentions(line, workspace, { policy: agent.policy });
+  const cb = await expandCodebaseMention(agent.config, workspace, r.text, agent.policy as never).catch((e) => ({ text: r.text, note: `@codebase: ${(e as Error).message}` }));
+  if (cb.note) process.stderr.write(c.yellow(`  [${cb.note}]\n`));
+  r.text = cb.text;
   for (const a of r.attached) process.stderr.write(c.dim(`  [attached ${a.source}${a.kind === 'file' ? ` (${a.lines} lines)` : ` (${a.entries} entries)`}]\n`));
   for (const x of r.skipped) process.stderr.write(c.yellow(`  [not attached ${x.source}: ${x.reason}]\n`));
   return r.text;
@@ -926,7 +976,23 @@ async function main(): Promise<void> {
   const sub = a.acp ? 'acp' : a._[0]; // WS7 G1: `tug --acp` = `tug acp`
   if (sub === 'setup') return cmdSetup(a);
   if (sub === 'completion') return void stdout.write(completionScript(a._[1] ?? 'bash'));
-  let cfg = buildConfig(a, workspace);
+  let cfg: HarnessConfig;
+  try {
+    cfg = buildConfig(a, workspace);
+  } catch (e) {
+    // v1.8 F033: the managed policy requires an org bundle and none is in force: fetch it, then build again (fail closed)
+    if (!(e instanceof OrgBundleRequiredError)) throw e;
+    applySystemCa(!a['no-system-ca']);
+    await startupOrgSync({ homeDir: defaultConfig().homeDir, force: true, version: VERSION });
+    try {
+      cfg = buildConfig(a, workspace);
+    } catch (e2) {
+      // `tug org status` / `tug org sync` must still work: they read the managed file and the org state themselves
+      if (!(e2 instanceof OrgBundleRequiredError) || sub !== 'org') throw e2;
+      process.stderr.write(`warning: ${e2.message}\n`);
+      cfg = defaultConfig();
+    }
+  }
   c = palette(resolveTheme({ flag: a.theme as string, config: cfg.cli?.theme, tty: isTTY, screenReader: !!a['screen-reader'] }));
   // review F13: the CLI's runtime log (TUG_LOG_ENABLED / TUG_LOG_LEVEL / TUG_LOG_PATH)
   rlog = new RuntimeLog(runtimeLogSettings(cfg.homeDir), Object.values(cfg.profiles).map((p) => p.apiKey ?? '').filter((k) => k.length >= 8));
@@ -936,6 +1002,13 @@ async function main(): Promise<void> {
   caStatus = ca;
   if (process.env.TUG_DEBUG) process.stderr.write(`certificates: ${ca.applied ? `${ca.system} from the system store, ${ca.total} in all` : ca.reason}\n`);
   rlog.write('debug', 'certificates', { ...ca });
+  // v1.8 F032: bring the org bundle up to date when it is due (the periodic fetch then runs in the session)
+  if (cfg.managed?.org && sub !== 'org') {
+    const r = await startupOrgSync({ homeDir: cfg.homeDir, version: VERSION });
+    if (r?.outcome === 'applied') cfg = buildConfig(a, workspace);
+    else if (r && r.outcome !== 'unchanged') process.stderr.write(c.yellow(`warning: org config ${r.outcome}: ${r.reason}${r.applied ? `; bundle v${r.applied.version} stays in force` : ''}\n`));
+    rlog.write('info', 'org sync', { outcome: r?.outcome ?? 'not due', version: r?.applied?.version });
+  }
   // N49 SAC1: loosening flags are announced, and refused when managed policy forbids them
   const loosening = looseningFlags(a, { subcommandYes: SUBCOMMAND_YES.has(String(sub ?? '')) });
   try {
@@ -1088,11 +1161,12 @@ async function main(): Promise<void> {
     const wallTimer = wall > 0 ? setTimeout(() => agent.abort(), wall * 1000) : undefined;
     const maxCalls = Number(a['max-tool-calls'] ?? 0);
     if (maxCalls > 0) {
-      let n = 0;
       const prev = uiWithDenials.onEvent;
+      // T059: denied calls do not count (core/agent/toolCallLimit.ts)
+      const limiter = toolCallLimiter(maxCalls, () => agent.abort());
       uiWithDenials.onEvent = (e) => {
         prev(e);
-        if (e.type === 'tool_start' && ++n >= maxCalls) agent.abort();
+        limiter(e);
       };
     }
     let lastCtrlC = 0;
@@ -1127,7 +1201,7 @@ async function main(): Promise<void> {
     }
     let res: Awaited<ReturnType<Agent['run']>> | undefined;
     for (const p of prompts) {
-      res = await agent.run(attachMentions(p, workspace, agent));
+      res = await agent.run(await attachMentions(p, workspace, agent));
       if (res.stopReason !== 'end_turn') break;
     }
     if (wallTimer) clearTimeout(wallTimer);
@@ -1146,6 +1220,12 @@ main().catch((e) => {
   // review F17: a wrong flag value is the user's typo, not a crash: the message alone, exit 2
   if (e instanceof UsageError) {
     console.error(c.red(`error: ${e.message}`));
+    process.exit(2);
+  }
+  // v1.8 F033: no org bundle in force where the managed policy requires one: a refusal to start, not a crash
+  if (e instanceof OrgBundleRequiredError) {
+    rlog?.write('error', e.message, { code: e.code });
+    console.error(c.red(`error [${e.code}]: ${e.message}`));
     process.exit(2);
   }
   rlog.write('error', `fatal: ${(e as Error).message ?? e}`, { stack: (e as Error).stack });

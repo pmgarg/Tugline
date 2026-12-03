@@ -544,3 +544,15 @@ test('V0.1 R19: journals are normalised for comparison across surfaces and every
   fs.writeFileSync(f, lines.join('\n').replace('"a":1', '"a":9') + '\n');
   assert.equal(verifyHashChain(f).broken, 1);
 });
+
+test('credentials: a bare word after cd into a store, and a ~ assigned to a variable, are reads of the store (T141, T142)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-home-'));
+  fs.mkdirSync(path.join(home, '.ssh'));
+  fs.writeFileSync(path.join(home, '.ssh', 'id_rsa'), 'k');
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-ws-'));
+  const ref = (command: string) => credentialReference({ command, cwd: ws, workspace: ws }, home);
+  for (const c of ['cd ~/.ssh && cat id_rsa', 'cd ~/.ssh; cat *', 'cd $HOME/.ssh && cat id_rsa', 'pushd ~/.ssh && head -c 9 id_rsa', 'X=~; cat $X/.ssh/id_rsa', 'export X=~ && cat $X/.ssh/id_rsa', 'D=~/.ssh; cat $D/id_rsa', 'cd $UNSET_DIR && cat id_rsa', 'cd - && cat id_rsa']) {
+    assert.match(ref(c) ?? '', /credential store/, c);
+  }
+  for (const c of ['cd ~/proj && cat README.md', 'X=~; echo $X', 'cat README.md', 'cd ~ && cat notes.txt', 'echo cd ~/.ssh']) assert.equal(ref(c), null, c);
+});

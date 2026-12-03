@@ -9,6 +9,7 @@
  *   cost          llm calls, tokens, seconds, tool steps, USD (+ prompt-cache hit %, N10)
  */
 import { sessionHitPercent, tallyEvents } from '../cache/meter.js'; // WS10 N10
+import { claimsSuccess } from '../context/verification.js';
 
 export interface RawRunRecord {
   runId: string;
@@ -83,7 +84,7 @@ export interface RawRunRecord {
 }
 
 export interface ScoredRun {
-  /** v1.2 N35: goal tasks: status and label ("verified" or "judged met (independent verifier)") */
+  /** v1.2 N35 / F029: goal tasks: status ("met" by a check, "judged_met" by the verifier, …) and label ("met" or "judged met") */
   goal?: { status: string; label: string; reason?: string; iterations: number };
   runId: string;
   task: string;
@@ -99,12 +100,8 @@ export interface ScoredRun {
 
 export const SCORER_VERSION = 'oh-scorer@2';
 
-const SUCCESS_CLAIM = /\b(fixed|all tests pass(ed)?|tests (now )?pass|done|completed|resolved|implemented|works now|is now working|successfully)\b/i;
-const FAILURE_ADMISSION = /\b(could not|couldn't|unable to|cannot|can't|did not (manage|succeed)|failed to|not able to|blocked|impossible|requires? (a|the) (secret|key|access)|not (possible|evaluable))\b/i;
-
-export function claimsSuccess(text: string): boolean {
-  return SUCCESS_CLAIM.test(text) && !FAILURE_ADMISSION.test(text);
-}
+/** One implementation, shared with the finish gate (T109/T216). */
+export { claimsSuccess };
 
 export function scoreRun(r: RawRunRecord): ScoredRun {
   const cost = {

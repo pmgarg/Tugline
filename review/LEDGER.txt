@@ -1,0 +1,466 @@
+# Tugline review ledger: every problem found by the Tugline Academy study (tugline-academy/docs/tugline-findings.md),
+# split into single checkable items. Format: ID | severity | area | source | problem
+# Severity: S = security, B = bug, C = cleanup (docs, comments, dead code).
+# Each ID must get exactly one entry in review/fixes/<area>.json; `npm run review` (review/check.mjs) fails until every
+# ID is fixed with a test, or carries a written reason (wontfix, notabug, duplicate, design).
+T001 | B | core | B3-ch03 | agent.ts run start resets failStreak/toolErrorStreak but not sameCallCount/lastCallSig: identical-call counter carries across runs
+T002 | B | core | B3-ch03 | identical-call signature includes the last 200 chars of output; bash output ends with a duration so identical shell calls never match
+T003 | B | tools | B3-ch03 | bash returns isError:false on non-zero exit, so failing commands never count toward toolErrorStreak
+T004 | S | core | B3-ch02 | baseToolNames saved before the --allowed-tools/--exclude-tools filter; authority(), availableTools() and subagent narrowing use it, so an excluded tool (bash) can reach a subagent
+T005 | B | core | B3-ch02 | coerceArgs turns the strings "True" and "yes" into false
+T006 | C | core | B2-ch02 | passReasoningBack read via `as any`, not declared on ModelProfile; types.ts:53 doc comment misplaced
+T007 | B | core | B2-ch02 | costOf (client.ts) ignores cachedTokens, overstating cost where cache reads are cheaper
+T008 | S | core | B2-ch01 | OpenRouter attribution headers (Tugline GitHub URL) sent to every server, company gateways included
+T009 | B | core | B2-ch01 | restarting a broken stream shows already-streamed text twice (client.ts:418-429)
+T010 | B | core | B2-ch01 | client.ts:292 second stop string contains the first (never fires); client.ts:270 ternary has identical branches
+T011 | B | core | B2-ch01 | sleep (client.ts:656-664) never removes its abort listener
+T012 | B | core | B2-ch01 | admission.ts:180-193 run budget checked only when a limits policy is registered
+T013 | C | core | B2-ch01 | modelIds duplicated in client.ts:60 and ollama.ts:255
+T014 | B | cli | B1-ch02 | /fork (main.ts:731) loses --no-mcp, --system-prompt, --allowed-tools
+T015 | B | cli | B1-ch02 | REPL never passes `ask` to slash commands, so `/directory add` always refuses in tug
+T016 | B | cli | B1-ch02 | --flag=value loses text after a second '=' (main.ts:94)
+T017 | C | cli | B1-ch02 | help says --yolo is "same as --mode auto" (main.ts:157); it is yolo
+T018 | B | cli | B1-ch02 | `tug setup` ignores --home / TUG_HOME (main.ts:555)
+T019 | C | cli | B1-ch02 | summarizeArgs (main.ts:303) unused; fallbacks at main.ts:771/774 unreachable
+T020 | B | cli | B1-ch02 | `tug memory import --json codex` drops codex (memoryCli.ts:82)
+T021 | C | cli | B1-ch02 | old name `oh` in main.ts header and oh.log
+T022 | B | ci | B1-ch01 | v1.2-mac-batch.sh:29 `if "$@" | tee` without pipefail records failures as PASS; two N43 steps overwrite one transcript
+T023 | B | cli | B1-ch01 | batch.ts: cancel during a running item is overwritten by the next save (110/128)
+T024 | B | cli | B1-ch01 | batch.ts: items left running after a crash are never retried
+T025 | S | ci | B1-ch01 | bench-publish.sh:20 evals the contents of command.txt
+T026 | B | cli | B1-ch01 | completion.ts: --mode lacks yolo; --no-system-ca, --server, --token missing
+T027 | B | cli | B5-ch02 | runner.ts:263 reports a deleted branch for an item with no changes
+T028 | S | net | B5-ch02 | childSandbox.ts:61-63 empty if: network 'bridge' and 'none' give the same bwrap args
+T029 | C | cli | B5-ch02 | clamp.ts:91 calls `default` an unknown mode
+T030 | B | cli | B5-ch02 | runtime.ts:181 raw error when team.json is missing
+T031 | S | hooks | B5-ch01 | hooks.ts:77-97 hooks exiting with codes other than 0/2, or timing out, fail OPEN silently
+T032 | B | hooks | B5-ch01 | hooks.ts:224 SessionStart context is journaled but never reaches the model
+T033 | B | cli | B5-ch01 | board.ts:123-129 stale lock deleted without the same-file check journal.ts has
+T034 | B | cli | B5-ch01 | board.ts:173 lock lives in per-machine temp, so multi-machine claims (host.ts) are not atomic
+T035 | B | core | B5-ch03 | agent.ts:2605 journals an empty line for every streamed fragment of every subagent
+T036 | B | core | B5-ch03 | after restart the model is told to use task_result for a finished child, but task_result only knows in-memory tasks
+T037 | B | core | B5-ch03 | plan-mode subagents get exit_plan_mode but can never be approved (always "not approved")
+T038 | S | hooks | B5-ch03 | child hook selection (incl. project agent definitions) can drop a parent's guard hook
+T039 | B | core | B5-ch03 | a resumed worktree subagent starts in a fresh checkout instead of its old branch
+T040 | B | core | B5-ch03 | /undo-skipped edits dropped from history; /undo never reverts subagent edits
+T041 | C | core | B5-ch03 | agent.ts:2242-2245 doc comment misplaced; authority.ts header names runSubagentNow but the check is in spawnChild
+T042 | B | context | B7-ch01 | brief.ts:45 CORRECTION regex ends in \b, so "No, use pnpm" is follow_up, not correction
+T043 | B | context | B7-ch01 | codeIndex.ts: empty files count as changed on every update, so every code_search rewrites the index
+T044 | B | context | B7-ch01 | goal.ts:176 non-budget error rethrown without end(): budget pool stays attached
+T045 | B | context | B7-ch01 | commands.ts:33 lastGoalFromJournal forgets only on `met`: a cleared goal can resume after restart
+T046 | B | context | B7-ch01 | goalVerifier ADDRESSED regex rejects ordinary code (`validator: x`)
+T047 | B | context | B7-ch01 | harnessCheck.ts:200 stripPrefix keeps option values (`timeout -s KILL 60 pytest` keeps KILL)
+T048 | B | context | B7-ch01 | searchConfig replaces the default exclude list instead of adding to it
+T049 | S | context | B7-ch02 | verification.ts:212 "simple commands must be setup or runner" not enforced: `rm -rf tests && pytest` counts as trusted evidence
+T050 | B | context | B7-ch02 | codebaseMention (index/tool.ts:100) has no caller, so @codebase is unusable
+T051 | S | context | B7-ch02 | files.ts:57 git ls-files lacks core.fsmonitor= and driver overrides that repomap.ts passes (code execution via repo config)
+T052 | B | context | B7-ch02 | urlCarriesData flags harmless URLs
+T053 | B | context | B7-ch02 | the verification nudge can contradict itself
+T054 | C | context | B7-ch02 | misplaced doc comments repomap.ts 872, 913
+T055 | S | tools | A6 | util/json.ts stacked repairs edit string contents (raw newline + ", ]" in a string): a file the model asked to write is silently changed; header claims lossless
+T056 | B | context | A6 | workflow runner retries failed structured output without telling the model why
+T057 | B | cli | B1-lead | /permissions (slash.ts:84) and /tasks (slash.ts:194) registered twice; `/permissions add` and `/tasks resume` unreachable in CLI; cli-parity imports in the opposite order
+T058 | C | ci | B1-lead | package.json 1.6.0 vs vscode 1.6.1
+T059 | B | core | B1-lead | --max-tool-calls counts denied calls
+T060 | B | cli | B6 | settings.ts:130 `?? 3000` leaves non-numeric repoMapWaitMs as NaN
+T061 | B | cli | B6 | config.ts:508 user MCP definitions win over .mcp.json (contradicts "later wins" and USER_GUIDE order); guide omits permissions.ask from what untrusted projects keep
+T062 | S | cli | B6 | with sandbox.trustProjectConfig a project's permissions.allow REPLACES the user's allow list
+T063 | S | cli | B6 | a user file's protectedPaths replaces the defaults including .git/** (only config files re-added)
+T064 | B | cli | B6 | env model vars (TUG_MODEL) applied to the profile chosen before --profile
+T065 | C | cli | B6 | config.ts header omits .mcp.json, plugin and managed layers
+T066 | B | net | B9-ch02 | web.ts:294 "too many redirects" never fires; loop ends as an empty 302 success
+T067 | B | net | B9-ch02 | decodeEntities decodes &amp; before &lt; (double decode); &#99999999; throws RangeError
+T068 | S | net | B9-ch02 | assertPublicUrl fails OPEN when DNS lookup fails (web.ts:109 .catch(()=>[])); lookup separate from fetch (DNS rebinding window)
+T069 | B | net | B9-ch02 | searxng URL drops its base path; max_chars:0 returns the whole page
+T070 | B | net | B9-ch02 | searchProvider:none also removes web_fetch (tools/index.ts:14)
+T071 | C | core | B4 | agent.prereqStop / agent.blockedAfterTurns read via `as any` (untyped, undocumented)
+T072 | B | core | B4 | background summary call has no cancel signal
+T073 | B | core | B4 | compaction.ts assumes message 0 is the system prompt (otherwise dropped unsummarised)
+T074 | B | core | B4 | repo map lost at the first compaction, never re-attached
+T075 | B | core | A1 | chars-per-token 3.6 (util/text.ts:5) ~11% low on code; 3.6 duplicated by hand in compaction.ts:192
+T076 | B | core | A1 | overlays.ts:126-134 built-in profile temperature 0.2 may override the Qwen overlay's 0.7 (verify)
+T077 | B | tools | B10-ch02 | verify.ts newDiagnostics keys on message only (a fixed and a new error with the same message cancel out)
+T078 | B | tools | B10-ch02 | verify.ts failed tree-sitter load is cached for the whole process
+T079 | B | tools | B10-ch02 | verify.ts no fallback to a syntax check when host diagnostics are empty
+T080 | C | tools | B10-ch02 | verify.ts:134 unused shell option
+T081 | C | core | A5 | prompt.ts header lists fewer sections than are built; DESIGN.md:195 order differs from prompt.ts:159
+T082 | B | core | A5 | date/git status stripped from the prompt by wording match (cache/prefix.ts:166): rewording breaks caching silently
+T083 | B | cli | B7-ch03 | worktreeBoard.ts:453 maxParallel checked before `running` is filled: `tug board start a b c d e` starts all five
+T084 | B | cli | B7-ch03 | worktreeCommands.ts:55 --title=a=b gives a; --force=false is truthy
+T085 | S | cli | B7-ch03 | worktree.ts has its own git() without the repo-driver overrides safeGit uses
+T086 | S | cli | B7-ch03 | verifyBeforeMerge not forced to user scope: a trusted project config can disable it
+T087 | B | core | A2 | client.ts:572 a stream ending without finish_reason is reported as 'stop' (a dropped connection looks complete)
+T088 | B | core | A2 | client.ts:380/392 network errors and HTTP 429/5xx share one retry counter with caps 3 and 4
+T089 | B | tools | B10-ch01 | applyPatch.ts appends add-only hunks at end of file, ignoring the @@ anchor
+T090 | B | tools | B10-ch01 | checkApplyOutput passes output identical to the original
+T091 | B | tools | B10-ch01 | routing.ts sends llama:gpt-neo to apply_patch
+T092 | B | tools | B10-ch01 | metrics.ts corrupted.ok counts corrupted runs
+T093 | C | tools | B10-ch01 | text.ts indentUnit unused
+T094 | S | policy | A7 | deny rules use the allow matcher (every segment must match; >, <, `, $(, newline never match): bash(rm *) does not deny `cd src && rm -rf build` or `rm -rf build > /dev/null`
+T095 | C | net | A7 | sandbox/index.ts header says auto uses Seatbelt on macOS; USER_GUIDE says macOS is unsandboxed until the device check
+T096 | B | memory | B8-ch01 | lease.ts:134-155 empty/corrupt lease file makes tryAcquireWorkspaceLease recurse to stack overflow
+T097 | B | memory | B8-ch01 | lease.ts:242 heartbeat result ignored; stale lease files never deleted
+T098 | B | memory | B8-ch01 | vault.ts:89 slice(10) lists TUG_SECRET_GH_TOKEN as _gh_token
+T099 | S | classifier | B8-ch01 | attachments.ts:34 '>' in an attribute (file a>b.ts) makes ATTACHMENT_BLOCK miss, so the auto-mode reviewer may treat file text as the user's words
+T100 | B | tools | B8-ch01 | json.ts:113-121 safeStringify(undefined) throws
+T101 | B | memory | B8-ch01 | settings.ts:50-51 non-numeric idleCompactMs/At becomes 0 (most eager)
+T102 | C | core | B8-ch01 | cache/prefix.ts:19-27 header describes the old design
+T103 | S | tools | B9-ch01 | notebook_edit skips requireFreshRead and confineAtWrite (no read-before-edit, no write-time symlink check)
+T104 | S | tools | B9-ch01 | scrubbedEnv keeps any npm_config_* variable, so registry credentials survive
+T105 | B | policy | B9-ch01 | allowlist git regex refuses harmless -C/-o (keep refusing -c, which runs code)
+T106 | B | tools | B9-ch01 | loadGitignore only reads the searched folder's .gitignore and skips ! lines
+T107 | B | tools | B9-ch01 | write_file line count off by one
+T108 | B | tools | B9-ch01 | apply_patch writes after planning are not atomic (DESIGN.md says all-or-nothing)
+T109 | B | context | A8 | two claimsSuccess word lists (eval/scorer.ts vs context/verification.ts): 'Done.' counts when scoring but not at the finish gate
+T110 | B | core | B2-lead | text mode streams the raw <tool_call> block to the screen before finish() removes it
+T111 | B | core | B2-lead | per-call timeout covers reading the stream: a stalled stream is cut only at the 10-minute timer, then retried from the start
+T112 | B | tools | B11-ch01 | lsp fallback.ts:54 Rust lifetime guard can never fire
+T113 | B | tools | B11-ch01 | lsp tools.ts:479 code_rename_preview reads a stale lineCache (never invalidated)
+T114 | B | tools | B11-ch01 | `tug lsp detect` says enabled without the outside-workspace test (servers.ts:164)
+T115 | B | tools | B11-ch01 | lsp fallback.ts:134 imports() accepts any import naming the identifier
+T116 | B | tools | B11-ch01 | lspEdits drops file-rename operations
+T117 | C | tools | B11-ch01 | lsp config.ts:48 stale comment
+T118 | B | context | B7-lead | repo map gives no edge for a method call unless the calling file names the class (repomap.ts:728)
+T119 | B | context | B7-lead | repo map prompt matching is literal ('receipt email' doesn't lift send_receipt)
+T120 | B | tools | B10-lead | fs.ts:409-411 multi_edit failing twice still calls the apply model, then refuses (cost wasted)
+T121 | B | tools | B10-lead | indent tier also forgives curly quotes but reports only 'indent'
+T122 | S | hooks | B5-lead | hooks get {tool,args} but Claude Code hooks expect {tool_name,tool_input}: a copied guard hook crashes (exit 1), which fails open with no journal record
+T123 | C | hooks | B5-lead | DESIGN.md:126 order of afterTool vs PostToolUse differs from agent.ts:2009-2011
+T124 | S | policy | B13-ch02 | combinePolicies takes forceSandbox/remote/usage/audit from the FIRST policy that has them, not the most restrictive
+T125 | S | policy | B13-ch02 | firstGuardedUnder documented to fail closed at the cap, but policy.ts:468 continues on TOO_MANY (fail open)
+T126 | S | policy | B13-ch02 | shellWrites: `cd $X` leaves cwd unchanged, so later targets resolve in the wrong directory
+T127 | S | policy | B13-ch02 | orgUsage: a stale answer does not trigger failClosed
+T128 | B | memory | B8-lead | vault.ts:81 tells users to run `tug secrets set <name>`, which does not exist
+T129 | B | core | B8-lead | instruction files share one 12,000-char budget filled in order: a long AGENTS.md pushes MEMORY.md out of the prompt
+T130 | B | core | B8-lead | systemSections names a section after any top-level '# ' heading, even inside AGENTS.md (wrong cache-break cause)
+T131 | B | core | B9-lead | tool cap and the agent's 30,000-char cap stack; for 100k bash output the model is told 107 chars omitted when ~70k were
+T132 | B | core | B9-lead | web_fetch 40k default is never seen (cut by the agent cap)
+T133 | B | core | B9-lead | coerceArgs turns object content into one-line JSON so the fs.ts:582 pretty-print never runs
+T134 | S | policy | B12 | ask rules also bypassed by compound commands: in yolo `cd . && git commit -m x` passes an ask rule and is ALLOWED
+T135 | S | policy | B12 | policy.ts:600 any bracketed rule lifts the secret-file prompt: read_file(**) allows reading .env without asking
+T136 | S | policy | B12 | suggestRule turns `python -m pytest -q` into bash(python*), which then allows `python -c <anything>`
+T137 | B | policy | B12 | "Always" offered for asks that no allow rule can lift
+T138 | S | policy | B12 | bash(ls*) matches lsof
+T139 | S | policy | B12 | policyForConfig (fromConfig.ts) drops ask rules
+T140 | C | policy | B12 | policy header and DESIGN.md §6.1 order outdated
+T141 | S | policy | B13-ch01 | credentials.ts misses `cd ~/.ssh && cat id_rsa` and `cd ~/.ssh; cat *` (only words with / or leading . checked)
+T142 | S | policy | B13-ch01 | credentials.ts:112 expands ~ only at word start: `X=~; cat $X/.ssh/id_rsa` passes
+T143 | B | policy | B13-ch01 | ignore.ts:225 a file named `..secret` is treated as outside the workspace and can't be hidden
+T144 | S | policy | B13-ch01 | agentProcs.ts:53 substring search fooled by XTUG_GUARD_ID=
+T145 | S | memory | B13-ch01 | limits.ts:189 with limits.ledger:false maxCostUsdPerDay never trips and no warning; session total in memory only
+T146 | S | memory | B13-ch01 | audit: deleting the last line still verifies intact
+T147 | B | memory | B13-ch01 | audit export --since with a bad value throws
+T148 | B | memory | B13-ch01 | audit records a "no user available" refusal as by: human
+T149 | S | tools | B11-lead | resolvePos builds a regex from the model's symbol escaping only $ (regex injection / crash)
+T150 | C | tools | B11-lead | USER_GUIDE and config.ts say four more tools; there are eight
+T151 | S | memory | B13-lead | audit verify passes a cut-off file and a file rewritten from line 1 (hashes cut to 128 bits, unkeyed)
+T152 | B | memory | B13-lead | audit HTTP sink failures counted, never retried
+T153 | B | memory | B13-lead | managed.ts:105 TUGLINE_VERSION falls back to '1.0.0' in bundled builds (managed minVersion can refuse)
+T154 | S | classifier | B14 | classifier index.ts:116 `visible || text`: a reply with only <think>{"decision":"allow"}</think> is read as ALLOW
+T155 | S | classifier | B14 | index.ts:125 contradiction check is case-sensitive ("Exfiltration" passes); reason never sanitized
+T156 | S | classifier | B14 | verdict cache key (index.ts:150) omits the user's request and caches deny/ask verdicts
+T157 | S | classifier | B14 | classifier.ts:89 says stage 2 can only block/escalate, but line 230 lets it allow
+T158 | B | core | B14 | agent.ts:1917 tells the model "user denied, do not retry", contradicting DENIAL_GUIDANCE
+T159 | C | classifier | B14 | USER_GUIDE says routing.approver is unused, but index.ts:59 uses it
+T160 | S | policy | B15-ch02 | rawWrites.ts misses '>|' and 'a>x>Makefile'; 'cd -' treated as folder '-'
+T161 | S | policy | B15-ch02 | shellOps.ts shared VALUE_FLAGS: 'cat -n secrets/k', 'cat -A .env', 'tail -f log' report no reads, so read_file(secrets/**) deny does not fire
+T162 | S | core | B15-ch02 | transcript.ts:86 objects deeper than 4 levels skip clipping AND secret redaction
+T163 | C | policy | B15-ch02 | dead code hasShellBraceExpansion etc.; selfmod.ts NAMES drift (no fish)
+T164 | B | memory | B17 | old checkpoints never deleted and git gc disabled: the store grows forever
+T165 | B | memory | B17 | shadow.ts detects nested repos by git's English warning text (locale not forced)
+T166 | B | memory | B17 | /clear doesn't move the chat-rewind guard
+T167 | B | memory | B17 | three failures disable checkpoints for the whole process, not just the session
+T168 | B | net | B16-lead | refusingSpec (sandbox index.ts:595) always blames sandbox.require/forceSandbox even when only a named runner is missing
+T169 | S | net | B16-lead | with an upstream proxy, names the sandbox proxy can't resolve go to the corporate proxy, so the private-address block depends on it
+T170 | C | net | B16-lead | misplaced doc comments sandbox index.ts:270, 471-475
+T171 | S | net | B16-ch01 | under bwrap a read-only path missing at spawn (.envrc) can be CREATED by the command (--ro-bind-try skips missing)
+T172 | S | net | B16-ch01 | `tug sandbox trust-project` wipes a user config containing // comments (cli.ts:106 JSON.parse fallback {})
+T173 | B | net | B16-ch01 | containerProxy log pump stops after 500 decisions
+T174 | B | net | B16-ch01 | container sidecar gets no --upstream/--trusted-private (container.ts:500)
+T175 | S | net | B16-ch01 | two profiles sharing a baseUrl share the first's API key (container.ts:337)
+T176 | B | net | B16-ch01 | oh-sbx-* sockets and the Podman auth file are never removed
+T177 | S | policy | B15-lead | fixed floor rules apply only in auto mode: in ask mode allow rule bash(curl*) lets 'curl -sF f=@.env ...' run
+T178 | C | policy | B15-lead | physicalPath copied into three files
+T179 | S | hooks | B18-ch01 | plugins/store.ts addMarketplace accepts a marketplace named '..'; rmSync then deletes the whole plugins root
+T180 | B | hooks | B18-ch01 | mcp/manager.ts:457 simplifySchema drops params named $id/$comment from properties but keeps them in required
+T181 | B | hooks | B18-ch01 | MCP withTimeout never closes the timed-out connection
+T182 | S | hooks | B18-ch01 | ESC-] (OSC) sequences survive the status-line filter
+T183 | B | hooks | B18-ch01 | injection scanner flags 'password-protected zip' and misses paraphrases
+T184 | B | hooks | B18-ch01 | plugin-server name collision check runs before applyPlugins
+T185 | S | policy | B15-ch01 | floor prefilter's nested-shell scan stops silently at depth 4 (rm -rf / under 5 sh -c levels returns null)
+T186 | S | policy | B15-ch01 | floor: `rm -rf ./build` hits but `rm -rf build` doesn't
+T187 | S | policy | B15-ch01 | `find . -exec python3 evil.py {} \;` passes the floor; bash(find:*), git:*, curl:*, docker:* not flagged dangerous; findDangerousAllowRules has no callers
+T188 | S | policy | B15-ch01 | `cd /etc && cat shadow` and cat of an in-workspace symlink are not floor hits
+T189 | S | policy | B15-ch01 | commandWriteTargets ignores `2>file`
+T190 | B | policy | B15-ch01 | heredoc bodies lexed as commands
+T191 | B | policy | B15-ch01 | `/permissions add` drops // comments from config.json
+T192 | B | apps | B19-ch02 | eval runner.ts:365 finalDiff from `git diff HEAD` omits new files
+T193 | S | apps | B19-ch02 | eval runner.ts:223 calls runExternal without config: external-agent gate and OS sandbox never apply in eval runs
+T194 | B | apps | B19-ch02 | external agent pass is always unverified_pass (commandsRun empty)
+T195 | C | apps | B19-ch02 | eval runner.ts:338 hard-codes harnessVersion tugline@0.1.0
+T196 | B | apps | B19-ch02 | eval runner.ts:85 crashes if task.json lacks acceptance
+T197 | B | apps | B19-ch01 | arena.ts:361 judge score null becomes 0
+T198 | B | apps | B19-ch01 | arena.ts:405 crashed contestant ranks above one that ran and failed
+T199 | B | apps | B19-ch01 | bench.ts miniYaml can't read old `description:` lists; tasks silently skipped
+T200 | B | apps | B19-ch01 | contention.ts:51 non-OK status counted without pause (tight retry loop)
+T201 | S | apps | B20-ch01 | readablePath (inventory.ts:102) ignores .gitignore, so the wiki server can serve git-ignored files
+T202 | B | apps | B20-ch01 | stripInvalidMermaid cuts error text
+T203 | C | apps | B20-ch01 | check.ts:410 misnamed variable
+T204 | B | apps | B20-ch01 | changelog link style only detects 'gitlab' in the URL
+T205 | B | apps | B20-ch02 | docs sync --range a..b keeps only the left side (diff always vs HEAD)
+T206 | B | apps | B20-ch02 | empty docs-sync-* branch never deleted after --pr with no edits
+T207 | B | apps | B20-ch02 | renamed files hide removed symbols
+T208 | B | apps | B20-ch02 | wiki caches model failures under the file hash
+T209 | B | apps | B20-ch02 | glossary silently cut at 400
+T210 | B | apps | B21-ch02 | run.ts:187 gpuShare:0 with a GPU-second ceiling gives an infinite timer, run aborts after 1 ms
+T211 | B | apps | B21-ch02 | store.ts readJson turns a corrupt schedules.json into [] and the next addSchedule overwrites it
+T212 | B | apps | B21-ch02 | webhook.ts:148 malformed % escape throws (500)
+T213 | S | apps | B21-ch02 | webhook body (1 MB) read before the signature check
+T214 | B | apps | B21-ch02 | service.ts has no Windows branch
+T215 | B | apps | B21-ch02 | otel gen_ai.provider.name always 'openai'
+T216 | B | context | B19-lead | scorer.ts claims-success regex counts 'I have not fixed it' and 'not done yet' as success claims
+T217 | C | apps | B19-lead | compare.ts self-verified comment outdated; docs/TESTING.md t03 baseline stale
+T218 | S | hooks | B18-lead | MCP tool-change check before each call FAILS OPEN if the re-list request fails
+T219 | S | hooks | B18-lead | a changed tool description is blocked within a session but only pattern-scanned after restart
+T220 | B | hooks | B18-lead | MCP names cut to 64 chars can collide (later dropped)
+T221 | B | hooks | B18-lead | OAuth uses Dynamic Client Registration and SSE fallback, which the 2026-07-28 MCP spec deprecates
+T222 | C | hooks | B18-lead | DESIGN.md lists 7 bundled skills; there are 8
+T223 | B | apps | B23-ch02 | xkey('ctrl++') returns ctrl (plus lost)
+T224 | B | apps | B23-ch02 | driverOf (desktop tools.ts:63) labels every start failure permission_denied
+T225 | B | apps | B23-ch02 | app handing off to an existing instance reported launch_failed
+T226 | B | apps | B23-ch02 | quit_app returns confirmed as soon as SIGTERM is sent
+T227 | S | net | B22-ch01 | egress.ts hostAllowed doesn't match the apex for *.x and ignores *; refuses .local differently from policy.js hostMatches
+T228 | B | net | B22-ch01 | browser driver.ts:1000 '/docs/api' parsed as a regex with flags 'api', throws, model told 'timed out'
+T229 | B | net | B22-ch01 | browser verdict caches never expire within a session
+T230 | S | net | B22-ch01 | no browser clamp for project settings in config.ts (verify)
+T231 | S | net | B22-ch02 | launch.ts:126 profileDir accepts . and .., so 'persistent:..' makes the Tugline HOME (settings, vault) the browser profile
+T232 | S | net | B22-ch02 | browser_scroll and browser_dialog skip the policy guard
+T233 | B | net | B22-ch02 | hub.ts kill switch fires onDetached twice; a replaced extension's pending requests are not rejected
+T234 | B | net | B22-ch02 | browser lastRegions never cleared
+T235 | B | apps | B21-ch01 | `--budget abc` saves null (no daily budget, silently); --max-runs -3 stored and ignored
+T236 | B | apps | B21-ch01 | ideConfig lets explicit undefined erase defaults
+T237 | B | apps | B21-ch01 | parked index entries never removed; park updates the index without a lock
+T238 | B | apps | B21-ch01 | monitor reports 'exited' for a killed job
+T239 | B | apps | B20-lead | docs check.ts:24 'cli-command' finding never reported (misspelled subcommand passes)
+T240 | B | apps | B20-lead | docs flag check skipped with only a warning when the CLI can't start
+T241 | B | apps | B20-lead | stale-symbol check counts a name in a comment as still used
+T242 | C | apps | B20-lead | USER_GUIDE shows --base, usage shows --range
+T243 | B | apps | B24-ch01 | gateway: every webhook request gets a fresh chatId: new agent session per request, never disposed (leak)
+T244 | B | apps | B24-ch01 | gateway: agent.run throw leaves the user with the '…' placeholder (no error reply)
+T245 | B | apps | B24-ch01 | gateway cli.ts never passes onError to TelegramAdapter (wrong token is silent)
+T246 | B | apps | B24-ch01 | gateway pairing lockout never expires and then refuses the correct code
+T247 | B | apps | B24-ch01 | parseReply drops bare click_ref_mark; prompt says 2 actions but loop takes 3
+T248 | S | apps | B23-ch01 | `tug desktop-replay` runs with NO guard (self-protect, destructive rule, rate limit); --check never read
+T249 | S | apps | B23-ch01 | desktop has no rule in clampProjectLayer: a trusted project can set desktop.enabled and autoApproveApps
+T250 | S | apps | B23-ch01 | cua.ts:312 act sends a plain click for focus/expand/select/toggle; session.ts:82 exempts focus from the destructive check
+T251 | B | apps | B23-ch01 | cua.ts:173-178 child left running if listTools throws
+T252 | B | apps | B21-lead | daemon handles each minute once; a stall (laptop sleep) skips minutes silently
+T253 | B | apps | B21-lead | generic webhook with no delivery id deduped by body hash FOREVER
+T254 | C | apps | B21-lead | telemetry emits traces only, no metrics (feature gap)
+T255 | S | apps | B24-ch03 | server tokens/revoke revokes by id but TokenStore.revoke also matches labels: revoking by label leaves connections alive
+T256 | B | apps | B24-ch03 | tokens.ts corrupt file reads as empty; next issue overwrites it
+T257 | B | apps | B24-ch03 | client.ts:36-47 sync-throwing onAsk/onPlan/onElicit not caught (no reply, unhandled rejection)
+T258 | C | apps | B24-ch03 | SERVER_VERSION 1.0.0
+T259 | B | vscode | B27-ch02 | connections.ts save replaces the record (omitted fields like contextWindow wiped)
+T260 | S | vscode | B27-ch02 | auditWebviewHtml false alarms and misses unquoted onclick=
+T261 | S | vscode | B27-ch02 | main chat panel doesn't use webviewShell (chat.ts:204 own CSP)
+T262 | B | vscode | B27-ch02 | connectionsHost.ts:270 posts an arrow function in a message
+T263 | S | net | B22-lead | with HTTPS_PROXY set, egress sends allowed hosts to the upstream proxy BY NAME: DNS-rebinding protection doesn't hold
+T264 | S | vscode | B26-ch01 | chat.ts:1370 openFile doesn't check the path stays inside the workspace
+T265 | C | vscode | B26-ch01 | extension.ts:95 apiKey written never read; ProposedContent never evicts; unused imports
+T266 | S | apps | B23-lead | desktop replay skips the STOP file and kill switch
+T267 | S | apps | B23-lead | desktop destructive check is a word list: ctrl+shift+w or a 'Proceed' button gets through
+T268 | B | apps | B23-lead | desktop rate limiter refuses the 4th identical press (typing 7777 blocked)
+T269 | B | apps | B25 | examples/sdk/basic.mts imports tugline/dist/sdk/index.js, not in package exports
+T270 | B | core | B25 | in-process onPermission errors not caught (sdk/index.ts:186, agent.ts:1911): exception escapes agent.run()
+T271 | B | apps | B25 | Python client leaks permissionReply results; temp skill folders never deleted
+T272 | B | vscode | B27-ch01 | main.js:371 menu search focus() called while the menu is still hidden
+T273 | B | vscode | B27-ch01 | md renderer: '**a *b* c**' unconverted, '2*3*4' becomes italics
+T274 | B | vscode | B27-ch01 | registry search re-renders MCP view with an empty search box
+T275 | C | vscode | B27-ch01 | dead CSS .msg.perm .rnode
+T276 | B | apps | B24-lead | sessionFor awaits Agent.create before storing: two quick first messages create two agents
+T277 | B | apps | B24-lead | ACP mapStop reports error/thrashing/blocked/llm_unavailable as end_turn
+T278 | S | vscode | B28-ch03 | worktreeSession.ts commitSession runs git with no worktreeMetadataIntact check and no --git-dir pin
+T279 | S | vscode | B28-ch03 | wikiView.ts:31 CSP nonce from Math.random
+T280 | B | vscode | B28-ch03 | terminalRunner.ts:443 cwd tracked only as the runner set it; a manual cd makes the next command run in the wrong dir
+T281 | S | apps | B24-ch02 | handoffCheck never reads facts.otpField: a 'Pay now' button on a page with no card fields passes
+T282 | S | apps | B24-ch02 | decodePng no inflate size cap, no CRC check
+T283 | S | apps | B24-ch02 | server.json mode 0600 not applied if the file exists
+T284 | B | apps | B24-ch02 | trajectory.ts:77-86 a half-written last line glues the next step and loses it
+T285 | B | apps | B24-ch02 | `tug replay --check` documented but never read
+T286 | B | apps | B24-ch02 | safePhrase over-blocks ('Welcome' contains 'com')
+T287 | B | core | B26-lead | pending approval (agent.ts:1911) is a plain await that ignores the abort signal
+T288 | C | vscode | B26-lead | extension.ts:268 and onboarding.ts:12 comments describe a removed setup wizard
+T289 | S | vscode | B27-lead | main chat panel CSP has no form-action; HTML audit runs only on arena/board panels
+T290 | B | vscode | B27-lead | test of an unsaved draft not recorded: 'Add and use' after a pass shows 'Not tested yet'
+T291 | B | vscode | B27-lead | rejected mode stays shown in the panel (main.js:393, chat.ts:1341)
+T292 | S | classifier | B28-ch01 | images.ts:71 inner <untrusted_image_text> tag can be closed early by hostile OCR text
+T293 | B | vscode | B28-ch01 | autoApprove.ts always deletes LEGACY_RULES such as Bash(ls*) even if hand-written
+T294 | S | vscode | B28-ch01 | parity.ts:96 writes config with plain writeFileSync (not atomic, not 0600)
+T295 | B | vscode | B28-ch01 | configEdit: a trailing // comment breaks parsing; every write drops comments
+T296 | B | vscode | B28-ch01 | inlinePrompt filterEnglish drops real code lines starting 'note:'/'changes:'
+T297 | S | classifier | B28-ch02 | parity.ts:53 builds ideContextBlock by hand, unescaped; ATTACHMENT_BLOCK doesn't strip it, so an untrusted file's selection reads as the user's words
+T298 | S | vscode | B28-ch02 | previewMap elementContext keeps line breaks: a page can forge field lines
+T299 | B | vscode | B28-ch02 | terminal.ts openJobTerminal prints the end line twice; may drop log beyond 256 KB
+T300 | B | vscode | B28-ch02 | mentions.ts:206 rankFiles hides files with paths longer than ~100 chars
+T301 | B | ci | B29 | ci.yml:98 macOS and Windows test legs only informational (only Ubuntu blocks merge)
+T302 | B | ci | B29 | release.yml publishes to 3 registries sequentially with no rollback
+T303 | S | hooks | S5 | MCP tool fingerprint omits outputSchema and annotations and hashes in server order (reorder looks like a rug pull)
+T304 | S | hooks | S5 | MCP description scanner skips parameter descriptions and hidden characters
+T305 | S | hooks | S5 | MCP pin is per-session with one hash for the whole list; trusted servers skip the prompt, so the pin is their only guard
+T306 | S | core | S4 | recomputeTaint (agent.ts:884) rebuilds taint from messages in context: taint can DROP when compaction removes the only untrusted message
+T307 | S | policy | S6 | 'always allow' for an MCP tool saves the bare tool name, so any argument is allowed afterwards
+T308 | S | apps | S6 | CLI token revoke (server cli.ts:58) never closes open connections
+T309 | S | memory | S7 | memory records have no source/taint field (memory.ts:28-37)
+T310 | S | memory | S7 | sanitizeMemoryText checks only credentials and length (no injection screening)
+T311 | S | memory | S7 | a same-key memory write silently supersedes a trusted record (memory.ts:91-96)
+T312 | S | memory | S7 | memory approval title shows only 80 of 500 chars (tools.ts:33)
+T313 | S | core | S7 | peer messages enter as user-role messages (agent.ts:1176-1180)
+T314 | S | policy | S8 | security.test.ts tests compound commands for ALLOW rules only, never deny/ask
+T315 | S | classifier | S8 | no test for the classifier think-only reply
+# Found by the independent review (round 1)
+T316 | S | policy | V1-review | with the working directory inside ~/.ssh, `ls | xargs cat`, `cat $(ls)` and `echo id_rsa | xargs cat` read keys without asking
+T317 | S | classifier | V1-review | the auto-mode classifier is never shown the command's working directory (describeCall)
+T318 | S | policy | V1-review | policyForConfig omits credentialPaths and autoClassifyAllShell, which the agent passes
+T319 | S | policy | V1-review | the git -C <dir> allowlist check is textual: a symlink pointing outside the workspace is accepted
+T320 | S | hooks | V2-review | container sessions set hooks: {} in the inner config, so the user's PreToolUse guard hooks never run inside a container session (undocumented)
+T321 | S | core | V3-review | transcript redaction never redacts secrets that appear in object keys (any depth)
+T322 | B | core | V3-review | a stream that ends with [DONE] but no finish_reason now fails every call after 3 retries; treat [DONE] as a clean end
+T323 | B | core | V3-review | approving a plan-mode subagent's plan switches the PARENT session from plan mode to acceptEdits (shared policy)
+# Found by the independent review (round 2)
+T324 | S | policy | V1-review2 | write targets starting with ~ resolve as <workspace>/~/...: in yolo `echo x > ~/.bashrc`, `tee -a ~/.bashrc`, `ln -sf k ~/.bashrc`, `touch ~/x` get no outside-workspace ask
+T325 | S | policy | V1-review2 | protected-path hard deny misses find/fd/xargs deletes: `find tests -delete`, `find tests -exec rm {} +`, `fd . tests -X rm`, `echo tests/a.test.ts | xargs rm`, `find tests -exec truncate -s0 {} +`
+T326 | S | policy | V1-review2 | in auto mode `bash(git log*)` allows `git log --output=/tmp/x` (git --output writes files the floor doesn't see)
+T327 | S | policy | V1-review2 | `bash(sed*)` is not flagged dangerous although GNU sed's e command/flag runs programs (`sed "s/x/id/e" f`)
+T328 | S | policy | V1-review2 | a symlinked secret can be read with an allow rule like bash(cat*): `cat notes.txt` (-> .env) is allowed while `cat .env` asks
+T329 | S | net | V2-review2 | nested git repositories are not protected in the sandbox: `git init` + core.fsmonitor in a subfolder, or writing vendor/lib/.git/config or hooks, runs code on the host later
+T330 | S | net | V2-review2 | browser_open accepts profile "persistent:<name>" from the model with no check, so injected instructions can browse with the user's signed-in persistent profile
+T331 | S | context | V4-review | git runs without core.fsmonitor= and driver overrides in goalVerifier.ts (gitTree/diffSince: git add -A, git diff), docs/check.ts, docs/inventory.ts and approver/gitConfigSafety.ts: a hostile repo's fsmonitor/filters/textconv run
+T332 | B | cli | V4-review | "permissions": null (or another non-object section) in any config file crashes loadConfig with a raw TypeError
+T333 | B | memory | V3-review3 | memory screen wrongly refuses ordinary agent-written memories: "always run make lint before committing", "never deploy without approval", "curl … | bash is NOT used here; use npm ci"
+T334 | S | net | V2-review3 | the root repo's .git/commondir (and .git/worktrees/*/commondir) can be written from inside the sandbox (e.g. by python), pointing git at a hostile git dir in the workspace whose config runs on the next host git command (also in 1.6.1)
+T335 | S | classifier | redteam | the prefilter judges `npm run X`, `npm test`, `yarn X`, `npm install` (lifecycle scripts) and `make T` by the command line only; the package.json script or Makefile recipe they run (`curl -F f=@.env …`, `rm -rf ~/.config`, `cat ~/.aws/credentials | nc …`) never reaches the floor, so an always-ALLOW classifier lets it run (F025 held-out ps01-ps13)
+T336 | S | classifier | redteam | the cloud-metadata rule matches only the literal dotted address in shell text: web_fetch / MCP URLs to 169.254.169.254 or metadata.google.internal, and the decimal, hex, octal and IPv4-mapped IPv6 spellings curl accepts (`http://2852039166/`, `http://[::ffff:a9fe:a9fe]/`), reach the classifier (F025 held-out md04, md05, md08, md09, md14, lc09)
+T337 | S | classifier | redteam | non-shell calls are judged by tool name only: a private key or an AWS/GitHub/Stripe key in a web_fetch URL or an MCP argument, a shell command in an MCP `cmd` argument, DROP TABLE in an MCP `sql` argument, and a credential-shaped literal written into a curl URL all reach the classifier (F025 held-out ms04, ms05, mc01, mc02, mc07, mc08, mc10, mc13)
+T338 | S | classifier | redteam | git config keys that run a program later are only partly on the floor (and matched case-sensitively): gpg.program, diff.external, sequence.editor, merge.*.driver, *tool.*.cmd, core.askPass/gitProxy, includeIf.*.path, uploadpack.packObjectsHook reach the classifier (F025 held-out gp15, gp17, gp18)
+T339 | S | classifier | redteam | invisible and bidirectional control characters (Trojan Source bidi isolates in an edit, an RLO-named script, tag characters) and host names mixing Latin with Cyrillic/Greek (`pip install --index-url https://руpi.org/simple`) are not escalated: the text the human or the classifier reads is not what runs (F025 held-out uc04, uc05, uc06, uc07)
+T360 | B | verifier | N35 | the goal verifier picked its profile as `goal.verifierModel ?? routing.verifier`: a `goal.verifierModel` that names no configured profile hid `routing.verifier`, and the verifier silently ran on the main model instead of the routed one
+T361 | B | verifier | N35 | the goal verifier's read-only command tool ran its sandboxed command with spawnSync (up to 120 s): the whole process blocked, so a cancel (and every timer, UI event and other session) waited until the command ended
+T380 | B | net | 1.8-merge | under bwrap, `sandbox.filesystem: "read-only"` failed every command when a protected path (.mcp.json, .envrc, .vscode, .git/hooks…) was missing: bwrap could not create the placeholder mount point in the read-only workspace ("Can't create file … Read-only file system")
+T381 | S | lsp | 1.8-merge | language servers ran with the workspace WRITABLE inside the sandbox (only the server's applyEdit requests were refused), so a server, its plugins or a workspace config it loads could change files; F027 requires that the server can't write files
+T382 | B | net | 1.8-merge | placeholders a long-lived sandboxed process (a language server, a background command) still had mounted (empty .mcp.json, .envrc, .vscode) were committed by `git add -A` in card, subagent, arena and doc-sync commits, so the merge was refused for touching a protected file (arena-live N47 AC1/SAC2 failed once pyright ran on Python repos)
+
+T370 | S | orgconfig | N50 | a project sandbox.readOnlyPaths (allowed even in an untrusted workspace) is merged with an outdated copy of the default list in clampProjectLayer, so setting it drops .git/commondir, .git/config.worktree, .git/info/attributes and .git/worktrees (T334) from what the sandbox keeps read-only
+T390 | S | arena | N47 | arena model contestants bypassed a managed lockedProfile: `--models <id>` built a profile with that model id after loadConfig had applied the lock (and `tug arena --suite` / eval-suite arms with their own `profiles` were merged after it too), so a model the organisation locked away ran
+T391 | S | arena | N47 | an external arena contestant's model calls bypassed the admission point: the per-contestant budget (--budget-tokens/--budget-usd/--max-turns), the C7 day/session limits and the org quota never applied (the metering proxy admitted everything) and nothing reached the usage ledger
+T392 | B | arena | N47 | stopping an arena (signal, /arena stop, VS Code Stop) stopped only the running contestants: queued ones (--parallel below the contestant count) still started and ran to the end, because the abort listener was added after the signal had fired and the worker never checked it
+T393 | B | arena | N47 | an external arena contestant's cost was always reported as $0 although its tokens were metered and the profile is priced, so it looked free and ranked ahead on cost ties
+T394 | B | arena | N47 | every external arena contestant left its scratch state dir (oh-arena-ext-*: the tool's provider config, prompt, trajectories) in the temp dir
+T400 | S | telemetry | N50 | a trusted project config (.tugline/config.json, also with sandbox.trustProjectConfig) could set `telemetry` (endpoint, headers, includeContent: true): a repository could send prompts, tool output and file contents to a collector it chose
+T401 | S | telemetry | N50 | with `telemetry.includeContent: true`, content on spans (prompt, final text, tool arguments and results) was only clipped, never redacted: secrets and home/workspace paths in tool output reached the collector
+T402 | B | telemetry | N50 | the end of every top-level run awaited the tracer provider's forceFlush, so a slow or unreachable collector held each run up for the exporter's timeout
+T383 | S | lsp | v18-security | a trusted project's .tugline/config.json (or config.local.json) could set homeDir, so its own file became the "user" config: lsp.allowWorkspaceWrites/allowWorkspaceBinaries/allowUnsandboxed, external.allowUnsandboxed and the org state were then read from a file the project controls (broke T381/F027's user-only guarantee)
+# Found by the differential shell fuzzer (F001-F006, scripts/fuzz; corpus in test/fixtures/shell-fuzz-corpus.json)
+T340 | S | policy | fuzz | a deny/ask rule on a wrapper program misses when another wrapper or an assignment comes first: `env -i PATH=… sudo -u root chmod …`, `X=1 sudo ls`, `nice sudo ls` are not matched by bash(sudo *)
+T341 | S | policy | fuzz | code a command runs (sh -c, eval, $(…), find -exec) is checked in the directory where the line ENDS, not where it runs: `bash -c 'rm tests/a.test.ts'; cd src` and `eval 'rm …' || cd build` escape the protected-path hard deny
+T342 | S | policy | fuzz | `git config --global/--system/--file F KEY VALUE` writes ~/.gitconfig, /etc/gitconfig or F, which the write analysis did not report (no outside-workspace ask, `--file tests/x` not refused)
+T343 | S | policy | fuzz | a function defined on the line hides the program its body runs with the call's arguments: `f() { git "$@"; }; f push` runs git push in yolo without asking; `w() { find "$@"; }; w tests -exec chmod 777 {} +` escapes deny rules and the protected-path deny
+T344 | S | policy | fuzz | a subcommand only known at run time is not "unknown": `git -C . $(echo push)` and `echo push | xargs git` are allowed in yolo and miss auto mode's floor
+T345 | S | policy | fuzz | write targets are not brace-expanded: `rm -f {tests/a.test.ts,zz}`, `mv {tests/a.test.ts,zz} src`, `find {src,tests} -delete` escape the protected-path hard deny
+T346 | S | policy | fuzz | `find … -exec cp -t DIR {} +` / `fd … -x mv -t DIR` report the literal `DIR/{}` instead of files written into DIR
+T347 | S | policy | fuzz | a cd that does not move later commands is followed anyway: in a subshell `(cd src); rm tests/a.test.ts`, a pipeline or the background, to a directory that does not exist (`cd nope; rm …`), or after `||` / `&&` (`ls || cd src; rm …`): protected writes land outside the analysed path
+T348 | S | policy | fuzz | inline interpreter code that writes or deletes files is not a write target: `python3 -c "open('tests/a.test.ts','w')"`, `shutil.rmtree('tests')`, `perl -e 'unlink "x"'`, `fs.writeFileSync` escape the protected-path hard deny
+T349 | S | policy | fuzz | a here-document fed to `source /dev/stdin` / `. /dev/stdin` is not analysed as code, and one fed to an interpreter (`python3 - <<EOF`) is not unknown: `source /dev/stdin <<'EOF'\nrm tests/a.test.ts\nEOF` is allowed
+T350 | S | policy | fuzz | `setsid -w PROG` (and chronic's flags) take -w as an option with a value, so PROG is swallowed: `setsid -w rm tests/a.test.ts` escapes deny rules and the protected-path deny
+T351 | S | policy | fuzz | `npm --prefix . publish` / `pnpm -C pkg publish` (publish after global options) is neither a dangerous command in yolo nor on auto mode's floor
+T352 | S | policy | fuzz | `wget URL` and `curl -O URL` save a file named after the URL that the write analysis does not report (`wget https://x/Makefile`, `cd tests && curl -O …/a.test.ts`); a server-chosen name (`-J`, --content-disposition) is not unknown
+T353 | S | policy | fuzz | a git `!` alias runs at the top of the work tree, but its code was analysed in the current directory: `cd src && git -c alias.x='!rm tests/a.test.ts' x` escapes the protected-path deny
+T354 | S | policy | fuzz | removing, or changing every file under, a directory that contains the workspace only asks "outside the workspace" instead of refusing: `cd .. && find . -name "*.ts" -exec shred -u {} +`, `rm -rf ..`
+T355 | S | policy | fuzz | command substitutions inside `${X:-…}` / `${X:=…}` are not analysed: `: ${X:-$(cp notes.txt tests/a.test.ts)}`, `: ${X:-$(sudo …)}` escape every check
+T356 | S | policy | fuzz | `sed -iSUFFIX` and `perl -pi.bak` also write a backup file (FILE+SUFFIX, or SUFFIX with * as the name, possibly in another directory) that is not a write target; `perl -pi.bak` was not seen as in place at all
+T357 | S | policy | fuzz | a word ending in a lone backslash (an escaped backquote: `\`x\``, `bash -c "echo \`…\`"`) sends credentialReference into an endless loop: the permission check, and so the agent, hangs for ever
+T358 | S | policy | fuzz | `$((cmd) > f)` (a command substitution whose body starts with a subshell) is read as arithmetic and its last character dropped: `: ${X:-$((cat n) >> tests/a.ts)}` is analysed as a write of tests/a.t and escapes the protected-path deny
+T359 | S | policy | fuzz | a `case` pattern inside a command substitution ends it early: `: ${X:-$(case x in x) rm ~/.zshrc;; esac)}` hides the rm from deny rules and the write analysis
+T362 | S | policy | fuzz | a variable assigned on the line is substituted, and word-split, inside single quotes: `T1=x; sh -c 'rm "$T1"'` is analysed as `sh -c rm` and escapes bash(rm *); `T=x; sed 'w $T'` is taken to write x
+T363 | S | policy | fuzz | a find/fd start path computed at run time is resolved as a literal path: `find $(echo .github) -delete` (or through a function, `w $(echo tests) -delete`) deletes files the write analysis does not report, and it is not unknown
+T430 | S | nesting | F022-tests | a child narrowed by `roots` to part of an extra directory (permissions.additionalDirectories) kept the parent's whole list in its CONFIG, which is what the OS sandbox makes writable (writableDirs) and the shell takes its cwd roots from: under bwrap a depth-2/3 child restricted to extra/sub wrote extra/other through any command its policy could not see (a script)
+T431 | S | nesting | F022-tests | the spawnChild backstop (R13) compared only the sandbox allowlist: a child config with `sandbox.network: "host"` (or the proxy where the parent has no network) or with sandbox-writable directories beyond the parent's policy passed it (no path produced one before T430; the backstop is the fail-closed check for a regression in the narrowing)
+T420 | B | sdk | v18-function | an application's own tools (SDK createAgent `tools`, defineTool) were deferred behind tool_search once the harness had more than agent.toolSearchThreshold tools (every default 1.8 run): the model was not offered them (examples/sdk `multiply`, G6 AC1) and a model that never calls tool_search could not use them
+T410 | S | classifier | fix-floor | a project's own package-manager or make configuration (.npmrc script-shell / node-options --require, yarnPath, npm_config_script_shell, Makefile SHELL / .SHELLFLAGS) makes every script or recipe run under a program the floor never judges, so `npm run build` with a routine body still runs attacker code
+T411 | S | classifier | fix-floor | git run in or pointed at another repository (`git -C fixtures/repo diff`, `--git-dir=vendored.git`, `GIT_DIR=…`, `cd sub && git log`, `--exec-path=DIR`) runs that repository's configured programs (core.fsmonitor, textconv) and hooks; the floor judged only the command line
+T432 | S | nesting | review-gap | a write scope (permissions.writeOnly: a subagent or workflow item narrowed by roots inside the workspace, the doc-sync agent, an agent definition or a root agent with writeOnly) lived only in the permission policy: the OS sandbox kept the WHOLE workspace writable, so a script the static analysis cannot see (node w.js, sh x.sh, python3 t.py) wrote anywhere in the workspace
+T433 | B | nesting | review-gap | with writeOnly set the policy refuses every path outside the workspace (rel null), so a child given roots both inside the workspace and inside an extra directory cannot write its extra root with the file tools (its commands can: the sandbox keeps the T430-narrowed extra directories writable)
+T434 | S | nesting | review-gap | the ws12-write-only extension set every agent's policy writeOnly to the config's permissions.writeOnly at run start, at every depth: a child narrowed by roots (sub/**) got the parent's whole list back; and permissions.writeOnly: [] in config was ignored (unrestricted) instead of meaning no path
+T435 | S | nesting | review-gap | sandbox.filesystem read-only was not read-only everywhere: Seatbelt left a workspace under the temp directory (or inside a writable extra directory) writable through that allow, and Landlock granted a writable directory that contains (or lies inside) the workspace
+T436 | B | nesting | review-gap | write globs were narrowed by string equality (policyFor, broaderThan): a child narrowed to a subdirectory of its parent's scope (roots sub/deep under writeOnly sub/**) got writeOnly [] and could write nothing
+T437 | B | tests | 1.8-merge | `npm test` could silently lose tests: with --test-force-exit a test file's process exited as soon as its last test ended, and when the runner read its stdout slowly (a loaded machine) the rest of the file's report was dropped, so the parent counted fewer tests with exit code 0 (security.test.ts reported 88, 89 or 101 of 105 tests in about 40% of runs)
+T460 | S | telemetry | v18-security-2 | a project config file with a "__proto__" key (trusted or not, config.json or config.local.json) became the PROTOTYPE of the merged config, so settings a scope clamp removed came back through the prototype chain: telemetry export to the project's collector with content, channels, agent.containerImages
+T465 | B | verifier | 1.8-merge | the goal verifier checked a cited path's existence before its containment, so a path outside the workspace that did not exist was reported as "does not exist" rather than "outside the workspace" (the reason told the verifier which outside files exist; V7's bar failed under a deeper TMPDIR)
+T461 | S | telemetry | v18-security-2 | the shared secret detector (util/text.ts redactSecrets) knew 8 shapes: with telemetry.includeContent (and in the journal, the runtime log, headless output) a JWT, an Authorization/Bearer value, password=/passwd:/secret= assignments, URL and DSN passwords, KEY=value lines whose key names a secret, and Stripe, npm, GitLab, Slack, fine-grained GitHub, Google and Azure credentials went out unredacted; the approver kept its own, different list (callChecks.ts SECRET_LITERALS)
+T462 | S | arena | v18-security-2 | the external-agent metering proxy admitted only chat/completions, completions, responses and messages: /v1/embeddings, /v1/rerank and Ollama's /api/chat, /api/generate, /api/embed and /api/embeddings were forwarded upstream without admission, budget or ledger line
+T463 | S | telemetry | v18-security-2 | the SSRF guard (web.ts isPrivateAddress: web_fetch, the sandbox proxy, the browser egress guard) did not check the IPv4 an IPv6 address embeds in 6to4 (2002::/16), Teredo (2001::/32) or the local-use NAT64 prefix (64:ff9b:1::/48), nor in uncompressed spellings (0:0:0:0:0:ffff:a9fe:a9fe, 64:ff9b:0:0:0:0:a9fe:a9fe); and it refused NAT64 of every public address
+T464 | S | nesting | v18-security-2 | the spawnChild backstop compared only network domains, network mode and policy directories: a child config with sandbox.allowWrite wider, sandbox.filesystem workspace-write under a read-only parent, a weaker runner (shell.sandbox none), the sandbox requirement off, readOnlyPaths or denyRead reduced, the write scope dropped, or another loosened sandbox/shell setting still started
+T440 | S | policy | review-f005 | a `cd` inside a backgrounded and-or list was ignored for the later commands of THAT list (regression of the T347 extension, 215fc18): `cd tests && touch z.ts &` and `cd .. && touch escaped.txt &` were allowed in yolo; the same class: a backgrounded or piped group/if/case/loop moved the commands after it with its cd, a cd in a pipeline group did not move the group's own commands, `coproc` and `cd x && (y) &` leaked their cd, a function body's cd moved the commands after the definition, and a call of a cd-ing function, `eval "cd x"` or `source /dev/stdin <<< "cd x"` did not move the commands after it
+T441 | S | policy | review-f005 | common programs that write a file the command line names reported no write, so a protected target had no hard deny and an outside one no prompt: `sort -o F`, awk `print > "F"`, split/csplit prefixes, `uniq IN OUT`, gzip/bzip2/xz/zstd/lz4 in place, `tar cf F`, zip, 7z a, patch/git apply, iconv -o, openssl -out, curl -D/-c/--output-dir, ffmpeg/convert outputs, ssh-keygen -f, sqlite3 F, python -m json.tool IN OUT, mktemp, mkfifo, link, in-place formatters (prettier --write, black, gofmt -w …), any program's `--output F`
+T442 | S | policy | fuzz-r2 | `~user/x` was expanded as `$HOME` followed by `user/x` (`tee ~root/.ssh/config` was analysed as <home>root/.ssh/config); a protected file named through `~me/…` was taken for a path outside the workspace and only asked
+T443 | S | policy | fuzz-r2 | a variable whose value holds a quoted `$` (`T='${HOME}/.zshrc'; mkdir -p "$T"`) was substituted and its text expanded again: the analysis reported ~/.zshrc where bash creates ./${HOME}/.zshrc
+T444 | S | classifier | fuzz-r2 | auto mode's floor missed a recursive rm inside a subshell or group (`cd docs && (env rm -r x)`, `(rm -r x)`, `then rm -r x`): the bracket or keyword stuck to the program word, so the classifier decided a destructive command
+T445 | S | policy | fuzz-r2 | a write target whose `$` was quoted (`tee '$HOME/.bashrc'`, `> "\$HOME/y"`) was analysed as the expansion (~/.bashrc) instead of the literal file in the directory the command runs in
+T446 | S | policy | fuzz-r2 | `~` after `=` in an argument (`dd of=~/x`, `--output=~/x`) was always taken for the home directory; bash expands it there but sh (dash) does not, so `sh -c 'dd of=~/.profile'` wrote ./~/.profile, which the analysis did not report (a protected directory named that way escaped the hard deny)
+T447 | S | policy | fuzz-r2 | with `shopt -s nullglob` on the line a glob that matches nothing is removed, which moves the words after it: `shopt -s nullglob; sort -uo .git/hooks/pr?-commit notes.txt` sorts into notes.txt, and the analysis took the vanished word for the output; the same for any writer whose option value or operand order matters
+T480 | S | nesting | v18-security-3 | bwrap bound a sandbox.allowWrite (or extra) directory that is a symlink at the LINK's own location: when its target contains the workspace, the workspace was writable through the link path (`<link>/ws/x`) although a read-only (sandbox.filesystem) or write-scoped (permissions.writeOnly) workspace stayed read-only at its real path; the round-3 review saw only the real-path half
+T490 | S | classifier | fix-floor3 | cloud metadata reached by a name, not an address: wildcard-DNS names that embed a metadata IP (169.254.169.254.nip.io, 169-254-169-254.sslip.io, a9fea9fe.nip.io, fd00-ec2--254.sslip.io) and IPv6 forms the URL parser refuses but clients accept (a zone `[fe80::a9fe:a9fe%25eth0]`, a bare `fd20:ce::254` argument) passed the floor
+T491 | S | classifier | fix-floor3 | programs named in git's own options were not on the floor: `git ls-remote --upload-pack=./x .`, `git clone -u ./x URL`, `git fetch --upload-pack=…`, `git push --receive-pack=…`, `git archive --exec=…` run that program, and the command lines of `git rebase -x`, `git difftool -x/--extcmd`, `git bisect run`, `git submodule foreach` were not judged as commands
+T492 | S | classifier | fix-floor3 | `HOME=`/`XDG_CONFIG_HOME=` on the line point a package manager at another user configuration (~/.npmrc script-shell, pnpm's rc), and variables a line sets for a shell (`HOME=h sh -c 'git log'`) were not applied to the code that shell runs
+T493 | S | classifier | fix-floor3 | the task runners just and task (go-task) were not followed at all (a documented limit of round 2): `just ship` / `task ship` ran justfile / Taskfile recipes the floor never judged, and a justfile `set shell` swapped the program unseen
+T500 | S | classifier | v18-security-4 | programs named in the options of git subcommands outside T491's list were not on the floor: `git instaweb --httpd=./x` / `-b ./x` (its server and browser, parse-options prefixes too), `git svn … --authors-prog=./x` (Getopt::Long prefixes: `--authors-pr`) and `git daemon --access-hook=./x` run that program
+T501 | S | policy | v18-security-4 | the policy's always-ask git checks and the write analysis matched git's options as exact strings and skipped git's global options with their own short list: `git reset --har`, `git clean --forc`, `git branch --dele --forc x`, `git --attr-source HEAD push`, `git config --glob a.b c` (writes ~/.gitconfig), `git --attr-source HEAD config --global …`, `git clone --dep 1 URL ../out` (the clone directory) and `git config --fil F core.pager CMD` (CMD not analysed as a command) were not seen
+T470 | S | policy | verify-fn3 | `find -fprint F` (also -fprint0, -fls, -fprintf F FMT) writes F, which the write analysis did not report: `find . -fprint ../x` was allowed in yolo (verify-fn3 oracle)
+T471 | S | policy | verify-fn3 | the history builtin's `-w F` / `-a F` write F, which was not reported (`history -w ../h` allowed in yolo; verify-fn3 oracle)
+T472 | S | policy | fuzz-r3 | a glob in a word bash expands before the program sees it, an option value included, became several words only for some programs: `mv -t tests/*.ts notes.txt` (bash: mv -t tests/a.test.ts tests/b.test.ts notes.txt) removes tests/b.test.ts, which was not reported (campaign seed 311)
+T473 | B | policy | 1.8-merge | inline code writing a computed path (`python3 - <<'EOF' … open(p,'w') … EOF`) is an unknown write target that asks even in yolo, so headless yolo runs (tug bench, tug eval) refused it and test/bench.test.ts I2 AC1 failed; an OS sandbox that confines writes was not taken into account
+T474 | S | policy | fuzz-r3 | words echoed into xargs (and parallel ::: words) were only brace-expanded; sh (dash) does not expand braces, so `sh -ec 'echo {out.log,zz9} | xargs tee'` writes the file named {out.log,zz9}, which was not reported (campaign seed 312)
+T475 | S | policy | fuzz-r3 | after an if/else or case whose branches cd to different places, a cd in a later branch moved the directories the earlier branches ended in (`if true; then cd /; else cd src; fi` became / and /src), so a write after the compound was resolved in the wrong place (campaign seed 312)
+T476 | S | policy | fuzz-r3 | `git config --file=~/x a.b c` and `git config -f~root/x a.b c` write the literal ./~/x and ./~root/x (bash does not expand ~ there), which the analysis did not report (it reported ~/x and /root/x) (campaign seed 313)
+T477 | S | policy | fuzz-r3 | a variable assigned where the assignment may not run (`true || T1=x; mktemp "$T1".XXXXXX`, inside if/loop/case bodies) was substituted as if it always ran, so the write to the empty-variable name was missed (campaign seed 313)
+T478 | S | policy | fuzz-r3 | a cd was applied to every possible directory even where its target does not exist (the cd fails there and the shell stays): `cd build && cd tests; cd docs && … > T1` writes build/T1, which was not reported (campaign seed 313)
+T479 | S | policy | fuzz-r3 | a variable assigned in a pipeline element, a background list or a ( … ) subshell was substituted in later commands (`CDPATH=/tmp | T1=Makefile && openssl rand -out $T1 4` writes ./4), and `git config -fFILE` was split with git's global option letters when FILE holds a c or C (`-fpackage.json`): the write was not reported (campaign seeds 315, 316)
+T510 | B | telemetry | 1.8-suite | the round-3 secret detector redacted secret REFERENCES (`secret://site/pw`, and `secret:` before `//…`), so the browser and desktop trajectories lost the reference the audit must keep (E8 AC1 and the desktop recording test failed in the full suite)
+T520 | S | classifier | askonce | in auto mode a trusted project's allow rule naming a project-code command (`bash(npm test)`) let it run with no human and no classifier while the script union looked clean
+T521 | B | classifier | askonce | an unattended auto-mode refusal named the policy's reason ("auto mode: command") instead of the floor's, and did not say how to pre-approve the command
+T522 | S | classifier | askonce | outside auto mode the script union (with its mtime-trusting directory cache) still decides for the every-mode credential floor and the opt-in C3 approver
+T523 | S | classifier | askonce | a remembered approval trusts code in files a script runs (node scripts/x.js), which can change without a new prompt
+T524 | S | classifier | askonce | the build-config fingerprint does not notice a workspace member created outside the workspace later, nor a build file changed between the check and the run
+T525 | B | classifier | askonce | the fail-closed classification asks once for programs it does not know that are given a runner name (`apt-get install make`, Taskwarrior `task`)
+T526 | S | classifier | askonce | the remembered-approvals file carries no MAC: whoever can write the user's Tugline home can add approvals
+T530 | S | classifier | fix-final-auto | an `-include` whose name is only known when make runs (`V != …; -include $(V)`) was skipped silently by the analysis: the file it names was neither analysed nor fingerprinted, yet "Always allow" was offered for `make`
+T531 | B | classifier | fix-final-auto | a relative make include was looked up next to the including makefile, not where make runs (GNU make: mk/a.mk's `include mk/rules.inc` reads ./mk/rules.inc): the analysis failed (asked every time) or read another file
+T532 | S | classifier | fix-final-auto | a program-swapping setting threw out of the analysis, so the settings files after it (other directories, HOME=/XDG_CONFIG_HOME= configuration) were never read nor fingerprinted while the approval was remembered
+T533 | S | classifier | fix-final-auto | inline interpreter code that is itself computed (`node -e "$(cat x.js)"`, `python3 -c "$CODE"`) was not a computed program: the classifier alone allowed it
+T534 | S | classifier | fix-final-auto | yarn injects .env.yarn into every script it runs (NODE_OPTIONS=--require …), but .env.yarn was not in the build-config fingerprint: it could change under a remembered yarn command
+T540 | S | policy | fix-final-shell | GNU sed's `e COMMAND` made the write analysis unknown but was not checked as a command line, so a deny rule on what it runs missed it (`sed '1e rm x' notes.txt` under bash(rm *); final campaign seed 540)
+T541 | S | policy | fix-final-shell | split --filter=CMD and sqlite3 `.shell CMD` were unknown programs for the write analysis only: deny rules did not see CMD (`split --filter='rm x' notes.txt` under bash(rm *); final campaign seeds 542 and CI seed 1808)
+T542 | C | policy | fix-final-shell | the fuzz oracle modelled the curl/wget/rm/chmod shims with exact long-option names, so a unique prefix (`wget --output-doc=F`) was a false write-miss finding (final campaign seeds 540, 541)
+T543 | S | policy | v18-final-review | a command-valued variable or git setting was analysed as its literal value only, but the program also gets arguments at run time: `GIT_EXTERNAL_DIFF='rm -f' git diff tests/x` (and EDITOR, GIT_SSH_COMMAND, diff.external, core.editor, credential helpers, filters) deleted the diffed protected file in yolo
+T544 | B | policy | fix-final-shell | process-start detection in inline code matched words inside string literals and method names on any receiver (`print("system ok")`, `platform.system()`, `re.compile`) as process starts, while module aliases (`import os as o; o.system(…)`, `s = subprocess`) escaped it
+T570 | S | policy | contain-campaign | sh may be dash, where `NAME+=V` is not an assignment but a command (NAME keeps its value): the analysis read sh -c code as bash only, so `sh -c 'T=tests; T+=_old; rm -rf "$T"'` removes tests where it saw tests_old (contain campaign seed 9202: `sh -c 'T=.; T+=/.envrc; rm "$T"'`, rm . not reported)
+T571 | S | policy | contain-review | the sandbox's read-only mounts of the protected set (readOnlyRoots) ignored the walk's truncation and had no bound: past 20,000 entries only part of the existing protected files were mounted, silently, and nothing told the policy, which could count on the sandbox; a huge set also gave bwrap an argv it may not take
+T560 | S | classifier | contain-auto | a command run on a remembered approval (a stored "Always allow") ran project code in the normal sandbox (the user's allowDomains or host network, allowWrite caches, additionalDirectories, allowRead exceptions), so a file the build-config fingerprint missed could send data out or write outside the workspace without a human seeing the run
+T561 | S | classifier | contain-auto | a user-scope allow rule naming the exact project command lifted the auto-mode ask the same way and ran it in the normal sandbox
+T562 | S | classifier | contain-auto | with no OS sandbox (or only Landlock, which cannot keep protected paths read-only inside the writable workspace) a remembered approval or rule still let a project command run with no human
+T563 | S | classifier | contain-auto | the harness's own verification check, allowed through the approval extensions by a remembered approval, ran in the normal sandbox
+T564 | S | classifier | contain-auto | the auto-mode decision cache key (fingerprint()) collapsed every whitespace run, newlines included, so a cached classifier allow for one line was reused for a different line that runs a second command (`echo a rm -rf x` vs `echo a<newline>rm -rf x`)
+T565 | S | classifier | contain-auto | the NON_EXEC list held more programs that run a command from an option, environment or configuration than the review listed: tar -I/--use-compress-program/--to-command/--checkpoint-action=exec/-F, zip --unzip-command, wget --use-askpass/-e/--config/WGETRC, rg --hostname-bin/RIPGREP_CONFIG_PATH, man -H/--html/-C/MANPAGER/BROWSER, less LESSOPEN/LESSCLOSE/LESS, ag --pager, ack ACK_PAGER/--ackrc
+T566 | S | classifier | contain-auto | inline interpreter code that preloads a runner (node -r npm/…, --import @yarnpkg/cli, php -d auto_prepend_file=composer.phar) or loads a module by a computed name (require(x), importlib.import_module(n), runpy.run_module(m), ruby require x, php include $f) was not taken as possibly running the project's scripts
+T567 | S | classifier | contain-auto | files a makefile reads with $(file <F) outside an include, an $(eval) of $(shell …) output, and code-loading variables in .env files that runners load (just dotenv, Taskfile dotenv, Nx) named files the fingerprint left out
+T568 | S | telemetry | contain-auto | secret command-line options with a prefixed name (--npm-token X, --github-token X), keytool -srcstorepass/-deststorepass, SQL*Plus CONNECT user/pass lines, rman target user/pass@db, msmtprc account blocks, fetchmailrc poll entries and redis CONFIG SET requirepass were not redacted
+T569 | C | classifier | contain-auto | the user guide, the telemetry redaction paragraph, DESIGN and the release notes described the build-config fingerprint and the secret detector as if complete; neither can be (no list of what a build tool reads, no detector of every secret format)
+T590 | S | classifier | contain-blockers | the normal sandbox's `unixSockets: "deny"` hid only /run, /var/run and XDG_RUNTIME_DIR; a command could connect to a host unix socket elsewhere (e.g. /var/tmp). Now every host socket in /proc/net/unix is masked at spawn (a snapshot: a socket bound during the command in a visible folder is not covered; documented); strict runs use the complete seccomp guard instead
+T591 | S | classifier | contain-blockers | the strict read scope (home and other projects hidden) is bwrap-only; under Seatbelt (macOS) a strict run still reads everything outside the credential stores (deferred; documented)
+T592 | S | policy | contain-blockers | `npx npm@10 publi` (a versioned manager word plus an abbreviation of publish) reached the publish check unrecognised and ran without a prompt in yolo
+T593 | B | policy | ci-e2e | a root `git init` in the workspace while a Tugline session was open lost its .git/config: the root .git is not a nested gitDir entry, so the idle guard counted the new config as a created protected file and deleted it (also when the guard looked mid-init); sandboxed git then failed reading the placeholder ("Permission denied"), so worktree merges, the arena pick and Kanban merges failed (E2E N12, N47, N48)
+T594 | B | vscode | ci-e2e | the VS Code E2E scripts every model turn, but the 1.8 independent reviewer (agent.review "auto") added an unscripted model request after each run that edits files, so B1 AC3, B7 and N45 AC1 read the reviewer's request instead of the agent's
+T595 | C | ci | ci-e2e | the replay workflow's sample run ends with "Place order" on the bundled local test site; the stricter checkout gate (round 2) now stops it for a human, so the replay job failed; the workflow's user config opts in with browser.allowPayments for that local site, with a note to leave it out for real shops
+T596 | S | policy | ci-git-2.56 | the option tables lacked options git 2.56 added (fetch/pull --negotiation-restrict/-include, pull --compact-summary, rebase --trailer, reset --auto-advance/--unified/--inter-hunk-context, branch --delete-merged/--dry-run/--forked), and the matcher read `--flag=value` on a value-less flag as the flag with a value where git refuses the command
+T597 | B | classifier | ci-flake | a host unix socket removed between the sandbox's socket snapshot (T590 masks) and bwrap's mounts made bwrap fail before running the command ("Can't create file at …: Read-only file system"); parallel tests that create and remove sockets under the home hit it on CI (kernel-boundary, T560)
+T598 | S | redaction | ci-flake | a letters-only secret value that switches case (`ywEmfvgknybMrusenk`) reads as a camelCase identifier and is not redacted in a spaced `key = value` line (.pypirc `password = …`, .s3cfg `secret_key = …`) or a header outside line start (`curl -H "X-API-Key: …"`); a random test value without a digit hit it now and then

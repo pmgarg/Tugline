@@ -78,6 +78,36 @@ export function pluginDir(homeDir: string, name: string): string {
   return path.join(pluginsRoot(homeDir), name);
 }
 
+/**
+ * T179: names the store itself uses at the plugins root (the state file and its temporary copies; `.marketplaces`
+ * and `.tmp-*` start with a dot, which no plugin name may). Compared case-insensitively (macOS, Windows).
+ */
+const RESERVED_ROOT_NAMES = ['installed.json'];
+function isReservedRootName(name: string): boolean {
+  const n = name.toLowerCase();
+  return RESERVED_ROOT_NAMES.some((r) => n === r || n.startsWith(`${r}.`));
+}
+
+/**
+ * A plugin or marketplace name that is one safe path component: not '.', '..', no separators, starts with a letter or
+ * digit, and not a name the store uses at its root (installed.json and its temporary files).
+ */
+export function isSafeName(name: unknown): name is string {
+  return typeof name === 'string' && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && name !== '.' && name !== '..' && !isReservedRootName(name);
+}
+
+/**
+ * rmSync that refuses to touch anything that is not strictly inside the plugins root (T179: never the root itself,
+ * never outside, never the state file or another reserved root name).
+ */
+function rmUnderRoot(homeDir: string, target: string): void {
+  const root = path.resolve(pluginsRoot(homeDir));
+  const t = path.resolve(target);
+  if (t === root || !t.startsWith(root + path.sep)) throw new Error(`refusing to delete ${target}: it is not inside ${root}`);
+  if (path.dirname(t) === root && isReservedRootName(path.basename(t))) throw new Error(`refusing to delete ${target}: it is the plugin store's own state`);
+  fs.rmSync(t, { recursive: true, force: true });
+}
+
 // ------------------------------------------------------------ content hashing
 
 const MAX_HASH_BYTES = 200 * 1024 * 1024;
@@ -191,7 +221,7 @@ export async function addMarketplace(homeDir: string, source: string): Promise<M
       const res = await fetch(source);
       if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${source}`);
       fs.writeFileSync(path.join(tmp, 'marketplace.json'), await res.text());
-    } else if (isGitUrl(source)) await gitClone(source, path.join(tmp, 'repo')).then(() => moveContents(path.join(tmp, 'repo'), tmp));
+    } else if (isGitUrl(source)) await gitClone(source, path.join(tmp, 'repo')).then(() => moveContents(homeDir, path.join(tmp, 'repo'), tmp));
     else {
       const abs = path.resolve(source);
       const st = fs.statSync(abs);
@@ -199,9 +229,9 @@ export async function addMarketplace(homeDir: string, source: string): Promise<M
       else fs.cpSync(abs, tmp, { recursive: true, filter: (s) => path.basename(s) !== '.git' });
     }
     const idx = readMarketplaceIndex(tmp);
-    if (!/^[\w.-]+$/.test(idx.name)) throw new Error(`invalid marketplace name "${idx.name}"`);
+    if (!isSafeName(idx.name)) throw new Error(`invalid marketplace name "${idx.name}" (letters, digits, . _ -; not "." or "..", not installed.json; max 64)`);
     const dir = path.join(pluginsRoot(homeDir), '.marketplaces', idx.name);
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmUnderRoot(homeDir, dir);
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     fs.renameSync(tmp, dir);
     const entry: MarketplaceEntry = { name: idx.name, source: path.isAbsolute(source) || fs.existsSync(source) ? path.resolve(source) : source, dir, addedAt: new Date().toISOString() };
@@ -210,13 +240,23 @@ export async function addMarketplace(homeDir: string, source: string): Promise<M
     writeState(homeDir, s);
     return entry;
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmUnderRoot(homeDir, tmp);
   }
 }
 
-function moveContents(from: string, to: string): void {
+function moveContents(homeDir: string, from: string, to: string): void {
   for (const e of fs.readdirSync(from)) fs.renameSync(path.join(from, e), path.join(to, e));
-  fs.rmSync(from, { recursive: true, force: true });
+  rmUnderRoot(homeDir, from);
+}
+
+/** `tug plugin marketplace remove <name>`: the index directory is deleted only when it is inside the plugins root. */
+export function removeMarketplace(homeDir: string, name: string): boolean {
+  const s = readState(homeDir);
+  const m = s.marketplaces[name];
+  if (m) rmUnderRoot(homeDir, m.dir);
+  delete s.marketplaces[name];
+  writeState(homeDir, s);
+  return !!m;
 }
 
 /** Turn a marketplace `source` into something installPlugin understands. */
@@ -287,7 +327,7 @@ export async function installPlugin(homeDir: string, spec: string, opts: { trust
     const stage = path.join(tmp, 'p');
     if (isGitUrl(source) && !fs.existsSync(source)) {
       commit = await gitClone(source, stage, opts.ref);
-      fs.rmSync(path.join(stage, '.git'), { recursive: true, force: true });
+      rmUnderRoot(homeDir, path.join(stage, '.git'));
     } else {
       const abs = path.resolve(source);
       if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`plugin source not found: ${source}`);
@@ -296,8 +336,9 @@ export async function installPlugin(homeDir: string, spec: string, opts: { trust
     const links = findSymlinks(stage);
     if (links.length) throw new Error(`plugin contains symbolic links (${links.slice(0, 5).join(', ')}); refusing to install`);
     const manifest = readManifest(stage);
+    if (!isSafeName(manifest.name)) throw new Error(`invalid plugin name "${manifest.name}"`);
     const dest = pluginDir(homeDir, manifest.name);
-    fs.rmSync(dest, { recursive: true, force: true });
+    rmUnderRoot(homeDir, dest);
     fs.renameSync(stage, dest);
     const final = readManifest(dest);
     const s = readState(homeDir);
@@ -316,7 +357,7 @@ export async function installPlugin(homeDir: string, spec: string, opts: { trust
     }
     return { manifest: final, entry: readState(homeDir).plugins[final.name], trusted, notes };
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmUnderRoot(homeDir, tmp);
   }
 }
 
@@ -327,14 +368,14 @@ export function describeCode(m: PluginManifest): string {
 }
 
 export function removePlugin(homeDir: string, name: string): boolean {
+  if (!isSafeName(name)) return false; // '..', '.', a path: never a plugin, never a delete
   const s = readState(homeDir);
   const had = !!s.plugins[name];
   delete s.plugins[name];
   writeState(homeDir, s);
   const dir = pluginDir(homeDir, name);
   const existed = fs.existsSync(dir);
-  // name is validated by the manifest; still make sure we only ever delete inside the plugins root
-  if (existed && path.dirname(dir) === pluginsRoot(homeDir)) fs.rmSync(dir, { recursive: true, force: true });
+  if (existed) rmUnderRoot(homeDir, dir);
   return had || existed;
 }
 

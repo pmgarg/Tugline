@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HarnessConfig } from '../config.js';
 import { isTrusted, pluginDir, readState } from '../plugins/store.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 export interface LspServerSpec {
   /** argv, or a command line split on whitespace (quotes respected) */
@@ -45,7 +46,7 @@ export interface LspConfig {
    * server handles a language present in the workspace. true: also with name
    * matching alone (any supported language). false: never. Not on by default
    * without a server because the default CLI session sits at the tool-search
-   * threshold (20 tools): four more tools would defer everyone's other tools.
+   * threshold (20 tools): eight more tools would defer everyone's other tools.
    */
   enabled: boolean | 'auto';
   /** name → true (preset) | command line | spec. Empty = no servers (default). */
@@ -68,9 +69,14 @@ export interface LspConfig {
    * write the workspace, so a binary there is code the model could have planted. Default false.
    */
   allowWorkspaceBinaries: boolean;
+  /**
+   * F026: documents a server keeps open at once (least recently used are closed with didClose). Servers hold every
+   * open document's analysis in memory; Tugline opens a document on first touch and would otherwise never close one.
+   */
+  maxOpenDocuments: number;
 }
 
-export const DEFAULT_LSP: LspConfig = { enabled: 'auto', servers: {}, requestTimeoutMs: 15_000, startTimeoutMs: 30_000, diagnostics: true, maxResults: 50, autoDetect: false, allowWorkspaceBinaries: false };
+export const DEFAULT_LSP: LspConfig = { enabled: 'auto', servers: {}, requestTimeoutMs: 15_000, startTimeoutMs: 30_000, diagnostics: true, maxResults: 50, autoDetect: false, allowWorkspaceBinaries: false, maxOpenDocuments: 64 };
 
 declare module '../config.js' {
   interface HarnessConfigExtensions {
@@ -128,7 +134,7 @@ export function splitCommand(s: string): string[] {
 
 function readJson(f: string): any {
   try {
-    return JSON.parse(fs.readFileSync(f, 'utf8'));
+    return parseJsonc(fs.readFileSync(f, 'utf8'));
   } catch {
     return undefined;
   }
@@ -192,6 +198,14 @@ export function resolvedServers(cfg: HarnessConfig, workspace?: string): Resolve
     if (r) out.push(r);
   }
   for (const r of pluginServers(cfg)) if (!out.some((x) => x.name === r.name)) out.push(r);
+  // F026: Python uses pyright when it is installed (outside the workspace) unless "python" is configured or set to false
+  const declared = lspConfig(cfg).servers;
+  if (implicitServers && !Object.prototype.hasOwnProperty.call(declared, 'python') && !out.some((x) => x.extensions.includes('.py'))) {
+    if (implicitServers(workspace).includes('python')) {
+      const r = toResolved('python', true, 'auto');
+      if (r) out.push(r);
+    }
+  }
   if (lspConfig(cfg).autoDetect && workspace && autoDetector) {
     for (const name of autoDetector(cfg, workspace)) {
       if (out.some((x) => x.name === name || x.extensions.some((e) => LSP_PRESETS[name].extensions.includes(e)))) continue;
@@ -200,6 +214,12 @@ export function resolvedServers(cfg: HarnessConfig, workspace?: string): Resolve
     }
   }
   return out;
+}
+
+let implicitServers: ((workspace?: string) => string[]) | undefined;
+/** servers.ts registers the check for presets that are on without configuration (today: Python, when pyright is installed). */
+export function setImplicitServers(f: (workspace?: string) => string[]): void {
+  implicitServers = f;
 }
 
 let autoDetector: ((cfg: HarnessConfig, workspace: string) => string[]) | undefined;

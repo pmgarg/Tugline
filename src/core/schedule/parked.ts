@@ -29,7 +29,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolDef } from '../tools/types.js';
-import { readJson, scheduleDir, writeJsonAtomic } from './store.js';
+import { readJson, readJsonKeep, scheduleDir, withFileLock, writeJsonAtomic } from './store.js';
 import type { TriggerEvent } from './types.js';
 
 export interface WaitFor {
@@ -77,19 +77,46 @@ interface ParkIndex {
 }
 
 function readIndex(home: string): ParkIndex {
-  return readJson<ParkIndex>(path.join(dir(home), 'index.json'), { byType: {}, times: [] });
+  const idx = readJsonKeep<Partial<ParkIndex> | null>(path.join(dir(home), 'index.json'), null);
+  return { byType: idx?.byType ?? {}, times: idx?.times ?? [] };
 }
 
 export function newHandle(): string {
   return `wait_${crypto.randomBytes(6).toString('hex')}`;
 }
 
+/** T237: the index is read-modified-written under a lock (two runs parking at once must not lose an entry). */
+function updateIndex(home: string, fn: (idx: ParkIndex) => void): void {
+  const file = path.join(dir(home), 'index.json');
+  withFileLock(`${file}.lock`, () => {
+    const idx = readIndex(home);
+    fn(idx);
+    writeJsonAtomic(file, idx);
+  });
+}
+
+/** T237: a wait that is resumed, expired or cancelled is no longer indexed. */
+function unindex(home: string, handle: string): void {
+  try {
+    if (!fs.existsSync(path.join(dir(home), 'index.json'))) return;
+    updateIndex(home, (idx) => {
+      for (const t of Object.keys(idx.byType)) {
+        idx.byType[t] = idx.byType[t]!.filter((h) => h !== handle);
+        if (!idx.byType[t]!.length) delete idx.byType[t];
+      }
+      idx.times = idx.times.filter((h) => h !== handle);
+    });
+  } catch {
+    /* the index is only a shortcut; a scan finds the wait anyway */
+  }
+}
+
 export function park(home: string, w: ParkedWait): void {
   writeJsonAtomic(fileOf(home, w.handle), w);
-  const idx = readIndex(home);
-  if (w.waitFor.event) (idx.byType[w.waitFor.event.type] ??= []).push(w.handle);
-  if (w.waitFor.time) idx.times.push(w.handle);
-  writeJsonAtomic(path.join(dir(home), 'index.json'), idx);
+  updateIndex(home, (idx) => {
+    if (w.waitFor.event) (idx.byType[w.waitFor.event.type] ??= []).push(w.handle);
+    if (w.waitFor.time) idx.times.push(w.handle);
+  });
 }
 
 const claimFile = (home: string, handle: string) => fileOf(home, handle).replace(/\.json$/, '.claimed');
@@ -173,6 +200,7 @@ export function claim(home: string, handle: string, by: string, opts: { leaseMs?
       const fd = fs.openSync(f, 'wx', 0o600);
       fs.writeSync(fd, JSON.stringify(rec));
       fs.closeSync(fd);
+      if (!opts.leaseMs) unindex(home, handle); // permanent claim (expiry, cancellation): the wait is closed
       return true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return false;
@@ -193,6 +221,7 @@ export function confirmClaim(home: string, handle: string): void {
   const cur = readClaim(home, handle);
   if (!cur) return;
   writeJsonAtomic(claimFile(home, handle), { ...cur, durable: true, confirmedAt: new Date().toISOString() });
+  unindex(home, handle); // resumed for good
 }
 
 /** Extend a non-durable claim's lease (the resume is queued or starting in this process). */

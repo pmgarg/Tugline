@@ -2,7 +2,7 @@
   "name": "tugline-agent",
   "displayName": "Tugline Agent: coding agent for any model",
   "description": "A coding agent that runs on the model you choose (Ollama, LM Studio, vLLM, your company server or any OpenAI-compatible API). Sandboxed commands, reviewable edits, and runs verified by your own tests.",
-  "version": "1.6.1",
+  "version": "1.8.0",
   "publisher": "tugline",
   "license": "MIT",
   "repository": {
@@ -458,7 +458,7 @@
         },
         {
           "command": "tugline.arena.open",
-          "when": "view == tugline.agents",
+          "when": "view == tugline.agents && tugline.experimental.arena",
           "group": "navigation@2"
         }
       ],
@@ -540,6 +540,10 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "tugline.arena.open",
+          "when": "tugline.experimental.arena"
+        },
         {
           "command": "tugline.review.keepHunk",
           "when": "false"
@@ -818,6 +822,22 @@
           "description": "Run an independent validator subagent before the agent finishes coding tasks.",
           "scope": "application"
         },
+        "tugline.review": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "always",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Review the run's work before the final answer when the run changed files (default)",
+            "Review every run, even one that changed no file",
+            "Never review (only your user settings or managed policy can turn it off)"
+          ],
+          "default": "auto",
+          "description": "Independent reviewer: a read-only subagent checks the run's diff, commands and verification before the agent's final answer; its issues go back to the agent (agent.review).",
+          "scope": "application"
+        },
         "tugline.webSearchProvider": {
           "type": "string",
           "enum": [
@@ -866,6 +886,12 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Model profile for inline edits (Ctrl+Shift+K). Empty = the chat's model."
+        },
+        "tugline.smallModel": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "A smaller model on the same server for summaries, the auto-mode classifier, commit messages and docs (`smallProfile`). Empty = the chat's model. The connection form suggests one; nothing sets it for you."
         },
         "tugline.visionProfile": {
           "type": "string",

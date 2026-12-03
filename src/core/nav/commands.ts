@@ -3,6 +3,8 @@
  * configured, from where, running or not (pid, restarts, open documents, why one failed or was refused), what
  * auto-detection would enable, and restarting a server.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import type { HarnessConfig } from '../config.js';
 import { registerCliCommand, registerSlashCommand } from '../commands.js';
 import { listFiles } from '../context/index/files.js';
@@ -17,11 +19,25 @@ export function lspStatusText(cfg: HarnessConfig, workspace: string, sessionId: 
   return [head, ...st.map((s) => `  ${s.name} [${s.source}] ${s.state}${s.pid ? ` pid ${s.pid}` : ''}${s.restarts ? ` · ${s.restarts} restart(s)` : ''}${s.open ? ` · ${s.open} open doc(s)` : ''}\n    ${s.command}${s.error ? `\n    ${s.error}` : ''}`)].join('\n');
 }
 
+function insideWorkspace(bin: string, workspace: string): boolean {
+  try {
+    const rel = path.relative(fs.realpathSync(workspace), fs.realpathSync(bin));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return true; // cannot resolve: auto-detection treats that as not usable
+  }
+}
+
 export function lspDetectText(workspace: string): string {
   const rows = detectServers(workspace, (ext) => listFiles(workspace, { extensions: new Set(ext), max: 1 }).length > 0, (b) => whichBin(b));
   return [
     'auto-detection (lsp.autoDetect) would enable:',
-    ...rows.map((r) => `  ${r.name.padEnd(11)} ${r.present ? 'language present' : 'no files      '}  ${r.binary ? `binary ${r.binary}` : `not installed (${LSP_PRESETS[r.name].install})`}${r.present && r.binary ? '  → enabled' : ''}`),
+    ...rows.map((r) => {
+      // T114: auto-detection refuses a binary that lives inside the workspace (the agent can write it): say so instead of "enabled"
+      const inWs = !!r.binary && insideWorkspace(r.binary, workspace);
+      const bin = r.binary ? `binary ${r.binary}${inWs ? ' (inside the workspace: not used)' : ''}` : `not installed (${LSP_PRESETS[r.name].install})`;
+      return `  ${r.name.padEnd(11)} ${r.present ? 'language present' : 'no files      '}  ${bin}${r.present && r.binary && !inWs ? '  → enabled' : ''}`;
+    }),
   ].join('\n');
 }
 

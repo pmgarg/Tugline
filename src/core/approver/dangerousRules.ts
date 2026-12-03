@@ -13,6 +13,7 @@
  * Used by policy.ts: a dangerous rule is IGNORED while the mode is `auto`
  * (never deleted), so it cannot let code run without the classifier.
  */
+import { WRAPPER_NAMES } from './wrappers.js';
 
 /**
  * Programs that, as the leading command of a shell allow rule, run arbitrary code
@@ -29,8 +30,29 @@ export const DANGEROUS_INTERPRETERS: readonly string[] = Object.freeze([
   // package runners that fetch and execute packages by name
   'npx', 'bunx', 'pnpx', 'uvx', 'pipx', 'dlx',
   // remote shells, privilege and eval-like wrappers
-  'ssh', 'sudo', 'doas', 'eval', 'exec', 'source', 'env', 'xargs', 'nohup', 'timeout', 'watch',
+  // (T340 round 3: every wrapper of the one wrapper table runs any command after it)
+  'ssh', 'eval', 'source', 'watch', ...WRAPPER_NAMES,
 ]);
+
+/**
+ * Programs that are not interpreters but whose BARE wildcard rule (`bash(git:*)`, `bash(find*)`, `bash(curl *)`,
+ * `bash(docker:*)`) still lets arbitrary code run or data leave: `find -exec`, `git -c core.sshCommand=…` or an alias,
+ * `curl -d @file`, `docker run -v /:/h`. Narrow rules (`bash(git status*)`, `bash(docker ps*)`) are not flagged; for the find
+ * family (find, gfind, bfs, fd) no wildcard rule is narrow (FIND_FAMILY).
+ */
+export const BROAD_WILDCARD_PROGRAMS: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind', 'git', 'curl', 'wget', 'docker', 'podman', 'kubectl', 'helm', 'gh', 'scp', 'sftp', 'ftp', 'rsync', 'tar', 'nc', 'ncat', 'socat', 'telnet']);
+
+/**
+ * Programs whose every argument list can end in code to run: `-exec CMD` / `-x CMD` (find family, T187), and GNU sed's
+ * `e` command or `s///e` flag (T327, `sed "s/x/id/e"`). No wildcard rule for them is narrow.
+ */
+export const FIND_FAMILY: readonly string[] = Object.freeze(['find', 'gfind', 'bfs', 'fd', 'fdfind', 'sed', 'gsed']);
+
+/** A program a suggested "always" rule must not cover with a bare wildcard (interpreters and the broad programs above). */
+export function isBroadProgram(prog: string): boolean {
+  const t = prog.toLowerCase();
+  return BROAD_WILDCARD_PROGRAMS.includes(t) || DANGEROUS_INTERPRETERS.includes(t) || DANGEROUS_INTERPRETERS.includes(t.replace(/\d+(?:\.\d+)*$/, ''));
+}
 
 /** Tool parts of a rule that cover shell commands (our tool names, kind aliases, wildcards). */
 function shellLikeTool(tool: string): boolean {
@@ -67,6 +89,14 @@ export function isDangerousAllowRule(rule: string): boolean {
   const first = content.split(/\s/)[0] ?? '';
   // a leading wildcard (`*test*`) can match any program
   if (first.startsWith('*')) return true;
+  // `git:*`, `find*`, `curl *`: the broad programs with nothing but a wildcard after them
+  const bare = content.match(/^([^\s:*]+)(.*)$/s);
+  const prog = (bare?.[1] ?? '').split(/[\\/]/).pop() ?? '';
+  if (bare && BROAD_WILDCARD_PROGRAMS.includes(prog) && /^:?\s*\*+$/.test(bare[2]!.trim())) return true;
+  // T187 round 2: `find .*`, `find . *`, `git -C .*`: a broad program, a location (`.`, `./`, `..`, `/`, `~`, `src`) and a wildcard
+  if (bare && BROAD_WILDCARD_PROGRAMS.includes(prog) && /^\s*(?:\.{1,2}\/?|\/|~\/?|-c\s+\S+)\s*\*+$/.test(bare[2]!)) return true;
+  // T187 round 2: any wildcard rule for the find family lets `-exec <anything>` be appended (`find . -name*`)
+  if (bare && FIND_FAMILY.includes(prog) && content.includes('*')) return true;
   if (!isInterpreterToken(first)) return false;
   // a bare interpreter, any wildcard with it, or the empty colon form runs everything
   if (first === content && !content.includes(':')) return true;

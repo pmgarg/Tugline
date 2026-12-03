@@ -40,7 +40,7 @@ export function renderBoard(cards: Card[]): string {
   return out.join('\n');
 }
 
-function parse(argv: string[]): { _: string[]; f: Record<string, string | true> } {
+export function parse(argv: string[]): { _: string[]; f: Record<string, string | true> } {
   const _: string[] = [];
   const f: Record<string, string | true> = {};
   const bool = new Set(['carry-dirty', 'wait', 'force', 'yes', 'json', 'since-last', 'keep-branch']);
@@ -52,8 +52,11 @@ function parse(argv: string[]): { _: string[]; f: Record<string, string | true> 
       break;
     }
     if (a.startsWith('--')) {
-      const [k, v] = a.slice(2).split('=', 2);
-      if (v !== undefined) f[k] = v;
+      // T084: split at the first '=' only (`--title=a=b` is "a=b"); `--force=false` is not truthy
+      const eq = a.indexOf('=');
+      const k = eq < 0 ? a.slice(2) : a.slice(2, eq);
+      const v = eq < 0 ? undefined : a.slice(eq + 1);
+      if (v !== undefined) f[k] = bool.has(k) && /^(?:false|0|no|off)$/i.test(v) ? '' : bool.has(k) ? true : v;
       else if (bool.has(k)) f[k] = true;
       else f[k] = argv[++i] ?? '';
     } else _.push(a);

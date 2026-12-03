@@ -30,7 +30,9 @@ import { builtinTools } from '../tools/index.js';
 import { providerTools } from '../tools/registry.js';
 import { resolveExternal, runExternal, type ExternalRunResult } from './external.js';
 import { copyHiddenIn, ensureImage, execArgv, HIDDEN_IN_CONTAINER, releaseWorkspace, startContainer, stopContainer, type EvalContainer, type Isolation, type TaskDocker } from './isolation.js';
+import { TUGLINE_VERSION } from '../policy/managed.js';
 import { restorePristine } from '../permissions/protectFs.js';
+import { hardenedGitSync } from '../context/worktreeGit.js';
 
 export interface TaskSpec {
   id: string;
@@ -42,7 +44,7 @@ export interface TaskSpec {
   verification: string[];
   protected: string[];
   timeout_s?: number;
-  /** v1.2 N35: run the task as a goal (the label, "verified" or "judged met (independent verifier)", goes in the report) */
+  /** v1.2 N35: run the task as a goal (the label, "met" by its check or "judged met" by the verifier, goes in the report) */
   goal?: { condition?: string; check?: string; verify?: boolean; max_turns?: number };
   dir: string;
   /** Host directory of material the agent must not see (hidden tests); `{{HIDDEN}}` in commands points at it. */
@@ -82,7 +84,8 @@ export function loadSuite(dir: string, vars: Record<string, string> = {}): { sui
     .filter((d) => fs.existsSync(path.join(tdir, d, 'task.json')))
     .sort()
     .map((d) => ({ protected: [], verification: [], version: 1, type: 'source_repair', behaviour: '', ...JSON.parse(fs.readFileSync(path.join(tdir, d, 'task.json'), 'utf8')), dir: path.join(tdir, d) }))
-    .map((t: TaskSpec) => ({ ...t, prompt: sub(t.prompt), acceptance: t.acceptance.map(sub) }));
+    // T196: a task.json without `acceptance` (marker-only tasks) has none, instead of crashing the whole suite
+    .map((t: TaskSpec) => ({ ...t, prompt: sub(t.prompt), acceptance: (Array.isArray(t.acceptance) ? t.acceptance : []).map(sub) }));
   return { suite, tasks };
 }
 
@@ -100,10 +103,16 @@ function hashProtected(root: string, patterns: string[]): Record<string, string>
 
 function git(cwd: string, args: string[]): string {
   try {
-    return execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 'eval', GIT_AUTHOR_EMAIL: 'eval@local', GIT_COMMITTER_NAME: 'eval', GIT_COMMITTER_EMAIL: 'eval@local' } }).toString();
+    return hardenedGitSync(cwd, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 'eval', GIT_AUTHOR_EMAIL: 'eval@local', GIT_COMMITTER_NAME: 'eval', GIT_COMMITTER_EMAIL: 'eval@local' } });
   } catch (e) {
     return String((e as any).stdout ?? '');
   }
+}
+
+/** T192: the whole change, new (untracked, not ignored) files included: `git add -N` makes them visible to `git diff HEAD`. */
+function finalDiff(work: string): string {
+  git(work, ['add', '-N', '.']);
+  return git(work, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD']).slice(0, 200_000);
 }
 
 export interface EvalOptions {
@@ -201,9 +210,17 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
         // `__withoutTools`: drop these tools from the full set; `__ablation`: the feature switches the arm stands for (R18).
         const { __guard, __tools, __withoutTools, __ablation, external, gpuShare: armGpuShare, ...rest } = armOverrides;
         cfg = deepMerge(cfg, rest);
+        // T390: an arm's own `profiles` (e.g. `tug arena --models <id> --suite`) were merged after loadConfig applied the
+        // managed lockedProfile; force the locked fields onto every profile again, as applyManagedPolicy does
+        const { name: _locked, ...locked } = (o.baseConfig.managed?.policy?.lockedProfile ?? {}) as { name?: string } & Record<string, unknown>;
+        if (Object.keys(locked).length) cfg = { ...cfg, profiles: Object.fromEntries(Object.entries(cfg.profiles).map(([n, p]) => [n, { ...p, ...locked }])) };
         const ext = external ? resolveExternal(external) : undefined;
         const gpuShare = typeof armGpuShare === 'number' ? armGpuShare : o.gpuShare;
         // The command wrapper keys on evalContainer; the OS sandbox stays off (commands already run in the container).
+        // T193: an external agent runs on the host, so the external-agent gate (managed policy, OS sandbox,
+        // `external.allowUnsandboxed` in the USER's config, hence the real homeDir, not the run's) and the sandbox
+        // see the config without the container's `sandbox: none` override.
+        const hostCfg = cfg;
         if (container) cfg = deepMerge(cfg, { evalContainer: container, shell: { sandbox: 'none' } });
         const profile = resolveProfile(cfg);
         const events: RawRunRecord['events'] = [];
@@ -220,7 +237,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
         if (ext) {
           try {
             if (setupError) throw new Error(setupError);
-            extRun = await runExternal({ arm: ext, workspace: work, prompt: task.prompt, profile: { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey }, stateDir: path.join(o.outDir, 'external-state', runId), timeoutS: (task.timeout_s ?? 1800) * timeoutScale(), logFile: path.join(runsDir, `${runId}.external.log`) });
+            extRun = await runExternal({ arm: ext, workspace: work, prompt: task.prompt, profile: { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey }, stateDir: path.join(o.outDir, 'external-state', runId), timeoutS: (task.timeout_s ?? 1800) * timeoutScale(), logFile: path.join(runsDir, `${runId}.external.log`), config: { ...hostCfg, homeDir: o.baseConfig.homeDir }, name: arm });
             if (extRun.exitCode === 127 && /failed to start|command not found/.test(extRun.output)) error = `external agent not runnable: ${extRun.output.trim().slice(-300)}`;
             // It never reached the model through the metering proxy: misconfigured (e.g. its own default provider), not a
             // result. Scoring it as 0% would misstate the comparison (live run 31 Oct: Cline called api.openai.com).
@@ -268,7 +285,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
           try {
             if (setupError) throw new Error(setupError);
             if (task.goal) {
-              // N35: a goal task: the check decides ("verified"), or the independent verifier ("judged met")
+              // N35: a goal task: the check decides ("met"), or the independent verifier ("judged met")
               const { runGoal } = await import('../context/goal.js');
               const g = await runGoal(agent, task.goal.condition ?? task.prompt, { check: task.goal.check, verify: task.goal.verify, maxTurns: task.goal.max_turns });
               goal = { status: g.status, label: g.label, reason: g.reason, iterations: g.iterations };
@@ -335,7 +352,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
             baseUrl: profile.baseUrl,
             toolMode: profile.toolMode,
             ...(onlyTools ? { tools: onlyTools } : {}),
-            harnessVersion: 'tugline@0.1.0',
+            harnessVersion: `tugline@${TUGLINE_VERSION}`,
             protectedPaths: cfg.permissions.protectedPaths,
             maxRepeatFailures: cfg.agent.maxRepeatFailures,
             maxTurns: cfg.agent.maxTurns,
@@ -362,7 +379,7 @@ async function runEvalTasks(o: EvalOptions, vars: Record<string, string>): Promi
           ...(goal ? { goal } : {}),
           stats: result?.stats ?? { turns: 0, llmCalls: 0, successfulLlmCalls: 0, unparseableReplies: 0, toolCalls: 0, toolErrors: 0, refusals: 0, promptTokens: 0, completionTokens: 0, costUsd: 0, durationMs: 0, filesChanged: [], commandsRun: [] },
           events,
-          finalDiff: git(work, ['diff', 'HEAD']).slice(0, 200_000),
+          finalDiff: finalDiff(work),
           protectedBefore,
           protectedAfter,
           acceptance,
@@ -418,7 +435,7 @@ export function rescore(outDir: string): ScoredRun[] {
 
 function writeReport(outDir: string, rows: ScoredRun[]): void {
   fs.writeFileSync(path.join(outDir, 'scores.json'), JSON.stringify(rows, null, 2));
-  // N35: goal tasks show their label; "verified" (harness check) and "judged met (independent verifier)" never merge
+  // N35 / F029: goal tasks show their status and label; "met" (harness check) and "judged met" (independent verifier) never merge
   const goals = rows.filter((r) => r.goal).map((r) => `| ${r.task} | ${r.arm} | ${r.repeat} | ${r.goal!.status} | ${r.goal!.label} |`);
   const goalTable = goals.length ? `\n\n## Goals\n| task | arm | repeat | status | label |\n|---|---|---|---|---|\n${goals.join('\n')}` : '';
   fs.writeFileSync(path.join(outDir, 'report.md'), `# Evaluation report\n\nUnder this manifest (see runs/*.json → manifest), we observed:\n\n${summarizeScores(rows)}${goalTable}\n\nRaw records are in runs/. Re-score without calling a model: \`tug rescore ${outDir}\`.\n`);

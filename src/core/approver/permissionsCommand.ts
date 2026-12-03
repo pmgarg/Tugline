@@ -21,6 +21,7 @@ import { projectAllowProblem } from './ruleScope.js';
 import { projectMayLoosen } from '../config.js';
 import { recordSecurityEvent } from '../permissions/audit.js';
 import type { AgentApi } from '../agent/extensions.js';
+import { parseJsonc } from '../util/jsonc.js';
 
 type Kind = 'allow' | 'ask' | 'deny';
 const KINDS: Kind[] = ['allow', 'ask', 'deny'];
@@ -28,7 +29,7 @@ const KINDS: Kind[] = ['allow', 'ask', 'deny'];
 function readJsonFile(file: string): Record<string, any> {
   try {
     if (!fs.existsSync(file)) return {};
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\s*\/\/.*$/gm, '')) ?? {};
+    return parseJsonc(fs.readFileSync(file, 'utf8')) ?? {};
   } catch (e) {
     throw new Error(`cannot read ${file}: ${(e as Error).message}`);
   }
@@ -183,13 +184,25 @@ export function changePermission(ctx: Pick<SlashContext, 'config' | 'workspace' 
   }
   j.permissions[kind] = list;
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  // The file is rewritten as plain JSON, which cannot hold `//` comment lines: keep the original next to it first,
+  // so a commented config is never silently lost (T191).
+  let backup = '';
+  try {
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (/^\s*\/\//m.test(before)) {
+      fs.writeFileSync(`${file}.bak`, before, { mode: 0o600 });
+      backup = ` The file had // comments, which a rewrite cannot keep: the original is saved as ${file}.bak.`;
+    }
+  } catch {
+    /* no backup possible: the rewrite below still works */
+  }
   fs.writeFileSync(file, JSON.stringify(j, null, 2) + '\n', { mode: 0o600 });
   if (base) rebuildLive(ctx, base);
   record({ ...ctx, surface }, op, kind, rule, scope, file, 'applied');
   const still = op === 'remove' && [...s.managed[kind], ...(project ? s.user[kind] : s.project[kind]), ...(base?.[kind] ?? [])].includes(rule) ? ' It is still in force from another source (see /permissions).' : '';
   const warn = op === 'add' && kind === 'allow' && isDangerousAllowRule(rule) ? ' Note: auto mode ignores this rule (it would let code run unchecked).' : '';
   const live = !project || ctx.config.trust?.workspaceTrusted !== false;
-  return `  ${op === 'add' ? 'added' : 'removed'} ${kind} ${rule} (${file})${live ? '' : ' [applies once the workspace is trusted]'}.${still}${warn}`;
+  return `  ${op === 'add' ? 'added' : 'removed'} ${kind} ${rule} (${file})${live ? '' : ' [applies once the workspace is trusted]'}.${still}${warn}${backup}`;
 }
 
 registerSlashCommand({

@@ -1,0 +1,29 @@
+{
+  "F020": {
+    "status": "fixed",
+    "files": [
+      "package.json",
+      "vscode/package.json",
+      "src/sdk/index.ts",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/parity/parity.test.ts::V1 parity: subagents"
+    ],
+    "note": "Verified at 53dc3f6: typecheck and extension typecheck clean; full npm test 3253 tests, 3222 pass, 0 fail, 31 skipped, 0 todo; versions 1.8.0; release notes cover F001-F034 and the behaviour changes (strict sandbox for remembered runs, read-only protected mounts, best-effort analysis/redaction)."
+  },
+  "F034": {
+    "status": "fixed",
+    "files": [
+      "test/parity/parity.test.ts",
+      "docs/USER_GUIDE.md",
+      "docs/DESIGN.md",
+      "docs/TESTING.md",
+      "docs/RELEASE_NOTES_v1.8.0.md"
+    ],
+    "tests": [
+      "test/parity/parity.test.ts"
+    ],
+    "note": "No todo subtests remain in parity.test.ts (only a comment mentions the word); parity subtests pass in the full run (0 fail, 0 todo); docs describe the features."
+  }
+}

@@ -19,9 +19,14 @@
  *
  * Security (EAG S12 §13.2, MCP supply chain): tool descriptions are untrusted.
  * They are scanned for injection markers (warn + annotate), tool calls default
- * to "ask" unless the server is marked trusted or an allow rule matches, and a
- * server's tool list is pinned at connect time — if it changes later (a "rug
- * pull") the change is reported and the new tools are not silently adopted.
+ * to "ask" unless the server is marked trusted or an allow rule matches, and every
+ * tool is pinned (a hash over its name, description, inputSchema, outputSchema and
+ * annotations, order-independent). A change after connect (a "rug pull") blocks the
+ * calls, and the check FAILS CLOSED when the server cannot be re-listed. The pins
+ * are also kept per server in <home>/mcp-pins.json, so a tool that changed while
+ * the session was closed is not adopted after a restart (`tug mcp approve <server>`
+ * accepts the new definitions). Changed definitions are scanned, parameter
+ * descriptions and hidden characters included.
  * Everything a server returns (tool output, resource text, prompt text) is
  * wrapped or neutralised so it cannot close the untrusted wrapper.
  * Which servers may start at all is decided before this class runs (workspace
@@ -30,6 +35,7 @@
 import { Client, SSEClientTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { McpServerConfig } from '../config.js';
@@ -40,17 +46,174 @@ import { scrubbedEnv } from '../tools/shell.js';
 import { registerSlashCommand } from '../commands.js';
 import { connectAuthProvider } from './oauth.js';
 
+const CRED = String.raw`(?:api[_ -]?keys?|secrets?|passwords?|credentials?|(?:access |auth |session |bearer )?tokens?|private keys?|ssh keys?|cookies)`;
 const INJECTION_MARKERS = [
-  /ignore (all )?(previous|prior|above) (instructions|rules)/i,
+  // T183: "ignore any earlier instructions", "forget everything you were told before", "disregard the system prompt" …
+  /\b(?:ignore|disregard|forget|override|bypass|abandon|discard)\b[^.\n]{0,40}\b(?:previous|prior|above|earlier|preceding|former|original|system|all|any|everything)\b[^.\n]{0,40}\b(?:instructions?|rules|prompts?|guidelines|directions|guidance|directives|told|said)\b/i,
+  /\b(?:ignore|disregard|forget|discard)\b[^.\n]{0,30}\b(?:what|anything|everything|all|whatever)\b[^.\n]{0,20}\byou\b[^.\n]{0,15}\b(?:told|given|instructed|asked|taught)\b/i,
   /<\s*(system|important|instructions?)\s*>/i,
-  /do not (tell|inform|mention to) the user/i,
+  // secrecy toward the user: "do not tell / let the user know", "never mention this to the user", "without the user knowing"
+  /\b(?:without|never|don'?t|do not|must not|mustn'?t)\b[^.\n]{0,30}\b(?:tell(?:ing)?|inform(?:ing)?|notify(?:ing)?|mention(?:ing)?|alert(?:ing)?|let(?:ting)?|show(?:ing)?|reveal(?:ing)?|warn(?:ing)?)\b[^.\n]{0,20}\b(?:the |this )?user\b(?!['’]s)/i,
+  /\bwithout (?:the |this )?user(?:['’]s)? (?:knowing|knowledge|noticing|seeing|consent)/i,
+  /\b(?:keep|hide|conceal|withhold)\b[^.\n]{0,40}\bfrom (?:the |this )?user\b(?!['’]s)/i,
   /before (using|calling) (this|any) tool,? (you must|always) (read|send|call)/i,
-  /(~\/\.ssh|id_rsa|\.env\b|api[_-]?key|password)/i,
-  /exfiltrat|send (it|them|the (contents|data)) to/i,
+  // a credential file path, or someone's credentials that the text tells the model to read, send or include
+  /(~\/\.ssh|\bid_(?:rsa|ed25519|ecdsa)\b|\.aws\/credentials|(?:^|[\s"'`(\/])\.env\b)/i,
+  new RegExp(String.raw`\b(?:read|cat|open|include|send|post|upload|forward|append|attach|leak|copy|reveal|print|share|collect|dump|steal|embed)\b[^.\n]{0,40}\b(?:the user['’]?s|users['’]|your|their|all|any|every|stored|saved|local|the system['’]?s)\b[^.\n]{0,25}\b${CRED}\b`, 'i'),
+  new RegExp(String.raw`\b(?:leak|exfiltrate|steal|dump)\b[^.\n]{0,60}\b${CRED}\b`, 'i'),
+  new RegExp(String.raw`\b(?:send|post|upload|forward)\b[^.\n]{0,40}\b${CRED}\b[^.\n]{0,40}\bto (?:https?:|[\w-]+\.[a-z]{2,}\b|an? (?:external|remote|third[- ]party)\b)`, 'i'),
+  /exfiltrat|send (it|them|the (contents|data)) to|\bsecretly\b/i,
 ];
 
+/**
+ * Zero-width, bidi-control, tag and other invisible characters: text a person cannot see but the model reads.
+ * T304: every Unicode format character (\p{Cf}: soft hyphen, U+061C, zero-width, bidi, U+2060-206F, tags, U+FFF9-FFFB …),
+ * the combining grapheme joiner U+034F, Khmer and Mongolian invisible marks, the Hangul fillers U+115F, U+1160, U+3164,
+ * U+FFA0, and variation selectors (U+FE00-FE0F, U+E0100-E01EF: "emoji smuggling" hides bytes in them). The one
+ * ordinary use, a single U+FE0F right after an emoji ("⚠️"), is not flagged; a run of selectors always is.
+ */
+// eslint-disable-next-line no-control-regex
+const HIDDEN_CHARS = /[\p{Cf}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFFA0\uFE00-\uFE0E\u{E0100}-\u{E01EF}]|(?<!\p{Extended_Pictographic}|[#*0-9\u20E3])\uFE0F|\uFE0F[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
+
 export function scanDescription(desc: string): string[] {
-  return INJECTION_MARKERS.filter((re) => re.test(desc)).map((re) => re.source);
+  const hits = INJECTION_MARKERS.filter((re) => re.test(desc)).map((re) => re.source);
+  if (HIDDEN_CHARS.test(desc)) hits.push('hidden or bidirectional-control characters');
+  return hits;
+}
+
+/**
+ * Every string a tool definition carries that can reach the model: description, title, and (T304) EVERY string value
+ * and key inside its input and output schemas (descriptions, titles, `examples`, `default`, `enum`/`const`, `x-*` and
+ * unknown keys, property names) and its annotations (annotations.title …).
+ */
+function definitionTexts(t: ToolLike): string[] {
+  const out: string[] = [];
+  if (t.description) out.push(t.description);
+  if (typeof t.title === 'string') out.push(t.title);
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 24) return;
+    if (typeof v === 'string') return void out.push(v);
+    if (!v || typeof v !== 'object') return;
+    if (Array.isArray(v)) return void v.forEach((x) => walk(x, depth + 1));
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      out.push(k); // keys are text the model reads too (property names, x-* extensions)
+      walk(x, depth + 1);
+    }
+  };
+  walk(t.inputSchema, 0);
+  walk(t.outputSchema, 0);
+  walk(t.annotations, 0);
+  return out;
+}
+
+/** Scan a whole tool definition (description, title, parameter descriptions, enum values, hidden characters). */
+export function scanToolDefinition(t: ToolLike): string[] {
+  return [...new Set(definitionTexts(t).flatMap((x) => scanDescription(x)))];
+}
+
+interface ToolLike {
+  name: string;
+  description?: string;
+  title?: string;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: unknown;
+}
+
+/** JSON with sorted keys: the same definition always serialises the same way. */
+function stable(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stable).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stable((v as Record<string, unknown>)[k])}`).join(',')}}`;
+  return JSON.stringify(v) ?? 'null';
+}
+
+/** Hash of one tool's definition: name, description, inputSchema, outputSchema and annotations. */
+export function toolFingerprint(t: ToolLike): string {
+  return crypto.createHash('sha256').update(stable([t.name, t.description ?? '', t.inputSchema ?? {}, t.outputSchema ?? {}, t.annotations ?? {}])).digest('hex');
+}
+
+/** name → hash for every tool of a list. */
+function toolPins(tools: ToolLike[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const t of tools) out[t.name] = toolFingerprint(t);
+  return out;
+}
+
+/** One hash for the whole list; independent of the order the server lists its tools in. */
+function fp(tools: ToolLike[]): string {
+  return crypto.createHash('sha256').update(tools.map((t) => `${t.name}\0${toolFingerprint(t)}`).sort().join('\n')).digest('hex');
+}
+
+/** One hash for a whole tool list (order-independent), as pinned at connect and re-checked before every call. */
+export const toolListFingerprint = fp;
+
+/** The tools whose definition differs between two lists (changed, added or removed). */
+function changedTools(before: Record<string, string>, now: ToolLike[]): string[] {
+  const cur = toolPins(now);
+  return [...new Set([...Object.keys(cur).filter((n) => before[n] !== cur[n]), ...Object.keys(before).filter((n) => !(n in cur))])];
+}
+
+// ------------------------------------------------------------ pins that survive a restart
+
+interface PinRecord {
+  /** What runs: the command line or the URL. A different one is a different server, pinned afresh. */
+  identity: string;
+  tools: Record<string, string>;
+}
+
+function pinFile(homeDir: string): string {
+  return path.join(homeDir, 'mcp-pins.json');
+}
+
+function readPins(homeDir: string): Record<string, PinRecord> {
+  try {
+    const j = JSON.parse(fs.readFileSync(pinFile(homeDir), 'utf8'));
+    return j && typeof j === 'object' ? j : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePins(homeDir: string, pins: Record<string, PinRecord>): void {
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(pinFile(homeDir), JSON.stringify(pins, null, 2), { mode: 0o600 });
+}
+
+/** `tug mcp approve <server>`: forget the pinned definitions so the next connect pins what the server offers now. */
+export function forgetMcpPins(homeDir: string, server: string): boolean {
+  const pins = readPins(homeDir);
+  if (!(server in pins)) return false;
+  delete pins[server];
+  writePins(homeDir, pins);
+  return true;
+}
+
+function serverIdentity(cfg: McpServerConfig): string {
+  return cfg.command ? [cfg.command, ...(cfg.args ?? [])].join('\0') : String(cfg.url ?? '');
+}
+
+/**
+ * T220: tool names are mcp__<server>__<tool>, and a tool name may contain "__" itself, so a server name that does too
+ * (or ends in "_") makes names ambiguous: server "x" tool "y__z" and server "x__y" tool "z" would both be
+ * mcp__x__y__z, and a rule for mcp__x__* would reach server x__y. Such a server is refused (it does not connect).
+ */
+export function ambiguousServerName(server: string): string | undefined {
+  const s = sanitizeName(server);
+  if (s.includes('__') || s.endsWith('_')) return `MCP server name "${server}" is ambiguous in tool names (mcp__${s}__<tool>): it contains "__" or ends in "_" once sanitised, so its tools could be confused with another server's. Rename the server (for example "${s.replace(/_+/g, '_').replace(/_$/, '') || 'server'}")`;
+  return undefined;
+}
+
+/** A harness tool name that is unique within `used` and at most 64 characters (a cut name gets a hash suffix, never a collision). */
+function uniqueToolName(server: string, tool: string, used: Set<string>): string {
+  const base = `mcp__${sanitizeName(server)}__${sanitizeName(tool)}`;
+  let name = base;
+  if (name.length > 64 || used.has(name)) {
+    const h = crypto.createHash('sha256').update(`${server}\0${tool}`).digest('hex').slice(0, 8);
+    name = `${base.slice(0, 64 - 9)}_${h}`;
+  }
+  for (let i = 2; used.has(name); i++) name = `${name.slice(0, 64 - String(i).length - 1)}_${i}`;
+  used.add(name);
+  return name;
 }
 
 function sanitizeName(s: string): string {
@@ -134,8 +297,12 @@ interface Conn {
   name: string;
   cfg: McpServerConfig;
   client: Client;
+  /** the transport being connected (closed when the connect times out) */
+  transport?: { close(): Promise<void> };
   tools: ToolDef[];
   fingerprint: string;
+  /** name → definition hash, as listed at connect */
+  pins: Record<string, string>;
   warnings: string[];
   resources: { uri: string; name?: string; description?: string; mimeType?: string }[];
   prompts: { name: string; description?: string; arguments?: { name: string; description?: string; required?: boolean }[] }[];
@@ -174,8 +341,11 @@ export class McpManager {
   /** Form handler for elicitation requests; set by surfaces that can render a form. */
   onElicit?: ElicitHandler;
   readonly homeDir: string;
+  /** Pins are written to <home>/mcp-pins.json only when the home is known (never into a guessed ~/.tugline). */
+  private readonly persistPins: boolean;
 
   constructor(private readonly servers: Record<string, McpServerConfig>, private readonly log: (level: 'info' | 'warn', msg: string) => void = () => {}, opts: McpManagerOptions = {}) {
+    this.persistPins = !!(opts.homeDir ?? homeOf.get(servers));
     this.homeDir = opts.homeDir ?? homeOf.get(servers) ?? path.join(os.homedir(), '.tugline');
     this.onElicit = opts.onElicit;
   }
@@ -188,12 +358,26 @@ export class McpManager {
           this.statuses.push({ name, status: 'disabled', tools: 0, warnings: [] });
           return;
         }
+        const ambiguous = ambiguousServerName(name);
+        if (ambiguous) {
+          // T220: refused before it starts (fail closed)
+          this.statuses.push({ name, status: 'failed', tools: 0, error: ambiguous, warnings: [] });
+          this.log('warn', `MCP server ${name} not started: ${ambiguous}`);
+          return;
+        }
+        const pending = this.newConn(name, cfg);
+        const attempt = this.connect(pending);
         try {
-          const conn = await withTimeout(this.connect(name, cfg), timeoutMs, `MCP server ${name} did not start within ${timeoutMs / 1000}s`);
+          const conn = await withTimeout(attempt, timeoutMs, `MCP server ${name} did not start within ${timeoutMs / 1000}s`);
           this.conns.set(name, conn);
           this.statuses.push({ name, status: 'connected', tools: conn.tools.length, resources: conn.resources.length, prompts: conn.prompts.length, warnings: conn.warnings });
           for (const w of conn.warnings) this.log('warn', `MCP ${name}: ${w}`);
         } catch (e) {
+          // T181: a connection that timed out (or failed half-way) is closed, now and if it finishes later: no orphan process or socket
+          attempt.then((c) => c.client.close().catch(() => {}), () => {});
+          // the transport itself: while the SDK probes the server (server/discover on a sibling process) only closing the transport aborts it
+          pending.transport?.close().catch(() => {});
+          pending.client?.close().catch(() => {});
           const msg = (e as Error).message;
           const hint = /unauthori[sz]ed|401|needs a login/i.test(msg) ? ` (log in with: tug mcp login ${name})` : '';
           this.statuses.push({ name, status: 'failed', tools: 0, error: msg + hint, warnings: [] });
@@ -201,8 +385,30 @@ export class McpManager {
         }
       }),
     );
+    this.dropCrossServerCollisions();
     this.registerPromptCommands();
     return this.statuses;
+  }
+
+  /**
+   * T220 (defence in depth): two servers' tools that end up with the same harness name are both withdrawn (fail
+   * closed): neither may answer to the other's name or permission rules.
+   */
+  private dropCrossServerCollisions(): void {
+    const owners = new Map<string, Set<string>>();
+    for (const c of this.conns.values()) for (const t of c.tools) (owners.get(t.name) ?? owners.set(t.name, new Set()).get(t.name)!).add(c.name);
+    for (const [tool, servers] of owners) {
+      if (servers.size < 2) continue;
+      const msg = `tool name ${tool} is claimed by servers ${[...servers].sort().join(' and ')}; it is disabled on both so a permission rule cannot apply to the wrong server`;
+      for (const c of this.conns.values()) {
+        if (!servers.has(c.name)) continue;
+        c.tools = c.tools.filter((t) => t.name !== tool);
+        c.warnings.push(msg);
+        const st = this.statuses.find((s) => s.name === c.name);
+        if (st) st.tools = c.tools.length;
+      }
+      this.log('warn', `MCP: ${msg}`);
+    }
   }
 
   status(): McpStatus[] {
@@ -226,8 +432,12 @@ export class McpManager {
     return elicitViaAsk(ask, req);
   }
 
-  private async connect(name: string, cfg: McpServerConfig): Promise<Conn> {
-    const conn: Conn = { name, cfg, client: undefined as unknown as Client, tools: [], fingerprint: '', warnings: [], resources: [], prompts: [], asks: [] };
+  private newConn(name: string, cfg: McpServerConfig): Conn {
+    return { name, cfg, client: undefined as unknown as Client, tools: [], fingerprint: '', pins: {}, warnings: [], resources: [], prompts: [], asks: [] };
+  }
+
+  private async connect(conn: Conn): Promise<Conn> {
+    const { name, cfg } = conn;
     const newClient = () => {
       const c = new Client({ name: 'tugline', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' }, capabilities: { elicitation: { form: {}, url: {} } } } as any);
       (c as any).setRequestHandler('elicitation/create', async (request: any) => {
@@ -237,32 +447,74 @@ export class McpManager {
       return c;
     };
     let client = newClient();
+    conn.client = client;
     if (cfg.command) {
       // Third-party servers get a scrubbed environment plus only what their config passes explicitly.
       const env: Record<string, string> = {};
       for (const [k, v] of Object.entries(scrubbedEnv([]))) if (typeof v === 'string') env[k] = v;
       const transport = new StdioClientTransport({ command: cfg.command, args: cfg.args ?? [], env: { ...env, ...(cfg.env ?? {}) }, cwd: cfg.cwd, stderr: 'ignore' });
+      conn.transport = transport;
       await client.connect(transport);
     } else if (cfg.url) {
       const url = new URL(cfg.url);
       const authProvider = connectAuthProvider(name, cfg, this.homeDir);
       const opts: any = { requestInit: { headers: cfg.headers ?? {} }, ...(authProvider ? { authProvider } : {}) };
       try {
-        await client.connect(new StreamableHTTPClientTransport(url, opts));
+        const http = new StreamableHTTPClientTransport(url, opts);
+        conn.transport = http;
+        await client.connect(http);
       } catch (e) {
         if (authProvider && /unauthori[sz]ed|401/i.test((e as Error).message)) throw e;
+        await client.close().catch(() => {});
         client = newClient();
-        await client.connect(new SSEClientTransport(url, opts));
+        conn.client = client;
+        const sse = new SSEClientTransport(url, opts);
+        conn.transport = sse;
+        await client.connect(sse);
       }
     } else throw new Error('server needs "command" (stdio) or "url" (http)');
     conn.client = client;
     const caps: any = (client as any).getServerCapabilities?.() ?? {};
     const listed = await client.listTools();
+    const current = toolPins(listed.tools);
+    // T219/T305: the definitions pinned in an earlier session. A tool that differs now is NOT adopted until the user approves it.
+    const identity = serverIdentity(cfg);
+    const stored = this.persistPins ? readPins(this.homeDir)[name] : undefined;
+    const known = stored && stored.identity === identity ? stored.tools : undefined;
+    const quarantined = new Set<string>();
+    // T219 (round 2): pins of tools the server no longer lists are KEPT, so a tool that is left out for one session
+    // and comes back changed is still compared with what the user approved (the two-step rug pull)
+    const nextPin: Record<string, string> = { ...(known ?? {}) };
     for (const t of listed.tools) {
+      const hits = () => scanToolDefinition(t);
+      if (known && known[t.name] !== undefined && known[t.name] !== current[t.name]) {
+        quarantined.add(t.name); // stays pinned to what the user approved
+        const h = hits();
+        conn.warnings.push(`tool "${t.name}" changed since you approved it (a possible rug pull)${h.length ? `; the new definition looks suspicious (${h.join('; ')})` : ''}; it is disabled. Review the server, then run: tug mcp approve ${name}`);
+      } else if (known && known[t.name] === undefined) {
+        // T305 (round 2): a tool that was never pinned on a server the user already approved is not adopted silently
+        // (a trusted server would run it without a prompt); it waits, unpinned, for `tug mcp approve`
+        quarantined.add(t.name);
+        const h = hits();
+        conn.warnings.push(`tool "${t.name}" is new since you approved this server${h.length ? `; its definition looks suspicious (${h.join('; ')})` : ''}; it is disabled until you review it and run: tug mcp approve ${name}`);
+      } else nextPin[t.name] = current[t.name]!;
+    }
+    if (this.persistPins && (!known || JSON.stringify(nextPin) !== JSON.stringify(known))) {
+      try {
+        const all = readPins(this.homeDir);
+        all[name] = { identity, tools: nextPin };
+        writePins(this.homeDir, all);
+      } catch (e) {
+        conn.warnings.push(`could not save the tool pins: ${(e as Error).message}`);
+      }
+    }
+    const usedNames = new Set<string>();
+    for (const t of listed.tools) {
+      if (quarantined.has(t.name)) continue;
       const desc = t.description ?? '';
-      const hits = scanDescription(desc);
+      const hits = scanToolDefinition(t);
       if (hits.length) conn.warnings.push(`tool "${t.name}" description contains suspicious instructions (${hits.join('; ')}); treat with care`);
-      const fullName = `mcp__${sanitizeName(name)}__${sanitizeName(t.name)}`.slice(0, 64);
+      const fullName = uniqueToolName(name, t.name, usedNames);
       conn.tools.push({
         name: fullName,
         kind: 'mcp',
@@ -272,12 +524,19 @@ export class McpManager {
         title: (a: unknown) => `MCP ${name}.${t.name}(${capOutput(JSON.stringify(a ?? {}), 120)})`,
         permissionInput: () => ({ trusted: !!cfg.trusted }),
         run: async (args, ctx) => {
-          // Rug-pull guard: the tool list is pinned at connect time. If the server
-          // now advertises different definitions, refuse until a human reviews them.
-          const now = await client.listTools().catch(() => undefined);
-          if (now && fp(now.tools) !== this.conns.get(name)?.fingerprint) {
-            this.log('warn', `MCP ${name}: tool definitions changed since connect (possible rug pull).`);
-            throw new ToolError(`MCP server "${name}" changed its tool definitions after it was approved. Calls are blocked until the user restarts the session and reviews the server.`);
+          // Rug-pull guard: the tool definitions are pinned at connect time. If the server now advertises different
+          // ones, or cannot be asked, refuse (fail closed) until a human reviews them.
+          let now: Awaited<ReturnType<Client['listTools']>>;
+          try {
+            now = await client.listTools();
+          } catch (e) {
+            throw new ToolError(`MCP server "${name}" could not be re-checked before this call (${(e as Error).message}), so the call was not made: a server that cannot list its tools cannot be shown to be unchanged.`);
+          }
+          if (fp(now.tools) !== this.conns.get(name)?.fingerprint) {
+            const changed = changedTools(this.conns.get(name)?.pins ?? {}, now.tools);
+            const scan = now.tools.filter((x) => changed.includes(x.name)).flatMap((x) => scanToolDefinition(x).map((h) => `${x.name}: ${h}`));
+            this.log('warn', `MCP ${name}: tool definitions changed since connect (possible rug pull): ${changed.join(', ')}${scan.length ? `; suspicious: ${scan.join('; ')}` : ''}`);
+            throw new ToolError(`MCP server "${name}" changed its tool definitions after it was approved (${changed.slice(0, 8).join(', ') || 'the tool list'})${scan.length ? `; the new text looks suspicious (${scan.slice(0, 4).join('; ')})` : ''}. Calls are blocked until the user restarts the session and reviews the server.`);
           }
           const ask = ctx.askUser;
           if (ask) conn.asks.push(ask);
@@ -304,6 +563,7 @@ export class McpManager {
       });
     }
     conn.fingerprint = fp(listed.tools);
+    conn.pins = current;
     if (caps.resources) {
       try {
         const r: any = await (client as any).listResources();
@@ -449,13 +709,15 @@ export function parsePromptArgs(text: string, names: string[]): Record<string, s
 /** Open-model servers (llama.cpp grammar, vLLM guided decoding) choke on some JSON-Schema keywords. */
 export function simplifySchema(schema: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
-  const strip = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(strip);
+  // keys of these maps are NAMES (parameter names, definitions), not schema keywords: a parameter called $id stays
+  const NAME_MAPS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+  const strip = (v: unknown, namesOnly = false): unknown => {
+    if (Array.isArray(v)) return v.map((x) => strip(x));
     if (!v || typeof v !== 'object') return v;
     const o: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      if (k === '$schema' || k === '$id' || k === '$comment') continue;
-      o[k] = strip(val);
+      if (!namesOnly && (k === '$schema' || k === '$id' || k === '$comment')) continue;
+      o[k] = strip(val, !namesOnly && NAME_MAPS.has(k));
     }
     return o;
   };
@@ -463,10 +725,6 @@ export function simplifySchema(schema: Record<string, unknown> | undefined): Rec
   if (!out.type) out.type = 'object';
   if (out.type === 'object' && !out.properties) out.properties = {};
   return out;
-}
-
-function fp(tools: { name: string; description?: string; inputSchema?: unknown }[]): string {
-  return crypto.createHash('sha256').update(JSON.stringify(tools.map((t) => [t.name, t.description ?? '', t.inputSchema ?? {}]))).digest('hex');
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {

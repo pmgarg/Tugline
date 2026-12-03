@@ -57,6 +57,13 @@ function lazyAgent(dir: string): string {
 
 // ------------------------------------------------------------ R18 arms
 
+/** T193: eval runs apply the external-agent gate; these tests are not about the sandbox, so the user opts in (user-scope config). */
+function extConfig(url: string) {
+  const c = testConfig(url);
+  fs.writeFileSync(path.join(c.homeDir, 'config.json'), JSON.stringify({ external: { allowUnsandboxed: true } }));
+  return c;
+}
+
 test('R18: installed and pinned Cline presets; the pinned one runs a fixed release through npx', () => {
   assert.match(CLINE_PINNED, /^\d+\.\d+\.\d+$/);
   const p = resolveExternal('cline-pinned');
@@ -135,8 +142,8 @@ test('R18: the pilot report checks the protocol (fixed conditions, prompts, tuni
   const declaredAt = new Date(Date.now() - 60_000).toISOString();
   const outQ = tmp('oh-pilot-q-');
   const outS = tmp('oh-pilot-s-');
-  await runEval({ suiteDir: dir, outDir: outQ, baseConfig: testConfig(mock.url), repeats: 1, condition: () => ({ name: 'quiet', loadClients: 0 }) });
-  await runEval({ suiteDir: dir, outDir: outS, baseConfig: testConfig(mock.url), repeats: 1, condition: () => ({ name: 'shared', loadClients: 4, loadRequests: 10 }) });
+  await runEval({ suiteDir: dir, outDir: outQ, baseConfig: extConfig(mock.url), repeats: 1, condition: () => ({ name: 'quiet', loadClients: 0 }) });
+  await runEval({ suiteDir: dir, outDir: outS, baseConfig: extConfig(mock.url), repeats: 1, condition: () => ({ name: 'shared', loadClients: 4, loadRequests: 10 }) });
   const records = loadRecords([outQ, outS]);
   // Harness prompts: Tugline's own and the external agent's (seen by the metering proxy), hashed per run, text once per arm.
   assert.ok(records.every((r) => /^[0-9a-f]{16}$/.test(r.manifest.systemPromptSha ?? '')), JSON.stringify(records.map((r) => r.manifest.systemPromptSha)));
@@ -225,4 +232,14 @@ test('R19: scripts/live-evals.sh runs the suites live against any endpoint for s
   // bash 3.2 (macOS) compatibility: no associative arrays, mapfile or ${x,,}.
   const src = fs.readFileSync(path.join(ROOT, 'scripts', 'live-evals.sh'), 'utf8');
   assert.ok(!/declare -A|mapfile|readarray|\$\{\w+,,\}|\$\{\w+\^\^\}/.test(src));
+});
+
+test('T200: a load client whose endpoint answers with an error pauses between requests instead of spinning', async () => {
+  let n = 0;
+  const g = startLoad({ baseUrl: 'http://127.0.0.1:9/v1', model: 'm', clients: 1, promptTokens: 10, fetchFn: (async () => (n++, new Response('busy', { status: 429 }))) as typeof fetch });
+  await new Promise((r) => setTimeout(r, 700));
+  await g.stop();
+  assert.ok(n >= 1 && n <= 4, `${n} requests in 700 ms (a tight loop makes thousands)`);
+  assert.equal(g.stats.requests, 0);
+  assert.ok(g.stats.errors >= 1);
 });

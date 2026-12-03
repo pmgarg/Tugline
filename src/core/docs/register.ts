@@ -8,6 +8,7 @@ import path from 'node:path';
 import { registerCliCommand } from '../commands.js';
 import { registerAgentExtension } from '../agent/extensions.js';
 import type { PermissionPolicy } from '../permissions/policy.js';
+import { globWithin } from '../permissions/authority.js';
 import { parseFlags } from '../schedule/cli.js';
 import { buildWiki, wikiCitations, wikiDir } from './wiki.js';
 import { serveWiki } from './render.js';
@@ -21,11 +22,12 @@ import { docsModel } from './llm.js';
 import { registerSlashCommand } from '../commands.js';
 import { registerToolProvider } from '../tools/registry.js';
 import type { ToolDef } from '../tools/types.js';
-import { buildChangelog, coverage, formatChangelog } from './changelog.js';
+import { buildChangelog, coverage, formatChangelog, type Forge } from './changelog.js';
 import { generateDocs, onlyDocsChanged, parseDocArgs, type DocEdit } from './docstring.js';
 import { langOf } from './inventory.js';
 import type { HarnessConfig } from '../config.js';
 import type { LLMClient } from '../llm/client.js';
+import { fileChanged } from '../nav/servers.js';
 
 registerCliCommand({
   name: 'wiki',
@@ -74,7 +76,7 @@ registerCliCommand({
 registerCliCommand({
   name: 'docs',
   description: 'docs-as-code: check (links, stale code refs, CLI flags, snippets; exit 1 on problems) | sync (doc-sync agent for a git range)',
-  usage: 'check [--format text|github|json] [--cli "<help argv>"] [files…] | sync [--range base..head] [--patch out.patch | --pr] [--dry-run]',
+  usage: 'check [--format text|github|json] [--cli "<help argv>"] [files…] | sync [--base main | --range base..head] [--patch out.patch | --pr] [--dry-run]',
   needsModel: false,
   async run(argv, ctx) {
     const f = parseFlags(argv, ['pr', 'dry-run']);
@@ -95,13 +97,20 @@ registerCliCommand({
   },
 });
 
-/** `permissions.writeOnly` in config → the policy (agent.ts builds the policy from the v0.1 keys only). */
+/**
+ * `permissions.writeOnly` in config → the policy (agent.ts builds the policy from the v0.1 keys only).
+ * T434: only ever NARROWS: a child whose policy was narrowed by spawnChild (roots → `<root>/**`, a definition, the
+ * reviewer's []) keeps its narrower scope (this used to replace it with the config's list, at every depth), and an
+ * empty list means "no path", not "unset". The OS sandbox reads the same config key (sandbox/writeScope.ts).
+ */
 registerAgentExtension({
   id: 'ws12-write-only',
   onRunStart(a) {
     const w = (a.config.permissions as { writeOnly?: unknown }).writeOnly;
     const pol = (a.agent as { policy?: PermissionPolicy }).policy;
-    if (pol && Array.isArray(w) && w.length && w.every((x) => typeof x === 'string')) pol.opts.writeOnly = w as string[];
+    if (!pol || !Array.isArray(w) || !w.every((x) => typeof x === 'string')) return;
+    const have = pol.opts.writeOnly;
+    pol.opts.writeOnly = have ? have.filter((g) => globWithin(g, w as string[])) : [...(w as string[])];
   },
 });
 
@@ -153,7 +162,7 @@ registerToolProvider({ id: 'ws12-ask', tools: (cfg) => (docsConfig(cfg).ask.tool
 registerCliCommand({
   name: 'changelog',
   description: 'release notes from git history: Keep-a-Changelog or GitHub sections, breaking changes from the diff, every bullet linked to its commits, a coverage list of commits left out',
-  usage: '--since <tag> [--until HEAD] [--format keepachangelog|github] [--version X] [--summarize] [--repo-url https://…] [--out CHANGELOG.md]',
+  usage: '--since <tag> [--until HEAD] [--format keepachangelog|github] [--version X] [--summarize] [--repo-url https://…] [--forge github|gitlab|gitea|bitbucket] [--out CHANGELOG.md]',
   needsModel: false,
   async run(argv, ctx) {
     const f = parseFlags(argv, ['summarize']);
@@ -162,7 +171,7 @@ registerCliCommand({
       return 2;
     }
     const format = f.format === 'github' ? 'github' : 'keepachangelog';
-    const c = await buildChangelog({ config: ctx.config, workspace: ctx.workspace, since: f.since, until: typeof f.until === 'string' ? f.until : undefined, summarize: !!f.summarize, repoUrl: typeof f['repo-url'] === 'string' ? f['repo-url'] : undefined });
+    const c = await buildChangelog({ config: ctx.config, workspace: ctx.workspace, since: f.since, until: typeof f.until === 'string' ? f.until : undefined, summarize: !!f.summarize, repoUrl: typeof f['repo-url'] === 'string' ? f['repo-url'] : undefined, forge: ['github', 'gitlab', 'gitea', 'bitbucket'].includes(String(f.forge)) ? (f.forge as Forge) : undefined });
     const text = formatChangelog(c, format, typeof f.version === 'string' ? f.version : 'Unreleased');
     const miss = coverage(c).missing;
     if (typeof f.out === 'string') {
@@ -178,7 +187,7 @@ registerCliCommand({
 });
 
 /** `/doc` and `tug doc`: shared body. `approve` decides about the edit (permission engine first). */
-async function docCommand(args: string, o: { config: HarnessConfig; workspace: string; write: (t: string) => void; client?: LLMClient; policy?: PermissionPolicy; host?: { readText(abs: string): Promise<{ text: string } | undefined>; writeText(abs: string, text: string, opts?: { label?: string }): Promise<unknown> }; approve: (question: string) => Promise<boolean>; dryRun?: boolean }): Promise<DocEdit | undefined> {
+async function docCommand(args: string, o: { config: HarnessConfig; workspace: string; sessionId?: string; write: (t: string) => void; client?: LLMClient; policy?: PermissionPolicy; host?: { readText(abs: string): Promise<{ text: string } | undefined>; writeText(abs: string, text: string, opts?: { label?: string }): Promise<unknown> }; approve: (question: string) => Promise<boolean>; dryRun?: boolean }): Promise<DocEdit | undefined> {
   const sel = parseDocArgs(args, o.workspace);
   if (!sel) {
     o.write('usage: /doc <file>[:<line>|#<symbol>] [--all]');
@@ -220,6 +229,7 @@ async function docCommand(args: string, o: { config: HarnessConfig; workspace: s
   }
   if (o.host) await o.host.writeText(abs, edit.after, { label: '/doc' });
   else fs.writeFileSync(abs, edit.after);
+  if (o.sessionId) fileChanged({ config: o.config, workspace: o.workspace, sessionId: o.sessionId }, abs, edit.after); // F026
   o.write(`${sel.rel}: added/refreshed docstrings for ${edit.symbols.join(', ')}\n${preview}`);
   return edit;
 }
@@ -233,6 +243,7 @@ registerSlashCommand({
     await docCommand(args.replace(/\s--dry-run\b/, ''), {
       config: ctx.config,
       workspace: ctx.workspace,
+      sessionId: a?.sessionId,
       write: ctx.write,
       client: a?.llm,
       policy: a?.policy,

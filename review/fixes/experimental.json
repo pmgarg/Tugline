@@ -1,0 +1,32 @@
+{
+  "F017": {
+    "status": "fixed",
+    "files": ["src/core/experimental.ts", "src/core/config.ts", "src/core/automation/desktop/tools.ts", "src/channels/gateway.ts", "docs/USER_GUIDE.md"],
+    "tests": [
+      "test/experimental.test.ts::F017 experimental features are off by default",
+      "test/experimental.test.ts::F017 a project config can not enable them",
+      "test/experimental.test.ts::F017 the user config can enable them one by one"
+    ],
+    "note": "experimental {desktop,gateway,arena} (default all false) is dropped from every project layer (clampProjectLayer, noProjectLoosening), so only user, override or managed scope can set it; desktop tools, the desktop loop extension and ChannelGateway require it."
+  },
+  "F018": {
+    "status": "fixed",
+    "files": ["src/core/experimental.ts", "src/core/automation/desktop/commands.ts", "src/channels/cli.ts", "src/core/eval/arenaCommands.ts", "vscode/src/experimentalContext.ts", "vscode/src/parity.ts", "vscode/package.json"],
+    "tests": [
+      "test/experimental.test.ts::F018 off by default: no desktop tool is offered",
+      "test/experimental.test.ts::F018 off by default: desktop, channels and arena commands print one line and exit 2",
+      "test/experimental.test.ts::F018 the real `tug` binary",
+      "test/experimental.test.ts::F018 VS Code: the arena entries sit behind"
+    ],
+    "note": "tug desktop-sandbox/desktop-replay, /desktop status, tug channels, tug arena and /arena print the one-line message (CLI exit 2); the kill switch (emergency-stop, /desktop stop|resume) stays ungated; VS Code arena menu and palette entries use the tugline.experimental.arena when-clause and the command refuses too."
+  },
+  "F019": {
+    "status": "fixed",
+    "files": ["src/core/experimental.ts", "src/core/config.ts", "src/cli/main.ts", "vscode/src/parity.ts", "docs/USER_GUIDE.md", "docs/RELEASE_NOTES_v1.8.0.md"],
+    "tests": [
+      "test/experimental.test.ts::F019 a user who already enabled desktop control keeps it and is told once",
+      "test/experimental.test.ts::F019 an existing gateway"
+    ],
+    "note": "loadConfig treats user-scope desktop.enabled, an enabled channel, a channels pairing store or earlier arena runs as opted in unless experimental.<key> is set; takeExperimentalNotices prints one notice per feature, remembered in <home>/experimental-notice.json; documented in USER_GUIDE and RELEASE_NOTES_v1.8.0."
+  }
+}

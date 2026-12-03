@@ -77,6 +77,10 @@ export class CheckpointManager {
   /** Set when checkpoints cannot run at all for this workspace. */
   disabledReason?: string;
   failures = 0;
+  /** T167: failed snapshots per root session; three turn the checkpoints off for that session only. */
+  readonly sessionFailures = new Map<string, number>();
+  readonly disabledSessions = new Set<string>();
+  private pruned = false;
   /** Compaction epoch of the agent at each checkpoint (in-memory: conversation restore is per process). */
   private epochs = new Map<string, number>();
 
@@ -118,6 +122,21 @@ export class CheckpointManager {
     return cp;
   }
 
+  /** T164: apply the retention policy (once per process unless forced). Never throws. */
+  async prune(force = false): Promise<{ removed: number; kept: number } | undefined> {
+    if (this.pruned && !force) return undefined;
+    this.pruned = true;
+    try {
+      const b = await this.backend();
+      if (!b.prune) return undefined;
+      const { retainCount, retainDays, gc } = this.conf;
+      if (!(retainCount > 0 || retainDays > 0)) return undefined;
+      return await this.serial(async () => b.prune!({ retainCount, retainDays, gc }));
+    } catch {
+      return undefined;
+    }
+  }
+
   list(limit?: number): Promise<CheckpointMeta[]> {
     return this.serial(async () => (await this.backend()).list(limit));
   }
@@ -149,6 +168,20 @@ export class CheckpointManager {
       // The agent must re-read restored files before editing them (stale-read guard).
       const ledger = opts.agent?.ledger;
       if (ledger && typeof ledger.forget === 'function') for (const p of [...r.restored, ...r.removed]) ledger.forget(path.join(this.workspace, p));
+      // F026: the session's language servers see the restored and removed files (open documents: didChange + didSave / didClose)
+      if (opts.agent?.config && opts.agent.sessionId) {
+        const { fileChanged } = await import('../nav/servers.js');
+        const t = { config: opts.agent.config as HarnessConfig, workspace: this.workspace, sessionId: String(opts.agent.sessionId) };
+        for (const p of r.restored) {
+          const abs = path.join(this.workspace, p);
+          try {
+            fileChanged(t, abs, fs.readFileSync(abs, 'utf8'));
+          } catch {
+            /* unreadable now: the next request re-syncs from disk */
+          }
+        }
+        for (const p of r.removed) fileChanged(t, path.join(this.workspace, p), null);
+      }
     }
     if (opts.conversation) {
       const agent = opts.agent;
@@ -191,7 +224,8 @@ export function checkpointsFor(cfg: HarnessConfig, workspace: string): Checkpoin
 
 const epochOf = new WeakMap<object, number>();
 function compactionEpoch(agent: object): number {
-  return epochOf.get(agent) ?? 0;
+  // T166: /clear and resume replace the conversation (Agent.historyEpoch): they move the guard like a compaction does
+  return (epochOf.get(agent) ?? 0) + ((agent as { historyEpoch?: number }).historyEpoch ?? 0) * 1_000_000;
 }
 
 // ------------------------------------------------------------ agent extension
@@ -204,20 +238,26 @@ async function take(a: AgentApi, meta: SnapshotInput): Promise<void> {
     if (m.failures++ === 0) a.notice('warn', m.disabledReason);
     return;
   }
+  const root = rootSession(a.sessionId);
+  if (m.disabledSessions.has(root)) return;
   if (meta.kind === 'shell' && m.shellDisabled) return;
   const started = Date.now();
   let cp: CheckpointMeta | undefined;
   try {
     cp = await m.snapshot(meta, compactionEpoch(a.agent as object));
   } catch (e) {
+    // T167: three failures switch checkpoints off for THIS session, not for every session of the process
+    const n = (m.sessionFailures.get(root) ?? 0) + 1;
+    m.sessionFailures.set(root, n);
     m.failures++;
-    if (m.failures <= 3) a.notice('warn', `checkpoint failed: ${(e as Error).message}`);
-    if (m.failures === 3) {
-      m.disabledReason = 'checkpoints disabled for this session after 3 failures';
-      a.notice('warn', m.disabledReason);
+    if (n <= 3) a.notice('warn', `checkpoint failed: ${(e as Error).message}`);
+    if (n === 3) {
+      m.disabledSessions.add(root);
+      a.notice('warn', 'checkpoints disabled for this session after 3 failures');
     }
     return;
   }
+  void m.prune();
   const ms = Date.now() - started;
   if (ms > conf.slowSnapshotMs && !m.shellDisabled) {
     m.shellDisabled = true;

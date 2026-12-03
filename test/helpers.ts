@@ -21,16 +21,19 @@ export type Script = (body: any, callIndex: number) => MockReply;
 export interface MockServer {
   url: string;
   requests: any[];
+  /** ids GET /models lists (default: mock-model); a test may set it */
+  models: string[];
   close: () => Promise<void>;
 }
 
 /** A tiny OpenAI-compatible server driven by a script function. */
 export async function startMockServer(script: Script): Promise<MockServer> {
   const requests: any[] = [];
+  const state = { models: ['mock-model'] };
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url?.endsWith('/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+      res.end(JSON.stringify({ data: state.models.map((id) => ({ id })) }));
       return;
     }
     let raw = '';
@@ -75,7 +78,17 @@ export async function startMockServer(script: Script): Promise<MockServer> {
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const port = (server.address() as any).port;
-  return { url: `http://127.0.0.1:${port}/v1`, requests, close: () => new Promise((r) => server.close(() => r())) };
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    get models() {
+      return state.models;
+    },
+    set models(m: string[]) {
+      state.models = m;
+    },
+    close: () => new Promise((r) => server.close(() => r())),
+  };
 }
 
 /**
@@ -120,13 +133,18 @@ export function testConfig(baseUrl: string, over: any = {}): HarnessConfig {
     // N30 made shell.sandbox default to "auto" and scheduled/daemon/remote runs require a sandbox; tests that are
     // not about the sandbox run on the host (they use localhost mock servers). The N30 tests undo both.
     shell: { sandbox: 'none', requireSandbox: false },
+    // v1.8 F007: the independent reviewer (default "auto") adds a model session before every final answer of a run that
+    // changed files; tests written for the loop without it keep their scripted request sequence. test/reviewer.test.ts
+    // (and any test about the reviewer) turns it on.
+    agent: { review: 'off' },
   }, over));
 }
 
 /** Last user/tool message text in a request body */
 export function lastToolResult(body: any): string {
   const msgs = body.messages as any[];
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'tool' || msgs[i].role === 'user') return String(msgs[i].content);
+  // F012: a repo map attached at a turn boundary is context, not the tool result the test is after
+  for (let i = msgs.length - 1; i >= 0; i--) if ((msgs[i].role === 'tool' || msgs[i].role === 'user') && !String(msgs[i].content).startsWith('<repo_map')) return String(msgs[i].content);
   return '';
 }
 

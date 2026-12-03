@@ -3,11 +3,11 @@
  * config.ts only gets these through declaration merging; defaults live here.
  */
 import type { HarnessConfig } from '../../config.js';
-import { maxDepthOf } from './clamp.js';
+import { maxSubagentDepthFor } from '../nesting.js';
 
 declare module '../../config.js' {
   interface AgentConfigExtensions {
-    /** N18: how deep subagents may nest (root = 0). Default 2, maximum 4. */
+    /** N18 (legacy name of agent.maxSubagentDepth, F021): how deep subagents may nest; the lower of the two wins. */
     maxDepth?: number;
     /** N18: per-child budget cap for `task` subagents (in addition to the parent's remaining budget). */
     subagentMaxTokens?: number;
@@ -81,4 +81,5 @@ export function teamSettings(c: HarnessConfig): TeamSettings {
   return t;
 }
 export const goalSettings = (c: HarnessConfig): GoalSettings => ({ ...DEFAULT_GOAL, ...(c.goal ?? {}) });
-export const maxDepth = (c: HarnessConfig): number => maxDepthOf(c.agent.maxDepth);
+/** F021: agent.maxSubagentDepth (and the legacy agent.maxDepth): see agent/nesting.ts */
+export const maxDepth = (c: HarnessConfig): number => maxSubagentDepthFor(c);

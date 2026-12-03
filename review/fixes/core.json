@@ -1,0 +1,496 @@
+{
+  "T001": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T001"
+    ],
+    "note": "run start resets sameCallCount and lastCallSig together with failStreak/toolErrorStreak"
+  },
+  "T002": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T002"
+    ],
+    "note": "the identical-call signature ignores the duration in the \"[exit code N, 1.2s]\" tail of a shell result, so identical shell calls match"
+  },
+  "T004": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/agent/workflow/runner.ts",
+      "src/core/agent/team/runtime.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T004: a tool excluded by the tool filter",
+      "test/core-fixes.test.ts::T004: a subagent of an agent without bash cannot run a workflow command",
+      "test/core-fixes.test.ts::T004: a lead without bash cannot start external agent CLI team members"
+    ],
+    "note": "round 1: toolFilter runs before baseToolNames is saved (authority(), availableTools(), subagents). Round 2: new Agent.mayRunShell (bash among its tools); workflow_run refuses task.command/reduce.command before asking (approveCode) and again in runCode when the caller has no bash (main agent or subagent; --exclude-tools bash, --allowed-tools without bash, deny rule); team_create refuses external agent CLI members for a lead without bash (create and addExternalMember)"
+  },
+  "T005": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T005 + T133"
+    ],
+    "note": "coerceArgs reads true/1/yes/y/on (any case, trimmed) as true; every other string stays false"
+  },
+  "T006": {
+    "status": "fixed",
+    "files": [
+      "src/core/types.ts",
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [],
+    "note": "passReasoningBack (and streamIdleMs, pricing.cachedInputPerM) are declared on ModelProfile with doc comments; the `as any` read is gone; the stacked doc comments above ModelProfile are in the right order"
+  },
+  "T007": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts",
+      "src/core/llm/pricing.ts",
+      "src/core/types.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T007"
+    ],
+    "note": "pricing may set cachedInputPerM (OpenRouter input_cache_read is read too); costOf bills usage.cachedTokens at that rate; without a cached price nothing changes"
+  },
+  "T008": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T008"
+    ],
+    "note": "HTTP-Referer / X-Title are sent only when the base URL host is openrouter.ai or a subdomain (isOpenRouterHost); a user header still wins"
+  },
+  "T009": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T009"
+    ],
+    "note": "send() filters the deltas of a restarted stream: text it already forwarded is held back (ReplayFilter), so the screen shows it once"
+  },
+  "T010": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T010"
+    ],
+    "note": "text mode sends the single stop string \"<tool_result\" (the second contained the first); the identical-branch ternary is now `m.content ?? \"\"`"
+  },
+  "T011": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T011"
+    ],
+    "note": "sleep() removes its abort listener when the timer fires and rejects at once on an already aborted signal; exported for the test"
+  },
+  "T012": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/admission.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T012"
+    ],
+    "note": "admitCall checks scope.run (agent.maxTokens / maxCostUsd) before and independent of the policy; with no policy and no pool it still returns a ticket when a run budget exists"
+  },
+  "T013": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts",
+      "src/core/llm/ollama.ts"
+    ],
+    "tests": [],
+    "note": "one modelIds in client.ts (exported); ollama.ts keeps its undefined-when-no-list wrapper around it"
+  },
+  "T035": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T035"
+    ],
+    "note": "streamed text_delta / reasoning_delta events of a subagent are no longer journaled as subagent_event records without an event"
+  },
+  "T036": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/tools/meta.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T036"
+    ],
+    "note": "task_result falls back to the saved child state (savedTask: same journal-chain, hash and key verification as a resume) so a finished or interrupted child can be collected after a restart; resume logic factored into readSavedChild"
+  },
+  "T037": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T037"
+    ],
+    "note": "a plan-mode subagent now gets the parent UI's approvePlan (it was forwarded only for teammates, so every other child always got \"not approved\"); exit_plan_mode stays offered, and with no UI (headless) the answer is not approved as for the main agent. Approving flips the mode of a policy the child shares with its parent: a human decision"
+  },
+  "T039": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/context/worktree.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T039"
+    ],
+    "note": "the saved child state records its branch; resume starts the new worktree from that oh/* branch when it still exists (createWorktree fromBranch, validated), else says in the child prompt that the checkout is fresh. worktree.ts is another area, change is the optional fromBranch argument"
+  },
+  "T040": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T040"
+    ],
+    "note": "undo() puts an edit it skipped back into the history; mergeChildStats adds a same-workspace child's editHistory to the parent's, so /undo reverts subagent edits too"
+  },
+  "T041": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/permissions/authority.ts"
+    ],
+    "tests": [],
+    "note": "the saveBackgroundState doc comment is back above its function; authority.ts header names spawnChild, where the check is"
+  },
+  "T059": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/toolCallLimit.ts",
+      "src/core/agent/agent.ts",
+      "src/core/types.ts",
+      "src/cli/main.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T059: denied calls do not count",
+      "test/core-fixes.test.ts::T059: only a refusal that answers a pending call",
+      "test/core-fixes.test.ts::refusals of a call carry that call"
+    ],
+    "note": "round 1: toolCallLimiter, used by main.ts (3-line cli change). Round 2: refusal events carry the call id (optional `id` on the refusal event) when the policy, the user or a PreToolUse hook refused a call before it ran; the limiter un-counts only a refusal whose id matches a pending tool_start, so protect.ts report() refusals (after a command ran, or outside any call) and subagents' refusals never decrement the count"
+  },
+  "T071": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts",
+      "src/core/agent/prereq.ts"
+    ],
+    "tests": [],
+    "note": "agent.prereqStop and agent.blockedAfterTurns are declared and documented in HarnessConfig; prereq.ts reads them without `as any`"
+  },
+  "T072": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T072"
+    ],
+    "note": "the background summary call gets an AbortSignal; dropBgSummary() cancels it when the history is replaced (clear, load, truncate, summarize-up-to) and at dispose"
+  },
+  "T073": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/compaction.ts",
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T073"
+    ],
+    "note": "compaction uses firstCompactable(): the span starts at message 0 when there is no system prompt (findCut, safeCut, assembleCompacted, compact and the agent's own slices)"
+  },
+  "T074": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T074"
+    ],
+    "note": "when a compaction summarises away the message that carried <repo_map>, the next prompt carries the map again (repoMapDeferred)"
+  },
+  "T075": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/text.ts",
+      "src/core/agent/compaction.ts",
+      "src/core/context/settings.ts",
+      "src/core/context/repomap.ts",
+      "docs/USER_GUIDE.md",
+      "test/core-agent.test.ts",
+      "test/core-context.test.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T075: one chars-per-token value",
+      "test/core-fixes.test.ts::T075: the default repo map budget (1800)",
+      "test/core-context.test.ts::D7 AC1: the repo map of Tugline lists Agent.run",
+      "test/core-context.test.ts::D7 AC1 (regression, N43 re-check)"
+    ],
+    "note": "round 1: CHARS_PER_TOKEN = 3.2 for estimateTokens and the compaction cap. Round 2: the default agent.repoMapTokens is 1800 (was 1500; 1800 x 3.2 = 5760 chars, about the 5400 chars 1500 tokens held at 3.6), also the fallback of buildRepoMap and the repo_map tool; USER_GUIDE documents it. Both D7 tests now map at DEFAULT_CORE_SETTINGS.repoMapTokens + a 200-token margin (instead of a hard-coded 1500/2000) and the first checks the default holds at least the 1.6.1 volume"
+  },
+  "T076": {
+    "status": "fixed",
+    "files": [
+      "src/core/config.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T076"
+    ],
+    "note": "confirmed: defaultConfig stored temperature 0.2 in profiles.default, which applyOverlayDefaults reads as the user's choice, so the Qwen overlay's 0.7 never applied to the default profile. The default profile no longer stores it (resolveProfile still adds 0.2), so a model without an overlay is unchanged and an explicit 0.2 still wins"
+  },
+  "T081": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/prompt.ts",
+      "docs/DESIGN.md"
+    ],
+    "tests": [],
+    "note": "prompt.ts header lists the sections in the order buildSystemPrompt writes them; DESIGN.md 3.4 now gives that order and the project-memory order"
+  },
+  "T082": {
+    "status": "fixed",
+    "files": [
+      "src/core/cache/prefix.ts",
+      "src/core/agent/prompt.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T082"
+    ],
+    "note": "the wording of the date/OS and git environment lines is defined once in cache/prefix.ts (ENV_* constants, envOsDateLine); prompt.ts builds the lines from it and the guard's regexes are built from the same constants, so rewording cannot silently break caching"
+  },
+  "T087": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T087"
+    ],
+    "note": "readStream throws a retryable network LLMError when the stream ends without a finish_reason, instead of reporting \"stop\""
+  },
+  "T088": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T088"
+    ],
+    "note": "separate budgets (3 network/timeout, 4 HTTP 429/5xx); Retry-After accepts seconds or an HTTP date (retryAfterMs, capped at 60 s)"
+  },
+  "T102": {
+    "status": "fixed",
+    "files": [
+      "src/core/cache/prefix.ts"
+    ],
+    "tests": [],
+    "note": "header of cache/prefix.ts describes the current design (volatile lines never stay in the sent system prompt; they ride on the user message)"
+  },
+  "T110": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T110"
+    ],
+    "note": "in text mode a CallBlockHider holds back streamed text from the first <tool_call> / <function= on; if the reply held no call it is shown at the end"
+  },
+  "T111": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts",
+      "src/core/types.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T111"
+    ],
+    "note": "profile.streamIdleMs (default 90000, 0 = off): once a stream has delivered its first bytes, a gap longer than that cuts it (kind timeout) and the request is retried; the whole-call timeoutMs still applies"
+  },
+  "T129": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/prompt.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T129"
+    ],
+    "note": "loadProjectMemory reserves 30% of the budget for the MEMORY.md files (what they do not use goes back to the instruction files); order of the output is unchanged"
+  },
+  "T130": {
+    "status": "fixed",
+    "files": [
+      "src/core/cache/prefix.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T130"
+    ],
+    "note": "after the project-instructions section only the headings prompt.ts writes next start a section; every other \"# Heading\" (even \"# Rules\") stays in the memory section"
+  },
+  "T131": {
+    "status": "fixed",
+    "files": [
+      "src/core/util/text.ts",
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T131"
+    ],
+    "note": "capOutput adds the omitted counts of earlier caps in its input to its own, so the model is told the true total; the agent no longer re-cuts a tool's own larger cap (see T132)"
+  },
+  "T132": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T132"
+    ],
+    "note": "outputCapFor: the agent cap for web_fetch is max(general, call max_chars or web.fetchMaxChars, up to 200000) and for commands max(general, shell.maxOutputChars)"
+  },
+  "T133": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T005 + T133"
+    ],
+    "note": "coerceArgs pretty-prints (2 spaces) an object/array given for a string parameter, so write_file's own JSON pretty-print and the file content are readable"
+  },
+  "T158": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T158"
+    ],
+    "note": "the denial message now says not to try the action another way and not to repeat the same call (the classifier DENIAL_GUIDANCE advice), and to ask in words if needed"
+  },
+  "T162": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/transcript.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T162"
+    ],
+    "note": "clipDeep has no depth cut: iterative, every string clipped and secret-redacted at every depth, capped only by size (20 items per array, 30 keys per object, 4000 values)"
+  },
+  "T270": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/approval.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/workflow/runner.ts",
+      "src/core/agent/team/runtime.ts",
+      "src/core/context/worktreeBoard.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T270: a permission handler that throws is a denial",
+      "test/core-fixes.test.ts::T270: a permission handler that throws on the harness",
+      "test/core-fixes.test.ts::T270/T287: a workflow approval whose handler throws"
+    ],
+    "note": "round 1: askUser() made a throwing/rejecting/invalid handler a denial for tool calls. Round 2: the logic moved to askSafely() (agent/approval.ts) and every approval goes through it: harnessMayRun (\"Verify the work\"), workflow approveCode and external team members (new Agent.requestApproval), task-board merge and card checks (worktreeBoard.ts, a 3-line change in the context area)"
+  },
+  "T287": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/approval.ts",
+      "src/core/agent/agent.ts",
+      "src/core/agent/workflow/runner.ts",
+      "src/core/context/worktreeBoard.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T287: a pending approval ends when the run is aborted",
+      "test/core-fixes.test.ts::T287: aborting the run while the harness"
+    ],
+    "note": "round 1: askUser() raced tool-call approvals against the abort signal. Round 2: askSafely() does it for every approval: the harness check (harnessMayRun) and workflow/external-member approvals end on the run's abort signal; board.merge() takes an optional signal for the same"
+  },
+  "T306": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/context/sessionState.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T306"
+    ],
+    "note": "recomputeTaint can only raise the taint; the taint source is saved in the session state (and rebuilt from the journal) and adopted on resume. clear() still resets it (the conversation is wiped, nothing untrusted remains)"
+  },
+  "T313": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts",
+      "src/core/agent/team/runtime.ts",
+      "src/core/agent/team/register.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T313: a peer message enters the conversation",
+      "test/core-fixes.test.ts::T313: a peer string is wrapped whatever its shape"
+    ],
+    "note": "round 2: deliver() no longer looks at the text's shape: it wraps everything in <untrusted_peer_message> unless the harness passes `harness: 'wrapped'` (team messages it enveloped itself) or `harness: 'user_steer'` (/team msg to an idle member); the team inbox entries carry that flag, set where the harness builds them. A peer string starting with \"[user] \" or holding balanced untrusted tags is wrapped"
+  },
+  "T321": {
+    "status": "fixed",
+    "files": [
+      "src/core/approver/transcript.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T321: secrets in object keys are redacted at any depth"
+    ],
+    "note": "projectArgs/clipDeep redact (and clip) object keys like values at every depth, top level included; keys that redact to the same text get a #n suffix so no value is hidden by an overwrite"
+  },
+  "T322": {
+    "status": "fixed",
+    "files": [
+      "src/core/llm/client.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T322: a stream that ends with [DONE] but no finish_reason",
+      "test/core-fixes.test.ts::T087: a stream that ends without finish_reason"
+    ],
+    "note": "the SSE reader notes data: [DONE]; a stream with [DONE] and no finish_reason ends cleanly as \"stop\"; a stream that just ends with neither stays a retried network error (T087 test now cuts the connection without [DONE])"
+  },
+  "T323": {
+    "status": "fixed",
+    "files": [
+      "src/core/agent/agent.ts"
+    ],
+    "tests": [
+      "test/core-fixes.test.ts::T323: approving a plan-mode subagent"
+    ],
+    "note": "a child that gets exit_plan_mode always gets its own policy (policyFor) instead of the parent's shared one; its mode accessor allows the one widening a human made: plan -> acceptEdits after the plan was approved while the parent still plans. The parent stays in plan mode; a later parent mode change still governs the child"
+  }
+}

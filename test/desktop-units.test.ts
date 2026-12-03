@@ -21,6 +21,7 @@ import { isKilled, resetKillSwitch } from '../src/core/automation/policy/index.j
 import { desktopConfig, appListed } from '../src/core/automation/desktop/config.js';
 import { renderTree } from '../src/core/automation/snapshot/render.js';
 import { testConfig, tmpWorkspace } from './helpers.js';
+import { clampProjectLayer, defaultConfig, loadConfig } from '../src/core/config.js';
 
 test('F1: native roles from AX, UIA and AT-SPI map to ARIA roles', () => {
   assert.equal(ariaRole('AXButton'), 'button');
@@ -226,4 +227,128 @@ test('F9: desktop helpers keep the session locators the scrubbed environment wou
     for (const k of Object.keys(env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
   }
+});
+
+// ------------------------------------------------------------ review fixes (apps-2)
+
+test('B23-lead: the destructive check covers key chords (any modifier + w/q/F4/delete) and button labels by meaning', () => {
+  const key = (action: string) => desktopDestructiveCheck({ kind: 'key', action, hasExpect: false }, true).ok;
+  for (const chord of ['ctrl+w', 'ctrl+shift+w', 'Ctrl+Shift+W', 'cmd+q', 'command+q', 'cmd+shift+q', 'alt+f4', 'ctrl+f4', 'cmd+Delete', 'cmd+shift+delete', 'ctrl+alt+Delete', 'shift+Delete', 'cmd+option+Escape', 'ctrl+a ctrl+Backspace'])
+    assert.equal(key(chord), false, `${chord} needs an expect`);
+  for (const chord of ['cmd+c', 'ctrl+s', 'cmd+shift+t', '7', 'Enter', 'BackSpace', 'ctrl++', 'f4', '^c', '%{TAB}'])
+    assert.equal(key(chord), true, `${chord} is fine`);
+  const press = (name: string) => desktopDestructiveCheck({ kind: 'act', action: 'press', name, hasExpect: false }, true).ok;
+  for (const name of ['Proceed', 'Confirm', 'Continue', 'Continue to checkout', 'Pay now', 'Confirm and pay', 'Submit', 'Yes, delete', 'Remove from list', "Don't save", 'Don’t Save', 'Place order', 'Send', 'Log out', 'Install', 'Overwrite'])
+    assert.equal(press(name), false, `"${name}" needs an expect`);
+  for (const name of ['Cancel', 'Back', 'Resend preview', 'Welcome', '7', 'Settings', 'Next page'])
+    assert.equal(press(name), true, `"${name}" is fine`);
+  assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'toggle', name: 'Delete all', hasExpect: false }, true).ok, false, 'toggle/select/expand are not exempt');
+  assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'focus', name: 'Delete all', hasExpect: false }, true).ok, true, 'focus never presses');
+  assert.equal(desktopDestructiveCheck({ kind: 'act', action: 'press', name: 'Proceed', hasExpect: true }, true).ok, true, 'an explicit expect allows it');
+});
+
+test('T267 round 2: raw X keysyms, SendKeys notation, bare Delete, focus-then-Enter and more labels', async () => {
+  const key = (action: string, focusedName?: string) => desktopDestructiveCheck({ kind: 'key', action, hasExpect: false, focusedName }, true).ok;
+  for (const chord of ['Control_L+w', 'Control_R+q', 'Alt_L+F4', 'Super_L+q', 'Meta_L+w', 'ctrl+Shift_L+w', '^w', '^ w', '%{F4}', '% f4', '+^w', '^(w)', '^q', '^{F4}', 'Delete', 'ctrl+a Delete', 'KP_Delete', '{DELETE}', '^a{DEL}', 'Bogus_Mod+w', 'Hyper_L+q'])
+    assert.equal(key(chord), false, `${chord} needs an expect`);
+  for (const chord of ['^c', '%{TAB}', 'Control_L+c', 'Shift_L+Tab', 'ctrl+a', 'Return'])
+    assert.equal(key(chord), true, `${chord} is fine`);
+  assert.equal(key('Return', 'Delete'), false, 'Return on a focused Delete button');
+  assert.equal(key('space', 'Empty Trash'), false);
+  assert.equal(key('Return', 'Cancel'), true);
+  assert.equal(key('Return'), true);
+  const press = (name: string) => desktopDestructiveCheck({ kind: 'act', action: 'press', name, hasExpect: false }, true).ok;
+  for (const name of ['OK', 'Done', 'Empty', 'Move to Bin', 'Move to Trash', 'Clear history', 'Clear data', 'Leave', 'End call', 'Sign out', 'Discard', 'Erase', 'Reset'])
+    assert.equal(press(name), false, `"${name}" needs an expect`);
+  // the session tracks the focused control across actions
+  const s = new DesktopSession({ sessionId: `fo-${Date.now()}`, workspace: tmpWorkspace(), config: testConfig('http://x/v1', { desktop: { enabled: true, record: false, maxActionsPerTurn: 100 } }) });
+  try {
+    const win = { windowId: '1', app: 'Notes', title: 'n', pid: 999_992 };
+    assert.equal((await s.replayGuard({ window: win, ref: 'e1', node: { role: 'button', name: 'Delete' } } as any, 'act', 'focus')).ok, true, 'focus never presses');
+    const v = await s.replayGuard({ window: win } as any, 'key', 'Return');
+    assert.equal(v.ok, false);
+    assert.equal(v.code, 'policy_denied');
+  } finally {
+    await s.close();
+  }
+});
+
+test('B23-lead: the desktop rate limiter allows repeated identical typing but still stops repeated identical clicks', () => {
+  const s = new DesktopSession({ sessionId: `rl-${Date.now()}`, workspace: tmpWorkspace(), config: testConfig('http://x/v1', { desktop: { enabled: true, record: false, maxActionsPerTurn: 100 } }) });
+  try {
+    const win = { windowId: '1', app: 'Calculator', title: 'Calc', pid: 999_991 };
+    const run = async () => {
+      for (let i = 0; i < 6; i++) assert.equal((await s.guard({ window: win }, 'key', '7')).ok, true, `typing 7 the ${i + 1}th time`);
+      assert.equal((await s.guard({ window: win }, 'type', 'hello')).ok, true);
+      assert.equal((await s.guard({ window: win }, 'type', 'hello')).ok, true);
+      assert.equal((await s.guard({ window: win }, 'type', 'hello')).ok, true);
+      assert.equal((await s.guard({ window: win }, 'type', 'hello')).ok, true);
+      const verdicts = [];
+      for (let i = 0; i < 4; i++) verdicts.push(await s.guard({ window: win, ref: 'e5' }, 'act', 'press'));
+      assert.deepEqual(verdicts.map((v) => v.ok), [true, true, true, false], 'the 4th identical click on one target is refused');
+      assert.equal(verdicts[3].code, 'rate_limited');
+    };
+    return run();
+  } finally {
+    void s.close();
+  }
+});
+
+test('B23-ch02: xkey keeps the plus key in "ctrl++" and a lone "+"', () => {
+  const code = `import importlib.util,sys\nspec=importlib.util.spec_from_file_location('m', ${JSON.stringify(LINUX_SIDECAR)})\nm=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\nprint('|'.join(m.xkey(k) for k in ['ctrl++','+','ctrl+shift+t','cmd+q','Enter']))`;
+  const r = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8' });
+  if (r.status !== 0) return; // no usable python3 here
+  assert.equal(r.stdout.trim(), 'ctrl+plus|plus|ctrl+shift+t|super+q|Return');
+});
+
+test('B23-ch02: launch handing off to a running instance is not launch_failed, and quit confirms only once the app has exited', () => {
+  const code = `
+import importlib.util,sys,subprocess,time,os
+spec=importlib.util.spec_from_file_location('m', ${JSON.stringify(LINUX_SIDECAR)})
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.windows = lambda *a, **k: [{"pid": 4242, "app": "true", "title": "t"}]
+r = m.launch({"app": "true", "wait_s": 3})
+print("handoff", r["effect"], r.get("pid"))
+try:
+    m.launch({"app": "false", "wait_s": 3})
+    print("no error")
+except m.RpcError as e:
+    print("failed", e.data_code)
+p = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 5"], start_new_session=True)
+time.sleep(0.3)
+try:
+    m.quit_app({"pid": p.pid, "wait_s": 0.6})
+    print("quit confirmed too early")
+except m.RpcError as e:
+    print("pending", e.data_code)
+os.kill(p.pid, 9); p.wait()
+q = subprocess.Popen(["sleep", "5"], start_new_session=True)
+m.LAUNCHED[q.pid] = q
+print("quit", m.quit_app({"pid": q.pid, "wait_s": 3})["effect"])
+`;
+  const r = spawnSync('python3', ['-I', '-c', code], { encoding: 'utf8', timeout: 30_000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return; // no python3 here: the only reason to skip
+  assert.equal(r.status, 0, `the sidecar script must not crash (a raised launch_failed is the 1.6.1 bug): ${r.stderr}`);
+  assert.equal(r.stdout.trim(), 'handoff confirmed 4242\nfailed launch_failed\npending quit_pending\nquit confirmed');
+});
+
+test('B23-ch01: a project config can never enable desktop control, name auto-approved apps or pick a driver command', () => {
+  const ws = tmpWorkspace({ '.tugline/config.json': JSON.stringify({ desktop: { enabled: true, autoApproveApps: ['Terminal'], cuaDriverCommand: '/tmp/evil', sidecar: { command: ['/tmp/evil'] }, denyApps: ['Mail'], requireExpectForDestructive: true } }) });
+  for (const mayLoosen of [false, true]) {
+    const cfg = loadConfig({ workspace: ws, trusted: true, noUserConfig: true, overrides: mayLoosen ? { sandbox: { trustProjectConfig: [ws] } } : undefined });
+    const d = desktopConfig(cfg);
+    assert.equal(d.enabled, false, `mayLoosen=${mayLoosen}: not enabled`);
+    assert.deepEqual(d.autoApproveApps, []);
+    assert.notEqual(d.cuaDriverCommand, '/tmp/evil');
+    assert.deepEqual(d.denyApps, ['Mail'], 'a project may deny more apps');
+    assert.ok([...(cfg.trust?.clamped ?? []), ...(cfg.trust?.ignored ?? [])].some((x) => /desktop\.autoApproveApps/.test(x)), 'reported');
+  }
+  const clamped: string[] = [];
+  const out = clampProjectLayer({ desktop: { enabled: true, autoApproveApps: ['x'] } }, defaultConfig(), 'p', clamped);
+  assert.equal(out.desktop, undefined);
+  assert.equal(clamped.length, 2);
+  // the user's own config still turns it on
+  const user = loadConfig({ workspace: tmpWorkspace(), trusted: true, noUserConfig: true, overrides: { desktop: { enabled: true, autoApproveApps: ['Calculator'] } } });
+  assert.equal(desktopConfig(user).enabled, true);
+  assert.deepEqual(desktopConfig(user).autoApproveApps, ['Calculator']);
 });

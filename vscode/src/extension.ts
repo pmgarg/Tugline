@@ -18,16 +18,17 @@ import * as vscode from 'vscode';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { loadConfig, resolveProfile } from '../../src/core/config.js';
+import { loadConfig } from '../../src/core/config.js';
 import { LLMClient, type CompletionRequest } from '../../src/core/llm/client.js';
 import { admittedComplete } from './coreBridge.js';
 import { rawAdmission } from '../../src/core/llm/admission.js';
-import { isKilled, killAutomation, resetKillSwitch } from '../../src/core/automation/policy/index.js';
+import { isKilled } from '../../src/core/automation/policy/index.js';
 import { clearStop, emergencyStop } from '../../src/core/automation/desktop/killswitch.js';
 import { ideConfig } from '../../src/core/host/vscode-contract.js';
 import { configureTreeSitter } from '../../src/core/edit/treesitter.js';
+import { shutdownTelemetry } from '../../src/core/telemetry/otel.js';
 import { autocompleteAdmission, clientProfile, explicitSettings, ideFromSettings, mergeIde } from './settingsConfig.js';
-import { ChatViewProvider, ProposedContent, PROPOSED_SCHEME, SECRET_KEY } from './chat.js';
+import { ChatViewProvider, ProposedContent, PROPOSED_SCHEME } from './chat.js';
 import { DiagnosticsWatch } from './host.js';
 import { BASE_SCHEME, ReviewManager } from './review.js';
 import { runInlineEdit } from './inlineEdit.js';
@@ -92,9 +93,6 @@ export function activate(ctx: vscode.ExtensionContext): TuglineApi {
   };
   const history = new HistoryProvider(homeDir, workspaceRoot);
   provider.onSessionsChanged(() => history.refresh());
-  let apiKey = '';
-  void ctx.secrets.get(SECRET_KEY).then((k) => (apiKey = k ?? ''));
-  ctx.secrets.onDidChange(() => void ctx.secrets.get(SECRET_KEY).then((k) => (apiKey = k ?? '')));
 
   const settings = () => vscode.workspace.getConfiguration('tugline');
   // explicit values only: an unset setting must not shadow `ide.autocomplete` in ~/.tugline/config.json
@@ -265,9 +263,9 @@ export function activate(ctx: vscode.ExtensionContext): TuglineApi {
     }),
     vscode.commands.registerCommand('tugline.history.clearSearch', () => history.setFilter('')),
     vscode.commands.registerCommand('tugline.history.refresh', () => history.refresh()),
-    // the model card in the chat panel's settings (the palette wizard stays as "Configure LLM Endpoint (step by step)")
+    // the model card in the chat panel's settings
     vscode.commands.registerCommand('tugline.configure', () => provider.showModelSettings()),
-    // the old step-by-step palette wizard: now the panel's provider gallery
+    // the old step-by-step palette command now opens the panel's provider gallery (the keyboard wizard is gone)
     vscode.commands.registerCommand('tugline.configureWizard', () => provider.showModelSettings('add')),
     // WS12: the generated wiki in a panel, and /doc for the selection (a reviewable docstring edit)
     vscode.commands.registerCommand('tugline.openWiki', () => {
@@ -318,4 +316,7 @@ export function activate(ctx: vscode.ExtensionContext): TuglineApi {
   return api;
 }
 
-export function deactivate(): void {}
+/** F031: queued telemetry is flushed (short deadline) or spooled for the next start; VS Code waits for the promise. */
+export function deactivate(): Promise<void> {
+  return shutdownTelemetry({ deadlineMs: 1_500 });
+}

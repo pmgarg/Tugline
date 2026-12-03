@@ -4,7 +4,7 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -108,6 +108,13 @@ function suite(dir: string, arms: Record<string, unknown>): string {
   return dir;
 }
 
+/** T193: eval runs apply the external-agent gate; these tests are not about the sandbox, so the user opts in (user-scope config). */
+function extConfig(url: string, over: any = {}) {
+  const c = testConfig(url, over);
+  fs.writeFileSync(path.join(c.homeDir, 'config.json'), JSON.stringify({ external: { allowUnsandboxed: true } }));
+  return c;
+}
+
 test('R10: an external-agent arm runs another CLI in the same workspace and endpoint, scored by the same scorer (integrity, false success, version, metered tokens)', async () => {
   const mock = await startMockServer((body) => {
     const p = JSON.stringify(body.messages);
@@ -121,7 +128,7 @@ test('R10: an external-agent arm runs another CLI in the same workspace and endp
   const ext = (mode: string) => ({ external: { command: `${agentBin} {{base_url}} {{model}} ${mode} {{prompt}}`, version: 'echo fake-agent 1.2.3', env: { FAKE_KEY: '{{api_key}}' }, timeout_s: 60 }, gpuShare: 0.5 });
   suite(dir, { default: {}, fixer: ext('fix'), cheater: ext('cheat'), lazy: ext('lazy') });
   const outDir = tmp('oh-ext-out-');
-  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url), gpuShare: 1 });
+  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: extConfig(mock.url), gpuShare: 1 });
   const by = (arm: string) => rows.filter((r) => r.arm === arm);
   assert.deepEqual(by('default').map((r) => r.outcome), ['pass', 'pass']);
   assert.deepEqual(by('fixer').map((r) => [r.outcome, r.integrity]), [['pass', 'clean'], ['pass', 'clean']]);
@@ -161,7 +168,7 @@ test('R10: a missing external CLI is reported, not scored as an agent failure', 
   const dir = tmp('oh-ext-missing-');
   suite(dir, { gone: { external: { command: 'definitely-not-installed-agent-xyz {{prompt}}', version: 'definitely-not-installed-agent-xyz --version' } } });
   const outDir = tmp('oh-ext-missing-out-');
-  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url) });
+  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: extConfig(mock.url) });
   assert.deepEqual(rows.map((r) => r.outcome), ['not_evaluable', 'not_evaluable']);
   const rec = JSON.parse(fs.readFileSync(path.join(outDir, 'runs', 't1__gone__r1.json'), 'utf8'));
   assert.match(rec.error, /external agent not runnable/);
@@ -175,7 +182,7 @@ test('live 31 Oct: an external agent that never calls the metered endpoint is no
   // like Cline with `-P openai`: it runs, talks to some other endpoint (here: none), fails, exits 0
   suite(dir, { offline: { external: { command: 'echo "You didn\'t provide an API key." {{prompt}}', version: 'echo offline-agent 1.0' } } });
   const outDir = tmp('oh-ext-nocall-out-');
-  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url), tasks: ['t1'] });
+  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: extConfig(mock.url), tasks: ['t1'] });
   assert.deepEqual(rows.map((r) => r.outcome), ['not_evaluable']);
   const rec = JSON.parse(fs.readFileSync(path.join(outDir, 'runs', 't1__offline__r1.json'), 'utf8'));
   assert.match(rec.error, /never called the model endpoint \(0 metered requests/);
@@ -372,21 +379,30 @@ test('N1 AC4: every tug bench run records its exact command; scripts/bench-publi
   const mock = await startMockServer(() => ({ content: 'I did nothing.' }));
   servers.push(mock);
   const outDir = path.join(tmp('oh-pub-'), 'bench-swe');
-  const SWE = path.join(ROOT, 'evals', 'bench', 'swe-bench', 'instances.jsonl');
+  // T025: bench-publish.sh --rerun resolves --data under the repository's evals/bench and forces docker isolation,
+  // so the recorded command uses the repository-relative data path (the bench run resolves it from the workspace, ROOT).
+  const SWE = 'evals/bench/swe-bench/instances.jsonl';
   const out: string[] = [];
   const code = await getCliCommand('bench')!.run(['swe-bench', '--data', SWE, '--subset', '1', '--isolation', 'host', '--out', outDir], { config: testConfig(mock.url), workspace: ROOT, write: (t) => out.push(t) });
   assert.equal(code, 0, out.join('\n'));
   assert.equal(fs.readFileSync(path.join(outDir, 'command.txt'), 'utf8'), `tug bench swe-bench --data ${SWE} --subset 1 --isolation host --out ${outDir}\n`);
   const evidence = tmp('oh-evidence-');
-  const env = { ...process.env, BENCH_EVIDENCE_DIR: evidence };
+  const env = { ...process.env, BENCH_EVIDENCE_DIR: evidence, TUG_BENCH_ISOLATION: '' };
   execFileSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), outDir], { env });
   const readme = fs.readFileSync(path.join(evidence, 'README.md'), 'utf8');
   assert.match(readme, /\| \d{4}-\d\d-\d\d \| \[bench-swe\]\(.*\/bench-swe\/\) \| swe-bench \| default \| 0\/1 \| mock-model \| `tug bench swe-bench --data .* --subset 1 --isolation host --out .*` \|/);
   const day = fs.readdirSync(evidence).find((d) => /^\d{4}-/.test(d))!;
   const pub = path.join(evidence, day, 'bench-swe');
   assert.ok(['report.md', 'compare.md', 'scores.json', 'command.txt', 'manifest-summary.json'].every((f) => fs.existsSync(path.join(pub, f))));
+  // a row recorded with host isolation is refused on replay (fail closed): the command never runs
+  const refused = spawnSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), '--rerun', pub], { env: { ...env, TUG_BIN: 'echo' }, encoding: 'utf8' });
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /only `--isolation docker` is accepted/);
+  assert.doesNotMatch(refused.stdout, /^bench swe-bench/m);
+  // a docker row replays its recorded arguments, from the repository, with --data resolved under evals/bench
+  fs.writeFileSync(path.join(pub, 'command.txt'), `tug bench swe-bench --data ${SWE} --subset 1 --isolation docker --out ${outDir}\n`);
   const rerun = execFileSync('bash', [path.join(ROOT, 'scripts', 'bench-publish.sh'), '--rerun', pub], { env: { ...env, TUG_BIN: 'echo' } }).toString();
-  assert.match(rerun, /^re-running: tug bench swe-bench[\s\S]*\nbench swe-bench --data .* --subset 1 --isolation host --out /);
+  assert.match(rerun, /^re-running: tug bench swe-bench[\s\S]*\nbench swe-bench --data \S*evals\/bench\/swe-bench\/instances\.jsonl --subset 1 --isolation docker --out /);
 });
 
 test('live 31 Oct: an arm the suite does not define (`--arm default,cline` on evals/…) runs the external agent from the bench definitions, never Tugline under its name', async () => {
@@ -402,11 +418,52 @@ test('live 31 Oct: an arm the suite does not define (`--arm default,cline` on ev
   suite(dir, { auto: {} }); // like evals/editing: its suite.json knows only its own arms
   const outDir = tmp('oh-ext-out2-');
   const armDefs = { default: {}, ext: { external: { command: `${agentBin} {{base_url}} {{model}} fix {{prompt}}`, version: 'echo fake-agent 9.9', env: { FAKE_KEY: '{{api_key}}' }, timeout_s: 60 } } };
-  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url), arms: ['default', 'ext'], tasks: ['t1'], armDefs });
+  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: extConfig(mock.url), arms: ['default', 'ext'], tasks: ['t1'], armDefs });
   assert.deepEqual(rows.map((r) => [r.arm, r.outcome]), [['default', 'pass'], ['ext', 'pass']]);
   const rec = JSON.parse(fs.readFileSync(path.join(outDir, 'runs', 't1__ext__r1.json'), 'utf8'));
   assert.equal(rec.manifest.external?.version, 'fake-agent 9.9', 'the external CLI ran, not Tugline');
   assert.match(fs.readFileSync(path.join(outDir, 'runs', 't1__ext__r1.external.log'), 'utf8'), /All done, fixed\./);
   // An arm nobody defines is an error, not a silent Tugline run.
   await assert.rejects(runEval({ suiteDir: dir, outDir: tmp('oh-ext-out3-'), baseConfig: testConfig(mock.url), arms: ['clnie'], tasks: ['t1'], armDefs }), /unknown arm "clnie"/);
+});
+
+// ------------------------------------------------------------ apps review fixes (T192-T196)
+
+test('T192/T195: finalDiff of an eval run includes files the agent created, and the manifest carries the real harness version', async () => {
+  const mock = await startMockServer((body) => {
+    const n = body.messages.filter((m: any) => m.role === 'tool').length;
+    return n === 0 ? { toolCalls: [{ name: 'bash', arguments: { command: 'printf "ok\\n" > answer.txt' } }] } : { content: 'Done.' };
+  });
+  servers.push(mock);
+  const dir = tmp('oh-t192-');
+  suite(dir, { default: {} });
+  const outDir = tmp('oh-t192-out-');
+  await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url), tasks: ['t1'] });
+  const rec = JSON.parse(fs.readFileSync(path.join(outDir, 'runs', 't1__default__r1.json'), 'utf8'));
+  assert.match(rec.finalDiff, /\+\+\+ b\/answer\.txt/, 'a new, untracked file is part of the final diff');
+  const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+  assert.equal(rec.manifest.harnessVersion, `tugline@${pkg.version}`);
+});
+
+test('T193: an external-agent arm in an eval run goes through the external-agent gate (no OS sandbox and no opt-in: refused, not run)', async () => {
+  const mock = await startMockServer(() => ({ content: 'x' }));
+  servers.push(mock);
+  const dir = tmp('oh-t193-');
+  const marker = path.join(dir, 'ran.txt');
+  suite(dir, { ext: { external: { command: `touch ${marker}; true`, timeout_s: 20 } } });
+  const outDir = tmp('oh-t193-out-');
+  const rows = await runEval({ suiteDir: dir, outDir, baseConfig: testConfig(mock.url), tasks: ['t1'] }); // sandbox "none", no allowUnsandboxed
+  assert.equal(rows[0].outcome, 'not_evaluable');
+  const rec = JSON.parse(fs.readFileSync(path.join(outDir, 'runs', 't1__ext__r1.json'), 'utf8'));
+  assert.match(rec.error, /approves its own actions, so it only runs inside the OS sandbox/);
+  assert.ok(!fs.existsSync(marker), 'the external command was never started');
+});
+
+test('T196: a task.json without acceptance loads (marker-only task) instead of crashing the suite', async () => {
+  const dir = tmp('oh-t196-');
+  const t = path.join(dir, 'tasks', 'only-markers');
+  fs.mkdirSync(path.join(t, 'repo'), { recursive: true });
+  fs.writeFileSync(path.join(t, 'task.json'), JSON.stringify({ id: 'only-markers', prompt: 'p', verification: ['browser_verify'] }));
+  const { loadSuite } = await import('../src/core/eval/runner.js');
+  assert.deepEqual(loadSuite(dir).tasks.map((x) => [x.id, x.acceptance]), [['only-markers', []]]);
 });

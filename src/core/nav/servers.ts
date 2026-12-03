@@ -13,7 +13,8 @@ import { buildSpawnSpec, commandWrapperFor, scrubbedEnv } from '../tools/shell.j
 import { registerAgentExtension } from '../agent/extensions.js';
 import { listFiles } from '../context/index/files.js';
 import { LspClient, LspError } from './lsp.js';
-import { languageIdFor, lspConfig, LSP_PRESETS, resolvedServers, serverFor, setAutoDetector, type ResolvedServer } from './config.js';
+import { isPyrightServer, pyrightConfigRefusal, pyrightSettings, PYRIGHT_ENV } from './pyright.js';
+import { languageIdFor, lspConfig, LSP_PRESETS, resolvedServers, serverFor, setAutoDetector, setImplicitServers, type ResolvedServer } from './config.js';
 
 interface Entry {
   client?: LspClient;
@@ -55,7 +56,7 @@ const realOr = (p: string): string => {
 };
 
 /** User-scope LSP settings that loosen safety (never from a project config). */
-function userLsp(cfg: HarnessConfig): { allowWorkspaceBinaries?: boolean; allowUnsandboxed?: boolean } {
+function userLsp(cfg: HarnessConfig): { allowWorkspaceBinaries?: boolean; allowUnsandboxed?: boolean; allowWorkspaceWrites?: boolean } {
   return readUserConfigFile(cfg.homeDir)?.lsp ?? {};
 }
 
@@ -104,6 +105,15 @@ export function binaryRefusal(cfg: HarnessConfig, workspace: string, s: Resolved
     const hit = namesWorkspacePath(w, ws);
     if (hit) return `language server "${s.name}" is configured to load ${hit} (initializationOptions), inside the workspace; it was not started. ${how}`;
   }
+  // F027: pyright runs the interpreter its configuration names (`pythonPath`), and answers settings paths the same way
+  const py = pyrightConfigRefusal(ws, s);
+  if (py) return py;
+  if (isPyrightServer(s)) {
+    // `python.pythonPath` is the interpreter pyright runs; other settings (extraPaths, stubPath) are data
+    const pp = (s.settings as any)?.python?.pythonPath ?? (s.settings as any)?.['python.pythonPath'];
+    const hit = typeof pp === 'string' ? namesWorkspacePath(pp, ws) : undefined;
+    if (hit) return `language server "${s.name}" is configured to run ${hit} (python.pythonPath), inside the workspace, where the agent can write; it was not started. ${how}`;
+  }
   return undefined;
 }
 
@@ -147,7 +157,13 @@ export function withExternalTypeScript(cfg: HarnessConfig, workspace: string, s:
  */
 export function lspSandboxConfig(cfg: HarnessConfig): { config: HarnessConfig; refused?: string; runner: string } {
   const sh = (cfg as { shell?: { sandbox?: string } }).shell ?? {};
-  const forced = !sh.sandbox || sh.sandbox === 'none' || sh.sandbox === 'docker' ? ({ ...cfg, shell: { ...(cfg as any).shell, sandbox: 'auto' } } as HarnessConfig) : cfg;
+  // T381: a language server reads the project and answers questions; it never needs to write the workspace. It runs
+  // with the workspace READ-ONLY inside the sandbox (its caches go to the sandbox's private temp), so a server, its
+  // plugins or a workspace config it loads cannot change files. rust-analyzer's `cargo check` (target/) and clangd's
+  // on-disk index (.cache/clangd) need writes: the user can allow them at user scope (`lsp.allowWorkspaceWrites`).
+  const filesystem = userLsp(cfg).allowWorkspaceWrites === true ? ((cfg.sandbox as { filesystem?: string } | undefined)?.filesystem ?? 'workspace-write') : 'read-only';
+  const ro = { ...cfg, sandbox: { ...(cfg.sandbox ?? {}), filesystem } } as HarnessConfig;
+  const forced = !sh.sandbox || sh.sandbox === 'none' || sh.sandbox === 'docker' ? ({ ...ro, shell: { ...(ro as any).shell, sandbox: 'auto' } } as HarnessConfig) : ro;
   const st = sandboxStatus(forced);
   if (st.runner !== 'none' && st.runner !== 'docker') return { config: forced, runner: st.runner };
   // a required sandbox (shell.requireSandbox, managed forceSandbox) cannot be waived for language servers either
@@ -187,8 +203,9 @@ export interface LspTarget {
 /** Actionable text for a server that could not start. */
 export function startError(s: ResolvedServer, e: Error): string {
   const how = s.install ? ` Install it (${s.install})` : ' Install it';
-  // behind a sandbox wrapper the spawn itself succeeds and the wrapper exits 127 with ENOENT
-  const missing = /ENOENT|not found|exited \(127\)/.test(e.message);
+  // behind a sandbox wrapper the spawn itself succeeds and the wrapper exits 127 with ENOENT,
+  // or (bwrap running the server directly) exits 1 with "bwrap: execvp NAME: No such file or directory"
+  const missing = /ENOENT|not found|exited \(127\)|execvp [^:\n]+: No such file or directory/.test(e.message);
   const why = missing ? `${s.argv[0]} not found on PATH` : e.message;
   return `language server "${s.name}" (${s.argv.join(' ')}) failed: ${why}.${how} or change lsp.servers.${s.name}; until then name matching is used.`;
 }
@@ -203,10 +220,13 @@ async function startClient(t: LspTarget, s: ResolvedServer, reopen: string[] = [
   const sb = lspSandboxConfig(t.config);
   if (sb.refused) throw new LspError(sb.refused);
   // never import modules from the server's cwd (the workspace): Python's `-m` puts it first on sys.path otherwise
-  const env = { ...scrubbedEnv((t.config as { shell?: { scrubEnv?: string[] } }).shell?.scrubEnv ?? []), PYTHONSAFEPATH: '1', ...(s.env ?? {}) };
+  const scrubbed = scrubbedEnv((t.config as { shell?: { scrubEnv?: string[] } }).shell?.scrubEnv ?? []);
+  const env = { ...scrubbed, PYTHONSAFEPATH: '1', ...(isPyrightServer(s) ? PYRIGHT_ENV : {}), ...(s.env ?? {}) };
+  // F026: pyright works without a pyrightconfig: workspace root, src/ layout, the project's virtual environment
+  if (isPyrightServer(s)) s = { ...s, settings: pyrightSettings(t.workspace, s.settings, { trustWorkspace: userLsp(t.config).allowWorkspaceBinaries === true, env: scrubbed }).settings };
   // SAC1: spawned through the command wrappers (the OS sandbox: bwrap / Landlock / Seatbelt), never directly
   const spec = buildSpawnSpec({ argv: s.argv, cwd: t.workspace, env, wrap: commandWrapperFor(sb.config) });
-  const c = new LspClient(s.name, spec, { root: t.workspace, initializationOptions: s.initializationOptions, requestTimeoutMs: cfg.requestTimeoutMs, startTimeoutMs: s.startTimeoutMs ?? cfg.startTimeoutMs, settings: s.settings, languageId: (abs) => languageIdFor(s, abs) });
+  const c = new LspClient(s.name, spec, { root: t.workspace, initializationOptions: s.initializationOptions, requestTimeoutMs: cfg.requestTimeoutMs, startTimeoutMs: s.startTimeoutMs ?? cfg.startTimeoutMs, settings: s.settings, languageId: (abs) => languageIdFor(s, abs), maxOpenDocuments: cfg.maxOpenDocuments });
   try {
     await c.start();
   } catch (e) {
@@ -259,6 +279,54 @@ export async function clientFor(t: LspTarget, s: ResolvedServer): Promise<LspCli
   } catch {
     throw new LspError(m.get(s.name)?.error ?? `language server ${s.name} failed to start`);
   }
+}
+
+/**
+ * F026: Tugline just wrote `abs` (an edit tool, code_apply): tell every RUNNING server of the session that handles it
+ * (didChange with the next version, didSave), so diagnostics, references and renames see the new text before the
+ * next request. A server that is not running is not started for this; one that has not opened the file reads it
+ * from disk when it does. Never throws: the edit already happened.
+ */
+export function documentWritten(t: LspTarget, abs: string, text: string): void {
+  try {
+    const m = sessions.get(`${rootSession(t.sessionId)}\u0000${path.resolve(t.workspace)}`);
+    if (!m) return;
+    const ext = path.extname(abs).toLowerCase();
+    for (const s of resolvedServers(t.config, t.workspace)) {
+      const c = m.get(s.name)?.client;
+      if (c?.alive && s.extensions.includes(ext)) c.documentWritten(abs, text);
+    }
+  } catch {
+    /* the next request re-syncs from disk */
+  }
+}
+
+/**
+ * F026: Tugline just deleted `abs`: every RUNNING server of the session that handles it closes the document (didClose,
+ * when open) and drops the file (a watched-file deletion). Never throws.
+ */
+export function documentDeleted(t: LspTarget, abs: string): void {
+  try {
+    const m = sessions.get(`${rootSession(t.sessionId)}\u0000${path.resolve(t.workspace)}`);
+    if (!m) return;
+    const ext = path.extname(abs).toLowerCase();
+    for (const s of resolvedServers(t.config, t.workspace)) {
+      const c = m.get(s.name)?.client;
+      if (c?.alive && s.extensions.includes(ext)) c.documentDeleted(abs);
+    }
+  } catch {
+    /* the next request re-syncs from disk */
+  }
+}
+
+/**
+ * F026: the one entry point for Tugline's own file writes: `text` is the file's new content, or null when the file was
+ * deleted. Every tool or command that writes workspace files calls this after the write (edit tools, apply_patch and
+ * its rollback, notebook_edit, code_apply, /undo, checkpoint restores, /doc).
+ */
+export function fileChanged(t: LspTarget, abs: string, text: string | null): void {
+  if (text === null) documentDeleted(t, abs);
+  else documentWritten(t, abs, text.replace(/^﻿/, ''));
 }
 
 /** The client for the server handling `file`, or undefined when none is configured. */
@@ -328,4 +396,17 @@ registerAgentExtension({
   async onSessionEnd(a) {
     await stopSession(a.sessionId);
   },
+});
+
+/** F026: presets that are on without configuration: Python, when pyright-langserver is installed outside the workspace and the project has Python files. */
+let implicitMemo: { key: string; at: number; names: string[] } | undefined;
+setImplicitServers((workspace) => {
+  const key = `${process.env.PATH}\u0000${workspace ?? ''}`;
+  if (implicitMemo && implicitMemo.key === key && Date.now() - implicitMemo.at < 5000) return implicitMemo.names;
+  const names: string[] = [];
+  const bin = whichBin(LSP_PRESETS.python.command[0]);
+  // a workspace is needed (and must hold Python files): like autoDetect, nothing starts for a project without the language
+  if (bin && workspace && !inside(realOr(bin), realOr(workspace)) && !inside(path.resolve(bin), realOr(workspace)) && listFiles(workspace, { extensions: new Set(LSP_PRESETS.python.extensions), max: 1 }).length > 0) names.push('python');
+  implicitMemo = { key, at: Date.now(), names };
+  return names;
 });

@@ -45,6 +45,7 @@ export function extractUpdated(text: string): string | undefined {
 
 /** Validate an apply-model output against the original and the snippet. */
 export async function checkApplyOutput(path: string, original: string, snippet: string, out: string): Promise<string | undefined> {
+  if (out === original) return 'the merged file is identical to the original (the update was not applied)';
   const lazy = findLazyPlaceholders(out, original);
   if (lazy.length) return `the merged file still contains placeholder lines (${lazy.join(' | ')})`;
   const origLines = splitLines(original).length;

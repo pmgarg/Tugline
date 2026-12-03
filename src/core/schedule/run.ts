@@ -182,9 +182,12 @@ export async function runScheduled(o: ScheduledRunOptions): Promise<ScheduledRun
     saveRun(home, record);
     o.onDurable?.();
     // A model call in flight cannot be stopped by the turn gate: past the GPU-second ceiling, abort it.
-    if (o.gpuSecondsCeiling !== undefined) {
+    // T210: a share of 0 (or a bad one) uses no GPU-seconds, so the ceiling can never be reached: no timer (the
+    // delay would be Infinity, which setTimeout turns into 1 ms and aborted the run at once). Longer than the
+    // 2^31-1 ms timers allow is clamped.
+    if (o.gpuSecondsCeiling !== undefined && Number.isFinite(gpuShare) && gpuShare > 0) {
       const a = agent;
-      gpuTimer = setTimeout(() => a.abort(), Math.ceil((o.gpuSecondsCeiling / gpuShare) * 1000) + 2000);
+      gpuTimer = setTimeout(() => a.abort(), Math.min(2 ** 31 - 1, Math.ceil((o.gpuSecondsCeiling / gpuShare) * 1000) + 2000));
       gpuTimer.unref?.();
     }
     let prompt: string;

@@ -175,7 +175,7 @@ test('N47 AC2: an external agent (Cline preset) is an arena contestant, sandboxe
   try {
     const events: string[] = [];
     const r = await runArena({ config, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'Fix add() in mathx.py', check: CHECK, mode: 'yolo', onEvent: (l, e) => e.type === 'text_delta' && events.push(`${l}:${e.text}`) });
-    const cline = r.entries.find((e) => e.kind === 'agent')!;
+    const cline = r.entries.find((e) => e.kind === 'external')!;
     assert.equal(cline.model, 'cline');
     assert.equal(cline.label, 'B');
     assert.equal(cline.outcome, 'pass', cline.error ?? cline.finalText);
@@ -371,8 +371,8 @@ test('N47 RC0 (F19 wired): `--verify-goal` runs WS17\'s N35 goal verifier per co
       verifierCalls++;
       const user = body.messages.filter((m: any) => m.role === 'user').map((m: any) => String(m.content)).join('\n');
       return /\+\s+return a \+ b/.test(user)
-        ? { content: JSON.stringify({ met: true, reasons: [], evidence: [{ file: 'mathx.py', line: 2, quote: 'return a + b' }] }) }
-        : { content: JSON.stringify({ met: false, reasons: ['add() still subtracts'], evidence: [] }) };
+        ? { content: JSON.stringify({ verdict: 'met', claims: [{ claim: 'add() sums', evidence: [{ kind: 'file', path: 'mathx.py', lines: [2, 2], quote: 'return a + b' }] }], missing: [] }) }
+        : { content: JSON.stringify({ verdict: 'not_met', claims: [], missing: ['add() still subtracts'] }) };
     }
     return base(body);
   });
@@ -381,6 +381,7 @@ test('N47 RC0 (F19 wired): `--verify-goal` runs WS17\'s N35 goal verifier per co
   const r = await runArena({ config, workspace: ws, models: ['meh', 'good'], prompt: 'Fix add() in mathx.py', mode: 'yolo', discard: true, verifyGoal: true });
   const by = Object.fromEntries(r.entries.map((e) => [e.model, e]));
   assert.equal(by.good.goal?.verdict, 'met', JSON.stringify(by.good.goal));
+  assert.equal(by.good.goal?.label, 'judged met', 'F029: the N35 verifier\'s met is "judged met" in the report');
   assert.match(by.good.goal?.reason ?? '', /mathx\.py:2/);
   assert.equal(by.meh.goal?.verdict, 'unmet', JSON.stringify(by.meh.goal));
   assert.equal(verifierCalls >= 2, true);
@@ -406,23 +407,23 @@ test('N47 RC2: external contestants pass the shared gate: refused under managed 
     await assert.rejects(run(managed), /arena mode "yolo" is forbidden/);
     const managedAccept = { ...managed, permissionMode: 'acceptEdits' };
     const r1 = await runArena({ config: managedAccept, workspace: ws, models: ['meh'], agents: ['cline'], prompt: 'x', mode: 'acceptEdits', discard: true });
-    assert.match(r1.entries.find((e) => e.kind === 'agent')!.error ?? '', /managed policy forbids \(disableAutoMode\)/);
+    assert.match(r1.entries.find((e) => e.kind === 'external')!.error ?? '', /managed policy forbids \(disableAutoMode\)/);
     // no sandbox: refused …
     const none = testConfig(m.url, { permissionMode: 'yolo', agent: { harnessCheck: 'off' } });
     const r2 = await run(none);
-    assert.match(r2.entries.find((e) => e.kind === 'agent')!.error ?? '', /only runs inside the OS sandbox, and shell\.sandbox is "none"/);
+    assert.match(r2.entries.find((e) => e.kind === 'external')!.error ?? '', /only runs inside the OS sandbox, and shell\.sandbox is "none"/);
     assert.ok(!fs.existsSync(outside), 'refused before any of its commands ran');
     // … unless the user opts in (user config)
     fs.writeFileSync(path.join(none.homeDir, 'config.json'), JSON.stringify({ external: { allowUnsandboxed: true } }));
     const r3 = await run(none);
-    assert.equal(r3.entries.find((e) => e.kind === 'agent')!.error, undefined);
+    assert.equal(r3.entries.find((e) => e.kind === 'external')!.error, undefined);
     fs.rmSync(outside, { force: true });
     // sandboxed: version, setup and the run itself cannot write outside the workspace; the model is still reached
     if (runnerAvailable('bwrap')) {
       const before = m.requests.length;
       const sb = testConfig(m.url, { permissionMode: 'yolo', agent: { harnessCheck: 'off' }, shell: { sandbox: 'bwrap', requireSandbox: true } });
       const r4 = await run(sb);
-      const e = r4.entries.find((x) => x.kind === 'agent')!;
+      const e = r4.entries.find((x) => x.kind === 'external')!;
       assert.equal(e.error, undefined, e.finalText);
       assert.ok(e.diff.includes('mathx.py'), 'it worked in its worktree');
       assert.ok(m.requests.length > before, 'its model call reached the endpoint through the bridge and the metering proxy');
