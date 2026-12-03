@@ -154,6 +154,8 @@ export function checkAllowlisted(command: string, allowlist: string[], where?: {
 export interface ExecResult {
   exitCode: number | null;
   output: string;
+  /** internal: bwrap failed creating a mount point before the command started (retried once by execCommand) */
+  bwrapSetupRace?: boolean;
   timedOut: boolean;
   durationMs: number;
 }
@@ -505,7 +507,25 @@ export function ptySpec(spec: SpawnSpec): SpawnSpec {
 
 export { platformSpawnArgs } from '../util/procs.js';
 
-export function execCommand(opts: {
+/**
+ * A host unix socket can disappear between the sandbox's snapshot of them (T590's masks) and bwrap mounting over it;
+ * bwrap then cannot create the mount point in a read-only directory and exits before running anything. That one setup
+ * failure is retried once with a fresh spec (a new snapshot); the command had not started, so nothing runs twice.
+ */
+const BWRAP_SETUP_RACE = /^bwrap: Can't create file at [^\n]+: (?:Read-only file system|No such file or directory)\n?$/;
+export async function execCommand(opts: ExecOptions): Promise<ExecResult> {
+  const r = await execOnce(opts);
+  if (r.bwrapSetupRace && !opts.signal?.aborted) {
+    const { bwrapSetupRace: _, ...again } = await execOnce(opts);
+    return again;
+  }
+  const { bwrapSetupRace: _, ...res } = r;
+  return res;
+}
+
+type ExecOptions = Parameters<typeof execOnce>[0];
+
+function execOnce(opts: {
   argv?: string[];
   shellCommand?: string;
   cwd: string;
@@ -575,7 +595,8 @@ export function execCommand(opts: {
       clearTimeout(timer);
       if (built.container) liveContainers.delete(built.container.name);
       opts.signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode: code ?? (sig ? 128 : null), output: ended(out), timedOut, durationMs: Date.now() - started });
+      const setupRace = code === 1 && built.file.endsWith('bwrap') && BWRAP_SETUP_RACE.test(out);
+      resolve({ exitCode: code ?? (sig ? 128 : null), output: ended(out), timedOut, durationMs: Date.now() - started, ...(setupRace ? { bwrapSetupRace: true } : {}) });
     });
   });
 }

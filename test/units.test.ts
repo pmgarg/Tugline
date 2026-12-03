@@ -609,15 +609,19 @@ test('T461 T401 final review: passwords in XML elements and key/value attributes
 });
 
 test('T461 round 4: the registry-login check is linear (dense `docker -p ` was ~2 s/MB: the login pattern backtracked over every 400-character window)', () => {
-  const t = (n: number) => {
-    const s = 'docker -p '.repeat(n / 10);
+  const t = (n: number, w = 'docker -p ') => {
+    const s = w.repeat(n / 10);
     const t0 = performance.now();
     redactSecrets(s);
     return performance.now() - t0;
   };
   t(64 << 10);
+  t(64 << 10, 'ls -la -p ');
+  // against the same amount of similar text without the login pattern, measured in the same run (a fixed limit in ms
+  // failed on loaded CI runners); the backtracking bug made dense `docker -p` about 4x slower than that
+  const base = t(1 << 20, 'ls -la -p ');
   const mb = t(1 << 20);
-  assert.ok(mb < 1000, `${Math.round(mb)} ms for 1 MB of dense docker -p`);
+  assert.ok(mb < 2.5 * base + 100, `${Math.round(mb)} ms for 1 MB of dense docker -p (similar text: ${Math.round(base)} ms)`);
   // still a password after docker login -p, and still not one after docker run -p
   assert.equal(redactSecrets(`docker login -u me -p ${join('hunt', 'ress9')} r.example`), 'docker login -u me -p [REDACTED] r.example');
   assert.equal(redactSecrets('docker run -p 8080:80 img'), 'docker run -p 8080:80 img');

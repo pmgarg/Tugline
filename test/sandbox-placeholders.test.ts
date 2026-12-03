@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { commandWrapperFor, execCommand, scrubbedEnv } from '../src/core/tools/shell.js';
@@ -100,4 +101,25 @@ test('T382: the run checkpoint (the reviewer\'s diff) and the goal verifier\'s b
   const d = await cps.diff(base.id);
   assert.match(String(d.patch), /b\.txt/);
   assert.doesNotMatch(String(d.patch), /\.mcp\.json/, 'the placeholder is not a change of the run');
+});
+
+test('T597: a bwrap mount-point race (a host socket gone between snapshot and mount) is retried once; a real failure is not', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oh-race-'));
+  const fake = path.join(dir, 'bwrap');
+  const count = path.join(dir, 'n');
+  // first call: the setup error bwrap prints when it cannot create a mount point; later calls run the command
+  fs.writeFileSync(fake, `#!/bin/sh\nif [ ! -f '${count}' ]; then : > '${count}'; echo "bwrap: Can't create file at /home/x/.run/docker.sock: Read-only file system" >&2; exit 1; fi\necho ran >> '${count}'; echo ran\n`, { mode: 0o755 });
+  const wrap = (s: any) => ({ ...s, file: fake, args: [] });
+  try {
+    const r = await execCommand({ shellCommand: 'true', cwd: dir, timeoutMs: 10_000, env: process.env, wrap });
+    assert.equal(r.exitCode, 0, r.output);
+    assert.equal(r.output.trim(), 'ran');
+    assert.equal(fs.readFileSync(count, 'utf8'), 'ran\n', 'run once after the failed setup');
+    assert.ok(!('bwrapSetupRace' in r));
+    fs.writeFileSync(fake, `#!/bin/sh\necho "bwrap: Can't create file at /x: Read-only file system" >&2; echo more >&2; exit 1\n`, { mode: 0o755 });
+    const r2 = await execCommand({ shellCommand: 'true', cwd: dir, timeoutMs: 10_000, env: process.env, wrap });
+    assert.equal(r2.exitCode, 1, 'other output: not the setup race, not retried');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
