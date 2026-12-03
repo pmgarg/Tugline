@@ -79,6 +79,11 @@ export type ApprovalDecision = {
    * adding a rule. `noUser`: what a refusal says when no human is there to ask (how to pre-approve).
    */
   prompt?: { projectCode: ProjectCodePrompt; remember?: { note: string; save: () => void }; noUser?: string };
+  /**
+   * v1.8 "contain, then release": an 'allow' that rests on a remembered approval (no human looked just now): the
+   * agent runs the command in the strict sandbox (sandbox/index.ts strictSandboxFor) or, when there is none, not at all.
+   */
+  contain?: 'strict';
 };
 
 export interface AgentExtension {

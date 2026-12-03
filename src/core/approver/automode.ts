@@ -59,6 +59,7 @@ import { parseOptions, type OptSpec } from './readonlyOptions.js';
 import { archiveExtraction } from './extractors.js';
 import { classifyTwoStage, type ClassifierHints, type StageFn, type StageRecord } from './classifier.js';
 import { DEFAULT_TRANSCRIPT_LIMITS, type TranscriptLimits } from './transcript.js';
+import { strictSandboxFor } from '../sandbox/index.js';
 import { hardenedGitSync } from '../context/worktreeGit.js';
 import { roleClientKind, roleProfile } from '../context/settings.js';
 import {
@@ -553,6 +554,12 @@ export interface AutoDecision {
   latencyMs?: number;
   /** v1.8 ask-once: a project-code ask, what the prompt shows, and the approval "Always allow" would remember. */
   projectCode?: ProjectCodePrompt & { remember?: { key: ApprovalKey; fingerprint: string; files: number } };
+  /**
+   * v1.8 "contain, then release": an allow that no human gave just now (a remembered approval, or a user rule naming
+   * the exact project command) runs in the STRICT sandbox (sandbox/index.ts strictSandboxFor); the agent refuses to
+   * run it when that sandbox is not available.
+   */
+  contain?: 'strict';
 }
 
 /** v1.8 ask-once: what lifts the "runs project-defined code" ask. */
@@ -563,6 +570,12 @@ export interface ProjectCodeDeps {
   userAllow?: string[];
   /** Managed policy `disableRememberedApprovals`: nothing is remembered, no user rule lifts it, no "Always" is offered. */
   disabled?: boolean;
+  /**
+   * v1.8 "contain, then release": the strict sandbox a remembered run would go through (its description), or why there
+   * is none: then no remembered approval or user rule is used (the human is asked, and the prompt says why) and no
+   * "Always allow" is offered. Absent: not checked here (the agent still refuses a 'contain' allow it cannot contain).
+   */
+  strict?: () => { summary: string } | { unavailable: string };
 }
 
 export interface AutoModeDeps {
@@ -585,8 +598,9 @@ export interface AutoModeDeps {
 
 /** Stable identity of a call (tool + normalised command / paths / domain / args). */
 export function fingerprint(tool: string, input: Pick<CheckInput, 'kind' | 'command' | 'paths' | 'domain' | 'cwd'>, args: unknown): string {
-  // scoped by working directory, as Qwen's action fingerprint: the same command elsewhere is a different action
-  return JSON.stringify([tool, input.kind, input.command?.replace(/\s+/g, ' ').trim(), input.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), input.domain, input.command === undefined ? args : undefined, input.cwd ?? '']);
+  // scoped by working directory, as Qwen's action fingerprint: the same command elsewhere is a different action.
+  // T335 final review: the command as the approval key keeps it (a newline is a command separator, never a space)
+  return JSON.stringify([tool, input.kind, input.command === undefined ? undefined : normaliseCommandLine(input.command), input.paths?.map((p) => `${p.write ? 'w' : 'r'}:${p.path}`).sort(), input.domain, input.command === undefined ? args : undefined, input.cwd ?? '']);
 }
 
 function userEpoch(brief: BriefEntry[] | undefined, messages: ChatMessage[]): string {
@@ -625,7 +639,7 @@ export async function evaluateAutoMode(q: Pick<ApprovalQuery, 'tool' | 'input' |
   // the human's own answer for this exact command (as with an allow rule: no classifier)
   if (lifted) {
     d.setState(recordAllow(d.state));
-    return { decision: 'allow', step: 'remembered', reason: lifted };
+    return { decision: 'allow', step: 'remembered', reason: lifted, contain: 'strict' };
   }
   // 5. fast path
   if (fastPathEdit(q.input, d.workspace)) {
@@ -723,15 +737,25 @@ function projectCodeGate(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'rea
   const o = d.projectCode ?? {};
   const cmd = q.input.command!;
   const cwd = q.input.cwd ? path.resolve(d.workspace, q.input.cwd) : d.workspace;
-  if (!o.disabled) {
+  // "contain, then release": what lifts the ask without a human runs in the strict sandbox, or is not used at all
+  let strict: { summary: string } | { unavailable: string } | undefined;
+  try {
+    strict = o.strict?.();
+  } catch (e) {
+    strict = { unavailable: `the strict sandbox cannot be prepared (${(e as Error).message})` };
+  }
+  const uncontained = strict && 'unavailable' in strict ? `a remembered approval or rule only lets it run inside the strict sandbox, and ${strict.unavailable}` : undefined;
+  const contained = strict && 'summary' in strict ? `; it runs in the ${strict.summary}` : '; it runs in the strict sandbox';
+  if (!o.disabled && !uncontained) {
     const rule = (o.userAllow ?? []).find((r) => exactCommandRule(r, q.tool, cmd, d.workspace));
-    if (rule) return { lifted: `allowed by your rule '${rule}', which names this exact command` };
+    if (rule) return { lifted: `allowed by your rule '${rule}', which names this exact command${contained}` };
   }
   const key = approvalKey(d.workspace, cmd, cwd);
   const analysis = analyseProjectCode(cmd, cwd, d.workspace);
   let notRemembered: string | undefined;
   let fp: { hash: string; files: number } | undefined;
   if (o.disabled) notRemembered = "your organisation's managed policy turns remembering off (disableRememberedApprovals)";
+  else if (uncontained) notRemembered = uncontained;
   else if (!o.homeDir) notRemembered = 'there is no user state directory to remember it in';
   else if (!key) notRemembered = 'it runs outside the workspace';
   else {
@@ -741,7 +765,7 @@ function projectCodeGate(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'rea
     const blocked = rememberingBlocked(analysis, d.workspace, refs);
     if (blocked) notRemembered = blocked;
     else {
-      const f = buildConfigFingerprint(d.workspace, rememberedFiles(analysis, refs), { globs: analysis.globs });
+      const f = buildConfigFingerprint(d.workspace, rememberedFiles(analysis, refs), { globs: analysis.globs, dirs: refs.codeDirs });
       if (f.incomplete || !f.hash) notRemembered = `the project's build files cannot all be fingerprinted (${f.incomplete ?? 'no files'})`;
       else fp = { hash: f.hash, files: f.files };
     }
@@ -749,7 +773,7 @@ function projectCodeGate(q: Pick<ApprovalQuery, 'tool' | 'input' | 'args' | 'rea
   let changed = false;
   if (fp && key && o.homeDir) {
     const r = lookupApproval(o.homeDir, key, fp.hash);
-    if (r === 'match') return { lifted: `you allowed this exact command for this project earlier (remembered; its ${fp.files} build file${fp.files === 1 ? ' is' : 's are'} unchanged)` };
+    if (r === 'match') return { lifted: `you allowed this exact command for this project earlier (remembered; its ${fp.files} build file${fp.files === 1 ? ' is' : 's are'} unchanged)${contained}` };
     changed = r === 'changed';
   }
   const judge = (body: string, dir: string) => {
@@ -921,7 +945,7 @@ export async function approveAutoMode(a: AgentApi, q: ApprovalQuery): Promise<Ap
     taintSource: agent?.taintSource,
     cache,
     signal: a.signal,
-    projectCode: { homeDir: a.config.homeDir, userAllow: userScopeAllowRules(a), disabled: rememberingDisabled(a.config) },
+    projectCode: { homeDir: a.config.homeDir, userAllow: userScopeAllowRules(a), disabled: rememberingDisabled(a.config), strict: () => strictSandboxFor(a.config, a.workspace) },
   });
   const st = denialStateFor(session);
   a.emit({ type: 'approval_auto', tool: q.tool, decision: dec.decision, by: dec.step, stage: dec.step, category: dec.category, reason: dec.reason, latencyMs: dec.latencyMs, stages: dec.stages });
@@ -941,7 +965,7 @@ export async function approveAutoMode(a: AgentApi, q: ApprovalQuery): Promise<Ap
     denial: { consecutiveBlock: st.consecutiveBlock, totalBlock: st.totalBlock, consecutiveUnavailable: st.consecutiveUnavailable, totalUnavailable: st.totalUnavailable, suspended: st.suspended },
   });
   if (dec.step === 'denial-tracking' && st.suspended) a.notice('warn', `auto mode suspended: ${formatDenialState(st, conf)}`);
-  if (dec.decision === 'allow') return { decision: 'allow', by: `auto mode ${dec.step}`, reason: dec.reason };
+  if (dec.decision === 'allow') return { decision: 'allow', by: `auto mode ${dec.step}`, reason: dec.reason, ...(dec.contain ? { contain: dec.contain } : {}) };
   if (dec.decision === 'deny') {
     // PermissionDenied hooks (as in Qwen Code): a notification only; a hook cannot turn a block into an allow
     const hooks = a.config.hooks?.PermissionDenied;

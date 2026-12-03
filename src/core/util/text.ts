@@ -273,6 +273,12 @@ const KEY_WORDS = [
   `(?:${['auth', 'access', 'refresh', 'session', 'id', 'bearer', 'api', 'app', 'bot', 'oauth', 'csrf', 'xsrf'].map(ci).join('|')})?[_-]?${ci('token')}`,
   ci('credential') + `[sS]?`,
   ci('auth'),
+  // T461 last review: `default_pass`, `imap_pass`, `ansible_become_pass`, Tomcat `keystorePass` (the word alone, at a
+  // `_`/`-`/camelCase boundary: bypass, compass are not keys), wpa_supplicant `psk`, kubeconfig `client-key-data` /
+  // `client-certificate-data`
+  ci('pass'),
+  ci('psk'),
+  `${ci('client')}[_-]?(?:${ci('key')}|${ci('certificate')})[_-]?${ci('data')}`,
 ].join('|');
 
 /** T461 final review: a name (an XML element, a key="…" attribute) that ENDS in a secret word, at a word or camelCase boundary. */
@@ -286,12 +292,29 @@ function weakKey(key: string): boolean {
 }
 /** SQL that sets a password with `PASSWORD 'v'`: CREATE/ALTER USER|ROLE|LOGIN|GROUP …, or WITH / ENCRYPTED just before */
 const SQL_PASSWORD_BEFORE = /\b(?:create|alter)\s{1,8}(?:user|role|login|group)\b|\b(?:with|encrypted|unencrypted)\s{1,8}$/i;
-/** the .netrc context of a `password` word: the tokens just before it (`login u`, `account a`, `machine h`, `default`) */
+/**
+ * The .netrc-like context of a `password` word (T461 last review: it needs the file's context, not two words of prose).
+ * The tokens before it, read back as `keyword value` pairs, must reach an entry's anchor: `machine h` / `default`
+ * (.netrc), `poll h` / `skip h` / `defaults` (fetchmailrc), `account a` / `defaults` (msmtprc); every pair on the way
+ * is a keyword of those files (`login u`, `user "u"`, `host h`, `protocol imap`, `port 587`, `auth on` …). Prose
+ * ("Enter the machine name, then the login and password fields.") breaks the chain at its first ordinary word.
+ */
+const NETRC_PAIR_KEYS = new Set(['login', 'account', 'port', 'password', 'user', 'username', 'host', 'from', 'protocol', 'proto', 'service', 'auth', 'via', 'timeout', 'aka', 'interface', 'tls', 'tls_starttls', 'tls_trust_file', 'tls_certcheck', 'tls_fingerprint', 'domain', 'logfile', 'syslog', 'principal', 'sslproto', 'sslcertck', 'folder', 'is', 'here', 'there']);
 function netrcBefore(all: string, offset: number): boolean {
   const before = all.slice(Math.max(0, offset - 400), offset);
   if (!/\s$/.test(before)) return false;
-  const t = before.split(/\s+/).filter(Boolean).slice(-2);
-  return (t.length === 2 && /^(?:login|account|machine)$/.test(t[0]!)) || t[t.length - 1] === 'default';
+  const t = before.split(/\s+/).filter(Boolean).slice(-24);
+  for (let i = t.length - 1; i >= 0; ) {
+    const w = t[i]!.toLowerCase();
+    if (w === 'default' || w === 'defaults') return true;
+    if (i < 1) return false;
+    const key = t[i - 1]!.toLowerCase();
+    if (key === 'machine' || key === 'poll' || key === 'skip' || (key === 'account' && i - 2 < 0)) return true;
+    if (key === 'account' && !NETRC_PAIR_KEYS.has(t[i - 2]!.toLowerCase())) return true;
+    if (!NETRC_PAIR_KEYS.has(key)) return false;
+    i -= 2;
+  }
+  return false;
 }
 
 /** Upper-case env keys: words that make a key secret, and last words that make it metadata about one. */
@@ -507,6 +530,97 @@ const SECRET_SHAPES: SecretShape[] = [
       if (!ok) return m;
       const after = all.slice(offset + m.length, offset + m.length + 1);
       return assignment(flag, dq, sq, jq, bare, after, (v) => cliSecret(v)) ?? m;
+    },
+  },
+  // ---- T461/T401 last review: more file formats and command lines
+  // .pgpass: `host:port:database:user:password` (port a number or *, host with a letter, a dot or *; `\:` escapes)
+  {
+    what: 'a .pgpass password',
+    literal: false,
+    re: /^((?=[^\s:#]{0,256}[A-Za-z*.])[^\s:#]{1,256}:(?:\d{1,5}|\*):[^\s:]{1,256}:[^\s:]{1,256}:)((?:[^\s:\\]|\\.){1,1024})$/gm,
+    redact: (m: string, head: string, v: string) => (secretValue(v, true, false, true) && v.length >= 4 ? `${head}${REDACTED}` : m),
+  },
+  // PHP `define('DB_PASSWORD', 'v')` (wp-config.php: also AUTH_KEY …), when the constant's name is a secret's
+  {
+    what: 'a PHP secret constant',
+    literal: false,
+    re: /(?<![\w$>.-])(define\s{0,8}\(\s{0,8}(["'])([A-Za-z][A-Za-z0-9_]{0,79})\2\s{0,8},\s{0,8})(["'])((?:[^"'\\\r\n]|\\.){1,1024})\4/g,
+    redact: (m: string, head: string, _q: string, key: string, q: string, v: string) => (envSecretKey(key.toUpperCase()) && secretValue(v, true, false) ? `${head}${q}${REDACTED}${q}` : m),
+  },
+  // redis.conf `requirepass v` / `masterauth v` (a directive at the start of a line, or `CONFIG SET requirepass v`)
+  {
+    what: 'a Redis password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])((?:${ci('requirepass')}|${ci('masterauth')})[ \t]{1,8})${VALUE}`, 'g'),
+    redact: (m: string, head: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      if (!lineHead(all, offset) && !/\bconfig[ \t]{1,8}set[ \t]{1,8}$/i.test(all.slice(Math.max(0, offset - 32), offset))) return m;
+      return assignment(head, dq, sq, jq, bare, all.slice(offset + m.length, offset + m.length + 1), (v) => cliSecret(v)) ?? m;
+    },
+  },
+  // a long option that names a secret, with its value as the next word: --token X, --api-key X, --client-secret X,
+  // --passphrase X (gpg), --npm-token X, --requirepass X … (`--password X` is the shape above, with mysql's exception)
+  {
+    what: 'a command-line secret',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(--(?:[A-Za-z0-9]{1,24}-){0,4}(?:password|passwd|passphrase|token|api-?key|api-token|access-token|auth-token|refresh-token|private-token|bearer-token|client-secret|secret-key|secret-access-key|access-key-secret|webhook-secret|requirepass|masterauth|storepass|keypass)(?![\w-])[ \t]{1,8})(?!-)${VALUE}`, 'g'),
+    redact: (m: string, flag: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      if (/^--pass(?:word|wd)[ \t]/.test(flag)) return m;
+      return assignment(flag, dq, sq, jq, bare, all.slice(offset + m.length, offset + m.length + 1), (v) => cliSecret(v)) ?? m;
+    },
+  },
+  // openssl `-passin pass:v` / `-passout pass:v` / `-pass pass:v` (env:, file:, fd:, stdin name where the password is)
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: /(?<![\w-])(-pass(?:in|out)?[ \t]{1,8}(["']?)pass:)([^\s"']{1,1024})/g,
+    redact: (m: string, head: string, _q: string, v: string) => (cliSecret(v) ? `${head}${REDACTED}` : m),
+  },
+  // keytool / jarsigner `-storepass v`, `-keypass v`, `-srcstorepass v`, `-deststorepass v` … (`-storepass:env X` names a variable)
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(-(?:src|dest|new)?(?:store|key)pass[ \t]{1,8})(?!-)${VALUE}`, 'g'),
+    redact: (m: string, flag: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) =>
+      assignment(flag, dq, sq, jq, bare, all.slice(offset + m.length, offset + m.length + 1), (v) => cliSecret(v)) ?? m,
+  },
+  // a short password option of a known program: redis-cli -a, ldapsearch (ldap*) -w, sqlcmd/bcp -P, zip/unzip -P,
+  // mongosh (mongo*) -p, twine -p, `az login -p`, 7z -pV (attached)
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: new RegExp(String.raw`(?<![\w-])(-[awPp](?:[ \t]{1,8}|(?=[^\s-])))(?!-)${VALUE}`, 'g'),
+    redact: (m: string, flag: string, dq: string | undefined, sq: string | undefined, jq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+      const cmd = commandBefore(all, offset);
+      const f = flag.trim();
+      const attached = !/[ \t]$/.test(flag);
+      const prog = (re: RegExp) => new RegExp(String.raw`(?:^|[\s/"'])(?:${re.source})(?:\s|$)`).test(cmd);
+      const ok =
+        (f === '-a' && !attached && prog(/redis-cli/)) ||
+        (f === '-w' && !attached && prog(/ldap(?:search|modify|add|delete|passwd|whoami|compare|modrdn|exop|url)/)) ||
+        (f === '-P' && !attached && prog(/sqlcmd|bcp|osql|zip|unzip|zipcloak|funzip/)) ||
+        (f === '-p' && !attached && (prog(/mongosh|mongo|mongodump|mongorestore|mongoexport|mongoimport|mongostat|mongotop|mongofiles|twine/) || (prog(/az/) && /\slogin(?:\s|$)/.test(cmd)))) ||
+        (f === '-p' && attached && prog(/7z|7za|7zz|7zr/));
+      if (!ok) return m;
+      return assignment(flag, dq, sq, jq, bare, all.slice(offset + m.length, offset + m.length + 1), (v) => cliSecret(v)) ?? m;
+    },
+  },
+  // smbclient (smb*) / rpcclient `-U user%password` (also --user=, --username=)
+  {
+    what: 'a command-line password',
+    literal: false,
+    re: /(?<![\w-])((?:-U|--user(?:name)?)(?:[ \t]{1,8}|=)?(["']?)[^\s%"'\\]{1,256}%)([^\s"'\\]{1,256})/g,
+    redact: (m: string, head: string, _q: string, v: string, offset: number, all: string) =>
+      /(?:^|[\s/"'])(?:smb[a-z]{0,12}|rpcclient|winexe|wbinfo)(?:\s|$)/.test(commandBefore(all, offset)) && cliSecret(v) ? `${head}${REDACTED}` : m,
+  },
+  // Oracle `user/password@db`: JDBC thin/OCI URLs, and sqlplus / sqlldr / expdp / impdp / rman / sqlcl / dgmgrl
+  // logins and SQL*Plus `CONNECT user/password` at the start of a line
+  {
+    what: 'an Oracle password',
+    literal: false,
+    re: /(?<![\w-])(jdbc:oracle:(?:thin|oci8?|kprb):|(?:sqlplus|sqlldr|expdp|impdp|rman|sqlcl|dgmgrl)(?:[ \t]{1,8}-[A-Za-z]{1,12}){0,4}[ \t]{1,8}(?:(?:target|catalog|auxiliary|userid)=?[ \t]{0,8})?["']?|conn(?:ect)?[ \t]{1,8})([A-Za-z0-9_$#.]{1,128}\/)([^\s@"'/]{1,256})(?=@|[\s"']|$)/gi,
+    redact: (m: string, head: string, user: string, v: string, offset: number, all: string) => {
+      if (/^conn/i.test(head) && !lineHead(all, offset)) return m;
+      return secretValue(v, true, false) ? `${head}${user}${REDACTED}` : m;
     },
   },
 ];

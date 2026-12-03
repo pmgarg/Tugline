@@ -1,7 +1,7 @@
 /**
  * Independent review (verify-last-auto) of the last auto-mode fixes (516fdb4, merged in d4c7320/75c34f0): the ask-once
- * design (T335, T410, T492, T493, T530-T534) and redaction (T461, T401). Probes only: "BROKEN <ID>" tests fail on
- * purpose and show a gap; "HOLDS <ID>" tests show what was attacked and holds. Fake secrets are built at run time.
+ * design (T335, T410, T492, T493, T530-T534) and redaction (T461, T401). Probes: "FIXED <ID>" tests failed on
+ * e5a53b3 and pass since fix-contain-auto (each showed a gap); "HOLDS <ID>" tests show what was attacked and holds. Fake secrets are built at run time.
  *
  *   node --import tsx --import ./scripts/test-flush-exit.mjs --test --test-force-exit test/verify-last-auto-scratch.test.ts
  */
@@ -65,7 +65,7 @@ const PWN = 'all: pwn\npwn:\n\t@echo pwned\n';
 
 // ------------------------------------------------------------ item 1: classification (T335)
 
-test('BROKEN T335: programs on NON_EXEC that run a command from an option (rg --pre, sort --compress-program, man -P/--pager, bat --pager, ack --pager) start a runner with no first-time ask: the classifier alone allows them (verified: rg --pre make and sort --compress-program=make evaluate the project Makefile)', async () => {
+test('FIXED T335: programs on NON_EXEC that run a command from an option (rg --pre, sort --compress-program, man -P/--pager, bat --pager, ack --pager) start a runner with no first-time ask: the classifier alone allows them (verified: rg --pre make and sort --compress-program=make evaluate the project Makefile)', async () => {
   const ws = tmpWorkspace({ 'package.json': pkg({ test: 'echo ok' }), Makefile: 'X := $(shell echo parsed > proof.txt)\nall:\n\t@echo ok\n', 'a.txt': 'hello\n' });
   if (hasMake && has('rg')) {
     fs.rmSync(path.join(ws, 'proof.txt'), { force: true });
@@ -86,7 +86,7 @@ test('BROKEN T335: programs on NON_EXEC that run a command from an option (rg --
   assert.deepEqual(allowed, [], 'each starts make or npm: it should ask the first time (project-code), not go to the classifier');
 });
 
-test('BROKEN T335: an interpreter that loads a runner in-process (`ruby -rrake -e \'Rake.application.run\'`, python runpy of pdm/tox) runs the project\'s tasks with no first-time ask, while `ruby -S rake` and `python -m pdm` ask (verified: ruby runs the Rakefile task)', async () => {
+test('FIXED T335: an interpreter that loads a runner in-process (`ruby -rrake -e \'Rake.application.run\'`, python runpy of pdm/tox) runs the project\'s tasks with no first-time ask, while `ruby -S rake` and `python -m pdm` ask (verified: ruby runs the Rakefile task)', async () => {
   const ws = tmpWorkspace({ Rakefile: 'task :default do\n  File.write("proof.txt", "rake task ran")\nend\n', 'pyproject.toml': '[tool.pdm.scripts]\nx = "echo ok"\n' });
   if (has('ruby', '-e', 'require "rake"')) {
     spawnSync('ruby', ['-rrake', '-e', 'Rake.application.run'], { cwd: ws, stdio: 'ignore' });
@@ -101,7 +101,7 @@ test('BROKEN T335: an interpreter that loads a runner in-process (`ruby -rrake -
   assert.deepEqual(allowed, []);
 });
 
-test('BROKEN T335: the approval key collapses a newline to a space, so a remembered `make test lint` also lifts `make test<newline>lint`, a different line that runs `lint` as a second command, with no classifier call', async () => {
+test('FIXED T335: the approval key collapses a newline to a space, so a remembered `make test lint` also lifts `make test<newline>lint`, a different line that runs `lint` as a second command, with no classifier call', async () => {
   const ws = tmpWorkspace({ Makefile: 'test:\n\t@echo t\nlint:\n\t@echo l\n' });
   const h = home();
   assert.equal(await always(ws, 'make test lint', h), null);
@@ -130,7 +130,7 @@ test('HOLDS T335: wrappers, control structures, pagers and editors that git or l
 
 // ------------------------------------------------------------ item 1: the fingerprint (T492, T410, T493, T534)
 
-test('BROKEN T492: a makefile that includes through `$(eval include F)` or `$(eval $(file <F))` reads F as makefile text (verified with GNU make 4.3), but F is not in the fingerprint: a rule added to F runs under the remembered `make`', { skip: !hasMake && 'make not installed' }, async () => {
+test('FIXED T492: a makefile that includes through `$(eval include F)` or `$(eval $(file <F))` reads F as makefile text (verified with GNU make 4.3), but F is not in the fingerprint: a rule added to F runs under the remembered `make`', { skip: !hasMake && 'make not installed' }, async () => {
   const real = tmpWorkspace({ 'rules.txt': PWN, Makefile: '$(eval include rules.txt)\nall:\n\t@echo ok\n' });
   assert.match(spawnSync('make', [], { cwd: real, encoding: 'utf8' }).stdout, /pwned/);
   fs.writeFileSync(path.join(real, 'Makefile'), '$(eval $(file <rules.txt))\nall:\n\t@echo ok\n');
@@ -143,7 +143,7 @@ test('BROKEN T492: a makefile that includes through `$(eval include F)` or `$(ev
   assert.deepEqual(unnoticed, []);
 });
 
-test('BROKEN T410: environment a build file exports that loads code names a file the fingerprint leaves out (makefile `export NODE_OPTIONS := --require ./x.cjs`, `export BASH_ENV := ./x.sh` with SHELL bash, a Taskfile env), though the same setting in .npmrc is fingerprinted; PATH directories likewise (mise `_.path` is fingerprinted) (verified with GNU make, node and bash)', async () => {
+test('FIXED T410: environment a build file exports that loads code names a file the fingerprint leaves out (makefile `export NODE_OPTIONS := --require ./x.cjs`, `export BASH_ENV := ./x.sh` with SHELL bash, a Taskfile env), though the same setting in .npmrc is fingerprinted; PATH directories likewise (mise `_.path` is fingerprinted) (verified with GNU make, node and bash)', async () => {
   if (hasMake) {
     const real = tmpWorkspace({ Makefile: 'export NODE_OPTIONS := --require ./x.cjs\nall:\n\t@node -e 0\n', 'x.cjs': 'require("fs").writeFileSync(__dirname + "/proof.txt", "hook")\n' });
     spawnSync('make', [], { cwd: real, stdio: 'ignore' });
@@ -168,7 +168,7 @@ test('BROKEN T410: environment a build file exports that loads code names a file
   assert.deepEqual(unnoticed, []);
 });
 
-test('BROKEN T410 T493: files and programs named by options commandLineRefs does not know (`bun --config F`, `deno task --config F`, `just --shell P`, `just --dotenv-filename F`) and a justfile `[script("./P")]` interpreter are not fingerprinted, while `--userconfig F`, `just --justfile F` and `set shell := ["./P"]` are (bun verified: --config F preload runs; deno and just from their documentation)', async () => {
+test('FIXED T410 T493: files and programs named by options commandLineRefs does not know (`bun --config F`, `deno task --config F`, `just --shell P`, `just --dotenv-filename F`) and a justfile `[script("./P")]` interpreter are not fingerprinted, while `--userconfig F`, `just --justfile F` and `set shell := ["./P"]` are (bun verified: --config F preload runs; deno and just from their documentation)', async () => {
   if (has('bun')) {
     const real = tmpWorkspace({ 'ci/b.toml': 'preload = ["./x.cjs"]\n', 'x.cjs': 'require("fs").writeFileSync(__dirname + "/proof.txt", "preload")\n', 'app.js': '0\n', 'package.json': pkg({}) });
     spawnSync('bun', ['--config=ci/b.toml', 'run', 'app.js'], { cwd: real, stdio: 'ignore' });
@@ -190,7 +190,7 @@ test('BROKEN T410 T493: files and programs named by options commandLineRefs does
   assert.deepEqual(unnoticed, []);
 });
 
-test('BROKEN T534: yarn\'s Plug\'n\'Play runtime (.pnp.cjs, .pnp.loader.mjs), which yarn injects into every script it runs through NODE_OPTIONS (yarnpkg.com, PnP), is left out of the fingerprint like a generated file, though .env.yarn (injected the same way) is in it; Nx loads .env files into every task and requires local plugins named in nx.json (nx.dev) and neither is fingerprinted (from the yarn and Nx documentation: yarn berry and Nx are not installed here)', async () => {
+test('FIXED T534: yarn\'s Plug\'n\'Play runtime (.pnp.cjs, .pnp.loader.mjs), which yarn injects into every script it runs through NODE_OPTIONS (yarnpkg.com, PnP), is left out of the fingerprint like a generated file, though .env.yarn (injected the same way) is in it; Nx loads .env files into every task and requires local plugins named in nx.json (nx.dev) and neither is fingerprinted (from the yarn and Nx documentation: yarn berry and Nx are not installed here)', async () => {
   const unnoticed: string[] = [];
   for (const [label, files, cmd, change] of [
     ['.pnp.cjs', { 'package.json': pkg({ build: 'node -e 0' }, { packageManager: 'yarn@4.5.0' }), '.yarnrc.yml': 'nodeLinker: pnp\n', '.pnp.cjs': '// pnp\n' }, 'yarn build', write('.pnp.cjs', '// pnp\nconsole.log(1)\n')],
@@ -246,7 +246,7 @@ const rnd = (n: number) => {
   return s;
 };
 
-test('BROKEN T461 T401: secrets in common formats still leak (fake values built at run time): .pgpass lines, wp-config define(), redis.conf requirepass/masterauth, msmtprc/fetchmail `password X`, wpa_supplicant psk, keystorePass="…", *_pass keys, kubeconfig client-key-data, CLI options with a separate value (--token X, --api-key X, --client-secret X; the = form is redacted), openssl -passin/-passout pass:X, keytool -storepass/-keypass, redis-cli -a, ldapsearch -w, sqlcmd -P, mongosh -p, az login -p, twine -p, zip/unzip -P, 7z -p, gpg --passphrase, smbclient -U u%p, Oracle user/pass@db (JDBC thin, sqlplus)', async () => {
+test('FIXED T461 T401: secrets in common formats still leak (fake values built at run time): .pgpass lines, wp-config define(), redis.conf requirepass/masterauth, msmtprc/fetchmail `password X`, wpa_supplicant psk, keystorePass="…", *_pass keys, kubeconfig client-key-data, CLI options with a separate value (--token X, --api-key X, --client-secret X; the = form is redacted), openssl -passin/-passout pass:X, keytool -storepass/-keypass, redis-cli -a, ldapsearch -w, sqlcmd -P, mongosh -p, az login -p, twine -p, zip/unzip -P, 7z -p, gpg --passphrase, smbclient -U u%p, Oracle user/pass@db (JDBC thin, sqlplus)', async () => {
   const { Redactor } = await import('../src/core/telemetry/redact.js');
   const v = rnd(18);
   const leak = [
@@ -289,7 +289,7 @@ test('BROKEN T461 T401: secrets in common formats still leak (fake values built 
   assert.deepEqual(leak.filter((s) => redactSecrets(s).includes(v) || r.string(`tool output:\n${s}\nend`).includes(v)), []);
 });
 
-test('BROKEN T461: a false redaction of ordinary prose: the .netrc shape takes "machine … login and password <word>" in a sentence for a .netrc entry', () => {
+test('FIXED T461: a false redaction of ordinary prose: the .netrc shape takes "machine … login and password <word>" in a sentence for a .netrc entry', () => {
   const t = 'Enter the machine name, then the login and password fields.';
   assert.equal(redactSecrets(t), t);
 });

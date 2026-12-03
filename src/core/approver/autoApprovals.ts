@@ -42,12 +42,17 @@ export function approvalsFile(homeDir: string): string {
 }
 
 /**
- * The command line an approval is for: trimmed; runs of whitespace are collapsed only when the line has no quote or
- * backslash (inside quotes whitespace is part of a word: `npm run "a  b"` is not `npm run "a b"`).
+ * The command line an approval is for: trimmed (the shell tool runs the trimmed line); spaces and tabs between words
+ * are collapsed only on a line where they cannot change the meaning: no quote, no backslash, no newline or carriage return and no
+ * here-document (T335 final review: a newline separates COMMANDS, so `make test<newline>lint` is not `make test lint`;
+ * any other character, a no-break space or a form feed included, is part of a word for the shell). Any other line is
+ * kept byte for byte.
  */
 export function normaliseCommandLine(command: string): string {
+  // trimmed as the shell tool trims it before it runs it (what runs is the trimmed line)
   const t = command.trim();
-  return /["'\\]/.test(t) ? t : t.replace(/\s+/g, ' ');
+  if (/["'\\\n\r]|<</.test(t)) return t;
+  return t.replace(/[ \t]+/g, ' ');
 }
 
 export function approvalKey(workspace: string, command: string, cwd?: string): ApprovalKey | null {

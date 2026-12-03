@@ -94,7 +94,9 @@ test('ask-once: classification from the command line alone: every runner and sub
 
 test('ask-once: build-config names (and what is left out on purpose: lockfiles, .env)', () => {
   for (const f of ['package.json', 'web/package.yaml', 'a/package.json5', 'rules.mk', 'Makefile', 'GNUmakefile', 'makefile', 'Makefile.local', 'justfile', '.justfile', 'ops.just', 'Taskfile.yml', 'taskfile.dist.yaml', '.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml', '.pnpmfile.cjs', 'bunfig.toml', 'turbo.json', 'nx.json', 'apps/x/project.json', 'lerna.json', '.yarn/releases/yarn-4.cjs', '.yarn/plugins/p.cjs', 'deno.json']) assert.ok(isBuildConfig(f), f);
-  for (const f of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', '.env', '.env.local', 'src/index.ts', 'README.md', '.pnp.cjs']) assert.ok(!isBuildConfig(f), f);
+  for (const f of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', '.env', '.env.local', 'src/index.ts', 'README.md']) assert.ok(!isBuildConfig(f), f);
+  // T534 last review: yarn PnP's runtime is injected into every script yarn runs: build configuration (an install asks again)
+  for (const f of ['.pnp.cjs', '.pnp.loader.mjs', 'a/.pnp.js']) assert.ok(isBuildConfig(f), f);
 });
 
 // ------------------------------------------------------------ the pipeline

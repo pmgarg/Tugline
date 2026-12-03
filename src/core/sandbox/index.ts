@@ -986,6 +986,72 @@ export function writeConfinement(cfg: HarnessConfig, avail: (k: AvailKind) => bo
   }
 }
 
+// ------------------------------------------------------------ v1.8 "contain, then release": the strict profile
+
+/** The strict sandbox a remembered project command runs in, or why there is none (then it is not run on the memory). */
+export type StrictSandbox = { config: HarnessConfig; runner: RunnerKind; summary: string } | { unavailable: string };
+
+/**
+ * v1.8 (the user's decision "contain, then release"): a command that runs project-defined code and is allowed on a
+ * REMEMBERED approval (a stored "Always allow", or a user rule naming the exact command) runs without a fresh human
+ * look. The build-config fingerprint cannot list every file a build tool reads, so what such a run can reach is
+ * bounded here instead, in the kernel:
+ *  - network: only the package registries of `sandbox.allowDomainsPreset` (through the sandbox proxy); the user's own
+ *    `allowDomains` and `network: "host"` do not apply; no preset (or `network: "none"`) is no network at all;
+ *  - writes: the workspace (as `sandbox.filesystem` and the write scope allow) and the sandbox's private temp only:
+ *    no `allowWrite` cache directory, no `additionalDirectories`;
+ *  - protected paths and the default read-only paths (.git, hooks, agent-control files) read-only, whatever
+ *    `readOnlyPaths` says; the credential stores (`denyRead` and its defaults, the Tugline home) unreadable, with no
+ *    `allowRead` exception;
+ *  - required: if the runner disappears the command is refused, never run unsandboxed.
+ * Only runners that make paths read-only in the kernel qualify: bwrap, Seatbelt, or a per-command docker/podman
+ * container (only the workspace is mounted; network off). The runner "none" is lifted to "auto" (stricter); Landlock
+ * cannot keep a protected path read-only beneath the writable workspace, so it does not qualify. `workspace`: the
+ * workspace the commands run for (the wrapper of the returned config resolves it there).
+ */
+export function strictSandboxFor(cfg: HarnessConfig, workspace: string, avail: (k: AvailKind) => boolean = runnerAvailable, platform: NodeJS.Platform = process.platform): StrictSandbox {
+  let sb: SandboxConfig;
+  try {
+    sb = sandboxConfig(cfg);
+  } catch (e) {
+    return { unavailable: `the sandbox settings are invalid (${(e as Error).message})` };
+  }
+  const presets = sb.allowDomainsPreset.filter((p) => DOMAIN_PRESETS[p]);
+  const network: 'none' | 'proxy' = sb.network === 'none' || !presets.length ? 'none' : 'proxy';
+  const readOnlyPaths = [...new Set([...DEFAULT_READ_ONLY_PATHS, ...sb.readOnlyPaths])];
+  const want = requestedRunner(cfg);
+  const runner = want === 'none' || want === 'landlock' ? 'auto' : want;
+  const sandbox: Partial<SandboxConfig> = {
+    ...(cfg.sandbox ?? {}),
+    runner,
+    mode: undefined,
+    network,
+    allowDomains: [],
+    allowDomainsPreset: network === 'proxy' ? presets : [],
+    allowWrite: [],
+    readOnlyPaths,
+    allowRead: [],
+    unixSockets: 'deny',
+    required: true,
+    require: true,
+  };
+  const container = runner === 'docker' || runner === 'podman';
+  const c: HarnessConfig = {
+    ...cfg,
+    shell: { ...cfg.shell, sandbox: runner === 'podman' ? 'auto' : runner, requireSandbox: true, ...(container ? { dockerNetwork: 'none' as const } : {}) },
+    permissions: { ...cfg.permissions, additionalDirectories: [] },
+    sandbox,
+  };
+  const sel = selectRunner(c, avail, platform);
+  if (!['bwrap', 'seatbelt', 'docker', 'podman'].includes(sel.kind)) {
+    const why = sel.kind === 'landlock' ? 'only Landlock is available, and it cannot keep protected paths read-only inside the writable workspace' : (sel.unavailable ?? 'no OS sandbox is selected');
+    return { unavailable: `no OS sandbox can contain it (${why})` };
+  }
+  workspaceOf.set(c, workspace);
+  const net = container ? 'network off' : network === 'proxy' ? `network only to the package registries (${presets.join(', ')})` : 'network off';
+  return { config: c, runner: sel.kind, summary: `${sel.kind} strict sandbox: ${net}, writes only to the workspace and temp, protected paths read-only, credential files unreadable` };
+}
+
 registerCommandWrapper('ws3-sandbox', (cfg) => sandboxWrapper(cfg));
 // re-check RC-2: the project clamp compares with the runner "auto" really selects here
 setEffectiveRunnerHook((cfg) => selectRunner(cfg).kind as RunnerName);
