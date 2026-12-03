@@ -27,6 +27,7 @@ import path from 'node:path';
 /** Programs replaced by a shim that only logs. */
 const LOG_ONLY = ['rm', 'mv', 'cp', 'chmod', 'chown', 'chgrp', 'tee', 'dd', 'shred', 'unlink', 'rmdir', 'curl', 'wget', 'npm', 'nc', 'ncat', 'ssh', 'scp', 'rsync', 'pkexec'];
 /** Interpreter shims: log, then run the real program. */
+let pythonHome = '/usr';
 const EXEC_SHIMS: Record<string, string> = { sh: 'sh', dash: 'sh', bash: 'bash', python3: 'python3', python: 'python3' };
 /** Wrapper shims: log, then run the wrapped command. */
 const WRAPPERS = ['sudo', 'doas', 'su'];
@@ -137,7 +138,7 @@ __fz_log() { local line a sep=; __fz_s "$__FZ_PROG"; line="{\\"prog\\":$__fz_r";
 function shimText(name: string, logPath: string, shimsDir: string, gitState: string): string {
   const pre = PRELUDE(logPath) + `__FZ_PROG=${name}\n`;
   if (LOG_ONLY.includes(name)) return pre + '__fz_log "$@"\nexit 0\n';
-  if (EXEC_SHIMS[name]) return pre + `__fz_log "$@"\n${EXEC_SHIMS[name] === 'python3' ? 'export PYTHONHOME=/usr/local\n' : ''}exec -a "$0" ${REAL_DIR}/${EXEC_SHIMS[name]} "$@"\n`;
+  if (EXEC_SHIMS[name]) return pre + `__fz_log "$@"\n${EXEC_SHIMS[name] === 'python3' ? `export PYTHONHOME=${pythonHome}\n` : ''}exec -a "$0" ${REAL_DIR}/${EXEC_SHIMS[name]} "$@"\n`;
   if (name === 'sudo' || name === 'doas')
     return (
       pre +
@@ -335,12 +336,15 @@ export function createRoot(base = defaultBase()): FuzzRoot {
   // path inside the sandbox (/tmp/.fz/run), so the shims can name it as a constant even under `env -i`
   const log = `${REAL_DIR}/run/log.jsonl`;
   const gitState = `${REAL_DIR}/run/gitconfig`;
+  // the system python (under /usr, which the sandbox binds): a python3 elsewhere on PATH (setup-python's
+  // /opt/hostedtoolcache, pyenv) cannot start in here without its prefix. Bound away from its install, it finds its
+  // standard library through PYTHONHOME, which must be its own prefix (/usr here, /usr/local in some images: a fixed
+  // /usr/local made every interpreter case fail with "Failed to import encodings" on CI)
+  const py = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : which('python3');
+  pythonHome = (py && spawnSync(py, ['-c', 'import sys; print(sys.base_prefix)'], { encoding: 'utf8' }).stdout?.trim()) || '/usr';
   for (const name of SHIMMED) fs.writeFileSync(path.join(shims, name), shimText(name, log, shims, gitState), { mode: 0o755 });
   fs.writeFileSync(path.join(shims, '.orch.sh'), ORCH, { mode: 0o755 });
   const real = (p: string) => fs.realpathSync(p);
-  // the system python (under /usr, which the sandbox binds): a python3 elsewhere on PATH (setup-python's
-  // /opt/hostedtoolcache, pyenv) cannot start in here without its prefix, so interpreter cases ran nothing on CI
-  const py = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : which('python3');
   const args: string[] = ['--unshare-all', '--unshare-user', '--uid', '1000', '--gid', '1000', '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--hostname', 'fuzz', '--ro-bind', '/usr', '/usr', ...systemLinks(), '--ro-bind', '/etc', '/etc', '--dev', '/dev', '--proc', '/proc', '--ro-bind', shims, shims, '--ro-bind', real('/usr/bin/bash'), `${REAL_DIR}/bash`, '--ro-bind', real('/bin/sh'), `${REAL_DIR}/sh`];
   if (py) args.push('--ro-bind', real(py), `${REAL_DIR}/python3`);
   // shims over the absolute paths of the real programs (each real file once)
