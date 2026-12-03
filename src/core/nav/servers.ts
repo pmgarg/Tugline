@@ -203,8 +203,9 @@ export interface LspTarget {
 /** Actionable text for a server that could not start. */
 export function startError(s: ResolvedServer, e: Error): string {
   const how = s.install ? ` Install it (${s.install})` : ' Install it';
-  // behind a sandbox wrapper the spawn itself succeeds and the wrapper exits 127 with ENOENT
-  const missing = /ENOENT|not found|exited \(127\)/.test(e.message);
+  // behind a sandbox wrapper the spawn itself succeeds and the wrapper exits 127 with ENOENT,
+  // or (bwrap running the server directly) exits 1 with "bwrap: execvp NAME: No such file or directory"
+  const missing = /ENOENT|not found|exited \(127\)|execvp [^:\n]+: No such file or directory/.test(e.message);
   const why = missing ? `${s.argv[0]} not found on PATH` : e.message;
   return `language server "${s.name}" (${s.argv.join(' ')}) failed: ${why}.${how} or change lsp.servers.${s.name}; until then name matching is used.`;
 }
