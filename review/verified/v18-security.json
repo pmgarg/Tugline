@@ -458,5 +458,9 @@
   "T596": {
     "verdict": "confirmed",
     "note": "New git 2.56 options are plain table entries and `--flag=value` on an arity-none flag now yields a problem (refusal), closing a misread; the test tolerance is limited to --no- words where git refuses and only skips a case git never runs, other diffs still fail. git-option-grammar tests pass (8/8)."
+  },
+  "T598": {
+    "verdict": "confirmed",
+    "note": "Header/INI literal context and exact-value redaction work; [1, 2] list lines and prose do not trigger (comma is outside the section charset), regexes bounded (3MB/200k matches ~2s), values <8 ignored. Residual: a bare single-identifier line like `[foo]` within 4KB above `password = derivedKey` would over-redact."
   }
 }
