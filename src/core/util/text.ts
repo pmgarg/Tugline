@@ -164,6 +164,12 @@ function literalContext(all: string, keyOffset: number, sep: string, value: stri
   // (`password = await prompt()`, `= new Secret(…)`)
   if (/^[ \t]{0,8}[(\[{})?+*/%!=,]/.test(next) || /^[ \t]{1,8}[A-Za-z_$][\w$.]{0,40}[ \t]{0,4}\(/.test(next)) return false;
   if (/^(?:\\?["'])?=$/.test(sep)) return true;
+  // T598: an HTTP header given on a command line (`curl -H "X-API-Key: v"`, `--header 'PRIVATE-TOKEN: v'`): the header
+  // value is never code
+  if (/:/.test(sep) && HEADER_OPTION.test(all.slice(Math.max(0, keyOffset - 96), keyOffset))) return true;
+  // T598: a `key = value` line inside an INI section (.pypirc, .s3cfg, ~/.aws/credentials, .gitconfig-like files): a
+  // setting, not a statement, so an identifier-shaped value is the value
+  if (/=/.test(sep) && lineHead(all, keyOffset) && inIniSection(all, keyOffset)) return true;
   // `a.b.secret: v` (a properties/YAML-ish path at the line start) is config; `user.password = v` is a member assignment
   const path = /:(?!=)/.test(sep) ? (/[\w.-]{1,128}$/.exec(all.slice(Math.max(0, keyOffset - 128), keyOffset))?.[0].length ?? 0) : 0;
   if (!lineHead(all, keyOffset - path)) return false;
@@ -626,6 +632,15 @@ const SECRET_SHAPES: SecretShape[] = [
 ];
 
 /** Is `offset` at the start of its line (only spaces, tabs or a YAML list dash before it)? Looks back at most 256 characters. */
+/** T598: the text before a header name: `-H "`, `-H '`, `--header "`, `--header=`, with any header-name prefix (`X-`). */
+const HEADER_OPTION = /(?:^|\s)(?:-H|--header)(?:[ \t]+|=)\\?["']?[A-Za-z0-9-]{0,40}$/;
+
+/** T598: is `offset` (at the start of its line) below an INI section header (`[pypi]`, `[default]`, `[profile x]`) within 4 KB? */
+function inIniSection(all: string, offset: number): boolean {
+  const before = all.slice(Math.max(0, offset - 4096), offset);
+  return /(?:^|\n)[ \t]*\[[A-Za-z0-9_.: "'-]{1,64}\][ \t]*\r?\n/.test(before);
+}
+
 function lineHead(all: string, offset: number): boolean {
   const before = all.slice(Math.max(0, offset - 256), offset);
   const nl = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\\n') >= 0 ? before.lastIndexOf('\\n') + 1 : -1);
@@ -633,8 +648,18 @@ function lineHead(all: string, offset: number): boolean {
 }
 
 /** Redact things that look like credentials (SECRET_SHAPES) and the `extra` known values, before they reach logs, journals, telemetry or output. */
+/**
+ * T598: exact secret values this process knows (the model API key, values scrubbed from command environments, channel
+ * tokens), redacted wherever they appear whatever their shape. Registered by tools/shell.ts (registerSecretValues).
+ */
+const knownExact = new Set<string>();
+export function registerKnownSecret(v: string | undefined): void {
+  if (v && v.length >= 8) knownExact.add(v);
+}
+
 export function redactSecrets(s: string, extra: string[] = []): string {
   let out = s;
+  for (const e of knownExact) if (out.includes(e)) out = out.split(e).join(REDACTED);
   for (const shape of SECRET_SHAPES) {
     shape.re.lastIndex = 0;
     out = shape.redact ? out.replace(shape.re, shape.redact) : out.replace(shape.re, REDACTED);

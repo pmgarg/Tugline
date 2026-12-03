@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import type { HarnessConfig } from '../config.js';
 import path from 'node:path';
 import { ToolError, type ToolContext, type ToolDef } from './types.js';
-import { capOutput } from '../util/text.js';
+import { capOutput, registerKnownSecret } from '../util/text.js';
 import { isInside, realResolve } from '../permissions/policy.js';
 import { coreSettings } from '../context/settings.js';
 import { JOB_TOOL_NAMES, startJob } from '../jobs/manager.js';
@@ -183,7 +183,10 @@ export function knownSecretValues(): string[] {
 }
 
 export function registerSecretValues(vals: (string | undefined)[]): void {
-  for (const v of vals) if (v && v.length >= 8 && !secretValues.includes(v)) secretValues.push(v);
+  for (const v of vals) {
+    if (v && v.length >= 8 && !secretValues.includes(v)) secretValues.push(v);
+    registerKnownSecret(v);
+  }
 }
 
 /** Git config keys passed through the environment that carry credentials (G3). */

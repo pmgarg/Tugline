@@ -11,7 +11,7 @@ import { checkAllowlisted, splitArgs } from '../src/core/tools/shell.js';
 import { PermissionPolicy, dangerousReason, ruleMatches } from '../src/core/permissions/policy.js';
 import { parseFrontmatter, SkillManager } from '../src/core/skills/manager.js';
 import { htmlToMarkdown } from '../src/core/tools/web.js';
-import { redactSecrets, splitThinking, capOutput } from '../src/core/util/text.js';
+import { redactSecrets, splitThinking, capOutput, registerKnownSecret } from '../src/core/util/text.js';
 import { scanDescription } from '../src/core/mcp/manager.js';
 import { coerceArgs } from '../src/core/agent/agent.js';
 import { claimsSuccess, scoreRun, type RawRunRecord } from '../src/core/eval/scorer.js';
@@ -632,4 +632,16 @@ test('T510: a secret REFERENCE (secret://…, op://…) is not redacted: it name
   for (const s of ['{"secret":"secret://site/pw"}', 'secret: secret://site/pw', 'typed secret://site/pw into the field', 'password: op://vault/item/pw']) assert.equal(redactSecrets(s), s, s);
   // a real value after the same keys is still redacted
   for (const s of ['secret=hunter22x', 'secret:hunter22x9', 'password: hunter22x9']) assert.ok(redactSecrets(s).includes('[REDACTED]'), s);
+});
+
+test('T598: letters-only secrets are redacted in INI sections and command-line headers, and exact known secrets in any shape; code and prose stay', () => {
+  const mk = (n: number) => Array.from({ length: n }, (_, i) => String.fromCharCode((i % 2 ? 65 : 97) + ((i * 7) % 26))).join(''); // aBcD… letters only, switching case
+  const v = mk(18);
+  for (const s of [`[pypi]\nusername = __token__\npassword = ${v}\n`, `[default]\naccess_key = AKIDEXAMPLE\nsecret_key = ${v}\n`, `curl -H "X-API-Key: ${v}" https://x`, `curl --header 'X-API-Key: ${v}' https://x`])
+    assert.ok(!redactSecrets(s).includes(v), `redacted: ${JSON.stringify(s)}`);
+  for (const t of ['password = derivedKey', 'secret = hashedValue', 'def f():\n    password = derivedKey\n', 'The default login password is printed on the label', 'curl -H "Accept: application/json" https://x'])
+    assert.equal(redactSecrets(t), t);
+  const known = `k${mk(15)}x`;
+  registerKnownSecret(known);
+  assert.ok(!redactSecrets(`the value is ${known}.`).includes(known), 'an exact known secret in plain prose');
 });
