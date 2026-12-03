@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { commandWrapperFor, execCommand, scrubbedEnv } from '../src/core/tools/shell.js';
-import { bwrapArgs, runnerAvailable } from '../src/core/sandbox/index.js';
+import { bwrapArgs, emptyPlaceholderSource, runnerAvailable } from '../src/core/sandbox/index.js';
 import { lspSandboxConfig } from '../src/core/nav/servers.js';
 import { livePlaceholders, noteSandboxPlaceholder, placeholderPathspec } from '../src/core/permissions/protect.js';
 import { testConfig, tmpWorkspace } from './helpers.js';
@@ -20,10 +20,10 @@ test('T380: with a read-only workspace no placeholder mount points are bound (bw
   const ws = tmpWorkspace({ 'a.txt': 'x' });
   const ro = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: READ_ONLY, network: 'none', filesystem: 'read-only' }).join(' ');
   assert.ok(ro.includes(`--ro-bind ${ws} ${ws}`), ro);
-  assert.ok(!ro.includes(`/dev/null ${ws}/.mcp.json`) && !ro.includes(`--tmpfs ${ws}/.vscode`), ro);
+  assert.ok(!ro.includes(`${emptyPlaceholderSource()} ${ws}/.mcp.json`) && !ro.includes(`--tmpfs ${ws}/.vscode`), ro);
   // a writable workspace still gets them (T171)
   const rw = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: READ_ONLY, network: 'none' }).join(' ');
-  assert.ok(rw.includes(`--ro-bind /dev/null ${ws}/.mcp.json`), rw);
+  assert.ok(rw.includes(`--ro-bind ${emptyPlaceholderSource()} ${ws}/.mcp.json`), rw);
 });
 
 test('T380 [CI]: under bwrap, sandbox.filesystem "read-only" runs commands in a workspace without .mcp.json/.envrc, and nothing can be written', { skip: !HAVE_BWRAP && 'bwrap not available' }, async () => {

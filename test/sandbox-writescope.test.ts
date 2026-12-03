@@ -158,8 +158,8 @@ test('T432 [args]: bwrap binds the workspace read-only and re-binds the scope af
   assert.ok(vsAt > idx(a, '--bind-try', path.join(ws, '.vscode'), path.join(ws, '.vscode')), `a protected path that IS a scope directory stays read-only: ${a.join(' ')}`);
   // T171/T380: the missing sub/.envrc gets a placeholder (inside the writable scope), the missing top-level .envrc not
   // (the workspace is read-only there: bwrap could not create the mount point, and nothing can create the file)
-  assert.ok(idx(a, '--ro-bind', '/dev/null', path.join(ws, 'sub/.envrc')) > subAt, a.join(' '));
-  assert.equal(idx(a, '--ro-bind', '/dev/null', path.join(ws, '.envrc')), -1);
+  assert.ok(idx(a, '--ro-bind', sbx.emptyPlaceholderSource(), path.join(ws, 'sub/.envrc')) > subAt, a.join(' '));
+  assert.equal(idx(a, '--ro-bind', sbx.emptyPlaceholderSource(), path.join(ws, '.envrc')), -1);
   assert.equal(a.includes(path.join(ws, 'other')), false);
   // filesystem "read-only" wins over a scope; no scope: the workspace writable as before
   const ro: string[] = sbx.bwrapArgs(spec, { workspace: ws, writable: [], readOnly: [], network: 'none', filesystem: 'read-only', writeScope: scope } as any);
@@ -170,7 +170,7 @@ test('T432 [args]: bwrap binds the workspace read-only and re-binds the scope af
   const none: string[] = sbx.bwrapArgs(spec, { workspace: ws, writable: [], readOnly: ['.envrc'], network: 'none', writeScope: { dirs: [], files: [] } } as any);
   assert.ok(idx(none, '--ro-bind', ws, ws) > 0);
   assert.equal(none.filter((x, i) => (x === ws || x.startsWith(ws + path.sep)) && ['--bind', '--bind-try'].includes(none[i - 1]!)).length, 0, `nothing in the workspace writable: ${none.join(' ')}`);
-  assert.equal(idx(none, '--ro-bind', '/dev/null', path.join(ws, '.envrc')), -1, 'and no placeholder');
+  assert.equal(idx(none, '--ro-bind', sbx.emptyPlaceholderSource(), path.join(ws, '.envrc')), -1, 'and no placeholder');
 });
 
 test('T432 [args]: worktree isolation composes with a write scope: the worktree is read-only except the scope, the member temp writable, the main checkout read-only', () => {
@@ -186,8 +186,8 @@ test('T432 [args]: worktree isolation composes with a write scope: the worktree 
     assert.ok(idx(a, '--bind-try', path.join(wtRoot, 'sub'), path.join(wtRoot, 'sub')) > idx(a, '--ro-bind', main, main), 'the scope inside the worktree writable, after the isolation binds');
     assert.equal(idx(a, '--bind-try', path.join(main, 'sub'), path.join(main, 'sub')), -1, 'a scope path outside the worktree is never bound (isolation root ∩ write scope)');
     assert.ok(idx(a, '--bind-try', iso.tmp, iso.tmp) >= 0, 'the member temp stays writable');
-    assert.ok(idx(a, '--ro-bind', '/dev/null', path.join(wtRoot, 'sub/.envrc')) > 0);
-    assert.equal(idx(a, '--ro-bind', '/dev/null', path.join(wtRoot, '.envrc')), -1);
+    assert.ok(idx(a, '--ro-bind', sbx.emptyPlaceholderSource(), path.join(wtRoot, 'sub/.envrc')) > 0);
+    assert.equal(idx(a, '--ro-bind', sbx.emptyPlaceholderSource(), path.join(wtRoot, '.envrc')), -1);
   } finally {
     fs.rmSync(wtRoot, { recursive: true, force: true });
     fs.rmSync(iso.tmp, { recursive: true, force: true });

@@ -15,7 +15,7 @@ import { Agent } from '../src/core/agent/agent.js';
 import { loadConfig, type HarnessConfig } from '../src/core/config.js';
 import { getCliCommand, getSlashCommand } from '../src/core/commands.js';
 import { commandWrapperFor, containerSandboxFor, execCommand, scrubbedEnv } from '../src/core/tools/shell.js';
-import { bwrapArgs, closeSandboxProxies, maskedPaths, runnerAvailable, sandboxConfig, sandboxStatus, sandboxWrapper, seatbeltProfile, selectRunner } from '../src/core/sandbox/index.js';
+import { bwrapArgs, closeSandboxProxies, emptyPlaceholderSource, maskedPaths, runnerAvailable, sandboxConfig, sandboxStatus, sandboxWrapper, seatbeltProfile, selectRunner } from '../src/core/sandbox/index.js';
 import { landlockProbe, readGrants } from '../src/core/sandbox/landlock.js';
 import { LANDLOCK_HELPER_PY } from '../src/core/sandbox/landlockHelper.js';
 import { splitAround } from '../src/core/sandbox/settings.js';
@@ -913,8 +913,8 @@ test('T171 a read-only path that does not exist at spawn is bound to a placehold
   try {
     const args = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: ['.envrc', '.vscode', '.mcp.json'], network: 'none' });
     const s = args.join(' ');
-    assert.ok(s.includes(`--ro-bind /dev/null ${ws}/.envrc`), s);
-    assert.ok(s.includes(`--ro-bind /dev/null ${ws}/.mcp.json`), s);
+    assert.ok(s.includes(`--ro-bind ${emptyPlaceholderSource()} ${ws}/.envrc`), s);
+    assert.ok(s.includes(`--ro-bind ${emptyPlaceholderSource()} ${ws}/.mcp.json`), s);
     assert.ok(s.includes(`--tmpfs ${ws}/.vscode --remount-ro ${ws}/.vscode`), s);
     assert.ok(!s.includes('--ro-bind-try'), 'no skipped paths when the parent exists');
   } finally {
@@ -944,7 +944,7 @@ test('T171 round 2: placeholders are bound for a missing .git too, and an existi
     assert.ok(s.includes(`--ro-bind ${ws}/.envrc ${ws}/.envrc`), 'an existing path fails closed if it vanishes before the mount');
     fs.mkdirSync(path.join(ws, '.git'));
     const s2 = bwrapArgs({ file: '/bin/true', args: [], cwd: ws, env: {} }, { workspace: ws, writable: [], readOnly: ['.git/hooks', '.git/config'], network: 'none' }).join(' ');
-    assert.ok(s2.includes(`--tmpfs ${ws}/.git/hooks`) && s2.includes(`--ro-bind /dev/null ${ws}/.git/config`), s2);
+    assert.ok(s2.includes(`--tmpfs ${ws}/.git/hooks`) && s2.includes(`--ro-bind ${emptyPlaceholderSource()} ${ws}/.git/config`), s2);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
@@ -973,7 +973,10 @@ test('T171 round 2 [CI]: placeholders do not break the next session, and git ini
   // a placeholder the user filled meanwhile is theirs: never removed
   const busy = run('sleep 1');
   await new Promise((res) => setTimeout(res, 300));
-  fs.writeFileSync(path.join(ws, '.envrc'), 'export A=1\n');
+  // as an editor saves: a new file renamed over the placeholder (the placeholder itself is read-only, 0444, so a
+  // non-root user cannot write into it)
+  fs.writeFileSync(path.join(ws, '.envrc.tmp'), 'export A=1\n');
+  fs.renameSync(path.join(ws, '.envrc.tmp'), path.join(ws, '.envrc'));
   await busy;
   assert.equal(fs.readFileSync(path.join(ws, '.envrc'), 'utf8'), 'export A=1\n');
 });
@@ -1190,4 +1193,18 @@ test('T263 round 2: sandbox.upstreamConnect "name" reaches the container sidecar
   const cfg = testConfig('http://127.0.0.1:11434/v1', { sandbox: { upstreamConnect: 'name' } });
   assert.deepEqual(sidecarNetArgs(cfg, '172.17.0.1', 'http://127.0.0.1:3128').slice(2), ['--upstream', 'http://172.17.0.1:3128', '--upstream-by-name']);
   assert.ok(!sidecarNetArgs(testConfig('http://127.0.0.1:11434/v1'), '172.17.0.1', 'http://127.0.0.1:3128').includes('--upstream-by-name'));
+});
+
+test('T593 [CI]: a missing protected file reads as empty inside the sandbox (not unreadable), and .git/info/attributes gets a file placeholder', { skip: !HAVE_BWRAP && 'bwrap not available' }, async () => {
+  const ws = tmpWorkspace({ 'a.txt': 'x' });
+  fs.mkdirSync(path.join(ws, '.git', 'info'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const cfg = testConfig('http://127.0.0.1:9/v1', { shell: { sandbox: 'bwrap' } });
+  const run = (command: string) => execCommand({ shellCommand: command, cwd: ws, timeoutMs: 30_000, env: scrubbedEnv(cfg.shell.scrubEnv), wrap: commandWrapperFor(cfg) });
+  const r = await run('cat .envrc; echo rc=$?; cat .git/config; echo cfg=$?; test -f .git/info/attributes && echo attr=file; echo x > .git/config; echo w=$?');
+  assert.match(r.output, /rc=0/, r.output);
+  assert.match(r.output, /cfg=0/, 'git can read the placeholder config (bwrap binds are nodev: /dev/null there is EACCES)');
+  assert.match(r.output, /attr=file/);
+  assert.match(r.output, /w=[1-9]/, 'still read-only');
+  for (const f of ['.envrc', '.git/config', '.git/info/attributes']) assert.ok(!fs.existsSync(path.join(ws, f)), `${f} placeholder removed`);
 });

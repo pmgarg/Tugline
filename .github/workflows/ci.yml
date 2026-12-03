@@ -80,6 +80,15 @@ jobs:
           sudo apt-get update && sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev -- /bin/true
+          # The strict sandbox (remembered project commands) runs a second bwrap inside the first, for its seccomp socket
+          # guard. Ubuntu 24.04's AppArmor profile for bwrap (bwrap-userns-restrict) confines what bwrap starts, so the
+          # nested one fails and Tugline then asks instead of running a remembered command. Show the error, and lift that
+          # profile here so the strict-sandbox tests run (docs/USER_GUIDE.md: the same for users who want strict runs).
+          if ! out=$(bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net -- bwrap --ro-bind / / --dev /dev -- /bin/true 2>&1); then
+            echo "::warning::nested bwrap failed: $out"
+            for p in /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/unprivileged_userns; do [ -f "$p" ] && sudo apparmor_parser -R "$p" || true; done
+            bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net -- bwrap --ro-bind / / --dev /dev -- /bin/true && echo "nested bwrap works after lifting the profile"
+          fi
           echo "TUG_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
 
       - name: VS Code for the vscode-host conformance driver (one download, before the parallel tests)

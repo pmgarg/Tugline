@@ -402,7 +402,8 @@ exports.run = async function () {
     assert(P.posted.some((m) => m.type === 'queued' && m.uid === 'uSecond'), 'the second message was queued');
     assert(chat.agent.queued === 1, 'one prompt in the agent queue');
     await firstDone;
-    const users = chat.agent.messages.filter((m) => m.role === 'user').map(e2eMsgText);
+    // (v1.8: the repo map can arrive late as its own harness message between the user's turns)
+    const users = chat.agent.messages.filter((m) => m.role === 'user').map(e2eMsgText).filter((t) => !t.startsWith('<repo_map'));
     assert(users[0].startsWith('FIRST') && users[1].startsWith('SECOND'), `AC1: order ${JSON.stringify(users)}`);
     const firstEnd = mock.recent.findIndex((b) => lastMsg(b).role === 'tool');
     const secondStart = mock.recent.findIndex((b) => e2eMsgText(lastMsg(b)).startsWith('SECOND'));
@@ -1115,7 +1116,7 @@ exports.run = async function () {
         mock.set(scriptedReplies({ calls: [tc('bash', { command: 'git status --short' })] }, { calls: [tc('bash', { command: 'find . -name n45-none -exec true {} +' })] }, { calls: [tc('bash', { command: 'rm -rf build-n45' })] }, { content: 'done' }));
         await P.sendPrompt('status then clean');
         const tr = mock.recent.map(toolResults).flat();
-        assert(!asked.some((a) => /git status/.test(a)), `git status ran without asking: ${asked}`);
+        assert(!asked.some((a) => /git status/.test(a)), `git status asked (it should run without asking): ${asked}; policy says ${JSON.stringify(agent.policy.check({ tool: 'bash', kind: 'execute', command: 'git status --short', cwd: ws }))}`);
         assert(asked.some((a) => /rm -rf build-n45/.test(a)), `rm asked: ${asked}`);
         assert(asked.some((a) => /find \. -name n45-none -exec/.test(a)), `find -exec asked (review F1): ${asked}`);
         assert(tr.some((t) => /denied/i.test(t)), 'the denial came back to the model');
@@ -1355,7 +1356,7 @@ exports.run = async function () {
       mock.set(() => ({ content: 'seen' }));
       await P.sendPrompt('what is selected?');
       const sent = userTextsOf(mock.recent.at(-1)).join('\n');
-      assert(/<attached_context source="ide" kind="editor">[\s\S]*active: calc\.py line \d+[\s\S]*selection \(lines 2-3\):\n\s+"""Mean of a list/.test(sent), `IDE context: ${mock.recent.length} request(s); last user texts: ${JSON.stringify(userTextsOf(mock.recent.at(-1)).map((t) => t.slice(0, 80) + ' … ' + t.slice(-300)))}`);
+      assert(/<attached_context source="ide" kind="editor"[^>]*>[\s\S]*active: calc\.py line \d+[\s\S]*selection \(lines 2-3\):\n\s+"""Mean of a list/.test(sent), `IDE context: ${mock.recent.length} request(s); last user texts: ${JSON.stringify(userTextsOf(mock.recent.at(-1)).map((t) => t.slice(0, 80) + ' … ' + t.slice(-300)))}`);
     } finally {
       await cfg.update('ideContext', undefined, vscode.ConfigurationTarget.Global);
     }

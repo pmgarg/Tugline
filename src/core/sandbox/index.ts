@@ -576,7 +576,36 @@ export function socketMaskArgs(o: { visible: string[]; hidden: string[]; keep: s
 /** Files among the read-only paths (an extension, or .envrc / config); everything else is a directory. */
 function placeholderIsFile(p: string): boolean {
   const b = path.basename(p);
-  return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config' || b === 'commondir' || b === 'gitdir';
+  // (.git/info/attributes is a file: as a directory placeholder git ignored it, but the read-only check could not read
+  // it and stopped treating `git status` as read-only while the placeholder stood)
+  return /[^.]\.[A-Za-z0-9]+$/.test(b) || b === '.envrc' || b === 'config' || b === 'commondir' || b === 'gitdir' || b === 'attributes';
+}
+
+let emptyFile: string | undefined;
+/**
+ * The source of a missing protected FILE's read-only placeholder: an empty regular file, so a program inside the
+ * sandbox reads it as empty (as it would a missing file). /dev/null bound there cannot be opened (bwrap's binds are
+ * nodev: EACCES), and git treats an unreadable .git/config as fatal ("unable to access … Permission denied").
+ * Kept in a private directory of the harness's temp dir, which sandboxed commands do not see; re-created if changed.
+ */
+export function emptyPlaceholderSource(): string {
+  try {
+    if (emptyFile) {
+      const st = fs.lstatSync(emptyFile);
+      if (st.isFile() && st.size === 0) return emptyFile;
+    }
+  } catch {
+    /* gone: make another */
+  }
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tugline-empty-'));
+    const f = path.join(dir, 'empty');
+    fs.writeFileSync(f, '', { mode: 0o444, flag: 'wx' });
+    emptyFile = f;
+    return f;
+  } catch {
+    return '/dev/null'; // still read-only; only unreadable
+  }
 }
 
 /** The first ancestor of `abs` below `workspace` that exists and is not a directory (a linked worktree's `.git` file). */
@@ -736,7 +765,7 @@ export function bwrapArgs(spec: SpawnSpec, opts: { workspace: string; writable: 
         /* raced into existence: bound read-only as it is */
       }
       a.push('--ro-bind', abs, abs);
-    } else if (kind === 'file') a.push('--ro-bind', '/dev/null', abs);
+    } else if (kind === 'file') a.push('--ro-bind', emptyPlaceholderSource(), abs);
     else a.push('--tmpfs', abs, '--remount-ro', abs);
   }
   // Persistence vectors, protected paths and agent-control files stay read-only even inside the writable workspace.
