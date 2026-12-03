@@ -455,6 +455,8 @@ exports.run = async function () {
     const rcMarker = path.join(home, '.rc-was-sourced');
     fs.writeFileSync(path.join(home, '.bashrc'), `export TUG_FAKE_RC_SECRET=sk-from-bashrc-0123456789\ntouch '${rcMarker}'\n`);
     try {
+      const closed = [];
+      const closeSub = vscode.window.onDidCloseTerminal((t) => closed.push([t.name, t.exitStatus]));
       const chat = await freshChat('yolo');
       // review B10: no fixed delay. A first command creates the terminal; wait for ITS shell-integration event (it can
       // take longer than the runner's own wait on a loaded machine, and then that first command ran hidden), then assert.
@@ -472,7 +474,12 @@ exports.run = async function () {
         return;
       }
       const ohTerm = () => vscode.window.terminals.find((t) => t.name.startsWith('Tugline') && t.exitStatus === undefined);
-      await waitFor(() => ohTerm(), 60000, 'the Tugline terminal');
+      // the terminal's closing reason (a shell that exited by itself, or one the extension disposed) for a failure here
+      await waitFor(() => ohTerm(), 60000, 'the Tugline terminal')
+        .catch((e) => {
+          throw new Error(`${e.message}; closed terminals: ${JSON.stringify(closed)}`);
+        })
+        .finally(() => closeSub.dispose());
       if (!ohTerm().shellIntegration)
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => (sub.dispose(), reject(new Error('no shell-integration event for the Tugline terminal in 120 s'))), 120000);

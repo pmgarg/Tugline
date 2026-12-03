@@ -22,8 +22,10 @@ process.env.TUG_E2E_HOME = home;
 // The scenarios script every model turn. The automatic harness check (agent.harnessCheck "auto") runs the
 // workspace's tests at run end whenever pytest is installed on the machine, which adds an unscripted command (and,
 // with unsaved buffers, an unscripted "save first?" question); it is tested in test/*.test.ts, so it is off here.
+// The independent reviewer (agent.review "auto") likewise adds an unscripted model request after any run that edits
+// files; it is tested in test/review*.test.ts, so it is off here too.
 fs.mkdirSync(path.join(home, '.tugline'), { recursive: true });
-fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify({ agent: { harnessCheck: 'off' } }, null, 2));
+fs.writeFileSync(path.join(home, '.tugline', 'config.json'), JSON.stringify({ agent: { harnessCheck: 'off', review: 'off' } }, null, 2));
 await runTests({
   version: process.env.VSCODE_VERSION || 'stable',
   extensionDevelopmentPath: path.resolve(here, '..'),

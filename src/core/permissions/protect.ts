@@ -302,6 +302,17 @@ export function reapSandboxPlaceholders(ws: string): void {
   }
 }
 
+/** The workspace's root .git when it is a real directory with a git layout (not a symlink or a gitfile). */
+function rootGitDir(ws: string): boolean {
+  try {
+    const p = path.join(ws, '.git');
+    const st = fs.lstatSync(p);
+    return st.isDirectory() && fs.existsSync(path.join(p, 'HEAD'));
+  } catch {
+    return false;
+  }
+}
+
 /** Compare the protected set with `against`, restore it, and re-anchor the trusted state. Null when nothing changed. */
 export function checkAndRestore(s: WsState, what: string, against: ProtectedFingerprint | undefined = s.trusted, adoptAbs: string[] = [], o: { userEdit?: boolean } = {}): GuardViolation | null {
   if (!against) return null;
@@ -319,16 +330,27 @@ export function checkAndRestore(s: WsState, what: string, against: ProtectedFing
   // inside the workspace, is removed. Existing git dirs stay protected: a change there is restored below.
   const before: ProtectedFingerprint = against;
   const newRepos = [...now].filter(([rel, e]) => e.gitDir && !before.get(rel)?.gitDir).map(([rel]) => rel);
+  // The workspace's own repository created while a session is open (the user's `git init`, or a command's): the root
+  // .git is never a gitDir entry (only nested ones are), so without this its new config was "created" and restored,
+  // i.e. deleted. A trusted state with no root config means the workspace had no repository yet (or the guard looked
+  // mid-init): the new root repository is kept, neutralised like a nested one (an fsmonitor, include or hook planted
+  // with it is removed; an existing repository's config stays protected and restored as before).
+  if (!before.has('.git/config') && now.get('.git/config')?.type === 'file' && rootGitDir(s.ws)) newRepos.push('.git');
   const newPointers = changes.filter((c) => c.kind === 'created' && isNestedGitEntry(c.rel) && now.get(c.rel)?.type !== 'dir').map((c) => c.rel);
   // T334: a linked worktree the command added to the root repository (`.git/worktrees/<n>/…`): kept when its commondir
   // points back into the root .git; its config.worktree is neutralised like a new repository's config
   const newRootWorktrees = changes.filter((c) => c.kind === 'created' && /^\.git\/worktrees\/[^/]+\/commondir$/.test(c.rel) && rootWorktreeOk(s.ws, c.rel)).map((c) => path.posix.dirname(c.rel));
   const neutralised: string[] = [];
   if (newRepos.length || newPointers.length || newRootWorktrees.length) {
-    for (const r of newRepos) {
+    for (const r of [...newRepos]) {
       try {
         neutralizeGitDir(s.ws, path.join(s.ws, r), neutralised);
       } catch (e) {
+        if (r === '.git') {
+          // the root repository is never removed: its unchecked files are restored like any other protected change
+          newRepos.splice(newRepos.indexOf(r), 1);
+          continue;
+        }
         // cannot neutralise it: remove it (fail closed)
         fs.rmSync(path.join(s.ws, r), { recursive: true, force: true });
         neutralised.push(`${r} (could not be checked: ${(e as Error).message}; removed)`);

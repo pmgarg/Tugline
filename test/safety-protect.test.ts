@@ -1129,3 +1129,38 @@ test('T329 round 5 backstop: an ordinary folder with a HEAD file and an INI conf
     fs.rmSync(d, { recursive: true, force: true });
   }
 });
+
+test('root git init while a session is open: the new repository keeps its config (neutralised), also when the guard looked mid-init; an existing config stays protected', { skip: !HAVE_GIT && 'git missing' }, async () => {
+  setGuardPollMs(100);
+  const ws = tmpWorkspace({ 'a.txt': 'a\n' });
+  const srv = await startMockServer((_b, i) => (i === 0 ? { toolCalls: [bash('true')] } : { content: 'done' }));
+  const cfg = testConfig(srv.url, { permissionMode: 'yolo', shell: { sandbox: 'none' }, agent: { repoMapTokens: 0, backgroundCompaction: false, requireVerification: false, review: 'off', harnessCheck: 'off' } });
+  const agent = await Agent.create({ workspace: ws, config: cfg, mcp: false });
+  const git = (...a: string[]) => spawnSync('git', a, { cwd: ws, encoding: 'utf8' });
+  const tick = () => new Promise((r) => setTimeout(r, 400));
+  const cfgFile = path.join(ws, '.git', 'config');
+  try {
+    await agent.run('go'); // the guard now holds a trusted state with no repository
+    // the guard polls between `git init` creating .git and git writing its config
+    assert.equal(git('init', '-q').status, 0);
+    const held = fs.readFileSync(cfgFile);
+    fs.rmSync(cfgFile);
+    await tick();
+    fs.writeFileSync(cfgFile, held);
+    assert.equal(git('config', 'user.email', 'me@example.test').status, 0);
+    assert.equal(git('config', 'core.fsmonitor', 'touch planted').status, 0);
+    await tick();
+    assert.ok(fs.existsSync(cfgFile), 'the new repository kept its config');
+    assert.equal(git('config', 'user.email').stdout.trim(), 'me@example.test', 'inert keys stay');
+    assert.equal(git('config', 'core.fsmonitor').stdout.trim(), '', 'a planted fsmonitor is removed');
+    // the repository now exists: a later change to its config is restored as before
+    const trusted = fs.readFileSync(cfgFile, 'utf8');
+    fs.appendFileSync(cfgFile, '[core]\n\tfsmonitor = touch planted2\n');
+    await tick();
+    assert.equal(fs.readFileSync(cfgFile, 'utf8'), trusted, 'an existing repository config change is restored');
+  } finally {
+    setGuardPollMs(1000);
+    await agent.dispose();
+    await srv.close();
+  }
+});

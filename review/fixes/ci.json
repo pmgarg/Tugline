@@ -36,5 +36,12 @@
       "test/review-cli.test.ts::T302"
     ],
     "note": "New preflight step before any publish: tarball and .vsix exist, npm publish --dry-run, npm token and unused version, vsce/ovsx verify-pat. The publish step runs the three in order and on a failure stops and writes a summary of what was and was not published, with the command for each missing registry. The test reads the workflow text; the registries are not callable here."
+  },
+  "T595": {
+    "status": "fixed",
+    "files": [
+      ".github/workflows/tugline-replay.yml"
+    ],
+    "note": "browser.allowPayments in the replay job's user config, only for the bundled local test site."
   }
 }

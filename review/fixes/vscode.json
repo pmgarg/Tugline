@@ -244,5 +244,16 @@
       "test/vscode-units.test.ts::T300"
     ],
     "note": "fuzzyScore's length penalty is bounded below 1 so long paths are never pushed under the no-match line. | round 2: test now uses a weak match on a long path (rankFiles('x', ['a/'.repeat(80)+'x'])), which 1.6.1 dropped. | round 3: test adds mid-word matches on long paths (rankFiles('x', ['src/'+'deep/'.repeat(30)+'Widget.tsx']) and a packages/abcdefgh path)."
+  },
+  "T594": {
+    "status": "fixed",
+    "files": [
+      "vscode/test/runTest.mjs",
+      "vscode/test/suite.cjs"
+    ],
+    "tests": [
+      "vscode/test/suite.cjs::B1 AC3: a shell command after an edit sees the edited content"
+    ],
+    "note": "The E2E user config turns agent.review off, as it already did for harnessCheck (the reviewer is tested in test/review.test.ts and test/reviewer.test.ts). B10's timeout now reports how the terminal closed."
   }
 }
